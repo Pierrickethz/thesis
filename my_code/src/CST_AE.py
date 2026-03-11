@@ -80,6 +80,9 @@ def resample_loop_index(dp: torch.Tensor, P_out: int) -> torch.Tensor:
     Linear resampling along the index parameter.
     dp: [B,2,P]
     """
+
+    print("Warning: resample_loop_index is a simple linear resampling along the index, not arc-length. For better quality, consider implementing arc-length resampling.")
+    
     B, D, P = dp.shape
     t_in = torch.linspace(0, 1, P, device=dp.device, dtype=dp.dtype)
     t_out = torch.linspace(0, 1, P_out, device=dp.device, dtype=dp.dtype)
