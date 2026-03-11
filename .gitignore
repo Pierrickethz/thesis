@@ -1,0 +1,12 @@
+data/
+checkpoints/
+outputs/
+__pycache__/
+*.py[cod]
+*.pt
+*.pth
+*.npy
+*.pkl
+.DS_Store
+.vscode/
+.idea/

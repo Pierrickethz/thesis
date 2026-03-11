@@ -1,0 +1,317 @@
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Tuple, Optional, Dict, Any
+
+import numpy as np
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from matplotlib.path import Path as MplPath
+
+"""The functions `airfoil_to_sdf` and `batch_airfoils_to_sdf` convert airfoil coordinate representations into
+Signed Distance Fields (SDFs), which are used as the input representation for the SDF autoencoder.
+An airfoil is originally given as a set of coordinates with shape (2, P), representing the x and y
+positions of P points along the airfoil contour. The function `airfoil_to_sdf` takes one such airfoil
+and a grid specification (`SDFGridSpec`) defining the spatial bounds and resolution of a 2D grid
+(H × W). For every grid point within these bounds, the function computes the minimum Euclidean
+distance to the airfoil contour. The distance is assigned a sign: positive values correspond to
+points outside the airfoil and negative values correspond to points inside the airfoil. The resulting
+values are optionally clamped to a fixed range to stabilize training. This produces a 2D matrix
+representing the signed distance field of the airfoil. The function `batch_airfoils_to_sdf` simply
+applies this transformation to a batch of airfoils with shape (N, 2, P), returning an array of SDF
+grids with shape (N, H, W). These SDF grids can be interpreted similarly to images and are used as
+the input and target for the SDF autoencoder. During reconstruction, the airfoil contour can be
+recovered from the predicted SDF by extracting the zero level-set (distance = 0), which corresponds
+to the airfoil boundary.
+
+   ______
+__/      \__     -------->  + + + + + +
+                            + + 0 0 + +
+from a Airfoil     to       + 0 - - 0 +     a SDF Grid
+                            + + 0 0 + +
+                            + + + + + +
+
+"""
+
+def _min_dist_points_to_segments(points_xy: np.ndarray, seg_a: np.ndarray, seg_b: np.ndarray) -> np.ndarray:
+    p = points_xy[:, None, :]
+    a = seg_a[None, :, :]
+    b = seg_b[None, :, :]
+    ab = b - a
+    ap = p - a
+
+    ab2 = (ab ** 2).sum(axis=-1)
+    ab2 = np.maximum(ab2, 1e-12)
+
+    t = (ap * ab).sum(axis=-1) / ab2
+    t = np.clip(t, 0.0, 1.0)
+
+    proj = a + t[..., None] * ab
+    d2 = ((p - proj) ** 2).sum(axis=-1)
+    return np.sqrt(d2.min(axis=1))
+
+
+@dataclass
+class SDFGridSpec:
+    H: int = 16
+    W: int = 16
+    x_min: float = -0.05
+    x_max: float = 1.05
+    y_min: float = -0.20
+    y_max: float = 0.25
+    clamp: float = 0.10
+
+#convert (x,y) -> SDF grid
+def airfoil_to_sdf(airfoil_xy: np.ndarray, spec: SDFGridSpec = SDFGridSpec()) -> np.ndarray:
+    assert airfoil_xy.ndim == 2 and airfoil_xy.shape[0] == 2, "Expected [2,P]"
+    x = airfoil_xy[0].astype(np.float64)
+    y = airfoil_xy[1].astype(np.float64)
+    poly = np.stack([x, y], axis=1)
+
+    seg_a = poly
+    seg_b = np.roll(poly, shift=-1, axis=0)
+
+    xs = np.linspace(spec.x_min, spec.x_max, spec.W, dtype=np.float64)
+    ys = np.linspace(spec.y_min, spec.y_max, spec.H, dtype=np.float64)
+    X, Y = np.meshgrid(xs, ys)
+    pts = np.stack([X.reshape(-1), Y.reshape(-1)], axis=1)
+
+    d = _min_dist_points_to_segments(pts, seg_a, seg_b)
+
+    path = MplPath(poly, closed=True)
+    inside = path.contains_points(pts)
+    sdf = d.copy()
+    sdf[inside] *= -1.0
+
+    if spec.clamp is not None and spec.clamp > 0:
+        sdf = np.clip(sdf, -spec.clamp, spec.clamp)
+
+    sdf = sdf.reshape(spec.H, spec.W).astype(np.float32)
+    return sdf[None, :, :]
+
+#convert batch of airfoils (N,x,y) -> batch of SDF grids 
+def batch_airfoils_to_sdf(airfoils: np.ndarray, spec: SDFGridSpec = SDFGridSpec(), verbose: bool = False) -> np.ndarray:
+    airfoils = np.asarray(airfoils)
+    assert airfoils.ndim == 3 and airfoils.shape[1] == 2, "Expected [N,2,P]"
+    out = np.empty((airfoils.shape[0], 1, spec.H, spec.W), dtype=np.float32)
+    for i in range(airfoils.shape[0]):
+        out[i] = airfoil_to_sdf(airfoils[i], spec)
+        if verbose and (i == 0 or (i + 1) % 1000 == 0):
+            print(f"SDF: {i+1}/{airfoils.shape[0]}")
+    return out
+
+
+class SDFAutoencoder(nn.Module):
+    """
+    CNN Autoencoder on SDF images with optional 3D bottleneck.
+    H and W must be divisible by 8 because of 3x MaxPool2d(2).
+    """
+
+    def __init__(
+        self,
+        H: int = 16,
+        W: int = 16,
+        latent_img_dim: int = 64,
+        bottleneck_dim: int = 3,
+        channels: Tuple[int, int, int] = (16, 32, 64),
+        compress_latent: bool = True,
+    ):
+        super().__init__()
+        self.H = int(H)
+        self.W = int(W)
+        if self.H % 8 != 0 or self.W % 8 != 0:
+            raise ValueError(f"H and W must be divisible by 8. Got H={self.H}, W={self.W}")
+
+        self.hb = self.H // 8
+        self.wb = self.W // 8
+        if self.hb < 1 or self.wb < 1:
+            raise ValueError(f"Grid too small. Need H,W >= 8. Got H={self.H}, W={self.W}")
+
+        self.latent_img_dim = int(latent_img_dim)
+        self.bottleneck_dim = int(bottleneck_dim)
+        self.compress_latent = bool(compress_latent)
+
+        c1, c2, c3 = channels
+
+        #sdf grid -> latent vector
+        self.enc = nn.Sequential(
+            nn.Conv2d(1, c1, 3, padding=1), nn.GELU(),
+            nn.Conv2d(c1, c1, 3, padding=1), nn.GELU(),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(c1, c2, 3, padding=1), nn.GELU(),
+            nn.Conv2d(c2, c2, 3, padding=1), nn.GELU(),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(c2, c3, 3, padding=1), nn.GELU(),
+            nn.Conv2d(c3, c3, 3, padding=1), nn.GELU(),
+            nn.MaxPool2d(2),
+        )
+        self.enc_fc = nn.Linear(c3 * self.hb * self.wb, self.latent_img_dim)
+
+        if self.compress_latent:
+            hid = max(16, self.latent_img_dim // 2)
+            self.compress = nn.Sequential(nn.Linear(self.latent_img_dim, hid), nn.GELU(), nn.Linear(hid, self.bottleneck_dim))
+            self.expand = nn.Sequential(nn.Linear(self.bottleneck_dim, hid), nn.GELU(), nn.Linear(hid, self.latent_img_dim))
+        else:
+            self.compress = None
+            self.expand = None
+
+        # latent vector -> sdf grid
+        self.dec_fc = nn.Linear(self.latent_img_dim, c3 * self.hb * self.wb)
+
+        self.dec = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(c3, c2, 3, padding=1), nn.GELU(),
+            nn.Conv2d(c2, c2, 3, padding=1), nn.GELU(),
+
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(c2, c1, 3, padding=1), nn.GELU(),
+            nn.Conv2d(c1, c1, 3, padding=1), nn.GELU(),
+
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(c1, c1, 3, padding=1), nn.GELU(),
+            nn.Conv2d(c1, 1, 3, padding=1),
+        )
+
+    """`encode_sdf` task: SDF Grid    --encoder-->   Flatten Latent Vector z
+        `decode_z`  task: Flatten Latent Vector z   -- decoder -->   SDF Grid
+    """    
+
+    def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
+        assert sdf.ndim == 4 and sdf.shape[1] == 1, "Expected [B,1,H,W]"
+        h = self.enc(sdf)
+        h = h.flatten(start_dim=1)
+        return self.enc_fc(h)
+
+    def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
+        z_img = self.encode_sdf_full(sdf)
+        if self.compress_latent:
+            return self.compress(z_img)
+        return z_img
+
+    def decode_z(self, z: torch.Tensor, **kwargs):
+        if z.ndim != 2:
+            raise ValueError("z must be [B,D]")
+
+        if self.compress_latent and z.shape[1] == self.bottleneck_dim:
+            z_img = self.expand(z)
+        else:
+            z_img = z
+
+        h = self.dec_fc(z_img).view(z_img.shape[0], -1, self.hb, self.wb)
+        out = self.dec(h)
+        pv = torch.empty((z.shape[0], 0), device=z.device, dtype=z.dtype)
+        intvls = torch.empty((z.shape[0], 0), device=z.device, dtype=z.dtype)
+        return out, pv, intvls
+
+    def forward(self, sdf: torch.Tensor):
+        z = self.encode_sdf(sdf)
+        recon, pv, intvls = self.decode_z(z)
+        cp = torch.empty((sdf.shape[0], 0), device=sdf.device, dtype=sdf.dtype)
+        w = torch.empty((sdf.shape[0], 0), device=sdf.device, dtype=sdf.dtype)
+        return recon, pv, intvls, cp, w
+
+    def encode(self, x: torch.Tensor, *, sdf_spec: Optional[SDFGridSpec] = None) -> torch.Tensor:
+        if x.ndim == 4:
+            return self.encode_sdf(x)
+        if x.ndim == 3:
+            if sdf_spec is None:
+                sdf_spec = SDFGridSpec(H=self.H, W=self.W)
+            x_np = x.detach().cpu().numpy()
+            sdf_np = batch_airfoils_to_sdf(x_np, sdf_spec, verbose=False)
+            sdf = torch.from_numpy(sdf_np).to(x.device, dtype=x.dtype)
+            return self.encode_sdf(sdf)
+        raise ValueError("encode expects [B,2,P] coords or [B,1,H,W] sdf")
+
+    """Learns the mapping that reconstruct the input SDF vom compressed / Flatten latent representation to the original SDF Grid
+this we achive by: 1. Encoding the input SDF grid into a latent vector `z` using the encoder part of the network.
+2. Decoding the latent vector `z` back into a reconstructed SDF grid using the decoder part of the network.
+3. Computing the loss as the mean squared error (MSE) between the reconstructed SDF
+4. minimizing this loss using an optimizer (e.g., Adam) to update the weights of the autoencoder network. 
+The training loop iterates over multiple epochs, and in each epoch, it processes the training data in batches. 
+Optionally, it can also evaluate the model on a validation set to monitor performance and prevent overfitting. 
+The best model state (with the lowest validation loss) is saved and loaded at the end of training.
+5. After training, the autoencoder should be able to take an SDF grid as input, encode it into a latent vector, and decode it back to a reconstructed SDF 
+"""
+
+    @staticmethod
+    def train_model(
+        model: "SDFAutoencoder",
+        sdf_train_np: np.ndarray,
+        sdf_val_np: Optional[np.ndarray] = None,
+        epochs: int = 80,
+        batch_size: int = 64,
+        lr: float = 1e-3,
+        device: str = "cpu",
+        grad_clip: float = 1.0,
+        verbose_every: int = 10,
+        snapshot_epochs=None,
+    ):
+        from torch.utils.data import DataLoader, TensorDataset
+
+        model = model.to(device)
+        x_train = torch.from_numpy(np.asarray(sdf_train_np)).float()
+        train_loader = DataLoader(TensorDataset(x_train), batch_size=batch_size, shuffle=True, drop_last=False)
+
+        if sdf_val_np is not None:
+            x_val = torch.from_numpy(np.asarray(sdf_val_np)).float()
+            val_loader = DataLoader(TensorDataset(x_val), batch_size=batch_size, shuffle=False, drop_last=False)
+        else:
+            val_loader = None
+
+        opt = torch.optim.Adam(model.parameters(), lr=lr)
+        hist_train, hist_val = [], []
+        best_val = float("inf")
+        best_state = None
+
+        snapshots = {}
+        for ep in range(1, epochs + 1):
+            model.train()
+            tr = 0.0
+            for (xb,) in train_loader:
+                xb = xb.to(device)
+                recon, _, _, _, _ = model(xb)
+                loss = F.mse_loss(recon, xb)
+
+                opt.zero_grad()
+                loss.backward()
+                if grad_clip is not None:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                opt.step()
+
+                tr += float(loss.detach().cpu().item())
+            tr /= max(1, len(train_loader))
+            hist_train.append(tr)
+
+            if val_loader is not None:
+                model.eval()
+                va = 0.0
+                with torch.no_grad():
+                    for (xb,) in val_loader:
+                        xb = xb.to(device)
+                        recon, _, _, _, _ = model(xb)
+                        va += float(F.mse_loss(recon, xb).detach().cpu().item())
+                va /= max(1, len(val_loader))
+                hist_val.append(va)
+
+                if va < best_val:
+                    best_val = va
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+            if verbose_every and (ep == 1 or ep % verbose_every == 0):
+                if val_loader is None:
+                    print(f"Epoch {ep:4d} | train {tr:.6e}")
+                else:
+                    print(f"Epoch {ep:4d} | train {tr:.6e} | val {hist_val[-1]:.6e}")
+            if snapshot_epochs and ep in snapshot_epochs:
+                snapshots[ep] = {k: v.detach().cpu().clone() for k,v in model.state_dict().items()}
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
+
+        return model, {"train": hist_train, "val": hist_val},snapshots
+
+
+__all__ = ["SDFGridSpec", "airfoil_to_sdf", "batch_airfoils_to_sdf", "SDFAutoencoder"]

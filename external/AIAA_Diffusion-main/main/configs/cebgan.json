@@ -1,0 +1,33 @@
+{
+    "dis": {
+        "in_channels": 2,
+        "in_features": 192,
+        "n_critics": 2,
+        "cond_dim": 3,
+        "aoa_dim": 1,
+        "conv_channels": [64, 128, 256, 512, 1024, 2048],
+        "crt_layers": [1024],
+        "pred_layers": [1024, 128]
+    },
+    "gen": {
+        "noise_dim": 13, 
+        "cond_dim": 4,
+        "n_control_points": 32,
+        "n_data_points": 32,
+        "dense_layers": [2048]
+        "deconv_channels": deconv_channels,
+    'mlp_layers': mlp_layers, 'airfoil_cond_layers': airfoil_cond_layers,
+    'airfoil_cond_out': airfoil_cond_out
+    }
+    },
+    "egan": { 
+        "name": "cebgan",
+        "lamb": 5,
+        "opt_g_lr": 1e-4, 
+        "opt_g_betas": [0.5, 0.99],
+        "opt_d_lr": 1e-4, 
+        "opt_d_betas": [0.5, 0.99]
+    },
+    "cz": [13],
+    "noise_type": ["n"]
+}

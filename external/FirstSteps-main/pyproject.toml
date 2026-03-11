@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools >= 74.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+# This is "global" description of the project.
+name = "first_steps"
+dynamic = ["version"]
+description="Exercises for the first steps in the IDEAL Lab"
+readme = "README.md"
+requires-python = ">= 3.10"
+authors = [{ name = "Florian Felten", email = "ffelten@mavt.ethz.ch" }]
+license = { text = "MIT" }
+
+# You can add dependencies here, e.g., pandas, matplotlib, etc.
+# Then you can install the optional dependencies with `pip install -e .`
+dependencies = [
+    "numpy >= 2.0.0",
+]
+
+[project.optional-dependencies]
+opt = ["cvxpy"] # this allows you install the optional dependencies with `pip install -e ".[opt]"`
+all = [
+    "first_steps[opt]"
+]
+
+
+######################## Linters and Formatters #########################
+[tool.ruff]
+# Exclude a variety of commonly ignored directories.
+exclude = [
+    ".venv",
+    ".vscode",
+    "venv",
+]
+
+# Same as Black.
+line-length = 124
+indent-width = 4
+target-version = "py310"
+
+
+######################################## LINTING ########################################
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "ANN",      # flake8-annotations (mypy's job)
+  "T201",     # print
+  "E741",     # ambiguous-variable-name
+  "COM812",   # missing-trailing-comma (conflicts with formatter)
+  "D103",     # missing-docstring
+  "D102",     # missing-class-docstring
+  "D101",     # missing-module-docstring
+  "D100",     # missing-docstring
+]
+
+# Allow fix for all enabled rules (when `--fix`) is provided.
+fixable = ["ALL"]
+unfixable = []
+
+# Google format for docstring
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+
+
+######################################## PER FILE IGNORES ########################################
+[tool.ruff.lint.per-file-ignores]
+"*/__init__.py" = [
+    "F401",    # Module imported but unused
+    "D104",    # D104 - Package dostrings not required in init files.
+    "E402"
+]
+
+
+###################################### FORMAT ########################################
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+
+[tool.mypy]
+warn_redundant_casts = true
+warn_unused_ignores = true
+files = ["first_steps/"]
+exclude = ["build/"]
+check_untyped_defs = true
+[[tool.mypy.overrides]]
+module = []
+ignore_missing_imports = true
