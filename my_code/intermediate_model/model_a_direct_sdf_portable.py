@@ -665,6 +665,82 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     return block_a_metrics, pd.DataFrame(rows)
 
 
+def plot_reconstruction_examples(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy,
+                                 plot_dir: Path, num_examples: int = 5):
+    unet.eval()
+    examples = []
+
+    with torch.no_grad():
+        for c_batch, sdf_batch in test_loader:
+            c_batch = c_batch.to(device).float()
+            sdf_batch = sdf_batch.to(device).float()
+
+            gen_sdf, _ = sampler.sample(
+                model=unet,
+                x0_cond=sdf_batch,
+                c=c_batch,
+            )
+
+            for i in range(c_batch.shape[0]):
+                if len(examples) >= num_examples:
+                    break
+                examples.append((
+                    sdf_batch[i, 0].detach().cpu().numpy(),
+                    gen_sdf[i, 0].detach().cpu().numpy(),
+                ))
+            if len(examples) >= num_examples:
+                break
+
+    if len(examples) == 0:
+        print('No reconstruction examples available - skipping comparison plot.')
+        return
+
+    fig, ax = plt.subplots(len(examples), 2, figsize=(8, 2.8 * len(examples)))
+    if len(examples) == 1:
+        ax = np.asarray([ax])
+
+    for i, (true_sdf, recon_sdf) in enumerate(examples):
+        true_pts = sdf_to_airfoil_points_xy(
+            true_sdf,
+            spec=spec,
+            level=0.0,
+            min_points=20,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        recon_pts = sdf_to_airfoil_points_xy(
+            recon_sdf,
+            spec=spec,
+            level=0.0,
+            min_points=20,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+
+        ax[i, 0].axis('equal')
+        ax[i, 0].axis('off')
+        ax[i, 0].set_xlim(-0.005, 1.005)
+        ax[i, 0].set_ylim(-0.3, 0.3)
+        ax[i, 0].set_title(f'True #{i + 1}')
+        if true_pts is not None:
+            ax[i, 0].scatter(true_pts[0], true_pts[1], s=2, color='#1f77b4')
+        else:
+            ax[i, 0].text(0.5, 0.5, 'no points', transform=ax[i, 0].transAxes, ha='center', va='center')
+
+        ax[i, 1].axis('equal')
+        ax[i, 1].axis('off')
+        ax[i, 1].set_xlim(-0.005, 1.005)
+        ax[i, 1].set_ylim(-0.3, 0.3)
+        ax[i, 1].set_title(f'Reconstructed #{i + 1}')
+        if recon_pts is not None:
+            ax[i, 1].scatter(recon_pts[0], recon_pts[1], s=2, color='#d62728')
+        else:
+            ax[i, 1].text(0.5, 0.5, 'no points', transform=ax[i, 1].transAxes, ha='center', va='center')
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / 'reconstruction_examples.png', dpi=200)
+    plt.close(fig)
+
 
 def plot_forward_diffusion(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
                            plot_dir: Path, device: str, idx: int = 222,
@@ -773,6 +849,74 @@ def plot_reverse_diffusion(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_p
     plt.close(fig)
 
 
+def subset_indices_for_fraction(n_samples: int, fraction: float, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n_keep = max(1, int(round(n_samples * fraction)))
+    idx = rng.permutation(n_samples)[:n_keep]
+    idx.sort()
+    return idx
+
+
+def plot_data_efficiency_summary(all_run_summaries: List[Dict], output_dir: Path):
+    if len(all_run_summaries) == 0:
+        return
+
+    labels = [run['label'] for run in all_run_summaries]
+    fractions = [run['fraction_percent'] for run in all_run_summaries]
+    test_total = [run['test_metrics']['test_total_loss'] for run in all_run_summaries]
+    sdf_mae = [run['block_a_metrics']['sdf_mae'] for run in all_run_summaries]
+    aoa_mae = [run['block_a_metrics']['aoa_mae'] for run in all_run_summaries]
+
+    plt.figure(figsize=(10, 6))
+    plt.plot(fractions, test_total, marker='o', linewidth=2, label='Test total loss')
+    plt.plot(fractions, sdf_mae, marker='s', linewidth=2, label='Block A SDF MAE')
+    plt.plot(fractions, aoa_mae, marker='^', linewidth=2, label='Block A AoA MAE')
+    plt.gca().invert_xaxis()
+    plt.xticks(fractions, labels)
+    plt.xlabel('Training data fraction')
+    plt.ylabel('Metric value')
+    plt.title('Data Efficiency Summary')
+    plt.grid(alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_dir / 'data_efficiency_summary.png', dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(11, 7))
+    for run in all_run_summaries:
+        epochs = range(1, len(run['history']['train_total']) + 1)
+        plt.plot(epochs, run['history']['train_total'], linewidth=2, label=f"{run['label']} train")
+        plt.plot(epochs, run['history']['val_total'], linestyle='--', linewidth=2, label=f"{run['label']} val")
+    plt.yscale('log')
+    plt.xlabel('Epoch')
+    plt.ylabel('Total loss (log scale)')
+    plt.title('Train/Val Curves Across Data Fractions')
+    plt.grid(alpha=0.3)
+    plt.legend(ncol=2, fontsize=8)
+    plt.tight_layout()
+    plt.savefig(output_dir / 'data_efficiency_train_val_comparison.png', dpi=200)
+    plt.close()
+
+    rows = []
+    for run in all_run_summaries:
+        row = {
+            'label': run['label'],
+            'fraction': run['fraction'],
+            'fraction_percent': run['fraction_percent'],
+            'n_train_samples': run['n_train_samples'],
+        }
+        row.update(run['test_metrics'])
+        row.update({
+            'block_a_generated_samples': run['block_a_metrics']['generated_samples'],
+            'block_a_sdf_mse': run['block_a_metrics']['sdf_mse'],
+            'block_a_sdf_mae': run['block_a_metrics']['sdf_mae'],
+            'block_a_aoa_mae': run['block_a_metrics']['aoa_mae'],
+            'block_a_aoa_rmse': run['block_a_metrics']['aoa_rmse'],
+        })
+        rows.append(row)
+    pd.DataFrame(rows).to_csv(output_dir / 'data_efficiency_summary.csv', index=False)
+
+
 
 # main ----------------------------------------------------------------
 
@@ -801,6 +945,8 @@ def parse_args():
     parser.add_argument('--sdf-cache-chunk-size', type=int, default=512,
                         help='How many airfoils to convert to SDF at once when creating the cache.')
     parser.add_argument('--forward-plot-idx', type=int, default=222)
+    parser.add_argument('--data-fractions', type=float, nargs='+', default=[1.0, 0.7, 0.5, 0.3, 0.1],
+                        help='Training data fractions for the outer data efficiency loop.')
     parser.add_argument('--train', action='store_true',
                         help='Force training even if checkpoint exists.')
     return parser.parse_args()
@@ -902,150 +1048,198 @@ def main():
     val_dataset = ConditionSDFDataset(c_val_np, cache_val)
     test_dataset = ConditionSDFDataset(c_test_np, cache_test)
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
 
-    unet = unet2D.SimpleUNetAoAInit(
-        H=args.H,
-        W=args.W,
-        x_channels=1,
-        c_dim=4,
-        hid_dim=64,
-        time_dim=64,
-        cond_dim=32,
-    ).to(device)
+    fractions = []
+    for frac in args.data_fractions:
+        frac = float(frac)
+        if not (0.0 < frac <= 1.0):
+            raise ValueError(f'Invalid data fraction {frac}. Expected values in (0, 1].')
+        fractions.append(frac)
 
-    sampler = sampler2D.SimpleSampler_AoA(
-        T=args.T,
-        start_x=2e-5,
-        end_x=6e-3,
-        start_alpha=2e-5,
-        end_alpha=6e-3,
-        device=device,
-    )
-    print(unet)
-
-    checkpoint_path = checkpoint_dir / 'modelA_unet_direct_sdf.pt'
-    history_path = checkpoint_dir / 'modelA_unet_direct_sdf_history.json'
-
-    if args.train and checkpoint_path.exists():
-        checkpoint_path.unlink()
-        print(f'Removed existing checkpoint because --train was set: {checkpoint_path}')
-        if history_path.exists():
-            history_path.unlink()
-
-    history = train_or_load_model(
-        unet=unet,
-        sampler=sampler,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        checkpoint_path=checkpoint_path,
-        history_path=history_path,
-        device=device,
-        T=args.T,
-        num_epochs=args.epochs,
-        lr=args.lr,
-    )
-
-    pd.DataFrame(history).to_csv(metrics_dir / 'training_history.csv', index=False)
-    save_json(history, metrics_dir / 'training_history.json')
-
-    test_metrics = test_evaluation(unet, sampler, test_loader, device, args.T)
-    save_json(test_metrics, metrics_dir / 'test_noise_metrics.json')
-    print(f"Test total loss: {test_metrics['test_total_loss']:.6f}")
-    print(f"Test SDF noise loss: {test_metrics['test_sdf_noise_loss']:.6f}")
-    print(f"Test AoA noise loss: {test_metrics['test_aoa_noise_loss']:.6f}")
-
-    plot_training_curves(history, test_metrics['test_total_loss'], plot_dir)
-
-    block_a_metrics, airfoil_stats_df = evaluate_block_a(
-        unet=unet,
-        sampler=sampler,
-        test_loader=test_loader,
-        device=device,
-        spec=spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-    )
-    save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics.json')
-    airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample.csv', index=False)
-
-    print('==================================================')
-    print('Block A — Reconstruction / Shape Evaluation')
-    print('==================================================')
-    print(f"Generated samples: {block_a_metrics['generated_samples']}")
-    print('--------------------------------------------------')
-    print(f"SDF MSE:  {block_a_metrics['sdf_mse']:.6f}")
-    print(f"SDF MAE:  {block_a_metrics['sdf_mae']:.6f}")
-    print('--------------------------------------------------')
-    stats = block_a_metrics['airfoil_statistics_generated_vs_true']
-    print('airfoil statistics (generated vs true)')
-    print(f"max thickness:      {stats['max_thickness_generated']:.6f}   vs   {stats['max_thickness_true']:.6f}")
-    print(f"mean thickness:     {stats['mean_thickness_generated']:.6f}   vs   {stats['mean_thickness_true']:.6f}")
-    print(f"x max thickness:    {stats['x_max_thickness_generated']:.6f}   vs   {stats['x_max_thickness_true']:.6f}")
-    print(f"max camber abs:     {stats['max_camber_abs_generated']:.6f}   vs   {stats['max_camber_abs_true']:.6f}")
-    print(f"mean camber:        {stats['mean_camber_generated']:.6f}   vs   {stats['mean_camber_true']:.6f}")
-    print(f"x max camber abs:   {stats['x_max_camber_abs_generated']:.6f}   vs   {stats['x_max_camber_abs_true']:.6f}")
-    print(f"LE thickness mean:  {stats['le_thickness_mean_generated']:.6f}   vs   {stats['le_thickness_mean_true']:.6f}")
-    print(f"LE thickness max:   {stats['le_thickness_max_generated']:.6f}   vs   {stats['le_thickness_max_true']:.6f}")
-    print(f"LE camber mean:     {stats['le_camber_mean_generated']:.6f}   vs   {stats['le_camber_mean_true']:.6f}")
-    print('--------------------------------------------------')
-    print('optional conditioning metrics')
-    print(f"AoA MAE:  {block_a_metrics['aoa_mae']:.6f}")
-    print(f"AoA RMSE: {block_a_metrics['aoa_rmse']:.6f}")
-
+    all_run_summaries = []
     sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
-    plot_forward_diffusion(
-        sdf_val=sdf_val_for_plot,
-        sampler=sampler,
-        spec=spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-        plot_dir=plot_dir,
-        device=device,
-        idx=args.forward_plot_idx,
-    )
-    plot_reverse_diffusion(
-        sdf_val=sdf_val_for_plot,
-        c_val=c_val_np,
-        sampler=sampler,
-        unet=unet,
-        spec=spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-        plot_dir=plot_dir,
-        device=device,
-        idx=args.forward_plot_idx,
-    )
-    del sdf_val_for_plot
 
-    metadata = {
-        'repo_root': str(repo_root),
-        'data_dir': str(data_dir),
-        'output_dir': str(output_dir),
-        'checkpoint_path': str(checkpoint_path),
-        'history_path': str(history_path),
-        'cache_train': str(cache_train),
-        'cache_val': str(cache_val),
-        'cache_test': str(cache_test),
-        'device': device,
-        'seed': args.seed,
-        'batch_size': args.batch_size,
-        'epochs': args.epochs,
-        'lr': args.lr,
-        'H': args.H,
-        'W': args.W,
-        'T': args.T,
-        'clamp': args.clamp,
-        'pad_x_frac': args.pad_x_frac,
-        'pad_y_frac': args.pad_y_frac,
-    }
-    save_json(metadata, output_dir / 'run_metadata.json')
+    for frac in fractions:
+        frac_percent = int(round(frac * 100))
+        frac_label = f'{frac_percent}pct'
+        run_output_dir = ensure_dir(output_dir / frac_label)
+        run_plot_dir = ensure_dir(run_output_dir / 'plots')
+        run_metrics_dir = ensure_dir(run_output_dir / 'metrics')
+        run_checkpoint_dir = ensure_dir(checkpoint_dir / frac_label)
+
+        subset_idx = subset_indices_for_fraction(len(train_dataset), frac, args.seed)
+        train_subset = torch.utils.data.Subset(train_dataset, subset_idx.tolist())
+        train_loader = DataLoader(train_subset, batch_size=args.batch_size, shuffle=True, drop_last=True)
+
+        print('==================================================')
+        print(f'Data efficiency run: {frac_percent}% ({len(subset_idx)} train samples)')
+        print('==================================================')
+
+        unet = unet2D.SimpleUNetAoAInit(
+            H=args.H,
+            W=args.W,
+            x_channels=1,
+            c_dim=4,
+            hid_dim=64,
+            time_dim=64,
+            cond_dim=32,
+        ).to(device)
+
+        sampler = sampler2D.SimpleSampler_AoA(
+            T=args.T,
+            start_x=2e-5,
+            end_x=6e-3,
+            start_alpha=2e-5,
+            end_alpha=6e-3,
+            device=device,
+        )
+        print(unet)
+
+        checkpoint_path = run_checkpoint_dir / 'modelA_unet_direct_sdf.pt'
+        history_path = run_checkpoint_dir / 'modelA_unet_direct_sdf_history.json'
+
+        if args.train and checkpoint_path.exists():
+            checkpoint_path.unlink()
+            print(f'Removed existing checkpoint because --train was set: {checkpoint_path}')
+            if history_path.exists():
+                history_path.unlink()
+
+        history = train_or_load_model(
+            unet=unet,
+            sampler=sampler,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            checkpoint_path=checkpoint_path,
+            history_path=history_path,
+            device=device,
+            T=args.T,
+            num_epochs=args.epochs,
+            lr=args.lr,
+        )
+
+        pd.DataFrame(history).to_csv(run_metrics_dir / 'training_history.csv', index=False)
+        save_json(history, run_metrics_dir / 'training_history.json')
+
+        test_metrics = test_evaluation(unet, sampler, test_loader, device, args.T)
+        save_json(test_metrics, run_metrics_dir / 'test_noise_metrics.json')
+        print(f"Test total loss: {test_metrics['test_total_loss']:.6f}")
+        print(f"Test SDF noise loss: {test_metrics['test_sdf_noise_loss']:.6f}")
+        print(f"Test AoA noise loss: {test_metrics['test_aoa_noise_loss']:.6f}")
+
+        plot_training_curves(history, test_metrics['test_total_loss'], run_plot_dir)
+
+        block_a_metrics, airfoil_stats_df = evaluate_block_a(
+            unet=unet,
+            sampler=sampler,
+            test_loader=test_loader,
+            device=device,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        )
+        save_json(block_a_metrics, run_metrics_dir / 'block_a_reconstruction_shape_metrics.json')
+        airfoil_stats_df.to_csv(run_metrics_dir / 'block_a_airfoil_statistics_per_sample.csv', index=False)
+
+        print('==================================================')
+        print('Block A — Reconstruction / Shape Evaluation')
+        print('==================================================')
+        print(f"Generated samples: {block_a_metrics['generated_samples']}")
+        print('--------------------------------------------------')
+        print(f"SDF MSE:  {block_a_metrics['sdf_mse']:.6f}")
+        print(f"SDF MAE:  {block_a_metrics['sdf_mae']:.6f}")
+        print('--------------------------------------------------')
+        stats = block_a_metrics['airfoil_statistics_generated_vs_true']
+        print('airfoil statistics (generated vs true)')
+        print(f"max thickness:      {stats['max_thickness_generated']:.6f}   vs   {stats['max_thickness_true']:.6f}")
+        print(f"mean thickness:     {stats['mean_thickness_generated']:.6f}   vs   {stats['mean_thickness_true']:.6f}")
+        print(f"x max thickness:    {stats['x_max_thickness_generated']:.6f}   vs   {stats['x_max_thickness_true']:.6f}")
+        print(f"max camber abs:     {stats['max_camber_abs_generated']:.6f}   vs   {stats['max_camber_abs_true']:.6f}")
+        print(f"mean camber:        {stats['mean_camber_generated']:.6f}   vs   {stats['mean_camber_true']:.6f}")
+        print(f"x max camber abs:   {stats['x_max_camber_abs_generated']:.6f}   vs   {stats['x_max_camber_abs_true']:.6f}")
+        print(f"LE thickness mean:  {stats['le_thickness_mean_generated']:.6f}   vs   {stats['le_thickness_mean_true']:.6f}")
+        print(f"LE thickness max:   {stats['le_thickness_max_generated']:.6f}   vs   {stats['le_thickness_max_true']:.6f}")
+        print(f"LE camber mean:     {stats['le_camber_mean_generated']:.6f}   vs   {stats['le_camber_mean_true']:.6f}")
+        print('--------------------------------------------------')
+        print('optional conditioning metrics')
+        print(f"AoA MAE:  {block_a_metrics['aoa_mae']:.6f}")
+        print(f"AoA RMSE: {block_a_metrics['aoa_rmse']:.6f}")
+
+        plot_forward_diffusion(
+            sdf_val=sdf_val_for_plot,
+            sampler=sampler,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            plot_dir=run_plot_dir,
+            device=device,
+            idx=args.forward_plot_idx,
+        )
+        plot_reverse_diffusion(
+            sdf_val=sdf_val_for_plot,
+            c_val=c_val_np,
+            sampler=sampler,
+            unet=unet,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            plot_dir=run_plot_dir,
+            device=device,
+            idx=args.forward_plot_idx,
+        )
+        plot_reconstruction_examples(
+            unet=unet,
+            sampler=sampler,
+            test_loader=test_loader,
+            device=device,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            plot_dir=run_plot_dir,
+            num_examples=5,
+        )
+
+        metadata = {
+            'repo_root': str(repo_root),
+            'data_dir': str(data_dir),
+            'output_dir': str(run_output_dir),
+            'checkpoint_path': str(checkpoint_path),
+            'history_path': str(history_path),
+            'cache_train': str(cache_train),
+            'cache_val': str(cache_val),
+            'cache_test': str(cache_test),
+            'device': device,
+            'seed': args.seed,
+            'batch_size': args.batch_size,
+            'epochs': args.epochs,
+            'lr': args.lr,
+            'H': args.H,
+            'W': args.W,
+            'T': args.T,
+            'clamp': args.clamp,
+            'pad_x_frac': args.pad_x_frac,
+            'pad_y_frac': args.pad_y_frac,
+            'data_fraction': frac,
+            'data_fraction_percent': frac_percent,
+            'n_train_samples': int(len(subset_idx)),
+        }
+        save_json(metadata, run_output_dir / 'run_metadata.json')
+
+        all_run_summaries.append({
+            'label': frac_label,
+            'fraction': frac,
+            'fraction_percent': frac_percent,
+            'n_train_samples': int(len(subset_idx)),
+            'history': history,
+            'test_metrics': test_metrics,
+            'block_a_metrics': block_a_metrics,
+        })
+
+    del sdf_val_for_plot
+    plot_data_efficiency_summary(all_run_summaries, output_dir)
 
     print('==================================================')
     print('Saved outputs:')
     print(f'- log:        {log_path}')
-    print(f'- plots:      {plot_dir}')
-    print(f'- metrics:    {metrics_dir}')
-    print(f'- checkpoint: {checkpoint_path}')
+    print(f'- runs:       {output_dir}')
+    print(f'- checkpoints:{checkpoint_dir}')
     print('==================================================')
 
 
