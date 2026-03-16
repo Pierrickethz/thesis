@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import importlib
 import json
@@ -19,7 +20,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset
 
 
 # ============================================================
@@ -244,16 +245,64 @@ def load_or_create_sdf_cache(split_name: str,
                              W: int,
                              clamp: float,
                              batch_airfoils_to_sdf,
-                             cache_dir: Path):
+                             cache_dir: Path,
+                             chunk_size: int):
     cache_path = cache_dir / f'sdf_{split_name}_{H}x{W}_cl{clamp}_{spec_key}.npy'
     if cache_path.exists():
-        sdf_np = np.load(cache_path)
-        print(f'Loaded cached SDF {split_name}: {sdf_np.shape} from {cache_path}')
+        sdf_np = np.load(cache_path, mmap_mode='r')
+        print(f'Loaded cached SDF {split_name}: {sdf_np.shape} from {cache_path} (mmap)')
     else:
-        sdf_np = batch_airfoils_to_sdf(airfoils_np, spec, verbose=True)
-        np.save(cache_path, sdf_np)
+        n_samples = int(airfoils_np.shape[0])
+        sdf_np = np.lib.format.open_memmap(
+            cache_path,
+            mode='w+',
+            dtype=np.float32,
+            shape=(n_samples, 1, spec.H, spec.W),
+        )
+        print(
+            f'Creating cached SDF {split_name} in chunks: '
+            f'{n_samples} samples, chunk_size={chunk_size}'
+        )
+        for start in range(0, n_samples, chunk_size):
+            end = min(start + chunk_size, n_samples)
+            sdf_np[start:end] = batch_airfoils_to_sdf(
+                airfoils_np[start:end],
+                spec,
+                verbose=False,
+            )
+            sdf_np.flush()
+            print(f'SDF {split_name}: {end}/{n_samples}')
+
+        del sdf_np
+        gc.collect()
+        sdf_np = np.load(cache_path, mmap_mode='r')
         print(f'Saved cached SDF {split_name}: {sdf_np.shape} to {cache_path}')
     return sdf_np, cache_path
+
+
+class AirfoilConditionSDFDataset(Dataset):
+    def __init__(self, airfoils_np: np.ndarray, conditions_np: np.ndarray, sdf_cache_path: Path):
+        self.airfoils_np = np.asarray(airfoils_np, dtype=np.float32)
+        self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
+        self.sdf_cache_path = Path(sdf_cache_path)
+        self._sdf_np = None
+
+        if self.airfoils_np.shape[0] != self.conditions_np.shape[0]:
+            raise ValueError('Airfoils and conditions must have the same number of samples.')
+
+    def _ensure_sdf_open(self):
+        if self._sdf_np is None:
+            self._sdf_np = np.load(self.sdf_cache_path, mmap_mode='r')
+
+    def __len__(self):
+        return int(self.conditions_np.shape[0])
+
+    def __getitem__(self, idx: int):
+        self._ensure_sdf_open()
+        x = torch.from_numpy(self.airfoils_np[idx].copy())
+        c = torch.from_numpy(self.conditions_np[idx].copy())
+        sdf = torch.from_numpy(np.asarray(self._sdf_np[idx], dtype=np.float32))
+        return x, c, sdf
 
 
 
@@ -622,11 +671,12 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
 
 
 
-def plot_forward_diffusion(sdf_val: torch.Tensor, sampler, spec, sdf_to_airfoil_points_xy,
+def plot_forward_diffusion(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
                            plot_dir: Path, device: str, idx: int = 222,
                            snapshot_steps=(0, 10, 30, 50, 799, 999), seed: int = 0):
     idx = max(0, min(idx, len(sdf_val) - 1))
-    sdf_vis = sdf_val[idx:idx + 1].to(device).float()
+    sdf_sample = np.asarray(sdf_val[idx:idx + 1], dtype=np.float32)
+    sdf_vis = torch.from_numpy(sdf_sample).to(device).float()
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
@@ -698,6 +748,8 @@ def parse_args():
     parser.add_argument('--clamp', type=float, default=0.10)
     parser.add_argument('--pad-x-frac', type=float, default=0.05)
     parser.add_argument('--pad-y-frac', type=float, default=0.10)
+    parser.add_argument('--sdf-cache-chunk-size', type=int, default=512,
+                        help='How many airfoils to convert to SDF at once when creating the cache.')
     parser.add_argument('--max-samples', type=int, default=200)
     parser.add_argument('--forward-plot-idx', type=int, default=222)
     parser.add_argument('--train', action='store_true',
@@ -732,6 +784,7 @@ def main():
     print(f'Output dir:     {output_dir}')
     print(f'Checkpoint dir: {checkpoint_dir}')
     print(f'Cache dir:      {cache_dir}')
+    print(f'SDF chunk size: {args.sdf_cache_chunk_size}')
 
     if not data_dir.exists():
         raise FileNotFoundError(f'Data directory not found: {data_dir}')
@@ -753,15 +806,17 @@ def main():
     df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val = load_data(data_dir)
     condition_cols = ['mach', 'reynolds', 'cl_target', 'alpha']
 
-    x_train = torch.from_numpy(np.asarray(airfoils_train)).float()
-    x_val = torch.from_numpy(np.asarray(airfoils_val)).float()
-    x_test = torch.from_numpy(np.asarray(airfoils_test)).float()
-    c_train = torch.from_numpy(df_train[condition_cols].values).float()
-    c_val = torch.from_numpy(df_val[condition_cols].values).float()
-    c_test = torch.from_numpy(df_test[condition_cols].values).float()
+    airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
+    airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
+    airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
+    c_train_np = df_train[condition_cols].to_numpy(dtype=np.float32)
+    c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
+    c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
+
+    x_train_for_spec = torch.from_numpy(airfoils_train_np)
 
     spec, spec_dict, spec_key = build_sdf_spec(
-        x_train=x_train,
+        x_train=x_train_for_spec,
         SDFGridSpec=SDFGridSpec,
         H=args.H,
         W=args.W,
@@ -771,21 +826,26 @@ def main():
     )
     save_json(spec_dict, metrics_dir / 'sdf_spec.json')
     print(f'SDF spec: {spec_dict}')
+    del x_train_for_spec
+    gc.collect()
 
-    sdf_train_np, cache_train = load_or_create_sdf_cache('train', np.asarray(airfoils_train), spec, spec_key,
-                                                         args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir)
-    sdf_val_np, cache_val = load_or_create_sdf_cache('val', np.asarray(airfoils_val), spec, spec_key,
-                                                     args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir)
-    sdf_test_np, cache_test = load_or_create_sdf_cache('test', np.asarray(airfoils_test), spec, spec_key,
-                                                       args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir)
+    _, cache_train = load_or_create_sdf_cache('train', airfoils_train_np, spec, spec_key,
+                                              args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
+                                              args.sdf_cache_chunk_size)
+    _, cache_val = load_or_create_sdf_cache('val', airfoils_val_np, spec, spec_key,
+                                            args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
+                                            args.sdf_cache_chunk_size)
+    _, cache_test = load_or_create_sdf_cache('test', airfoils_test_np, spec, spec_key,
+                                             args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
+                                             args.sdf_cache_chunk_size)
 
-    sdf_train = torch.from_numpy(sdf_train_np).float()
-    sdf_val = torch.from_numpy(sdf_val_np).float()
-    sdf_test = torch.from_numpy(sdf_test_np).float()
+    train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
+    val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
+    test_dataset = AirfoilConditionSDFDataset(airfoils_test_np, c_test_np, cache_test)
 
-    train_loader = DataLoader(TensorDataset(x_train, c_train, sdf_train), batch_size=args.batch_size, shuffle=True, drop_last=True)
-    val_loader = DataLoader(TensorDataset(x_val, c_val, sdf_val), batch_size=args.batch_size, shuffle=False, drop_last=False)
-    test_loader = DataLoader(TensorDataset(x_test, c_test, sdf_test), batch_size=args.batch_size, shuffle=False, drop_last=False)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, drop_last=True)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
+    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
 
     unet = unet2D.SimpleUNetAoAInit(
         H=args.H,
@@ -876,8 +936,9 @@ def main():
     print(f"AoA MAE:  {block_a_metrics['aoa_mae']:.6f}")
     print(f"AoA RMSE: {block_a_metrics['aoa_rmse']:.6f}")
 
+    sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
     plot_forward_diffusion(
-        sdf_val=sdf_val,
+        sdf_val=sdf_val_for_plot,
         sampler=sampler,
         spec=spec,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
@@ -885,6 +946,7 @@ def main():
         device=device,
         idx=args.forward_plot_idx,
     )
+    del sdf_val_for_plot
 
     metadata = {
         'repo_root': str(repo_root),

@@ -618,7 +618,6 @@ for i, step in enumerate(snapshot_steps):
 plt.tight_layout()
 plt.show()
 
-
 # the training diffusion now measures the denoising quality **directly in SDF space**.
 # ## Test metrics for generated samples:
 # - SDF MSE / MAE between generated SDF and ground-truth SDF
@@ -1002,4 +1001,3 @@ for i, step in enumerate(snapshot_steps, start=1):
 
 plt.tight_layout()
 plt.show()
-
