@@ -171,7 +171,7 @@ def mean_stat(dict_list, key):
 def resolve_data_dir(repo_root: Path, data_dir_arg: Optional[str]) -> Path:
     if data_dir_arg is not None:
         return resolve_path_arg(data_dir_arg, repo_root)
-    return (repo_root / 'external' / 'OptimizingDiffusionSciTech2024-main' / 'data' / 'biased_data').resolve()
+    return (repo_root.parent / 'external' / 'OptimizingDiffusionSciTech2024-main' / 'data' / 'biased_data').resolve()
 
 
 def resolve_path_arg(path_arg: str, base_dir: Path) -> Path:
