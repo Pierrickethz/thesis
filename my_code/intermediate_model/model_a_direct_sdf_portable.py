@@ -280,15 +280,11 @@ def load_or_create_sdf_cache(split_name: str,
     return sdf_np, cache_path
 
 
-class AirfoilConditionSDFDataset(Dataset):
-    def __init__(self, airfoils_np: np.ndarray, conditions_np: np.ndarray, sdf_cache_path: Path):
-        self.airfoils_np = np.asarray(airfoils_np, dtype=np.float32)
+class ConditionSDFDataset(Dataset):
+    def __init__(self, conditions_np: np.ndarray, sdf_cache_path: Path):
         self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
         self.sdf_cache_path = Path(sdf_cache_path)
         self._sdf_np = None
-
-        if self.airfoils_np.shape[0] != self.conditions_np.shape[0]:
-            raise ValueError('Airfoils and conditions must have the same number of samples.')
 
     def _ensure_sdf_open(self):
         if self._sdf_np is None:
@@ -299,10 +295,10 @@ class AirfoilConditionSDFDataset(Dataset):
 
     def __getitem__(self, idx: int):
         self._ensure_sdf_open()
-        x = torch.from_numpy(self.airfoils_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
         sdf = torch.from_numpy(np.asarray(self._sdf_np[idx], dtype=np.float32))
-        return x, c, sdf
+        dummy_x = torch.empty((0,), dtype=torch.float32)
+        return dummy_x, c, sdf
 
 
 
@@ -806,13 +802,13 @@ def main():
     df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val = load_data(data_dir)
     condition_cols = ['mach', 'reynolds', 'cl_target', 'alpha']
 
-    airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
-    airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
-    airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
     c_train_np = df_train[condition_cols].to_numpy(dtype=np.float32)
     c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
     c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
+    del df_train, df_val, df_test
+    gc.collect()
 
+    airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
     x_train_for_spec = torch.from_numpy(airfoils_train_np)
 
     spec, spec_dict, spec_key = build_sdf_spec(
@@ -832,16 +828,26 @@ def main():
     _, cache_train = load_or_create_sdf_cache('train', airfoils_train_np, spec, spec_key,
                                               args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
                                               args.sdf_cache_chunk_size)
+    del airfoils_train_np, airfoils_train
+    gc.collect()
+
+    airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
     _, cache_val = load_or_create_sdf_cache('val', airfoils_val_np, spec, spec_key,
                                             args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
                                             args.sdf_cache_chunk_size)
+    del airfoils_val_np, airfoils_val
+    gc.collect()
+
+    airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
     _, cache_test = load_or_create_sdf_cache('test', airfoils_test_np, spec, spec_key,
                                              args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
                                              args.sdf_cache_chunk_size)
+    del airfoils_test_np, airfoils_test
+    gc.collect()
 
-    train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
-    val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
-    test_dataset = AirfoilConditionSDFDataset(airfoils_test_np, c_test_np, cache_test)
+    train_dataset = ConditionSDFDataset(c_train_np, cache_train)
+    val_dataset = ConditionSDFDataset(c_val_np, cache_val)
+    test_dataset = ConditionSDFDataset(c_test_np, cache_test)
 
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
@@ -852,7 +858,7 @@ def main():
         W=args.W,
         x_channels=1,
         c_dim=4,
-        hidden_dim=64,
+        hid_dim=64,
         time_dim=64,
         cond_dim=32,
     ).to(device)
