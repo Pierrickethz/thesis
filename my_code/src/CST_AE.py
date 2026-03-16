@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 _eps = 1e-8
 
+#print("cst")
+
 # -----------------------------
 # CST utilities
 # -----------------------------
@@ -357,3 +359,4 @@ def loss_reg_fn_cst(y: torch.Tensor, x: torch.Tensor, coeffs: torch.Tensor, reg_
 
 
 __all__ = ["CSTAutoencoder", "loss_reg_fn_cst", "cst_y"]
+
