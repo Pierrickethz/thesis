@@ -304,8 +304,7 @@ class ConditionSDFDataset(Dataset):
 
 
 
-def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
-                        history_path: Path, device: str, T: int, num_epochs: int, lr: float):
+def train_model(unet, sampler, train_loader, val_loader, device: str, T: int, num_epochs: int, lr: float):
     
     #history to store training and validation losses 
     history = {
@@ -317,17 +316,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         'val_alpha': [],
     }
 
-    if checkpoint_path.exists():
-        print(f'Loading trained UNet from {checkpoint_path}')
-        unet.load_state_dict(torch.load(checkpoint_path, map_location=device))
-        unet.eval()
-        if history_path.exists():
-            with open(history_path, 'r', encoding='utf-8') as f:
-                history = json.load(f)
-            print(f'Loaded history from {history_path}')
-        return history
-
-    print('No trained UNet found - starting training')
+    print('Starting training from scratch')
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
 
     #training loop 
@@ -435,10 +424,6 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
             f"time={dt:.1f}s"
         )
 
-    torch.save(unet.state_dict(), checkpoint_path) #safe training in checkpoint
-    save_json(history, history_path)
-    print(f'Saved trained UNet to {checkpoint_path}')
-    print(f'Saved history to {history_path}')
     return history
 
 
@@ -928,8 +913,6 @@ def parse_args():
                         help='Path to biased_data directory. Default: <repo>/data/biased_data')
     parser.add_argument('--output-dir', type=str, default=None,
                         help='Directory for logs, metrics, plots. Default: <repo>/outputs/model_a_direct_sdf')
-    parser.add_argument('--checkpoint-dir', type=str, default=None,
-                        help='Directory for model checkpoints. Default: <repo>/checkpoints')
     parser.add_argument('--cache-dir', type=str, default=None,
                         help='Directory for cached SDF npy files. Default: <repo>/cache/sdf')
     parser.add_argument('--seed', type=int, default=42)
@@ -945,10 +928,6 @@ def parse_args():
     parser.add_argument('--sdf-cache-chunk-size', type=int, default=512,
                         help='How many airfoils to convert to SDF at once when creating the cache.')
     parser.add_argument('--forward-plot-idx', type=int, default=222)
-    parser.add_argument('--data-fractions', type=float, nargs='+', default=[1.0, 0.7, 0.5, 0.3, 0.1],
-                        help='Training data fractions for the outer data efficiency loop.')
-    parser.add_argument('--train', action='store_true',
-                        help='Force training even if checkpoint exists.')
     return parser.parse_args()
 
 
@@ -961,7 +940,6 @@ def main():
     repo_root = module_root.parent.resolve()
     data_dir = resolve_data_dir(repo_root, args.data_dir)
     output_dir = ensure_dir(resolve_path_arg(args.output_dir, repo_root) if args.output_dir else repo_root / 'outputs' / 'model_a_direct_sdf')
-    checkpoint_dir = ensure_dir(resolve_path_arg(args.checkpoint_dir, repo_root) if args.checkpoint_dir else repo_root / 'checkpoints')
     cache_dir = ensure_dir(resolve_path_arg(args.cache_dir, repo_root) if args.cache_dir else repo_root / 'cache' / 'sdf')
     plot_dir = ensure_dir(output_dir / 'plots')
     metrics_dir = ensure_dir(output_dir / 'metrics')
@@ -977,7 +955,6 @@ def main():
     print(f'Repo root:      {repo_root}')
     print(f'Data dir:       {data_dir}')
     print(f'Output dir:     {output_dir}')
-    print(f'Checkpoint dir: {checkpoint_dir}')
     print(f'Cache dir:      {cache_dir}')
     print(f'SDF chunk size: {args.sdf_cache_chunk_size}')
 
@@ -1051,12 +1028,7 @@ def main():
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
 
-    fractions = []
-    for frac in args.data_fractions:
-        frac = float(frac)
-        if not (0.0 < frac <= 1.0):
-            raise ValueError(f'Invalid data fraction {frac}. Expected values in (0, 1].')
-        fractions.append(frac)
+    fractions = [1.0, 0.7, 0.5, 0.3, 0.1]
 
     all_run_summaries = []
     sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
@@ -1067,8 +1039,6 @@ def main():
         run_output_dir = ensure_dir(output_dir / frac_label)
         run_plot_dir = ensure_dir(run_output_dir / 'plots')
         run_metrics_dir = ensure_dir(run_output_dir / 'metrics')
-        run_checkpoint_dir = ensure_dir(checkpoint_dir / frac_label)
-
         subset_idx = subset_indices_for_fraction(len(train_dataset), frac, args.seed)
         train_subset = torch.utils.data.Subset(train_dataset, subset_idx.tolist())
         train_loader = DataLoader(train_subset, batch_size=args.batch_size, shuffle=True, drop_last=True)
@@ -1097,22 +1067,11 @@ def main():
         )
         print(unet)
 
-        checkpoint_path = run_checkpoint_dir / 'modelA_unet_direct_sdf.pt'
-        history_path = run_checkpoint_dir / 'modelA_unet_direct_sdf_history.json'
-
-        if args.train and checkpoint_path.exists():
-            checkpoint_path.unlink()
-            print(f'Removed existing checkpoint because --train was set: {checkpoint_path}')
-            if history_path.exists():
-                history_path.unlink()
-
-        history = train_or_load_model(
+        history = train_model(
             unet=unet,
             sampler=sampler,
             train_loader=train_loader,
             val_loader=val_loader,
-            checkpoint_path=checkpoint_path,
-            history_path=history_path,
             device=device,
             T=args.T,
             num_epochs=args.epochs,
@@ -1200,8 +1159,6 @@ def main():
             'repo_root': str(repo_root),
             'data_dir': str(data_dir),
             'output_dir': str(run_output_dir),
-            'checkpoint_path': str(checkpoint_path),
-            'history_path': str(history_path),
             'cache_train': str(cache_train),
             'cache_val': str(cache_val),
             'cache_test': str(cache_test),
@@ -1239,7 +1196,6 @@ def main():
     print('Saved outputs:')
     print(f'- log:        {log_path}')
     print(f'- runs:       {output_dir}')
-    print(f'- checkpoints:{checkpoint_dir}')
     print('==================================================')
 
 
