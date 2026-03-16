@@ -443,7 +443,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
 
 
 #test set evaluation of the noise loss on the test set.
-def evaluate_noise_losses(unet, sampler, test_loader, device: str, T: int):
+def test_evaluation(unet, sampler, test_loader, device: str, T: int):
     unet.eval()
     test_total = 0.0
     test_x = 0.0
@@ -547,8 +547,7 @@ def plot_training_curves(history: Dict[str, List[float]], test_total: float, plo
 
 
 
-def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy,
-                     max_samples: Optional[int] = 200):
+def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy):
     unet.eval()
 
     sdf_mse_sum = 0.0
@@ -567,9 +566,6 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             c_batch = c_batch.to(device).float()
             sdf_batch = sdf_batch.to(device).float()
 
-            if max_samples is not None and n_gen >= max_samples:
-                break
-
             x0_cond = sdf_batch
             alpha_true = c_batch[:, 3:4]
 
@@ -580,13 +576,6 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             )
 
             bs = c_batch.shape[0]
-            if max_samples is not None and n_gen + bs > max_samples:
-                keep = max_samples - n_gen
-                gen_sdf = gen_sdf[:keep]
-                alpha_final = alpha_final[:keep]
-                sdf_batch = sdf_batch[:keep]
-                alpha_true = alpha_true[:keep]
-                bs = keep
 
             if sdf_numel is None:
                 sdf_numel = int(sdf_batch[0].numel())
@@ -729,6 +718,61 @@ def plot_forward_diffusion(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
     plt.close(fig)
 
 
+def plot_reverse_diffusion(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
+                           plot_dir: Path, device: str, idx: int = 222,
+                           snapshot_steps=(999, 799, 50, 30, 10, 0)):
+    idx = max(0, min(idx, len(sdf_val) - 1))
+    sdf_sample = np.asarray(sdf_val[idx:idx + 1], dtype=np.float32)
+    c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
+
+    x0_cond = torch.from_numpy(sdf_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+
+    _, _, snapshots = sampler.sample(
+        model=unet,
+        x0_cond=x0_cond,
+        c=c_tensor,
+        snapshot_steps=snapshot_steps,
+        return_snapshots=True,
+    )
+
+    fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
+    for i, step in enumerate(snapshot_steps):
+        sdf_img = snapshots[step]['x'][0, 0].detach().cpu().numpy()
+        im = ax[0, i].imshow(
+            sdf_img,
+            origin='lower',
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap='plasma',
+            aspect='auto',
+        )
+        ax[0, i].set_title(f't={step}')
+        ax[0, i].axis('off')
+        if i == 0:
+            plt.colorbar(im, ax=ax[0, i], location='left')
+
+        pts = sdf_to_airfoil_points_xy(
+            sdf_img,
+            spec=spec,
+            level=0.0,
+            min_points=20,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        ax[1, i].axis('equal')
+        ax[1, i].axis('off')
+        ax[1, i].set_xlim(-0.005, 1.005)
+        ax[1, i].set_ylim(-0.3, 0.3)
+        if pts is not None:
+            ax[1, i].scatter(pts[0], pts[1], s=2, color='#9467bd')
+        else:
+            ax[1, i].text(0.5, 0.5, 'no points', transform=ax[1, i].transAxes, ha='center', va='center')
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / 'reverse_diffusion_sdf.png', dpi=200)
+    plt.close(fig)
+
+
 
 # main ----------------------------------------------------------------
 
@@ -756,7 +800,6 @@ def parse_args():
     parser.add_argument('--pad-y-frac', type=float, default=0.10)
     parser.add_argument('--sdf-cache-chunk-size', type=int, default=512,
                         help='How many airfoils to convert to SDF at once when creating the cache.')
-    parser.add_argument('--max-samples', type=int, default=200)
     parser.add_argument('--forward-plot-idx', type=int, default=222)
     parser.add_argument('--train', action='store_true',
                         help='Force training even if checkpoint exists.')
@@ -908,13 +951,13 @@ def main():
     pd.DataFrame(history).to_csv(metrics_dir / 'training_history.csv', index=False)
     save_json(history, metrics_dir / 'training_history.json')
 
-    noise_metrics = evaluate_noise_losses(unet, sampler, test_loader, device, args.T)
-    save_json(noise_metrics, metrics_dir / 'test_noise_metrics.json')
-    print(f"Test total loss: {noise_metrics['test_total_loss']:.6f}")
-    print(f"Test SDF noise loss: {noise_metrics['test_sdf_noise_loss']:.6f}")
-    print(f"Test AoA noise loss: {noise_metrics['test_aoa_noise_loss']:.6f}")
+    test_metrics = test_evaluation(unet, sampler, test_loader, device, args.T)
+    save_json(test_metrics, metrics_dir / 'test_noise_metrics.json')
+    print(f"Test total loss: {test_metrics['test_total_loss']:.6f}")
+    print(f"Test SDF noise loss: {test_metrics['test_sdf_noise_loss']:.6f}")
+    print(f"Test AoA noise loss: {test_metrics['test_aoa_noise_loss']:.6f}")
 
-    plot_training_curves(history, noise_metrics['test_total_loss'], plot_dir)
+    plot_training_curves(history, test_metrics['test_total_loss'], plot_dir)
 
     block_a_metrics, airfoil_stats_df = evaluate_block_a(
         unet=unet,
@@ -923,7 +966,6 @@ def main():
         device=device,
         spec=spec,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-        max_samples=args.max_samples,
     )
     save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics.json')
     airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample.csv', index=False)
@@ -962,6 +1004,17 @@ def main():
         device=device,
         idx=args.forward_plot_idx,
     )
+    plot_reverse_diffusion(
+        sdf_val=sdf_val_for_plot,
+        c_val=c_val_np,
+        sampler=sampler,
+        unet=unet,
+        spec=spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        plot_dir=plot_dir,
+        device=device,
+        idx=args.forward_plot_idx,
+    )
     del sdf_val_for_plot
 
     metadata = {
@@ -984,7 +1037,6 @@ def main():
         'clamp': args.clamp,
         'pad_x_frac': args.pad_x_frac,
         'pad_y_frac': args.pad_y_frac,
-        'max_samples': args.max_samples,
     }
     save_json(metadata, output_dir / 'run_metadata.json')
 
