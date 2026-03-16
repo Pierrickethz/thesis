@@ -60,9 +60,8 @@ def save_json(obj: Dict, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
-# ============================================================
-# geometry helper functions for Block A
-# ============================================================
+
+# geometry helper functions for Block A --------------------------
 
 
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
@@ -112,7 +111,7 @@ def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
 
     return x_unique, y_upper, y_lower
 
-
+#able to calculate the airfoils thickness, chamber curvature, max thickness, mean thickness, position of max thickness, etc
 def airfoil_statistics(points_xy, le_x_threshold=0.10):
     split = split_upper_lower(points_xy)
     if split is None:
@@ -163,16 +162,14 @@ def mean_stat(dict_list, key):
     return float(np.mean(vals))
 
 
-# ============================================================
-# core pipeline
-# ============================================================
 
+# core pipeline ------------------------------------------------
 
+#returns the path to the data directory of the train / test / val data of the Airfoils and Coorinates
 def resolve_data_dir(repo_root: Path, data_dir_arg: Optional[str]) -> Path:
     if data_dir_arg is not None:
         return resolve_path_arg(data_dir_arg, repo_root)
     return (repo_root.parent / 'external' / 'OptimizingDiffusionSciTech2024-main' / 'data' / 'biased_data').resolve()
-
 
 def resolve_path_arg(path_arg: str, base_dir: Path) -> Path:
     path = Path(path_arg).expanduser()
@@ -181,7 +178,7 @@ def resolve_path_arg(path_arg: str, base_dir: Path) -> Path:
     return path.resolve()
 
 
-
+#loades the  SDF, unet2D and sampler2D in a loader 
 def load_local_modules(module_root: Path):
     if str(module_root) not in sys.path:
         sys.path.insert(0, str(module_root))
@@ -196,24 +193,27 @@ def load_local_modules(module_root: Path):
     return SDF, unet2D, sampler2D
 
 
-
+#dataloader for the train / test / val data of the Airfoils and Coorinates
 def load_data(data_dir: Path):
     df_train, df_test, df_val = pd.read_pickle(data_dir / 'train_test_val.pkl')
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir / 'train_test_val_airfoils.pkl')
     return df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val
 
 
-
+#specification how the SDF Grid should look like 
 def build_sdf_spec(x_train: torch.Tensor, SDFGridSpec, H: int, W: int, clamp: float,
                    pad_x_frac: float, pad_y_frac: float):
+    #must contain the maximal range of the (x,y) coordiantes
     xmin = float(x_train[:, 0, :].min().item())
     xmax = float(x_train[:, 0, :].max().item())
     ymin = float(x_train[:, 1, :].min().item())
     ymax = float(x_train[:, 1, :].max().item())
 
+    #padding
     pad_x = pad_x_frac * (xmax - xmin + 1e-9)
     pad_y = pad_y_frac * (ymax - ymin + 1e-9)
 
+    #calles the constructor of the SDFGridSpec to generate a item with the given parameters
     spec = SDFGridSpec(
         H=H,
         W=W,
@@ -223,6 +223,7 @@ def build_sdf_spec(x_train: torch.Tensor, SDFGridSpec, H: int, W: int, clamp: fl
         y_max=ymax + pad_y,
         clamp=clamp,
     )
+    #spec directions
     spec_dict = dict(
         H=H,
         W=W,
@@ -232,11 +233,12 @@ def build_sdf_spec(x_train: torch.Tensor, SDFGridSpec, H: int, W: int, clamp: fl
         y_min=float(spec.y_min),
         y_max=float(spec.y_max),
     )
+    #spec key is a hash of the spec dict to uniquely identify the SDF specification and use it for caching
     spec_key = hashlib.md5(json.dumps(spec_dict, sort_keys=True).encode('utf-8')).hexdigest()[:10]
     return spec, spec_dict, spec_key
 
 
-
+#load the SDF if they are already stored in the cache. 
 def load_or_create_sdf_cache(split_name: str,
                              airfoils_np: np.ndarray,
                              spec,
@@ -304,6 +306,8 @@ class ConditionSDFDataset(Dataset):
 
 def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                         history_path: Path, device: str, T: int, num_epochs: int, lr: float):
+    
+    #history to store training and validation losses 
     history = {
         'train_total': [],
         'train_x': [],
@@ -326,10 +330,11 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
     print('No trained UNet found - starting training')
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
 
+    #training loop 
     for epoch in range(1, num_epochs + 1):
         print(f'\nEpoch {epoch:03d}/{num_epochs}')
         start_time = time.time()
-        unet.train()
+        unet.train() #
 
         train_total = 0.0
         train_x = 0.0
@@ -337,22 +342,23 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         n_train = 0
 
         for _, c_batch, sdf_batch in train_loader:
-            c_batch = c_batch.to(device).float()
-            sdf_batch = sdf_batch.to(device).float()
+            c_batch = c_batch.to(device).float() #batch of conditions
+            sdf_batch = sdf_batch.to(device).float() #batch of SDFs
 
-            x_0 = sdf_batch
-            alpha_0 = c_batch[:, 3:4]
+            x_0 = sdf_batch #initial SDFs geometry
+            alpha_0 = c_batch[:, 3:4] #initial AoA conditions 
 
-            bs = c_batch.shape[0]
-            t = torch.randint(0, T, (bs,), device=device).long()
+            bs = c_batch.shape[0] #batch size
+            t = torch.randint(0, T, (bs,), device=device).long() #take noise steps
 
-            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t) #perturb the SDFs with noise
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t) #perturb the AoA 
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t) #predict the noise for SDF and AoA with the UNet
 
+            #calculate the loss term
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
@@ -361,11 +367,13 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
                 return_components=True,
             )
 
+            #update the UNet weights
             opt.zero_grad()
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
             opt.step()
 
+            #store the losses
             train_total += total_loss.item() * bs
             train_x += loss_x.item() * bs
             train_alpha += loss_alpha.item() * bs
@@ -375,6 +383,8 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         history['train_x'].append(train_x / n_train)
         history['train_alpha'].append(train_alpha / n_train)
 
+
+        #validation loop with using the trained unet (no weight updates, just loss calculation)
         unet.eval()
         val_total = 0.0
         val_x = 0.0
@@ -425,14 +435,14 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
             f"time={dt:.1f}s"
         )
 
-    torch.save(unet.state_dict(), checkpoint_path)
+    torch.save(unet.state_dict(), checkpoint_path) #safe training in checkpoint
     save_json(history, history_path)
     print(f'Saved trained UNet to {checkpoint_path}')
     print(f'Saved history to {history_path}')
     return history
 
 
-
+#test set evaluation of the noise loss on the test set.
 def evaluate_noise_losses(unet, sampler, test_loader, device: str, T: int):
     unet.eval()
     test_total = 0.0
@@ -479,7 +489,7 @@ def evaluate_noise_losses(unet, sampler, test_loader, device: str, T: int):
     return metrics
 
 
-
+#plotting training and validation curve - used llm to plot-  
 def plot_training_curves(history: Dict[str, List[float]], test_total: float, plot_dir: Path):
     if len(history.get('train_total', [])) == 0:
         print('No training history available - skipping training curve plots.')
@@ -719,9 +729,9 @@ def plot_forward_diffusion(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
     plt.close(fig)
 
 
-# ============================================================
-# main
-# ============================================================
+
+# main ----------------------------------------------------------------
+
 
 
 def parse_args():

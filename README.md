@@ -1,12 +1,23 @@
 # Thesis Workspace
 
 
+# Thesis Workspace
+
+#im Local geändert 
 git add . 
 git commit -m "MESSAGE"
 git push
 
+#im Euler von Github runterladen
+git pull
 
 
+#im euler runnen
+source ../myenv/bin/activate
+python3 "/cluster/home/pdeboer/thesis/my_code/intermediate_model/model_a_direct_sdf_portable.py"
+
+
+-----------------------------------------
 When should you switch GPU type?
 
 Use 4090 if:
