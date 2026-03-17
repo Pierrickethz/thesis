@@ -137,7 +137,11 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
 
     for epoch in range(1, num_epochs + 1):
-        print(epoch)
+        if epoch == 1:
+            print(epoch, end="")
+        else:
+            print(f",{epoch}", end="")
+        sys.stdout.flush()
         unet.train()
 
         train_total = 0.0
@@ -223,6 +227,8 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         history['val_total'].append(val_total / n_val)
         history['val_x'].append(val_x / n_val)
         history['val_alpha'].append(val_alpha / n_val)
+
+    print()
 
     torch.save(unet.state_dict(), checkpoint_path)
     save_json(history, history_path)
