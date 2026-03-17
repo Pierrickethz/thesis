@@ -7,6 +7,23 @@ from pathlib import Path
 from typing import Dict, List
 
 
+AIRFOIL_XLIM = (-0.02, 1.02)
+AIRFOIL_YLIM = (-0.18, 0.18)
+BOUNDARY_EPS = 0.01
+
+
+def plot_near_zero_band(ax, sdf_img, spec):
+    mask = np.abs(sdf_img) <= BOUNDARY_EPS
+    if not np.any(mask):
+        ax.text(0.5, 0.5, 'no points', transform=ax.transAxes, ha='center', va='center')
+        return
+
+    ys, xs = np.where(mask)
+    xs = spec.x_min + (xs / max(1, sdf_img.shape[1] - 1)) * (spec.x_max - spec.x_min)
+    ys = spec.y_min + (ys / max(1, sdf_img.shape[0] - 1)) * (spec.y_max - spec.y_min)
+    ax.scatter(xs, ys, s=3, color='#9467bd', alpha=0.8)
+
+
 def plot_training_curves(history: Dict[str, List[float]], test_total: float, plot_dir: Path):
     if len(history.get('train_total', [])) == 0:
         return
@@ -67,12 +84,12 @@ def plot_forward_diffusion(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
         )
         ax[1, i].axis('equal')
         ax[1, i].axis('off')
-        ax[1, i].set_xlim(-0.005, 1.005)
-        ax[1, i].set_ylim(-0.3, 0.3)
+        ax[1, i].set_xlim(*AIRFOIL_XLIM)
+        ax[1, i].set_ylim(*AIRFOIL_YLIM)
         if pts is not None:
-            ax[1, i].scatter(pts[0], pts[1], s=2, color='#9467bd')
+            ax[1, i].scatter(pts[0], pts[1], s=3, color='#9467bd')
         else:
-            ax[1, i].text(0.5, 0.5, 'no points', transform=ax[1, i].transAxes, ha='center', va='center')
+            plot_near_zero_band(ax[1, i], sdf_img, spec)
 
     plt.tight_layout()
     plt.savefig(plot_dir / 'forward_diffusion_sdf.png', dpi=200)
@@ -122,12 +139,12 @@ def plot_reverse_diffusion(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_p
         )
         ax[1, i].axis('equal')
         ax[1, i].axis('off')
-        ax[1, i].set_xlim(-0.005, 1.005)
-        ax[1, i].set_ylim(-0.3, 0.3)
+        ax[1, i].set_xlim(*AIRFOIL_XLIM)
+        ax[1, i].set_ylim(*AIRFOIL_YLIM)
         if pts is not None:
-            ax[1, i].scatter(pts[0], pts[1], s=2, color='#9467bd')
+            ax[1, i].scatter(pts[0], pts[1], s=3, color='#9467bd')
         else:
-            ax[1, i].text(0.5, 0.5, 'no points', transform=ax[1, i].transAxes, ha='center', va='center')
+            plot_near_zero_band(ax[1, i], sdf_img, spec)
 
     plt.tight_layout()
     plt.savefig(plot_dir / 'reverse_diffusion_sdf.png', dpi=200)
@@ -154,7 +171,7 @@ def plot_true_vs_generated_airfoils(sdf_test, c_test, sampler, unet, spec, sdf_t
     gen_sdf_np = gen_sdf.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
 
-    fig, ax = plt.subplots(n_samples, 2, figsize=(8, 2.4 * n_samples))
+    fig, ax = plt.subplots(n_samples, 2, figsize=(10, 2.8 * n_samples))
     if n_samples == 1:
         ax = np.asarray([ax])
 
@@ -178,25 +195,25 @@ def plot_true_vs_generated_airfoils(sdf_test, c_test, sampler, unet, spec, sdf_t
 
         ax[row, 0].axis('equal')
         ax[row, 0].axis('off')
-        ax[row, 0].set_xlim(-0.005, 1.005)
-        ax[row, 0].set_ylim(-0.3, 0.3)
+        ax[row, 0].set_xlim(*AIRFOIL_XLIM)
+        ax[row, 0].set_ylim(*AIRFOIL_YLIM)
         if row == 0:
             ax[row, 0].set_title('true')
         if true_pts is not None:
-            ax[row, 0].plot(true_pts[0], true_pts[1], color='black', linewidth=1.5)
+            ax[row, 0].plot(true_pts[0], true_pts[1], color='black', linewidth=2.0)
         else:
-            ax[row, 0].text(0.5, 0.5, 'no points', transform=ax[row, 0].transAxes, ha='center', va='center')
+            plot_near_zero_band(ax[row, 0], sdf_sample[row, 0], spec)
 
         ax[row, 1].axis('equal')
         ax[row, 1].axis('off')
-        ax[row, 1].set_xlim(-0.005, 1.005)
-        ax[row, 1].set_ylim(-0.3, 0.3)
+        ax[row, 1].set_xlim(*AIRFOIL_XLIM)
+        ax[row, 1].set_ylim(*AIRFOIL_YLIM)
         if row == 0:
             ax[row, 1].set_title('generated')
         if gen_pts is not None:
-            ax[row, 1].plot(gen_pts[0], gen_pts[1], color='#d62728', linewidth=1.5)
+            ax[row, 1].plot(gen_pts[0], gen_pts[1], color='#9467bd', linewidth=2.0)
         else:
-            ax[row, 1].text(0.5, 0.5, 'no points', transform=ax[row, 1].transAxes, ha='center', va='center')
+            plot_near_zero_band(ax[row, 1], gen_sdf_np[row, 0], spec)
 
         ax[row, 0].text(0.02, 0.92, f'i={idx[row]}', transform=ax[row, 0].transAxes, fontsize=8, va='top')
         ax[row, 1].text(
