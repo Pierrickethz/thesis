@@ -1,17 +1,14 @@
 from __future__ import annotations
 
-import argparse
 import gc
 import hashlib
 import importlib
 import json
-import os
 import random
 import sys
 import time
-from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import matplotlib
 matplotlib.use('Agg')
@@ -58,6 +55,30 @@ def ensure_dir(path: Path) -> Path:
 def save_json(obj: Dict, path: Path) -> None:
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(obj, f, indent=2)
+
+
+# paths
+DATA_DIR = None
+OUTPUT_DIR = None
+CHECKPOINT_DIR = None
+CACHE_DIR = None
+
+# run setup
+RUN_TAG = None
+TRAIN_FRACTION = 100.0
+SEED = 42
+BATCH_SIZE = 32
+EPOCHS = 100
+LR = 1e-4
+H = 32
+W = 32
+T = 1000
+CLAMP = 0.10
+PAD_X_FRAC = 0.05
+PAD_Y_FRAC = 0.10
+SDF_CACHE_CHUNK_SIZE = 512
+FORWARD_PLOT_IDX = 222
+FORCE_TRAIN = False
 
 
 # ============================================================
@@ -767,167 +788,117 @@ def plot_reverse_diffusion(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_p
     plt.close(fig)
 
 
-# ============================================================
-# main
-# ============================================================
-
-
-def parse_args():
-    parser = argparse.ArgumentParser(description='Model A direct SDF training/evaluation script.')
-    parser.add_argument('--data-dir', type=str, default=None,
-                        help='Path to biased_data directory. Default: <repo>/data/biased_data')
-    parser.add_argument('--output-dir', type=str, default=None,
-                        help='Directory for logs, metrics, plots. Default: <repo>/outputs/model_a_direct_sdf')
-    parser.add_argument('--checkpoint-dir', type=str, default=None,
-                        help='Directory for model checkpoints. Default: <repo>/checkpoints/model_a_direct_sdf')
-    parser.add_argument('--cache-dir', type=str, default=None,
-                        help='Directory for cached SDF npy files. Default: <repo>/cache/sdf')
-    parser.add_argument('--run-tag', type=str, default=None,
-                        help='Optional run suffix, e.g. frac100')
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--batch-size', type=int, default=32)
-    parser.add_argument('--epochs', type=int, default=100)
-    parser.add_argument('--lr', type=float, default=1e-4)
-    parser.add_argument('--H', type=int, default=32)
-    parser.add_argument('--W', type=int, default=32)
-    parser.add_argument('--T', type=int, default=1000)
-    parser.add_argument('--clamp', type=float, default=0.10)
-    parser.add_argument('--pad-x-frac', type=float, default=0.05)
-    parser.add_argument('--pad-y-frac', type=float, default=0.10)
-    parser.add_argument('--sdf-cache-chunk-size', type=int, default=512,
-                        help='How many airfoils to convert to SDF at once when creating the cache.')
-    parser.add_argument('--forward-plot-idx', type=int, default=222)
-    parser.add_argument('--train', action='store_true',
-                        help='Force training even if checkpoint exists.')
-    return parser.parse_args()
-
-
-
 def main():
-    args = parse_args()
-
     script_path = Path(__file__).resolve()
     module_root = script_path.parent.resolve()
     repo_root = module_root.parent.resolve()
-    data_dir = resolve_data_dir(repo_root, args.data_dir)
-    run_tag = args.run_tag
-    if run_tag is not None:
-        run_tag = run_tag.strip().replace(' ', '_').replace('/', '_')
-        if run_tag == '':
-            run_tag = None
+    data_dir = resolve_data_dir(repo_root, DATA_DIR)
+    run_tag = RUN_TAG.strip() if RUN_TAG else None
+    if run_tag:
+        run_tag = run_tag.replace(' ', '_').replace('/', '_')
 
-    output_root = resolve_path_arg(args.output_dir, repo_root) if args.output_dir else repo_root / 'outputs' / 'model_a_direct_sdf'
-    checkpoint_root = resolve_path_arg(args.checkpoint_dir, repo_root) if args.checkpoint_dir else repo_root / 'checkpoints' / 'model_a_direct_sdf'
-    cache_root = resolve_path_arg(args.cache_dir, repo_root) if args.cache_dir else repo_root / 'cache' / 'sdf'
+    output_root = resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / 'outputs' / 'model_a_direct_sdf'
+    checkpoint_root = resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / 'checkpoints' / 'model_a_direct_sdf'
+    cache_root = resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / 'cache' / 'sdf'
+
+    if run_tag is not None:
+        output_root = output_root / run_tag
+        checkpoint_root = checkpoint_root / run_tag
 
     output_dir = ensure_dir(output_root)
     checkpoint_dir = ensure_dir(checkpoint_root)
     cache_dir = ensure_dir(cache_root)
+    plot_dir = ensure_dir(output_dir / 'plots')
+    metrics_dir = ensure_dir(output_dir / 'metrics')
 
     log_path = output_dir / 'run.log'
-    log_file = open(log_path, 'a', encoding='utf-8')
+    log_file = open(log_path, 'w', encoding='utf-8')
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
     sys.stdout = Tee(sys.__stdout__, log_file)
     sys.stderr = Tee(sys.__stderr__, log_file)
 
-    print('==================================================')
-    print('Model A - Direct SDF')
-    print('==================================================')
-    print(f'Repo root:      {repo_root}')
-    print(f'Data dir:       {data_dir}')
-    print(f'Run tag:        {run_tag if run_tag is not None else "default"}')
-    print(f'Output dir:     {output_dir}')
-    print(f'Checkpoint dir: {checkpoint_dir}')
-    print(f'Cache dir:      {cache_dir}')
-    print(f'SDF chunk size: {args.sdf_cache_chunk_size}')
+    try:
+        print('Model A - Direct SDF')
+        print(f'data: {data_dir}')
+        print(f'out:  {output_dir}')
+        print(f'frac: {TRAIN_FRACTION}')
 
-    if not data_dir.exists():
-        raise FileNotFoundError(f'Data directory not found: {data_dir}')
+        if not data_dir.exists():
+            raise FileNotFoundError(f'Data directory not found: {data_dir}')
 
-    set_seed(args.seed)
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f'Device: {device}')
-    print(f'Torch version: {torch.__version__}')
+        set_seed(SEED)
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        print(f'Device: {device}')
 
-    SDF, unet2D, sampler2D = load_local_modules(module_root)
-    print(f'Loaded SDF from: {SDF.__file__}')
-    print(f'Loaded UNet from: {unet2D.__file__}')
-    print(f'Loaded sampler from: {sampler2D.__file__}')
+        SDF, unet2D, sampler2D = load_local_modules(module_root)
 
-    SDFGridSpec = SDF.SDFGridSpec
-    batch_airfoils_to_sdf = SDF.batch_airfoils_to_sdf
-    sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
+        SDFGridSpec = SDF.SDFGridSpec
+        batch_airfoils_to_sdf = SDF.batch_airfoils_to_sdf
+        sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
 
-    df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val = load_data(data_dir)
-    condition_cols = ['mach', 'reynolds', 'cl_target', 'alpha']
+        df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val = load_data(data_dir)
+        condition_cols = ['mach', 'reynolds', 'cl_target', 'alpha']
 
-    airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
-    airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
-    airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
-    c_train_np = df_train[condition_cols].to_numpy(dtype=np.float32)
-    c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
-    c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
-    fractions = [100, 75, 50, 25, 10]
+        airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
+        airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
+        airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
+        c_train_np = df_train[condition_cols].to_numpy(dtype=np.float32)
+        c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
+        c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
 
-    x_train_for_spec = torch.from_numpy(airfoils_train_np)
+        x_train_for_spec = torch.from_numpy(airfoils_train_np)
 
-    spec, spec_dict, spec_key = build_sdf_spec(
-        x_train=x_train_for_spec,
-        SDFGridSpec=SDFGridSpec,
-        H=args.H,
-        W=args.W,
-        clamp=args.clamp,
-        pad_x_frac=args.pad_x_frac,
-        pad_y_frac=args.pad_y_frac,
-    )
-    save_json(spec_dict, metrics_dir / 'sdf_spec.json')
-    print(f'SDF spec: {spec_dict}')
-    del x_train_for_spec
-    gc.collect()
+        spec, spec_dict, spec_key = build_sdf_spec(
+            x_train=x_train_for_spec,
+            SDFGridSpec=SDFGridSpec,
+            H=H,
+            W=W,
+            clamp=CLAMP,
+            pad_x_frac=PAD_X_FRAC,
+            pad_y_frac=PAD_Y_FRAC,
+        )
+        save_json(spec_dict, metrics_dir / 'sdf_spec.json')
+        del x_train_for_spec
+        gc.collect()
 
-    _, cache_train = load_or_create_sdf_cache('train', airfoils_train_np, spec, spec_key,
-                                              args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
-                                              args.sdf_cache_chunk_size)
-    _, cache_val = load_or_create_sdf_cache('val', airfoils_val_np, spec, spec_key,
-                                            args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
-                                            args.sdf_cache_chunk_size)
-    _, cache_test = load_or_create_sdf_cache('test', airfoils_test_np, spec, spec_key,
-                                             args.H, args.W, args.clamp, batch_airfoils_to_sdf, cache_dir,
-                                             args.sdf_cache_chunk_size)
+        _, cache_train = load_or_create_sdf_cache(
+            'train', airfoils_train_np, spec, spec_key, H, W, CLAMP,
+            batch_airfoils_to_sdf, cache_dir, SDF_CACHE_CHUNK_SIZE
+        )
+        _, cache_val = load_or_create_sdf_cache(
+            'val', airfoils_val_np, spec, spec_key, H, W, CLAMP,
+            batch_airfoils_to_sdf, cache_dir, SDF_CACHE_CHUNK_SIZE
+        )
+        _, cache_test = load_or_create_sdf_cache(
+            'test', airfoils_test_np, spec, spec_key, H, W, CLAMP,
+            batch_airfoils_to_sdf, cache_dir, SDF_CACHE_CHUNK_SIZE
+        )
 
-    train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
-    val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
-    test_dataset = AirfoilConditionSDFDataset(airfoils_test_np, c_test_np, cache_test)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
-    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
+        train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
+        val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
+        test_dataset = AirfoilConditionSDFDataset(airfoils_test_np, c_test_np, cache_test)
 
-    n_train_total = len(train_dataset)
-    rng = np.random.RandomState(args.seed)
-    shuffled_indices = rng.permutation(n_train_total)
+        n_train_total = len(train_dataset)
+        n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
+        n_train_fraction = max(1, min(n_train_total, n_train_fraction))
+        train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
+        train_subset = Subset(train_dataset, train_idx)
 
-    for fraction in fractions:
-        frac_tag = f'frac{fraction}'
-        if run_tag is not None:
-            frac_tag = f'{run_tag}_{frac_tag}'
+        print(f'train samples: {n_train_fraction}/{n_train_total}')
 
-        frac_output_dir = ensure_dir(output_dir / frac_tag)
-        frac_checkpoint_dir = ensure_dir(checkpoint_dir / frac_tag)
-        frac_plot_dir = ensure_dir(frac_output_dir / 'plots')
-        frac_metrics_dir = ensure_dir(frac_output_dir / 'metrics')
-
-        n_train_fraction = max(1, int(round(n_train_total * fraction / 100.0)))
-        frac_indices = shuffled_indices[:n_train_fraction].tolist()
-        train_subset = Subset(train_dataset, frac_indices)
-        train_loader = DataLoader(train_subset, batch_size=args.batch_size, shuffle=True, drop_last=True)
-
-        print('==================================================')
-        print(f'Fraction run:   {fraction}%')
-        print(f'Train samples:  {n_train_fraction}/{n_train_total}')
-        print(f'Output dir:     {frac_output_dir}')
-        print(f'Checkpoint dir: {frac_checkpoint_dir}')
+        train_loader = DataLoader(
+            train_subset,
+            batch_size=BATCH_SIZE,
+            shuffle=True,
+            drop_last=len(train_subset) >= BATCH_SIZE,
+        )
+        val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
         unet = unet2D.SimpleUNetAoAInit(
-            H=args.H,
-            W=args.W,
+            H=H,
+            W=W,
             x_channels=1,
             c_dim=4,
             hidden_dim=64,
@@ -936,21 +907,20 @@ def main():
         ).to(device)
 
         sampler = sampler2D.SimpleSampler_AoA(
-            T=args.T,
+            T=T,
             start_x=2e-5,
             end_x=6e-3,
             start_alpha=2e-5,
             end_alpha=6e-3,
             device=device,
         )
-        print(unet)
 
-        checkpoint_path = frac_checkpoint_dir / 'modelA_unet_direct_sdf.pt'
-        history_path = frac_checkpoint_dir / 'modelA_unet_direct_sdf_history.json'
+        checkpoint_path = checkpoint_dir / 'modelA_unet_direct_sdf.pt'
+        history_path = checkpoint_dir / 'modelA_unet_direct_sdf_history.json'
 
-        if args.train and checkpoint_path.exists():
+        if FORCE_TRAIN and checkpoint_path.exists():
             checkpoint_path.unlink()
-            print(f'Removed existing checkpoint because --train was set: {checkpoint_path}')
+            print(f'Removed existing checkpoint: {checkpoint_path}')
             if history_path.exists():
                 history_path.unlink()
 
@@ -962,21 +932,21 @@ def main():
             checkpoint_path=checkpoint_path,
             history_path=history_path,
             device=device,
-            T=args.T,
-            num_epochs=args.epochs,
-            lr=args.lr,
+            T=T,
+            num_epochs=EPOCHS,
+            lr=LR,
         )
 
-        pd.DataFrame(history).to_csv(frac_metrics_dir / 'training_history.csv', index=False)
-        save_json(history, frac_metrics_dir / 'training_history.json')
+        pd.DataFrame(history).to_csv(metrics_dir / 'training_history.csv', index=False)
+        save_json(history, metrics_dir / 'training_history.json')
 
-        test_metrics = test_evaluation(unet, sampler, test_loader, device, args.T)
-        save_json(test_metrics, frac_metrics_dir / 'test_noise_metrics.json')
+        test_metrics = test_evaluation(unet, sampler, test_loader, device, T)
+        save_json(test_metrics, metrics_dir / 'test_noise_metrics.json')
         print(f"Test total loss: {test_metrics['test_total_loss']:.6f}")
         print(f"Test SDF noise loss: {test_metrics['test_sdf_noise_loss']:.6f}")
         print(f"Test AoA noise loss: {test_metrics['test_aoa_noise_loss']:.6f}")
 
-        plot_training_curves(history, test_metrics['test_total_loss'], frac_plot_dir)
+        plot_training_curves(history, test_metrics['test_total_loss'], plot_dir)
 
         block_a_metrics, airfoil_stats_df = evaluate_block_a(
             unet=unet,
@@ -986,19 +956,14 @@ def main():
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         )
-        save_json(block_a_metrics, frac_metrics_dir / 'block_a_reconstruction_shape_metrics.json')
-        airfoil_stats_df.to_csv(frac_metrics_dir / 'block_a_airfoil_statistics_per_sample.csv', index=False)
+        save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics.json')
+        airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample.csv', index=False)
 
-        print('==================================================')
-        print('Block A — Reconstruction / Shape Evaluation')
-        print('==================================================')
+        print('Block A')
         print(f"Generated samples: {block_a_metrics['generated_samples']}")
-        print('--------------------------------------------------')
         print(f"SDF MSE:  {block_a_metrics['sdf_mse']:.6f}")
         print(f"SDF MAE:  {block_a_metrics['sdf_mae']:.6f}")
-        print('--------------------------------------------------')
         stats = block_a_metrics['airfoil_statistics_generated_vs_true']
-        print('airfoil statistics (generated vs true)')
         print(f"max thickness:      {stats['max_thickness_generated']:.6f}   vs   {stats['max_thickness_true']:.6f}")
         print(f"mean thickness:     {stats['mean_thickness_generated']:.6f}   vs   {stats['mean_thickness_true']:.6f}")
         print(f"x max thickness:    {stats['x_max_thickness_generated']:.6f}   vs   {stats['x_max_thickness_true']:.6f}")
@@ -1008,8 +973,6 @@ def main():
         print(f"LE thickness mean:  {stats['le_thickness_mean_generated']:.6f}   vs   {stats['le_thickness_mean_true']:.6f}")
         print(f"LE thickness max:   {stats['le_thickness_max_generated']:.6f}   vs   {stats['le_thickness_max_true']:.6f}")
         print(f"LE camber mean:     {stats['le_camber_mean_generated']:.6f}   vs   {stats['le_camber_mean_true']:.6f}")
-        print('--------------------------------------------------')
-        print('optional conditioning metrics')
         print(f"AoA MAE:  {block_a_metrics['aoa_mae']:.6f}")
         print(f"AoA RMSE: {block_a_metrics['aoa_rmse']:.6f}")
 
@@ -1019,9 +982,9 @@ def main():
             sampler=sampler,
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            plot_dir=frac_plot_dir,
+            plot_dir=plot_dir,
             device=device,
-            idx=args.forward_plot_idx,
+            idx=FORWARD_PLOT_IDX,
         )
         plot_reverse_diffusion(
             sdf_val=sdf_val_for_plot,
@@ -1030,45 +993,29 @@ def main():
             unet=unet,
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            plot_dir=frac_plot_dir,
+            plot_dir=plot_dir,
             device=device,
-            idx=args.forward_plot_idx,
+            idx=FORWARD_PLOT_IDX,
         )
         del sdf_val_for_plot
 
         metadata = {
-            'repo_root': str(repo_root),
             'data_dir': str(data_dir),
-            'fraction': fraction,
+            'train_fraction': TRAIN_FRACTION,
             'n_train_fraction': n_train_fraction,
-            'n_train_total': n_train_total,
-            'output_dir': str(frac_output_dir),
             'checkpoint_path': str(checkpoint_path),
-            'history_path': str(history_path),
             'cache_train': str(cache_train),
             'cache_val': str(cache_val),
             'cache_test': str(cache_test),
-            'device': device,
-            'seed': args.seed,
-            'batch_size': args.batch_size,
-            'epochs': args.epochs,
-            'lr': args.lr,
-            'H': args.H,
-            'W': args.W,
-            'T': args.T,
-            'clamp': args.clamp,
-            'pad_x_frac': args.pad_x_frac,
-            'pad_y_frac': args.pad_y_frac,
+            'seed': SEED,
         }
-        save_json(metadata, frac_output_dir / 'run_metadata.json')
+        save_json(metadata, output_dir / 'run_metadata.json')
 
-        print('==================================================')
-        print('Saved outputs:')
-        print(f'- log:        {log_path}')
-        print(f'- plots:      {frac_plot_dir}')
-        print(f'- metrics:    {frac_metrics_dir}')
-        print(f'- checkpoint: {checkpoint_path}')
-        print('==================================================')
+        print(f'checkpoint: {checkpoint_path}')
+    finally:
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+        log_file.close()
 
 
 if __name__ == '__main__':
