@@ -140,9 +140,9 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
             n_test += bs
 
     return {
-        'test_total_loss': test_total / n_test,
-        'test_sdf_noise_loss': test_x / n_test,
-        'test_aoa_noise_loss': test_alpha / n_test,
+        'test_total_loss': test_total / n_test, #weighted loss of the averaged predicted noise of sdf and AoA
+        'test_sdf_noise_loss': test_x / n_test, #averaged predicted noise loss of the sdf
+        'test_aoa_noise_loss': test_alpha / n_test,#average predicted noise of the Aoa
         'n_test': int(n_test),
     }
 
@@ -169,6 +169,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             x0_cond = sdf_batch
             alpha_true = c_batch[:, 3:4]
 
+            #reverse diffusion construct gen_sdf and return the AoA
             gen_sdf, alpha_final = sampler.sample(
                 model=unet,
                 x0_cond=x0_cond,
@@ -185,29 +186,33 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             aoa_mae_sum += F.l1_loss(alpha_final.view(bs, 1), alpha_true, reduction='sum').item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(bs, 1), alpha_true, reduction='sum').item()
 
+            #testbatch to a numpy array
             gen_sdf_np = gen_sdf.detach().cpu().numpy()
             true_sdf_np = sdf_batch.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
 
+            #convert sdf back to its original form 
             for i in range(bs):
+                #first the generated one
                 pts_gen = sdf_to_airfoil_points_xy(
                     gen_sdf_np[i],
                     spec=spec,
                     level=0.0,
-                    min_points=20,
+                    min_points=10,
                     upsample_factor=8,
                     return_all_contours=False,
                 )
+                #now the true one (copy)
                 pts_true = sdf_to_airfoil_points_xy(
                     true_sdf_np[i],
                     spec=spec,
                     level=0.0,
-                    min_points=20,
+                    min_points=10,
                     upsample_factor=8,
                     return_all_contours=False,
                 )
-
+                #calculate the airfoils_statistics
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
                 if stats_gen is not None:

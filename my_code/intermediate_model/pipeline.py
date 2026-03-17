@@ -1,16 +1,13 @@
-import json
 import hashlib
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 
 from components import SDF
 from models import model_a as model
+from plotting.pipeline_plots import cleanup_individual_plots, plot_image_overview, plot_loss_overview
 
 
 fractions = [100, 75, 50, 25, 10]
@@ -128,79 +125,6 @@ def prepare_data():
         "cache_test": cache_test,
     }
 
-
-def plot_loss_overview():
-    fig, axes = plt.subplots(1, len(fractions), figsize=(5 * len(fractions), 4), sharey=True)
-    if len(fractions) == 1:
-        axes = [axes]
-
-    for ax, fraction in zip(axes, fractions):
-        frac_dir = output_root / f"frac{fraction}" / "metrics"
-        history_path = frac_dir / "training_history.json"
-        test_path = frac_dir / "test_noise_metrics.json"
-
-        if not history_path.exists() or not test_path.exists():
-            ax.set_title(f"{fraction}%")
-            ax.text(0.5, 0.5, "missing", ha="center", va="center", transform=ax.transAxes)
-            ax.axis("off")
-            continue
-
-        with open(history_path, "r", encoding="utf-8") as f:
-            history = json.load(f)
-        with open(test_path, "r", encoding="utf-8") as f:
-            test_metrics = json.load(f)
-
-        epochs_axis = range(1, len(history["train_total"]) + 1)
-        ax.plot(epochs_axis, history["train_total"], label="train", linewidth=2)
-        ax.plot(epochs_axis, history["val_total"], label="val", linewidth=2)
-        ax.axhline(test_metrics["test_total_loss"], linestyle="--", color="black", label="test")
-        ax.set_title(f"{fraction}%")
-        ax.set_yscale("log")
-        ax.grid(alpha=0.3)
-
-    axes[0].legend()
-    fig.tight_layout()
-    fig.savefig(output_root / "loss_overview.png", dpi=200)
-    plt.close(fig)
-
-
-def plot_image_overview(filename, save_name):
-    fig, axes = plt.subplots(len(fractions), 1, figsize=(16, 4 * len(fractions)))
-    if len(fractions) == 1:
-        axes = [axes]
-
-    for ax, fraction in zip(axes, fractions):
-        image_path = output_root / f"frac{fraction}" / "plots" / filename
-        ax.set_title(f"{fraction}%")
-        ax.axis("off")
-
-        if not image_path.exists():
-            ax.text(0.5, 0.5, "missing", ha="center", va="center", transform=ax.transAxes)
-            continue
-
-        ax.imshow(plt.imread(image_path))
-
-    fig.tight_layout()
-    fig.savefig(output_root / save_name, dpi=200)
-    plt.close(fig)
-
-
-def cleanup_individual_plots():
-    if keep_individual_diffusion_plots:
-        return
-
-    for fraction in fractions:
-        plot_dir = output_root / f"frac{fraction}" / "plots"
-        for name in [
-            "forward_diffusion_sdf.png",
-            "reverse_diffusion_sdf.png",
-            "train_val_test_log.png",
-        ]:
-            path = plot_dir / name
-            if path.exists():
-                path.unlink()
-
-
 prepared = prepare_data()
 
 
@@ -225,12 +149,11 @@ for fraction in fractions:
     model.FORCE_TRAIN = force_train
     model.SAVE_TRAINING_PLOTS = False
     model.SAVE_DIFFUSION_PLOTS = True
-    model.PREPARED = prepared
-
-    model.main()
+    model.main(prepared)
 
 
-plot_loss_overview()
-plot_image_overview("forward_diffusion_sdf.png", "forward_overview.png")
-plot_image_overview("reverse_diffusion_sdf.png", "reverse_overview.png")
-cleanup_individual_plots()
+plot_loss_overview(output_root, fractions)
+plot_image_overview(output_root, fractions, "forward_diffusion_sdf.png", "forward_overview.png")
+plot_image_overview(output_root, fractions, "reverse_diffusion_sdf.png", "reverse_overview.png")
+plot_image_overview(output_root, fractions, "true_vs_generated_airfoils.png", "true_vs_generated_overview.png")
+cleanup_individual_plots(output_root, fractions, keep_individual_diffusion_plots)

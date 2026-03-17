@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF, sampler2D, unet2D
 from metrics.model_a_metrics import evaluate_block_a, test_evaluation
-from plotting.model_a_plots import plot_forward_diffusion, plot_reverse_diffusion, plot_training_curves
+from plotting.model_a_plots import plot_forward_diffusion, plot_reverse_diffusion, plot_training_curves, plot_true_vs_generated_airfoils
 
 
 class Tee:
@@ -71,7 +71,6 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
-PREPARED = None
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -235,7 +234,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
     return history
 
 
-def main():
+def main(prepared):
     script_path = Path(__file__).resolve()
     module_root = script_path.parent.parent.resolve()
     repo_root = module_root.parent.resolve()
@@ -259,28 +258,17 @@ def main():
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
         sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
 
-        if PREPARED is None:
-            df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val = load_data(data_dir)
-            condition_cols = ['mach', 'reynolds', 'cl_target', 'alpha']
-            airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
-            airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
-            airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
-            c_train_np = df_train[condition_cols].to_numpy(dtype=np.float32)
-            c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
-            c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
-            raise RuntimeError('PREPARED data missing. Run through pipeline.py.')
-        else:
-            airfoils_train_np = PREPARED['airfoils_train_np']
-            airfoils_val_np = PREPARED['airfoils_val_np']
-            airfoils_test_np = PREPARED['airfoils_test_np']
-            c_train_np = PREPARED['c_train_np']
-            c_val_np = PREPARED['c_val_np']
-            c_test_np = PREPARED['c_test_np']
-            spec = PREPARED['spec']
-            spec_dict = PREPARED['spec_dict']
-            cache_train = PREPARED['cache_train']
-            cache_val = PREPARED['cache_val']
-            cache_test = PREPARED['cache_test']
+        airfoils_train_np = prepared['airfoils_train_np']
+        airfoils_val_np = prepared['airfoils_val_np']
+        airfoils_test_np = prepared['airfoils_test_np']
+        c_train_np = prepared['c_train_np']
+        c_val_np = prepared['c_val_np']
+        c_test_np = prepared['c_test_np']
+        spec = prepared['spec']
+        spec_dict = prepared['spec_dict']
+        cache_train = prepared['cache_train']
+        cache_val = prepared['cache_val']
+        cache_test = prepared['cache_test']
 
         save_json(spec_dict, metrics_dir / 'sdf_spec.json')
 
@@ -361,6 +349,7 @@ def main():
 
         if SAVE_DIFFUSION_PLOTS:
             sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
+            sdf_test_for_plot = np.load(cache_test, mmap_mode='r')
             plot_forward_diffusion(
                 sdf_val=sdf_val_for_plot,
                 sampler=sampler,
@@ -369,6 +358,17 @@ def main():
                 plot_dir=plot_dir,
                 device=device,
                 idx=FORWARD_PLOT_IDX,
+            )
+            plot_true_vs_generated_airfoils(
+                sdf_test=sdf_test_for_plot,
+                c_test=c_test_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                seed=SEED,
             )
             plot_reverse_diffusion(
                 sdf_val=sdf_val_for_plot,

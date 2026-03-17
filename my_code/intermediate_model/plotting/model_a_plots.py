@@ -61,7 +61,7 @@ def plot_forward_diffusion(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
             sdf_img,
             spec=spec,
             level=0.0,
-            min_points=20,
+            min_points=10,
             upsample_factor=8,
             return_all_contours=False,
         )
@@ -116,7 +116,7 @@ def plot_reverse_diffusion(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_p
             sdf_img,
             spec=spec,
             level=0.0,
-            min_points=20,
+            min_points=10,
             upsample_factor=8,
             return_all_contours=False,
         )
@@ -133,3 +133,81 @@ def plot_reverse_diffusion(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_p
     plt.savefig(plot_dir / 'reverse_diffusion_sdf.png', dpi=200)
     plt.close(fig)
 
+
+def plot_true_vs_generated_airfoils(sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
+                                    plot_dir: Path, device: str, n_samples: int = 5, seed: int = 42):
+    n_samples = max(1, min(n_samples, len(sdf_test)))
+    idx = np.random.RandomState(seed).choice(len(sdf_test), size=n_samples, replace=False)
+
+    sdf_sample = np.asarray(sdf_test[idx], dtype=np.float32)
+    c_sample = np.asarray(c_test[idx], dtype=np.float32)
+
+    x0_cond = torch.from_numpy(sdf_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+
+    gen_sdf, alpha_final = sampler.sample(
+        model=unet,
+        x0_cond=x0_cond,
+        c=c_tensor,
+    )
+
+    gen_sdf_np = gen_sdf.detach().cpu().numpy()
+    alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
+
+    fig, ax = plt.subplots(n_samples, 2, figsize=(8, 2.4 * n_samples))
+    if n_samples == 1:
+        ax = np.asarray([ax])
+
+    for row in range(n_samples):
+        true_pts = sdf_to_airfoil_points_xy(
+            sdf_sample[row],
+            spec=spec,
+            level=0.0,
+            min_points=10,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        gen_pts = sdf_to_airfoil_points_xy(
+            gen_sdf_np[row],
+            spec=spec,
+            level=0.0,
+            min_points=10,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+
+        ax[row, 0].axis('equal')
+        ax[row, 0].axis('off')
+        ax[row, 0].set_xlim(-0.005, 1.005)
+        ax[row, 0].set_ylim(-0.3, 0.3)
+        if row == 0:
+            ax[row, 0].set_title('true')
+        if true_pts is not None:
+            ax[row, 0].plot(true_pts[0], true_pts[1], color='black', linewidth=1.5)
+        else:
+            ax[row, 0].text(0.5, 0.5, 'no points', transform=ax[row, 0].transAxes, ha='center', va='center')
+
+        ax[row, 1].axis('equal')
+        ax[row, 1].axis('off')
+        ax[row, 1].set_xlim(-0.005, 1.005)
+        ax[row, 1].set_ylim(-0.3, 0.3)
+        if row == 0:
+            ax[row, 1].set_title('generated')
+        if gen_pts is not None:
+            ax[row, 1].plot(gen_pts[0], gen_pts[1], color='#d62728', linewidth=1.5)
+        else:
+            ax[row, 1].text(0.5, 0.5, 'no points', transform=ax[row, 1].transAxes, ha='center', va='center')
+
+        ax[row, 0].text(0.02, 0.92, f'i={idx[row]}', transform=ax[row, 0].transAxes, fontsize=8, va='top')
+        ax[row, 1].text(
+            0.02,
+            0.92,
+            f'alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}',
+            transform=ax[row, 1].transAxes,
+            fontsize=8,
+            va='top',
+        )
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / 'true_vs_generated_airfoils.png', dpi=200)
+    plt.close(fig)

@@ -107,7 +107,7 @@ def sdf_to_airfoil_points_xy(
     sdf: np.ndarray,
     spec,
     level: float = 0.0,
-    min_points: int = 20,
+    min_points: int = 10,
     upsample_factor: int = 8,
     return_all_contours: bool = False,
 ):
