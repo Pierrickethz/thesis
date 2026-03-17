@@ -79,6 +79,8 @@ PAD_Y_FRAC = 0.10
 SDF_CACHE_CHUNK_SIZE = 512
 FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
+SAVE_TRAINING_PLOTS = False
+SAVE_DIFFUSION_PLOTS = True
 
 
 # ============================================================
@@ -946,7 +948,8 @@ def main():
         print(f"Test SDF noise loss: {test_metrics['test_sdf_noise_loss']:.6f}")
         print(f"Test AoA noise loss: {test_metrics['test_aoa_noise_loss']:.6f}")
 
-        plot_training_curves(history, test_metrics['test_total_loss'], plot_dir)
+        if SAVE_TRAINING_PLOTS:
+            plot_training_curves(history, test_metrics['test_total_loss'], plot_dir)
 
         block_a_metrics, airfoil_stats_df = evaluate_block_a(
             unet=unet,
@@ -976,28 +979,29 @@ def main():
         print(f"AoA MAE:  {block_a_metrics['aoa_mae']:.6f}")
         print(f"AoA RMSE: {block_a_metrics['aoa_rmse']:.6f}")
 
-        sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
-        plot_forward_diffusion(
-            sdf_val=sdf_val_for_plot,
-            sampler=sampler,
-            spec=spec,
-            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            plot_dir=plot_dir,
-            device=device,
-            idx=FORWARD_PLOT_IDX,
-        )
-        plot_reverse_diffusion(
-            sdf_val=sdf_val_for_plot,
-            c_val=c_val_np,
-            sampler=sampler,
-            unet=unet,
-            spec=spec,
-            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            plot_dir=plot_dir,
-            device=device,
-            idx=FORWARD_PLOT_IDX,
-        )
-        del sdf_val_for_plot
+        if SAVE_DIFFUSION_PLOTS:
+            sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
+            plot_forward_diffusion(
+                sdf_val=sdf_val_for_plot,
+                sampler=sampler,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                idx=FORWARD_PLOT_IDX,
+            )
+            plot_reverse_diffusion(
+                sdf_val=sdf_val_for_plot,
+                c_val=c_val_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                idx=FORWARD_PLOT_IDX,
+            )
+            del sdf_val_for_plot
 
         metadata = {
             'data_dir': str(data_dir),
