@@ -304,7 +304,7 @@ def main():
             W=W,
             x_channels=1,
             c_dim=4,
-            hidden_dim=hid_dim,
+            hid_dim=hid_dim,
             time_dim=64,
             cond_dim=32,
         ).to(device)
