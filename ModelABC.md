@@ -12,13 +12,15 @@
             - batch_airfoils_to_sdf makes a numpy array out of each batch
 
 2. ### Model A 
+has the goal to learn $(xT​,c)\rightarrow /hat{x}$ which is the direct approach. From some initial Airfoils we learn a model that predict the noise at each step and starts to be able to take a noisy airfoil and conditions to built back a optimized airfoil geometry and AoA. 
+
     - run model_a.py with fraction of the data : [100, 75, 50, 25, 10]
     - # train model A:
-        -   unet = unet2D.SimpleUNetAoAInit(H=32,W=32,x_channels=1,c_dim=4,hid_dim=hid_dim,time_dim=64,cond_dim=32,).to(device)
-        -   sampler = sampler2D.SimpleSampler_AoA(T=1000,start_x=2e-5,end_x=6e-3,start_alpha=2e-5,end_alpha=6e-3,device=device,)
-        -   and Data from train_loader & val_loader
+        -   # unet = unet2D.SimpleUNetAoAInit(H=32,W=32,x_channels=1,c_dim=4,hid_dim=hid_dim,time_dim=64,cond_dim=32,).to(device)
+        -   # sampler = sampler2D.SimpleSampler_AoA(T=1000,start_x=2e-5,end_x=6e-3,start_alpha=2e-5,end_alpha=6e-3,device=device,)
+        -   # and Data from train_loader & val_loader
     and start training the model in train_or_load_model(...)
-        # training loop: 
+        training loop: 
         - train_loader takes c_batch, sdf_batch in batchsize of 32 
         - the forward_diffusion_sample(...) that adds the specific noice (Normaldistribution) level t to the x_0
         - unet predicts the noise 
@@ -51,17 +53,12 @@
             - le_thickness_max_true
             - le_camber_mean_generated
             - le_camber_mean_true
+    - plot_loss_overview(...)
+    - plot_forward_diffusion_a(...)
+    - plot_true_vs_generated_airfoils_a(...)
+    - plot_reverse_diffusion_a(...)
 
-
-
-
-
-
-
-
-
-
-# Model B
+3. ### Model B
 
 ## Goal
 
