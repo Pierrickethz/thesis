@@ -13,7 +13,12 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF, sampler2D, unet2D
 from metrics.model_a_metrics import evaluate_block_a, test_evaluation
-from plotting.model_a_plots import plot_forward_diffusion, plot_reverse_diffusion, plot_training_curves, plot_true_vs_generated_airfoils
+from plotting.plotting import (
+    plot_forward_diffusion_a,
+    plot_reverse_diffusion_a,
+    plot_training_curves,
+    plot_true_vs_generated_airfoils_a,
+)
 
 
 class Tee:
@@ -151,20 +156,24 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         for _, c_batch, sdf_batch in train_loader:
             c_batch = c_batch.to(device).float()
             sdf_batch = sdf_batch.to(device).float()
-
+            #takes the sdf batches
             x_0 = sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
+            #creating a array with randomn diffusionsteps for each sdf in the batch
             bs = c_batch.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
 
-            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+            #the forward process that adds the specific noice level t to the x_0
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t) #stores the geometry-loss
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)#stores the AoA-loss
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
+            #now the unet predicts the noice for the geometry (sdf) and the AoA and evaluates the loss by MSE
             x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t)
 
+            #weighted total diffusionloss, training diffusionloss of geometry, training diffusionloss of AoA 
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
@@ -172,7 +181,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
                 alpha_noise_pred=alpha_noise_pred,
                 return_components=True,
             )
-
+            #adjust weights of the unet
             opt.zero_grad()
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
@@ -198,6 +207,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
                 c_batch = c_batch.to(device).float()
                 sdf_batch = sdf_batch.to(device).float()
 
+               
                 x_0 = sdf_batch
                 alpha_0 = c_batch[:, 3:4]
 
@@ -210,7 +220,8 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
                 alpha_noise = alpha_noise.view(bs, 1)
 
                 x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t)
-                total_loss, loss_x, loss_alpha = sampler.loss(
+                
+                total_loss, loss_x, loss_alpha = sampler.loss( 
                     x_noise=x_noise,
                     x_noise_pred=x_noise_pred,
                     alpha_noise=alpha_noise,
@@ -270,7 +281,7 @@ def main(prepared):
         cache_val = prepared['cache_val']
         cache_test = prepared['cache_test']
 
-        save_json(spec_dict, metrics_dir / 'sdf_spec.json')
+        save_json(spec_dict, metrics_dir / 'sdf_spec_a.json')
 
         train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
         val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
@@ -306,8 +317,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / 'modelA_unet.pt'
-        history_path = checkpoint_dir / 'modelA_unet_history.json'
+        checkpoint_path = checkpoint_dir / 'model_a_unet.pt'
+        history_path = checkpoint_dir / 'model_a_unet_history.json'
 
         if FORCE_TRAIN and checkpoint_path.exists():
             checkpoint_path.unlink()
@@ -327,14 +338,14 @@ def main(prepared):
             lr=LR,
         )
 
-        pd.DataFrame(history).to_csv(metrics_dir / 'training_history.csv', index=False)
-        save_json(history, metrics_dir / 'training_history.json')
+        pd.DataFrame(history).to_csv(metrics_dir / 'training_history_a.csv', index=False)
+        save_json(history, metrics_dir / 'training_history_a.json')
 
         test_metrics = test_evaluation(unet, sampler, test_loader, device, T)
-        save_json(test_metrics, metrics_dir / 'test_noise_metrics.json')
+        save_json(test_metrics, metrics_dir / 'test_noise_metrics_a.json')
 
         if SAVE_TRAINING_PLOTS:
-            plot_training_curves(history, test_metrics['test_total_loss'], plot_dir)
+            plot_training_curves(history, test_metrics['test_total_loss'], plot_dir, filename='train_val_test_log_a.png')
 
         block_a_metrics, airfoil_stats_df = evaluate_block_a(
             unet=unet,
@@ -344,22 +355,23 @@ def main(prepared):
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         )
-        save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics.json')
-        airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample.csv', index=False)
+        save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics_a.json')
+        airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample_a.csv', index=False)
 
         if SAVE_DIFFUSION_PLOTS:
             sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
             sdf_test_for_plot = np.load(cache_test, mmap_mode='r')
-            plot_forward_diffusion(
+            plot_forward_diffusion_a(
                 sdf_val=sdf_val_for_plot,
                 sampler=sampler,
                 spec=spec,
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
+                filename='forward_diffusion_sdf_a.png',
                 idx=FORWARD_PLOT_IDX,
             )
-            plot_true_vs_generated_airfoils(
+            plot_true_vs_generated_airfoils_a(
                 sdf_test=sdf_test_for_plot,
                 c_test=c_test_np,
                 sampler=sampler,
@@ -368,9 +380,10 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
+                filename='true_vs_generated_airfoils_a.png',
                 seed=SEED,
             )
-            plot_reverse_diffusion(
+            plot_reverse_diffusion_a(
                 sdf_val=sdf_val_for_plot,
                 c_val=c_val_np,
                 sampler=sampler,
@@ -379,6 +392,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
+                filename='reverse_diffusion_sdf_a.png',
                 idx=FORWARD_PLOT_IDX,
             )
 

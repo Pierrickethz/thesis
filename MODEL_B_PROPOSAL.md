@@ -1,0 +1,284 @@
+# Model B Proposal
+
+## Goal
+
+Model B should keep the overall structure of Model A, but replace the purely reconstructive setup with a trajectory-aware optimization setup. The key idea is that Model B no longer sees only a clean target shape and conditions. Instead, it receives a current optimization state and learns the next optimizer step in the shared SDF representation.
+
+This keeps the project progression clean:
+
+- Model A answers: can the diffusion model reconstruct a valid airfoil/SDF from its output?
+- Model B answers: can the diffusion model propose a useful next optimization step from a partial trajectory state?
+
+## Main Design Principle
+
+Keep as much of Model A as possible:
+
+- same project structure
+- same training loop layout
+- same UNet-style denoiser core
+- same sampler-based diffusion training logic
+- same output organization for checkpoints, plots, and metrics
+
+Only change the parts that must change:
+
+- dataset contents
+- conditioning inputs
+- training target
+- inference behavior
+- evaluation blocks
+
+## Proposed Model B Definition
+
+### Core Formulation
+
+For the first clean version, Model B should stay entirely in SDF space.
+
+Input:
+
+- current SDF state `x_t`
+- condition vector `c`
+
+Output:
+
+- optimizer step `delta_sdf = x_(t+1) - x_t`
+
+Inference:
+
+- predict one step
+- update `x_t <- x_t + delta_sdf`
+- repeat iteratively until a stop criterion is met
+
+This is the clearest distinction from Model A and matches the intended thesis framing much better than direct final-shape prediction.
+
+### Input
+
+For each sample, Model B should receive:
+
+- current partial trajectory SDF state `x_t`
+- operating conditions `c`
+- optional later: constraint state, current lift error, area margin, active constraint flags
+
+The step target is:
+
+- `delta_t = x_(t+k) - x_t`
+
+where `k = STEP_COMPRESSION`.
+
+This aligns with the gradient-diffusion idea of converting optimization trajectories into many `(state, step)` pairs, optionally using compressed multi-step updates.
+
+## Architecture
+
+### What stays the same from Model A
+
+- 2D SDF-based representation
+- conditional UNet denoiser
+- diffusion schedule over geometry
+- train/val/test split logic
+- checkpoint and metrics pipeline
+
+### What changes
+
+Model B should extend the Model A design into a step-prediction UNet.
+
+Recommended conditioning bundle:
+
+- noisy step target `delta_noisy`
+- operating conditions `c`
+- current state `x_t`
+- diffusion timestep `t`
+
+Implementation-wise, the safest design is:
+
+1. keep the same UNet backbone as Model A
+2. remove the separate AoA branch for the first version
+3. fuse `delta_noisy`, `x_t`, and condition embedding in one SDF-step model
+
+This preserves most of the Model A structure while making Model B genuinely iterative.
+
+## Training Strategy
+
+### Dataset
+
+Model B needs a trajectory-step dataset instead of only `(airfoil, condition, sdf)`.
+
+Recommended sample structure:
+
+- `x_t`: current SDF state
+- `x_(t+k)`: future SDF state
+- `delta_t = x_(t+k) - x_t`
+- `c`: operating conditions
+- optional metadata: run id, step id, normalized progress
+
+The critical new helper is a trajectory-pair builder that turns each optimization run into many `(current_sdf, next_sdf, condition)` samples. With step compression, one run produces pairs `(x_t, x_(t+k))`.
+
+Important for fair comparison:
+
+- fractions should subsample optimization runs first
+- step pairs should be built only after run-level subsampling
+
+Otherwise Model B would receive an artificially inflated amount of training data compared with Model A.
+
+### Noise Process
+
+Reuse the same diffusion idea as Model A, but apply it to the step target:
+
+- diffuse `delta_t`
+- condition on `x_t` and `c`
+
+This gives a simple and stable first version:
+
+- forward diffusion on `delta_t`
+- network predicts diffusion noise on the step
+- inference denoises a proposed step and adds it to the current state
+
+### Step Normalization
+
+The optimizer steps should be normalized with a single global training scale:
+
+- `step_scale = max(abs(delta_train)) + eps`
+- train/val/test deltas are divided by `step_scale`
+- predictions are multiplied back by `step_scale` during inference
+
+This is a direct way to keep the target magnitude in a stable range.
+
+### Noise Augmentation
+
+Model B should later support noise augmentation on the current state:
+
+- start from true pair `(x_t, delta_t)` with `x_(t+1) = x_t + delta_t`
+- sample noise `eps`
+- use augmented current state `x_t_tilde = x_t + eps`
+- adjust target to `delta_t_tilde = delta_t - eps`
+
+This preserves the same next state while teaching the model to recover from perturbed intermediate designs.
+
+### Loss
+
+Recommended first loss:
+
+- diffusion loss on step prediction
+
+Optional later additions:
+
+- trajectory consistency loss
+- performance improvement loss
+- validity regularization on decoded airfoil geometry
+
+## Inference
+
+This is the main behavioral difference from Model A.
+
+Model A performs one reconstruction/generation pass.
+Model B should run iterative step prediction:
+
+1. start from seed design `x_0`
+2. sample `delta_0`
+3. update `x_1 = x_0 + delta_0`
+4. repeat until `MAX_INFERENCE_STEPS` or `STEP_STOP_THRESHOLD`
+
+Optional later additions:
+
+- clipping
+- projection
+- constraint-aware correction
+- learned stopping signal
+
+## Evaluation
+
+### Block A - Reconstruction / Shape Evaluation
+
+Keep Block A exactly as discussed for Model B's current stage, but compute it for both the predicted step and the reconstructed next SDF:
+
+- step MSE
+- step MAE
+- reconstructed next SDF MSE
+- reconstructed next SDF MAE
+- contour extraction success rate
+- SDF MSE
+- SDF MAE
+- airfoil statistics
+
+Interpretation:
+this tests whether the proposed step and resulting next state still correspond to a valid and meaningful geometry.
+
+### Block B - Proposal / Optimization Evaluation
+
+Add this only once trajectory-step prediction is fully implemented:
+
+- valid proposal rate
+- improvement rate
+- runtime
+- convergence speed
+- step / trajectory error
+
+Interpretation:
+this tests whether Model B is not only geometrically valid, but also useful as an optimizer.
+
+## Suggested Code Structure
+
+To stay close to Model A, the cleanest extension would be:
+
+- `my_code/intermediate_model/models/model_b.py`
+- `my_code/intermediate_model/metrics/model_b_metrics.py`
+- `my_code/intermediate_model/plotting/model_b_plots.py`
+- `my_code/intermediate_model/pipeline_b.py`
+- optional later `my_code/intermediate_model/components/trajectory_dataset.py`
+- optional later `my_code/intermediate_model/components/step_sampler2D.py`
+
+Mapping from Model A to Model B:
+
+- `AirfoilConditionSDFDataset` -> `TrajectoryStepDataset`
+- `train_or_load_model(...)` -> same structure, but train on `delta_sdf`
+- `test_evaluation(...)` -> step-based evaluation
+- `evaluate_block_a(...)` -> mostly reusable contour/statistics utilities
+- later `evaluate_block_b(...)` -> new optimization metrics
+
+## Suggested Config Additions
+
+Model B should add a few settings on top of the current Model A config style:
+
+- `STEP_COMPRESSION = 1`
+- `MAX_INFERENCE_STEPS = 20`
+- `STEP_STOP_THRESHOLD = 1e-3`
+- `USE_NOISE_AUGMENTATION = True`
+- `NOISE_AUG_FACTOR = 1.0 / 3.0`
+- `STEP_CLIP = None`
+
+These align well with the thesis direction:
+
+- iterative inference
+- stopping criterion
+- noise augmentation
+- compressed steps
+
+## Minimal First Implementation
+
+If you want the most conservative Model B version, implement it like this:
+
+1. keep the exact Model A SDF pipeline
+2. replace the training sample from final SDF only to trajectory step pairs
+3. predict `delta_sdf = x_(t+1) - x_t`
+4. run iterative inference by repeated step prediction
+5. evaluate only Block A for now
+
+This gives you a true Model B without forcing the full optimization-benchmark stage too early.
+
+## Thesis Framing
+
+A concise thesis description for this proposal is:
+
+> Model B preserves the diffusion-based SDF structure of Model A, but replaces direct reconstruction with iterative step prediction. Instead of generating only a final valid geometry, it learns the optimizer update `delta_sdf` from a current trajectory state and operating conditions. This enables a staged evaluation in which shape validity is assessed first, while optimization usefulness is evaluated later once iterative proposal dynamics are fully implemented.
+
+## Practical Recommendation
+
+The best next implementation step is not to redesign everything, but to fork Model A into a Model B variant with:
+
+- identical SDF representation
+- identical sampler/training skeleton
+- identical Block A evaluation
+- new trajectory-step dataset
+- new step-prediction UNet
+- iterative inference loop
+- global step normalization
+
+That gives you a Model B that is clearly distinct in content, but still methodologically consistent with Model A.

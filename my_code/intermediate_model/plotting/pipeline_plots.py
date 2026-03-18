@@ -5,15 +5,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def plot_loss_overview(output_root, fractions):
+def plot_loss_overview(output_root, fractions, history_filename="training_history.json",
+                       test_filename="test_noise_metrics.json", save_name="loss_overview.png"):
     fig, axes = plt.subplots(1, len(fractions), figsize=(5 * len(fractions), 4), sharey=True)
     if len(fractions) == 1:
         axes = [axes]
 
     for ax, fraction in zip(axes, fractions):
         frac_dir = output_root / f"frac{fraction}" / "metrics"
-        history_path = frac_dir / "training_history.json"
-        test_path = frac_dir / "test_noise_metrics.json"
+        history_path = frac_dir / history_filename
+        test_path = frac_dir / test_filename
 
         if not history_path.exists() or not test_path.exists():
             ax.set_title(f"{fraction}%")
@@ -36,7 +37,7 @@ def plot_loss_overview(output_root, fractions):
 
     axes[0].legend()
     fig.tight_layout()
-    fig.savefig(output_root / "loss_overview.png", dpi=200)
+    fig.savefig(output_root / save_name, dpi=200)
     plt.close(fig)
 
 
@@ -61,18 +62,18 @@ def plot_image_overview(output_root, fractions, filename, save_name):
     plt.close(fig)
 
 
-def cleanup_individual_plots(output_root, fractions, keep_individual_diffusion_plots):
+def cleanup_individual_plots(output_root, fractions, keep_individual_diffusion_plots, plot_names=None):
     if keep_individual_diffusion_plots:
         return
 
     for fraction in fractions:
         plot_dir = output_root / f"frac{fraction}" / "plots"
-        for name in [
+        for name in (plot_names or [
             "forward_diffusion_sdf.png",
             "reverse_diffusion_sdf.png",
             "true_vs_generated_airfoils.png",
             "train_val_test_log.png",
-        ]:
+        ]):
             path = plot_dir / name
             if path.exists():
                 path.unlink()
