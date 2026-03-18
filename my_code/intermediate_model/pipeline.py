@@ -14,15 +14,15 @@ from plotting.pipeline_plots import cleanup_individual_plots, plot_image_overvie
 
 fractions = [100, 75, 50, 25, 10]
 
-repo_root = Path(__file__).resolve().parent.parent
+repo_root = Path(__file__).resolve().parent.parent.parent
 
-data_dir_a = repo_root / "data" / "biased_data"
+data_dir_a = Path("/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data")
 cache_dir_a = repo_root / "my_code" / "cache" / "sdf_a"
-output_root_a = Path(__file__).resolve().parent.parent / "outputs" / "model_a"
+output_root_a = repo_root / "outputs" / "model_a"
 
 data_dir_b = repo_root / "data" / "optimized_data"
 cache_dir_b = repo_root / "my_code" / "cache" / "sdf_b"
-output_root_b = Path(__file__).resolve().parent.parent / "outputs" / "model_b"
+output_root_b = repo_root / "outputs" / "model_b"
 
 force_train = True
 
@@ -187,7 +187,7 @@ def run_model_a_pipeline(prepared_a):
         model_a_module.CACHE_DIR = str(cache_dir_a)
         model_a_module.TRAIN_FRACTION = fraction
         model_a_module.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a_module.CHECKPOINT_DIR = str(Path(__file__).resolve().parent.parent / "checkpoints" / "model_a" / f"frac{fraction}")
+        model_a_module.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
         model_a_module.SEED = seed
         model_a_module.BATCH_SIZE = batch_size
         model_a_module.EPOCHS = epochs
@@ -234,7 +234,7 @@ def run_model_b_pipeline(prepared_b):
         model_b_module.CACHE_DIR = str(cache_dir_b)
         model_b_module.TRAIN_FRACTION = fraction
         model_b_module.OUTPUT_DIR = str(output_root_b / f"frac{fraction}")
-        model_b_module.CHECKPOINT_DIR = str(Path(__file__).resolve().parent.parent / "checkpoints" / "model_b" / f"frac{fraction}")
+        model_b_module.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_b" / f"frac{fraction}")
         model_b_module.SEED = seed
         model_b_module.BATCH_SIZE = batch_size
         model_b_module.EPOCHS = epochs

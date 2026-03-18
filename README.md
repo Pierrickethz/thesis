@@ -14,7 +14,7 @@ git pull
 
 #im euler runnen
 source ../myenv/bin/activate
-python3 "/cluster/home/pdeboer/thesis/my_code/intermediate_model/model_a_direct_sdf_portable.py"
+python3 "/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/pipeline.py"
 
 
 -----------------------------------------
