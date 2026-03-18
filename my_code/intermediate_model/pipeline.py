@@ -44,46 +44,17 @@ run_model_b = True
 run_model_c = False
 
 
-def build_sdf_spec_from_airfoils(airfoils_np):
-    x_train = torch.from_numpy(np.asarray(airfoils_np, dtype=np.float32))
-    xmin = float(x_train[:, 0, :].min().item())
-    xmax = float(x_train[:, 0, :].max().item())
-    ymin = float(x_train[:, 1, :].min().item())
-    ymax = float(x_train[:, 1, :].max().item())
+def build_sdf_spec(*airfoil_arrays):
+    if len(airfoil_arrays) == 0:
+        raise ValueError("build_sdf_spec requires at least one airfoil array.")
 
-    px = pad_x_frac * (xmax - xmin + 1e-9)
-    py = pad_y_frac * (ymax - ymin + 1e-9)
+    airfoil_arrays = [np.asarray(arr, dtype=np.float32) for arr in airfoil_arrays]
+    merged = np.concatenate(airfoil_arrays, axis=2) if len(airfoil_arrays) > 1 else airfoil_arrays[0]
 
-    spec = SDF.SDFGridSpec(
-        H=H,
-        W=W,
-        x_min=xmin - px,
-        x_max=xmax + px,
-        y_min=ymin - py,
-        y_max=ymax + py,
-        clamp=clamp,
-    )
-    spec_dict = {
-        "H": H,
-        "W": W,
-        "clamp": clamp,
-        "x_min": float(spec.x_min),
-        "x_max": float(spec.x_max),
-        "y_min": float(spec.y_min),
-        "y_max": float(spec.y_max),
-    }
-    spec_key = hashlib.md5(json.dumps(spec_dict, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-    return spec, spec_dict, spec_key
-
-
-def build_sdf_spec_from_init_opt(init_airfoils_np, opt_airfoils_np):
-    x_all = np.concatenate([init_airfoils_np[:, 0, :], opt_airfoils_np[:, 0, :]], axis=1)
-    y_all = np.concatenate([init_airfoils_np[:, 1, :], opt_airfoils_np[:, 1, :]], axis=1)
-
-    xmin = float(x_all.min())
-    xmax = float(x_all.max())
-    ymin = float(y_all.min())
-    ymax = float(y_all.max())
+    xmin = float(merged[:, 0, :].min())
+    xmax = float(merged[:, 0, :].max())
+    ymin = float(merged[:, 1, :].min())
+    ymax = float(merged[:, 1, :].max())
 
     px = pad_x_frac * (xmax - xmin + 1e-9)
     py = pad_y_frac * (ymax - ymin + 1e-9)
@@ -145,7 +116,7 @@ def prepare_data_a():
     c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
     c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
 
-    spec, spec_dict, spec_key = build_sdf_spec_from_airfoils(airfoils_train_np)
+    spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np)
     model_a_module.ensure_dir(cache_dir_a)
 
     cache_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
@@ -184,7 +155,7 @@ def prepare_data_b():
     c_val = params_val[:, :4]
     c_test = params_test[:, :4]
 
-    spec, spec_dict, spec_key = build_sdf_spec_from_init_opt(init_train, opt_train)
+    spec, spec_dict, spec_key = build_sdf_spec(init_train, opt_train)
     model_b_module.ensure_dir(cache_dir_b)
 
     init_train_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_init", "train", init_train, spec, spec_key)
