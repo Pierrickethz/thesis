@@ -270,37 +270,43 @@ def main(prepared):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
 
+        airfoils_train_np = prepared["airfoils_train_np"]
+        airfoils_val_np = prepared["airfoils_val_np"]
+        airfoils_test_np = prepared["airfoils_test_np"]
         init_train_sdf_np = prepared["init_train_sdf_np"]
         init_val_sdf_np = prepared["init_val_sdf_np"]
         init_test_sdf_np = prepared["init_test_sdf_np"]
-        opt_train_sdf_np = prepared["opt_train_sdf_np"]
-        opt_val_sdf_np = prepared["opt_val_sdf_np"]
-        opt_test_sdf_np = prepared["opt_test_sdf_np"]
+        sdf_train_np = prepared["sdf_train_np"]
+        sdf_val_np = prepared["sdf_val_np"]
+        sdf_test_np = prepared["sdf_test_np"]
         c_train_np = prepared["c_train_np"]
         c_val_np = prepared["c_val_np"]
         c_test_np = prepared["c_test_np"]
         spec = prepared["spec"]
         spec_dict = prepared["spec_dict"]
+        cache_train = prepared["cache_train"]
+        cache_val = prepared["cache_val"]
+        cache_test = prepared["cache_test"]
 
         save_json(spec_dict, metrics_dir / "sdf_spec_b.json")
 
-        n_train_total = len(init_train_sdf_np)
+        n_train_total = len(sdf_train_np)
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction]
 
         init_train_frac_np = init_train_sdf_np[train_idx]
-        opt_train_frac_np = opt_train_sdf_np[train_idx]
+        sdf_train_frac_np = sdf_train_np[train_idx]
         c_train_frac_np = c_train_np[train_idx]
 
         train_curr_np, train_next_np, train_cond_np = build_step_pairs(
-            init_train_frac_np, opt_train_frac_np, c_train_frac_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
+            init_train_frac_np, sdf_train_frac_np, c_train_frac_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
         val_curr_np, val_next_np, val_cond_np = build_step_pairs(
-            init_val_sdf_np, opt_val_sdf_np, c_val_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
+            init_val_sdf_np, sdf_val_np, c_val_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
         test_curr_np, test_next_np, test_cond_np = build_step_pairs(
-            init_test_sdf_np, opt_test_sdf_np, c_test_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
+            init_test_sdf_np, sdf_test_np, c_test_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
 
         train_dataset = TrajectoryStepDataset(train_curr_np, train_next_np, train_cond_np)
@@ -361,7 +367,7 @@ def main(prepared):
             unet=unet,
             sampler=sampler,
             init_sdf_np=init_test_sdf_np,
-            opt_sdf_np=opt_test_sdf_np,
+            opt_sdf_np=sdf_test_np,
             c_np=c_test_np,
             device=device,
             spec=spec,
@@ -397,7 +403,7 @@ def main(prepared):
 
             plot_true_vs_generated_airfoils_b(
                 init_sdf=init_test_sdf_np,
-                opt_sdf=opt_test_sdf_np,
+                opt_sdf=sdf_test_np,
                 c_test=c_test_np,
                 sampler=sampler,
                 unet=unet,
@@ -420,6 +426,12 @@ def main(prepared):
             "train_fraction": TRAIN_FRACTION,
             "n_train_fraction": n_train_fraction,
             "checkpoint_path": str(checkpoint_path),
+            "cache_train": str(cache_train),
+            "cache_val": str(cache_val),
+            "cache_test": str(cache_test),
+            "n_airfoils_train": int(len(airfoils_train_np)),
+            "n_airfoils_val": int(len(airfoils_val_np)),
+            "n_airfoils_test": int(len(airfoils_test_np)),
             "seed": SEED,
             "step_scale": 1.0,
             "num_reference_steps": NUM_REFERENCE_STEPS,

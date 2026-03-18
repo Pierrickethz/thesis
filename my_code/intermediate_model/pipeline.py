@@ -167,42 +167,48 @@ def prepare_data_b():
     airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
     airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
     airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
-    c_train = df_train[condition_cols].to_numpy(dtype=np.float32)
-    c_val = df_val[condition_cols].to_numpy(dtype=np.float32)
-    c_test = df_test[condition_cols].to_numpy(dtype=np.float32)
+    c_train_np = df_train[condition_cols].to_numpy(dtype=np.float32)
+    c_val_np = df_val[condition_cols].to_numpy(dtype=np.float32)
+    c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
 
     spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np)
     model_b_module.ensure_dir(cache_dir_a)
     model_b_module.ensure_dir(cache_dir_b)
 
-    clean_train_cache = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
-    clean_val_cache = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "val", airfoils_val_np, spec, spec_key)
-    clean_test_cache = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "test", airfoils_test_np, spec, spec_key)
+    cache_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
+    cache_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "val", airfoils_val_np, spec, spec_key)
+    cache_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "test", airfoils_test_np, spec, spec_key)
 
-    opt_train_sdf = np.asarray(np.load(clean_train_cache, mmap_mode="r"), dtype=np.float32)
-    opt_val_sdf = np.asarray(np.load(clean_val_cache, mmap_mode="r"), dtype=np.float32)
-    opt_test_sdf = np.asarray(np.load(clean_test_cache, mmap_mode="r"), dtype=np.float32)
+    sdf_train_np = np.asarray(np.load(cache_train, mmap_mode="r"), dtype=np.float32)
+    sdf_val_np = np.asarray(np.load(cache_val, mmap_mode="r"), dtype=np.float32)
+    sdf_test_np = np.asarray(np.load(cache_test, mmap_mode="r"), dtype=np.float32)
 
     rng_train = np.random.RandomState(seed + 101)
     rng_val = np.random.RandomState(seed + 102)
     rng_test = np.random.RandomState(seed + 103)
 
-    init_train_sdf = create_noisy_initial_sdf(opt_train_sdf, rng_train, clamp, init_noise_std_frac_b)
-    init_val_sdf = create_noisy_initial_sdf(opt_val_sdf, rng_val, clamp, init_noise_std_frac_b)
-    init_test_sdf = create_noisy_initial_sdf(opt_test_sdf, rng_test, clamp, init_noise_std_frac_b)
+    init_train_sdf_np = create_noisy_initial_sdf(sdf_train_np, rng_train, clamp, init_noise_std_frac_b)
+    init_val_sdf_np = create_noisy_initial_sdf(sdf_val_np, rng_val, clamp, init_noise_std_frac_b)
+    init_test_sdf_np = create_noisy_initial_sdf(sdf_test_np, rng_test, clamp, init_noise_std_frac_b)
 
     return {
-        "init_train_sdf_np": init_train_sdf,
-        "init_val_sdf_np": init_val_sdf,
-        "init_test_sdf_np": init_test_sdf,
-        "opt_train_sdf_np": opt_train_sdf,
-        "opt_val_sdf_np": opt_val_sdf,
-        "opt_test_sdf_np": opt_test_sdf,
-        "c_train_np": c_train,
-        "c_val_np": c_val,
-        "c_test_np": c_test,
+        "airfoils_train_np": airfoils_train_np,
+        "airfoils_val_np": airfoils_val_np,
+        "airfoils_test_np": airfoils_test_np,
+        "c_train_np": c_train_np,
+        "c_val_np": c_val_np,
+        "c_test_np": c_test_np,
         "spec": spec,
         "spec_dict": spec_dict,
+        "cache_train": cache_train,
+        "cache_val": cache_val,
+        "cache_test": cache_test,
+        "sdf_train_np": sdf_train_np,
+        "sdf_val_np": sdf_val_np,
+        "sdf_test_np": sdf_test_np,
+        "init_train_sdf_np": init_train_sdf_np,
+        "init_val_sdf_np": init_val_sdf_np,
+        "init_test_sdf_np": init_test_sdf_np,
     }
 
 
