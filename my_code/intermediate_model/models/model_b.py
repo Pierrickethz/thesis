@@ -138,16 +138,6 @@ def build_step_pairs(init_sdf_np, opt_sdf_np, conditions_np, num_reference_steps
     return current_sdf_np, next_sdf_np, conditions_out_np
 
 
-def maybe_apply_noise_augmentation(x_curr):
-    if not USE_NOISE_AUGMENTATION:
-        return x_curr
-
-    state_mag = x_curr.flatten(1).std(dim=1, unbiased=False).view(-1, 1, 1, 1)
-    sigma = NOISE_AUG_FACTOR * state_mag
-    eps = torch.randn_like(x_curr) * sigma
-    return x_curr + eps
-
-
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                           history_path: Path, device: str, T: int, num_epochs: int, lr: float):
     history = {
@@ -180,13 +170,11 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             c_batch = c_batch.to(device).float()
             x_next_batch = x_next_batch.to(device).float()
 
-            x_curr_aug = maybe_apply_noise_augmentation(x_curr)
-
-            bs = x_curr_aug.shape[0]
+            bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy, x_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
-            x_noise_pred = unet(x_noisy, c_batch, x_curr_aug, t)
-            total_loss = F.mse_loss(x_noise_pred, x_noise)
+            x_noisy_next, x_next_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
+            x_next_noise_pred = unet(x_noisy_next, c_batch, x_curr, t)
+            total_loss = F.mse_loss(x_next_noise_pred, x_next_noise)
 
             opt.zero_grad()
             total_loss.backward()
@@ -209,9 +197,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
-                x_noisy, x_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
-                x_noise_pred = unet(x_noisy, c_batch, x_curr, t)
-                total_loss = F.mse_loss(x_noise_pred, x_noise)
+                x_noisy_next, x_next_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
+                x_next_noise_pred = unet(x_noisy_next, c_batch, x_curr, t)
+                total_loss = F.mse_loss(x_next_noise_pred, x_next_noise)
 
                 val_total += total_loss.item() * bs
                 n_val += bs
