@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 
 from components import SDF
-from models import model_a as model_a_module
+from models import model_a as model_a
 from models import model_b as model_b_module
 from plotting.pipeline_plots import cleanup_individual_plots, plot_image_overview, plot_loss_overview
 
@@ -16,11 +16,27 @@ fractions = [100, 75, 50, 25, 10]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
-data_dir_a = Path("/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data")
+
+def resolve_existing_dir(*candidates):
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.exists():
+            return path
+    return Path(candidates[0])
+
+
+data_dir_a = resolve_existing_dir(
+    "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
+    repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
+)
 cache_dir_a = repo_root / "my_code" / "cache" / "sdf_a"
 output_root_a = repo_root / "outputs" / "model_a"
 
-data_dir_b = repo_root / "data" / "optimized_data"
+data_dir_b = resolve_existing_dir(
+    "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/optimized_data",
+    repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "optimized_data",
+    repo_root / "data" / "optimized_data",
+)
 cache_dir_b = repo_root / "my_code" / "cache" / "sdf_b"
 output_root_b = repo_root / "outputs" / "model_b"
 
@@ -41,7 +57,7 @@ keep_individual_diffusion_plots = False
 
 run_model_a = True
 run_model_b = True
-run_model_c = False
+run_model_c = False #not ready yet
 
 
 def build_sdf_spec(*airfoil_arrays):
@@ -104,7 +120,7 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
 
 
 def prepare_data_a():
-    model_a_module.set_seed(seed)
+    model_a.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_a / "train_test_val_airfoils.pkl")
     condition_cols = ["mach", "reynolds", "cl_target", "alpha"]
@@ -117,7 +133,7 @@ def prepare_data_a():
     c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
 
     spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np)
-    model_a_module.ensure_dir(cache_dir_a)
+    model_a.ensure_dir(cache_dir_a)
 
     cache_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
     cache_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "val", airfoils_val_np, spec, spec_key)
@@ -183,26 +199,26 @@ def prepare_data_b():
 def run_model_a_pipeline(prepared_a):
     for fraction in fractions:
         print(f"\nRunning Model A fraction {fraction}%")
-        model_a_module.DATA_DIR = str(data_dir_a)
-        model_a_module.CACHE_DIR = str(cache_dir_a)
-        model_a_module.TRAIN_FRACTION = fraction
-        model_a_module.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a_module.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
-        model_a_module.SEED = seed
-        model_a_module.BATCH_SIZE = batch_size
-        model_a_module.EPOCHS = epochs
-        model_a_module.LR = lr
-        model_a_module.H = H
-        model_a_module.W = W
-        model_a_module.T = T
-        model_a_module.CLAMP = clamp
-        model_a_module.PAD_X_FRAC = pad_x_frac
-        model_a_module.PAD_Y_FRAC = pad_y_frac
-        model_a_module.SDF_CACHE_CHUNK_SIZE = sdf_cache_chunk_size
-        model_a_module.FORCE_TRAIN = force_train
-        model_a_module.SAVE_TRAINING_PLOTS = False
-        model_a_module.SAVE_DIFFUSION_PLOTS = True
-        model_a_module.main(prepared_a)
+        model_a.DATA_DIR = str(data_dir_a)
+        model_a.CACHE_DIR = str(cache_dir_a)
+        model_a.TRAIN_FRACTION = fraction
+        model_a.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
+        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
+        model_a.SEED = seed
+        model_a.BATCH_SIZE = batch_size
+        model_a.EPOCHS = epochs
+        model_a.LR = lr
+        model_a.H = H
+        model_a.W = W
+        model_a.T = T
+        model_a.CLAMP = clamp
+        model_a.PAD_X_FRAC = pad_x_frac
+        model_a.PAD_Y_FRAC = pad_y_frac
+        model_a.SDF_CACHE_CHUNK_SIZE = sdf_cache_chunk_size
+        model_a.FORCE_TRAIN = force_train
+        model_a.SAVE_TRAINING_PLOTS = False
+        model_a.SAVE_DIFFUSION_PLOTS = True
+        model_a.main(prepared_a)
 
     plot_loss_overview(
         output_root_a,

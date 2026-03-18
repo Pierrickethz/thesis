@@ -246,17 +246,17 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
 
 
 def main(prepared):
+
+    #Path directions
     script_path = Path(__file__).resolve()
     module_root = script_path.parent.parent.resolve()
     repo_root = module_root.parent.resolve()
-
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
     output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / 'outputs' / 'model_a')
     checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / 'checkpoints' / 'model_a')
     cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / 'cache' / 'sdf')
     plot_dir = ensure_dir(output_dir / 'plots')
     metrics_dir = ensure_dir(output_dir / 'metrics')
-
     log_path = output_dir / 'run.log'
     log_file = open(log_path, 'w', encoding='utf-8')
     old_stdout = sys.stdout
@@ -320,11 +320,13 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / 'model_a_unet.pt'
         history_path = checkpoint_dir / 'model_a_unet_history.json'
 
+        #history saving
         if FORCE_TRAIN and checkpoint_path.exists():
             checkpoint_path.unlink()
-            if history_path.exists():
+            if history_path.exists(): #if already exist deleate this
                 history_path.unlink()
 
+        #call training
         history = train_or_load_model(
             unet=unet,
             sampler=sampler,
@@ -337,10 +339,10 @@ def main(prepared):
             num_epochs=EPOCHS,
             lr=LR,
         )
-
         pd.DataFrame(history).to_csv(metrics_dir / 'training_history_a.csv', index=False)
         save_json(history, metrics_dir / 'training_history_a.json')
 
+        # Test evaluation
         test_metrics = test_evaluation(unet, sampler, test_loader, device, T)
         save_json(test_metrics, metrics_dir / 'test_noise_metrics_a.json')
 

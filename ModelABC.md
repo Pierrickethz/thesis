@@ -1,4 +1,67 @@
-# Model B Proposal
+# Pipeline:
+
+1. ### Datapep  
+    - Train: 19891 Airfoils (described by 192 (x,y))
+    - Val: 1136 Airfoils
+    - Test: 3364 Airfoils
+    - prepare_data_a() creates (cache_train,cache_test,cache_val) 
+        - build_sdf_spec(...) defines how the sdf grid for each Airfoil will look like 
+            - SDFGridSpec(H, W, x_min, x_max, y_min, y_max, clamp)
+            - (xmax - xmin + 1e-9) padding
+        - load_or_create_sdf_cache(...) builds Airfoils -> SDF files if not stored yet. 
+            - batch_airfoils_to_sdf makes a numpy array out of each batch
+
+2. ### Model A 
+    - run model_a.py with fraction of the data : [100, 75, 50, 25, 10]
+    - # train model A:
+        -   unet = unet2D.SimpleUNetAoAInit(H=32,W=32,x_channels=1,c_dim=4,hid_dim=hid_dim,time_dim=64,cond_dim=32,).to(device)
+        -   sampler = sampler2D.SimpleSampler_AoA(T=1000,start_x=2e-5,end_x=6e-3,start_alpha=2e-5,end_alpha=6e-3,device=device,)
+        -   and Data from train_loader & val_loader
+    and start training the model in train_or_load_model(...)
+        # training loop: 
+        - train_loader takes c_batch, sdf_batch in batchsize of 32 
+        - the forward_diffusion_sample(...) that adds the specific noice (Normaldistribution) level t to the x_0
+        - unet predicts the noise 
+        - loss 
+        - adjust weights
+        - this we repeat for 100 epochees
+        # Evaluation loop:
+        - analog to training but without adjusting weights
+    - # test model A:
+        - test_evaluation(...)
+            - test_total_loss : weighted loss of the averaged predicted noise of sdf and AoA
+            - test_sdf_noise_loss : averaged predicted noise loss of the sdf
+            - test_aoa_noise_loss : average predicted noise of the Aoa
+        - evaluate_block_a(...) #alot of statistical metrics of the generated Airfoil
+            - max_thickness_generated 
+            - max_thickness_true
+            - mean_thickness_generated
+            - mean_thickness_true
+            - x_max_thickness_generated
+            - x_max_thickness_true
+            - max_camber_abs_generated
+            - max_camber_abs_true
+            - mean_camber_generated
+            - mean_camber_true
+            - x_max_camber_abs_generated
+            - x_max_camber_abs_true
+            - le_thickness_mean_generated
+            - le_thickness_mean_true
+            - le_thickness_max_generated
+            - le_thickness_max_true
+            - le_camber_mean_generated
+            - le_camber_mean_true
+
+
+
+
+
+
+
+
+
+
+# Model B
 
 ## Goal
 
@@ -281,4 +344,4 @@ The best next implementation step is not to redesign everything, but to fork Mod
 - iterative inference loop
 - global step normalization
 
-That gives you a Model B that is clearly distinct in content, but still methodologically consistent with Model A.
+That gives you a Model B that is clearly distinct in content, but still methodologically consistent with Model A
