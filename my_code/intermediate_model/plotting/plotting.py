@@ -128,12 +128,12 @@ def plot_reverse_diffusion_a(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil
     plt.close(fig)
 
 
-def plot_forward_diffusion_b(delta_sample, sampler, plot_dir: Path, filename: str,
+def plot_forward_diffusion_b(next_sample, sampler, plot_dir: Path, filename: str,
                              snapshot_steps=(0, 10, 30, 50, 799, 999), seed: int = 0):
-    device = delta_sample.device
+    device = next_sample.device
     g = torch.Generator(device=device)
     g.manual_seed(seed)
-    eps = torch.randn(delta_sample.shape, generator=g, device=device)
+    eps = torch.randn(next_sample.shape, generator=g, device=device)
 
     fig, axes = plt.subplots(2, len(snapshot_steps), figsize=(3 * len(snapshot_steps), 6))
     if len(snapshot_steps) == 1:
@@ -141,20 +141,20 @@ def plot_forward_diffusion_b(delta_sample, sampler, plot_dir: Path, filename: st
 
     for col, step in enumerate(snapshot_steps):
         t = torch.tensor([step], device=device, dtype=torch.long)
-        alpha_bar_t = sampler.schedule.get(sampler.schedule.alpha_bars, t, delta_sample.shape)
-        delta_noisy = torch.sqrt(alpha_bar_t) * delta_sample + torch.sqrt(1.0 - alpha_bar_t) * eps
+        alpha_bar_t = sampler.schedule.get(sampler.schedule.alpha_bars, t, next_sample.shape)
+        x_noisy = torch.sqrt(alpha_bar_t) * next_sample + torch.sqrt(1.0 - alpha_bar_t) * eps
 
         ax_top = axes[0, col]
-        im0 = ax_top.imshow(delta_noisy[0, 0].detach().cpu().numpy(), cmap="coolwarm", origin="lower")
-        ax_top.set_title(f"delta t={step}")
+        im0 = ax_top.imshow(x_noisy[0, 0].detach().cpu().numpy(), cmap="plasma", origin="lower")
+        ax_top.set_title(f"x_next t={step}")
         ax_top.set_xticks([])
         ax_top.set_yticks([])
         if col == len(snapshot_steps) - 1:
             plt.colorbar(im0, ax=ax_top, fraction=0.046, pad=0.04)
 
         ax_bot = axes[1, col]
-        im1 = ax_bot.imshow(torch.sign(delta_noisy[0, 0]).detach().cpu().numpy(), cmap="bwr", origin="lower", vmin=-1, vmax=1)
-        ax_bot.set_title("sign(delta)")
+        im1 = ax_bot.imshow(torch.sign(x_noisy[0, 0]).detach().cpu().numpy(), cmap="bwr", origin="lower", vmin=-1, vmax=1)
+        ax_bot.set_title("sign(x_next)")
         ax_bot.set_xticks([])
         ax_bot.set_yticks([])
         if col == len(snapshot_steps) - 1:
@@ -178,8 +178,7 @@ def plot_reverse_diffusion_b(x_curr, c_tensor, sampler, unet, spec, sdf_to_airfo
 
     fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
     for i, step in enumerate(snapshot_steps):
-        delta_snapshot = snapshots[step][0:1] * step_scale
-        next_state = x_curr + delta_snapshot
+        next_state = snapshots[step][0:1] * step_scale
         sdf_img = next_state[0, 0].detach().cpu().numpy()
         im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, f"t={step}", color="#1f77b4")
         if i == 0:

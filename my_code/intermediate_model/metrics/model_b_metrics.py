@@ -92,16 +92,16 @@ def test_evaluation_b(unet, sampler, test_loader, device: str, T: int):
     n_test = 0
 
     with torch.no_grad():
-        for x_curr, c_batch, delta_batch in test_loader:
+        for x_curr, c_batch, x_next_batch in test_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
-            delta_batch = delta_batch.to(device).float()
+            x_next_batch = x_next_batch.to(device).float()
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            delta_noisy, delta_noise = sampler.schedule.forward_diffusion_sample(delta_batch, t)
-            delta_noise_pred = unet(delta_noisy, c_batch, x_curr, t)
-            loss = F.mse_loss(delta_noise_pred, delta_noise)
+            x_noisy, x_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
+            x_noise_pred = unet(x_noisy, c_batch, x_curr, t)
+            loss = F.mse_loss(x_noise_pred, x_noise)
 
             test_total += loss.item() * bs
             n_test += bs
@@ -155,8 +155,6 @@ def evaluate_block_a_b(
     rows = []
     sdf_numel = int(np.prod(init_sdf_np.shape[1:]))
 
-    reference_step_np = (opt_sdf_np - init_sdf_np) / max(1, num_reference_steps)
-
     for start in range(0, len(init_sdf_np), batch_size):
         end = min(start + batch_size, len(init_sdf_np))
         x_init = torch.from_numpy(np.asarray(init_sdf_np[start:end], dtype=np.float32)).to(device)
@@ -175,16 +173,17 @@ def evaluate_block_a_b(
         )
 
         if len(step_predictions) == 0:
-            first_step_pred = torch.zeros_like(x_init)
+            first_next_pred = x_init
             used_steps = 0
         else:
-            first_step_pred = step_predictions[0]
+            first_next_pred = step_predictions[0]
             used_steps = len(step_predictions)
 
-        true_step = torch.from_numpy(np.asarray(reference_step_np[start:end], dtype=np.float32)).to(device)
+        true_step = x_opt - x_init
+        pred_step = first_next_pred - x_init
 
-        step_mse_sum += F.mse_loss(first_step_pred, true_step, reduction="sum").item()
-        step_mae_sum += F.l1_loss(first_step_pred, true_step, reduction="sum").item()
+        step_mse_sum += F.mse_loss(pred_step, true_step, reduction="sum").item()
+        step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
         final_sdf_mse_sum += F.mse_loss(final_pred, x_opt, reduction="sum").item()
         final_sdf_mae_sum += F.l1_loss(final_pred, x_opt, reduction="sum").item()
         optimizer_steps_total += used_steps * (end - start)

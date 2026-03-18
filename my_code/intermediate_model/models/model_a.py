@@ -11,7 +11,8 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from components import SDF, sampler2D, unet2D
+from components import SDF
+from components import sampler2D_a, unet2D_a
 from metrics.model_a_metrics import evaluate_block_a, test_evaluation
 from plotting.plotting import (
     plot_forward_diffusion_a,
@@ -298,7 +299,7 @@ def main(prepared):
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
         hid_dim = 64
-        unet = unet2D.SimpleUNetAoAInit(
+        unet = unet2D_a.SimpleUNetAoAInit_a(
             H=H,
             W=W,
             x_channels=1,
@@ -308,7 +309,7 @@ def main(prepared):
             cond_dim=32,
         ).to(device)
 
-        sampler = sampler2D.SimpleSampler_AoA(
+        sampler = sampler2D_a.SimpleSampler_AoA_a(
             T=T,
             start_x=2e-5,
             end_x=6e-3,

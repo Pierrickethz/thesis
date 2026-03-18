@@ -12,7 +12,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from components import SDF, sampler2D, unet2D
+from components import SDF
+from components import sampler2D_b, unet2D_b
 from metrics.model_b_metrics import evaluate_block_a_b, save_rows_to_csv, test_evaluation_b
 from plotting.plotting import (
     plot_forward_diffusion_b,
@@ -92,9 +93,9 @@ STEP_CLIP = None
 
 
 class TrajectoryStepDataset(Dataset):
-    def __init__(self, current_sdf_np: np.ndarray, delta_sdf_np: np.ndarray, conditions_np: np.ndarray):
+    def __init__(self, current_sdf_np: np.ndarray, next_sdf_np: np.ndarray, conditions_np: np.ndarray):
         self.current_sdf_np = np.asarray(current_sdf_np, dtype=np.float32)
-        self.delta_sdf_np = np.asarray(delta_sdf_np, dtype=np.float32)
+        self.next_sdf_np = np.asarray(next_sdf_np, dtype=np.float32)
         self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
 
     def __len__(self):
@@ -102,112 +103,15 @@ class TrajectoryStepDataset(Dataset):
 
     def __getitem__(self, idx: int):
         x_curr = torch.from_numpy(self.current_sdf_np[idx].copy())
-        delta = torch.from_numpy(self.delta_sdf_np[idx].copy())
+        x_next = torch.from_numpy(self.next_sdf_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
-        return x_curr, c, delta
-
-
-class StepUNet2D(nn.Module):
-    def __init__(self, H=32, W=32, c_dim=4, hid_dim=64, time_dim=64, cond_dim=32):
-        super().__init__()
-        self.H = H
-        self.W = W
-        self.c_dim = c_dim
-        self.time_dim = time_dim
-        self.cond_dim = cond_dim
-
-        self.c_mlp = nn.Sequential(
-            nn.Linear(c_dim, cond_dim),
-            nn.GELU(),
-            nn.Linear(cond_dim, cond_dim),
-            nn.GELU(),
-        )
-
-        self.emb_mlp = nn.Sequential(
-            nn.Linear(time_dim + cond_dim, hid_dim),
-            nn.GELU(),
-            nn.Linear(hid_dim, hid_dim),
-            nn.GELU(),
-        )
-
-        in_ch = 1 + 1 + cond_dim
-        self.in_conv = nn.Conv2d(in_ch, hid_dim, kernel_size=3, padding=1)
-        self.down1 = unet2D.BuildBlock(hid_dim, hid_dim, hid_dim)
-        self.pool1 = nn.AvgPool2d(2)
-        self.down2 = unet2D.BuildBlock(hid_dim, hid_dim * 2, hid_dim)
-        self.pool2 = nn.AvgPool2d(2)
-        self.mid = unet2D.BuildBlock(hid_dim * 2, hid_dim * 2, hid_dim)
-        self.dec2 = unet2D.BuildBlock(hid_dim * 4, hid_dim, hid_dim)
-        self.dec1 = unet2D.BuildBlock(hid_dim * 2, hid_dim, hid_dim)
-        self.out_head = nn.Conv2d(hid_dim, 1, kernel_size=1)
-
-    def forward(self, delta_noisy, c, x_curr, t):
-        B, _, H, W = delta_noisy.shape
-        t_emb = unet2D.time_embed(t, self.time_dim, device=delta_noisy.device)
-        c_emb = self.c_mlp(c)
-        emb = self.emb_mlp(torch.cat([t_emb, c_emb], dim=1))
-        c_map = c_emb.unsqueeze(-1).unsqueeze(-1).expand(B, self.cond_dim, H, W)
-
-        h = torch.cat([delta_noisy, x_curr, c_map], dim=1)
-        h = self.in_conv(h)
-
-        s1 = self.down1(h, emb)
-        h = self.pool1(s1)
-        s2 = self.down2(h, emb)
-        h = self.pool2(s2)
-        h = self.mid(h, emb)
-
-        h = F.interpolate(h, size=s2.shape[-2:], mode="nearest")
-        h = torch.cat([h, s2], dim=1)
-        h = self.dec2(h, emb)
-
-        h = F.interpolate(h, size=s1.shape[-2:], mode="nearest")
-        h = torch.cat([h, s1], dim=1)
-        h = self.dec1(h, emb)
-        return self.out_head(h)
-
-
-class StepDiffusionSampler2D:
-    def __init__(self, T, start_delta=2e-5, end_delta=6e-3, device="cpu"):
-        self.T = T
-        self.device = device
-        self.schedule = sampler2D.SimpleDiffusionSchedule(T, start_delta, end_delta, device=device)
-
-    @torch.no_grad()
-    def sample(self, model, x_curr, c, snapshot_steps=None, return_snapshots=False):
-        B = x_curr.shape[0]
-        device = x_curr.device
-        delta = torch.randn_like(x_curr)
-
-        snapshots = {} if return_snapshots else None
-        snapshot_steps = set(snapshot_steps or []) if return_snapshots else set()
-        if return_snapshots and (self.T - 1) in snapshot_steps:
-            snapshots[self.T - 1] = delta.clone()
-
-        for i in reversed(range(self.T)):
-            t = torch.full((B,), i, device=device, dtype=torch.long)
-            delta_noise_pred = model(delta, c, x_curr, t)
-
-            gamma_t = self.schedule.get(self.schedule.gammas, t, delta.shape)
-            alpha_t = self.schedule.get(self.schedule.alphas, t, delta.shape)
-            alpha_bar_t = self.schedule.get(self.schedule.alpha_bars, t, delta.shape)
-            z = torch.randn_like(delta) if i > 0 else torch.zeros_like(delta)
-            delta = (1.0 / torch.sqrt(alpha_t)) * (
-                delta - (gamma_t / torch.sqrt(1.0 - alpha_bar_t)) * delta_noise_pred
-            ) + torch.sqrt(gamma_t) * z
-
-            if return_snapshots and i in snapshot_steps:
-                snapshots[i] = delta.clone()
-
-        if return_snapshots:
-            return delta, snapshots
-        return delta
+        return x_curr, c, x_next
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
     if data_dir_arg is not None:
         return resolve_path_arg(data_dir_arg, repo_root)
-    return (repo_root / "data" / "optimized_data").resolve()
+    return (repo_root / "data" / "biased_data").resolve()
 
 
 def build_step_pairs(init_sdf_np, opt_sdf_np, conditions_np, num_reference_steps: int, step_compression: int):
@@ -216,7 +120,7 @@ def build_step_pairs(init_sdf_np, opt_sdf_np, conditions_np, num_reference_steps
 
     diff = opt_sdf_np - init_sdf_np
     current_list = []
-    delta_list = []
+    next_list = []
     condition_list = []
 
     for step_idx in range(num_reference_steps - step_compression + 1):
@@ -224,36 +128,24 @@ def build_step_pairs(init_sdf_np, opt_sdf_np, conditions_np, num_reference_steps
         frac_next = (step_idx + step_compression) / float(num_reference_steps)
         x_curr = init_sdf_np + frac_curr * diff
         x_next = init_sdf_np + frac_next * diff
-        delta = x_next - x_curr
-
         current_list.append(np.asarray(x_curr, dtype=np.float32))
-        delta_list.append(np.asarray(delta, dtype=np.float32))
+        next_list.append(np.asarray(x_next, dtype=np.float32))
         condition_list.append(np.asarray(conditions_np, dtype=np.float32))
 
     current_sdf_np = np.concatenate(current_list, axis=0)
-    delta_sdf_np = np.concatenate(delta_list, axis=0)
+    next_sdf_np = np.concatenate(next_list, axis=0)
     conditions_out_np = np.concatenate(condition_list, axis=0)
-    return current_sdf_np, delta_sdf_np, conditions_out_np
+    return current_sdf_np, next_sdf_np, conditions_out_np
 
 
-def normalize_steps(train_delta_np, val_delta_np, test_delta_np):
-    step_scale = float(np.max(np.abs(train_delta_np)) + 1e-8)
-    return (
-        train_delta_np / step_scale,
-        val_delta_np / step_scale,
-        test_delta_np / step_scale,
-        step_scale,
-    )
-
-
-def maybe_apply_noise_augmentation(x_curr, delta_batch):
+def maybe_apply_noise_augmentation(x_curr):
     if not USE_NOISE_AUGMENTATION:
-        return x_curr, delta_batch
+        return x_curr
 
-    step_mag = delta_batch.flatten(1).norm(dim=1).view(-1, 1, 1, 1)
-    sigma = NOISE_AUG_FACTOR * step_mag
+    state_mag = x_curr.flatten(1).std(dim=1, unbiased=False).view(-1, 1, 1, 1)
+    sigma = NOISE_AUG_FACTOR * state_mag
     eps = torch.randn_like(x_curr) * sigma
-    return x_curr + eps, delta_batch - eps
+    return x_curr + eps
 
 
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
@@ -283,20 +175,18 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
         train_total = 0.0
         n_train = 0
-        for x_curr, c_batch, delta_batch in train_loader:
+        for x_curr, c_batch, x_next_batch in train_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
-            delta_batch = delta_batch.to(device).float()
+            x_next_batch = x_next_batch.to(device).float()
 
-            x_curr_aug, delta_aug = maybe_apply_noise_augmentation(x_curr, delta_batch)
-            if STEP_CLIP is not None:
-                delta_aug = torch.clamp(delta_aug, -STEP_CLIP, STEP_CLIP)
+            x_curr_aug = maybe_apply_noise_augmentation(x_curr)
 
             bs = x_curr_aug.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            delta_noisy, delta_noise = sampler.schedule.forward_diffusion_sample(delta_aug, t)
-            delta_noise_pred = unet(delta_noisy, c_batch, x_curr_aug, t)
-            total_loss = F.mse_loss(delta_noise_pred, delta_noise)
+            x_noisy, x_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
+            x_noise_pred = unet(x_noisy, c_batch, x_curr_aug, t)
+            total_loss = F.mse_loss(x_noise_pred, x_noise)
 
             opt.zero_grad()
             total_loss.backward()
@@ -312,19 +202,16 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_total = 0.0
         n_val = 0
         with torch.no_grad():
-            for x_curr, c_batch, delta_batch in val_loader:
+            for x_curr, c_batch, x_next_batch in val_loader:
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
-                delta_batch = delta_batch.to(device).float()
-
-                if STEP_CLIP is not None:
-                    delta_batch = torch.clamp(delta_batch, -STEP_CLIP, STEP_CLIP)
+                x_next_batch = x_next_batch.to(device).float()
 
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
-                delta_noisy, delta_noise = sampler.schedule.forward_diffusion_sample(delta_batch, t)
-                delta_noise_pred = unet(delta_noisy, c_batch, x_curr, t)
-                total_loss = F.mse_loss(delta_noise_pred, delta_noise)
+                x_noisy, x_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
+                x_noise_pred = unet(x_noisy, c_batch, x_curr, t)
+                total_loss = F.mse_loss(x_noise_pred, x_noise)
 
                 val_total += total_loss.item() * bs
                 n_val += bs
@@ -345,16 +232,15 @@ def run_iterative_optimization_b(model, sampler, x_seed, c, step_scale,
     step_predictions = []
 
     for _ in range(max_steps):
-        delta_pred_norm = sampler.sample(model=model, x_curr=x_curr, c=c)
-        delta_pred = delta_pred_norm * step_scale
+        x_next_pred = sampler.sample(model=model, x_curr=x_curr, c=c)
         if step_clip is not None:
-            delta_pred = torch.clamp(delta_pred, -step_clip, step_clip)
+            x_next_pred = torch.clamp(x_next_pred, -step_clip, step_clip)
 
-        step_predictions.append(delta_pred.clone())
-        x_curr = x_curr + delta_pred
+        step_predictions.append(x_next_pred.clone())
+        x_curr = x_next_pred
         trajectory.append(x_curr.clone())
 
-        step_norm = delta_pred.flatten(1).norm(dim=1).mean().item()
+        step_norm = (trajectory[-1] - trajectory[-2]).flatten(1).norm(dim=1).mean().item()
         if step_norm < stop_threshold:
             break
 
@@ -362,22 +248,22 @@ def run_iterative_optimization_b(model, sampler, x_seed, c, step_scale,
 
 
 def main(prepared):
+    #Path directory
     script_path = Path(__file__).resolve()
     module_root = script_path.parent.parent.resolve()
     repo_root = module_root.parent.resolve()
-
     data_dir = resolve_data_dir(repo_root, OPT_DATA_DIR)
     output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_b")
     checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "checkpoints" / "model_b")
     plot_dir = ensure_dir(output_dir / "plots")
     metrics_dir = ensure_dir(output_dir / "metrics")
-
     log_path = output_dir / "run.log"
     log_file = open(log_path, "w", encoding="utf-8")
     old_stdout = sys.stdout
     old_stderr = sys.stderr
     sys.stdout = Tee(sys.__stdout__, log_file)
     sys.stderr = Tee(sys.__stderr__, log_file)
+
 
     try:
         set_seed(SEED)
@@ -407,29 +293,25 @@ def main(prepared):
         opt_train_frac_np = opt_train_sdf_np[train_idx]
         c_train_frac_np = c_train_np[train_idx]
 
-        train_curr_np, train_delta_np, train_cond_np = build_step_pairs(
+        train_curr_np, train_next_np, train_cond_np = build_step_pairs(
             init_train_frac_np, opt_train_frac_np, c_train_frac_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
-        val_curr_np, val_delta_np, val_cond_np = build_step_pairs(
+        val_curr_np, val_next_np, val_cond_np = build_step_pairs(
             init_val_sdf_np, opt_val_sdf_np, c_val_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
-        test_curr_np, test_delta_np, test_cond_np = build_step_pairs(
+        test_curr_np, test_next_np, test_cond_np = build_step_pairs(
             init_test_sdf_np, opt_test_sdf_np, c_test_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
 
-        train_delta_np, val_delta_np, test_delta_np, step_scale = normalize_steps(
-            train_delta_np, val_delta_np, test_delta_np
-        )
-
-        train_dataset = TrajectoryStepDataset(train_curr_np, train_delta_np, train_cond_np)
-        val_dataset = TrajectoryStepDataset(val_curr_np, val_delta_np, val_cond_np)
-        test_dataset = TrajectoryStepDataset(test_curr_np, test_delta_np, test_cond_np)
+        train_dataset = TrajectoryStepDataset(train_curr_np, train_next_np, train_cond_np)
+        val_dataset = TrajectoryStepDataset(val_curr_np, val_next_np, val_cond_np)
+        test_dataset = TrajectoryStepDataset(test_curr_np, test_next_np, test_cond_np)
 
         train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=len(train_dataset) >= BATCH_SIZE)
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        unet = StepUNet2D(
+        unet = unet2D_b.SimpleUNetStep_b(
             H=H,
             W=W,
             c_dim=train_cond_np.shape[1],
@@ -438,10 +320,10 @@ def main(prepared):
             cond_dim=32,
         ).to(device)
 
-        sampler = StepDiffusionSampler2D(
+        sampler = sampler2D_b.SimpleSampler_B(
             T=T,
-            start_delta=2e-5,
-            end_delta=6e-3,
+            start_x=2e-5,
+            end_x=6e-3,
             device=device,
         )
 
@@ -469,7 +351,7 @@ def main(prepared):
         save_json(history, metrics_dir / "training_history_b.json")
 
         test_metrics = test_evaluation_b(unet, sampler, test_loader, device, T)
-        test_metrics["step_scale"] = step_scale
+        test_metrics["step_scale"] = 1.0
         save_json(test_metrics, metrics_dir / "test_noise_metrics_b.json")
 
         if SAVE_TRAINING_PLOTS:
@@ -485,7 +367,7 @@ def main(prepared):
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
             iterative_optimizer=run_iterative_optimization_b,
-            step_scale=step_scale,
+            step_scale=1.0,
             max_inference_steps=MAX_INFERENCE_STEPS,
             step_stop_threshold=STEP_STOP_THRESHOLD,
             num_reference_steps=NUM_REFERENCE_STEPS,
@@ -496,8 +378,8 @@ def main(prepared):
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
-            delta_example = torch.from_numpy(test_delta_np[:1]).to(device).float()
-            plot_forward_diffusion_b(delta_example, sampler, plot_dir, filename="forward_diffusion_sdf_b.png")
+            next_example = torch.from_numpy(test_next_np[:1]).to(device).float()
+            plot_forward_diffusion_b(next_example, sampler, plot_dir, filename="forward_diffusion_sdf_b.png")
 
             x_curr_example = torch.from_numpy(np.asarray(init_test_sdf_np[:1], dtype=np.float32)).to(device).float()
             c_example = torch.from_numpy(np.asarray(c_test_np[:1], dtype=np.float32)).to(device).float()
@@ -508,7 +390,7 @@ def main(prepared):
                 unet=unet,
                 spec=spec,
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                step_scale=step_scale,
+                step_scale=1.0,
                 plot_dir=plot_dir,
                 filename="reverse_diffusion_sdf_b.png",
             )
@@ -525,7 +407,7 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_airfoils_b.png",
                 iterative_optimizer=run_iterative_optimization_b,
-                step_scale=step_scale,
+                step_scale=1.0,
                 max_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
@@ -539,7 +421,7 @@ def main(prepared):
             "n_train_fraction": n_train_fraction,
             "checkpoint_path": str(checkpoint_path),
             "seed": SEED,
-            "step_scale": step_scale,
+            "step_scale": 1.0,
             "num_reference_steps": NUM_REFERENCE_STEPS,
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
