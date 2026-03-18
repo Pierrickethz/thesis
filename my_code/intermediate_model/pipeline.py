@@ -32,11 +32,7 @@ data_dir_a = resolve_existing_dir(
 cache_dir_a = repo_root / "my_code" / "cache" / "sdf_a"
 output_root_a = repo_root / "outputs" / "model_a"
 
-data_dir_b = resolve_existing_dir(
-    "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/optimized_data",
-    repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "optimized_data",
-    repo_root / "data" / "optimized_data",
-)
+data_dir_b = data_dir_a
 cache_dir_b = repo_root / "my_code" / "cache" / "sdf_b"
 output_root_b = repo_root / "outputs" / "model_b"
 
@@ -54,6 +50,7 @@ pad_y_frac = 0.10
 sdf_cache_chunk_size = 512
 seed = 42
 keep_individual_diffusion_plots = False
+init_noise_std_frac_b = 0.15
 
 run_model_a = True
 run_model_b = True
@@ -119,6 +116,13 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
     return cache_path
 
 
+def create_noisy_initial_sdf(clean_sdf_np, rng, clamp_value: float, noise_std_frac: float):
+    clean_sdf_np = np.asarray(clean_sdf_np, dtype=np.float32)
+    noise_std = max(1e-8, clamp_value * noise_std_frac)
+    noisy = clean_sdf_np + rng.normal(loc=0.0, scale=noise_std, size=clean_sdf_np.shape).astype(np.float32)
+    return np.clip(noisy, -clamp_value, clamp_value).astype(np.float32)
+
+
 def prepare_data_a():
     model_a.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
@@ -156,38 +160,44 @@ def prepare_data_a():
 
 def prepare_data_b():
     model_b_module.set_seed(seed)
-    init_train = np.load(data_dir_b / "train" / "init_airfoils.npy").astype(np.float32)
-    init_val = np.load(data_dir_b / "val" / "init_airfoils.npy").astype(np.float32)
-    init_test = np.load(data_dir_b / "test" / "init_airfoils.npy").astype(np.float32)
-    opt_train = np.load(data_dir_b / "train" / "opt_airfoils.npy").astype(np.float32)
-    opt_val = np.load(data_dir_b / "val" / "opt_airfoils.npy").astype(np.float32)
-    opt_test = np.load(data_dir_b / "test" / "opt_airfoils.npy").astype(np.float32)
+    df_train, df_test, df_val = pd.read_pickle(data_dir_b / "train_test_val.pkl")
+    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_b / "train_test_val_airfoils.pkl")
+    condition_cols = ["mach", "reynolds", "cl_target", "alpha"]
 
-    params_train = np.load(data_dir_b / "train" / "opt_params.npy").astype(np.float32)
-    params_val = np.load(data_dir_b / "val" / "opt_params.npy").astype(np.float32)
-    params_test = np.load(data_dir_b / "test" / "opt_params.npy").astype(np.float32)
+    airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
+    airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
+    airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
+    c_train = df_train[condition_cols].to_numpy(dtype=np.float32)
+    c_val = df_val[condition_cols].to_numpy(dtype=np.float32)
+    c_test = df_test[condition_cols].to_numpy(dtype=np.float32)
 
-    c_train = params_train[:, :4]
-    c_val = params_val[:, :4]
-    c_test = params_test[:, :4]
-
-    spec, spec_dict, spec_key = build_sdf_spec(init_train, opt_train)
+    spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np)
+    model_b_module.ensure_dir(cache_dir_a)
     model_b_module.ensure_dir(cache_dir_b)
 
-    init_train_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_init", "train", init_train, spec, spec_key)
-    init_val_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_init", "val", init_val, spec, spec_key)
-    init_test_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_init", "test", init_test, spec, spec_key)
-    opt_train_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_opt", "train", opt_train, spec, spec_key)
-    opt_val_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_opt", "val", opt_val, spec, spec_key)
-    opt_test_sdf = load_or_create_sdf_cache(cache_dir_b, "sdf_b_opt", "test", opt_test, spec, spec_key)
+    clean_train_cache = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
+    clean_val_cache = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "val", airfoils_val_np, spec, spec_key)
+    clean_test_cache = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "test", airfoils_test_np, spec, spec_key)
+
+    opt_train_sdf = np.asarray(np.load(clean_train_cache, mmap_mode="r"), dtype=np.float32)
+    opt_val_sdf = np.asarray(np.load(clean_val_cache, mmap_mode="r"), dtype=np.float32)
+    opt_test_sdf = np.asarray(np.load(clean_test_cache, mmap_mode="r"), dtype=np.float32)
+
+    rng_train = np.random.RandomState(seed + 101)
+    rng_val = np.random.RandomState(seed + 102)
+    rng_test = np.random.RandomState(seed + 103)
+
+    init_train_sdf = create_noisy_initial_sdf(opt_train_sdf, rng_train, clamp, init_noise_std_frac_b)
+    init_val_sdf = create_noisy_initial_sdf(opt_val_sdf, rng_val, clamp, init_noise_std_frac_b)
+    init_test_sdf = create_noisy_initial_sdf(opt_test_sdf, rng_test, clamp, init_noise_std_frac_b)
 
     return {
-        "init_train_sdf_np": np.asarray(init_train_sdf, dtype=np.float32),
-        "init_val_sdf_np": np.asarray(init_val_sdf, dtype=np.float32),
-        "init_test_sdf_np": np.asarray(init_test_sdf, dtype=np.float32),
-        "opt_train_sdf_np": np.asarray(opt_train_sdf, dtype=np.float32),
-        "opt_val_sdf_np": np.asarray(opt_val_sdf, dtype=np.float32),
-        "opt_test_sdf_np": np.asarray(opt_test_sdf, dtype=np.float32),
+        "init_train_sdf_np": init_train_sdf,
+        "init_val_sdf_np": init_val_sdf,
+        "init_test_sdf_np": init_test_sdf,
+        "opt_train_sdf_np": opt_train_sdf,
+        "opt_val_sdf_np": opt_val_sdf,
+        "opt_test_sdf_np": opt_test_sdf,
         "c_train_np": c_train,
         "c_val_np": c_val,
         "c_test_np": c_test,
