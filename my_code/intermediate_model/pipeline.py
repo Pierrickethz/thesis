@@ -8,7 +8,7 @@ import torch
 
 from components import SDF
 from models import model_a as model_a
-from models import model_b as model_b_module
+from models import model_b as model_b
 from plotting.pipeline_plots import cleanup_individual_plots, plot_image_overview, plot_loss_overview
 
 
@@ -93,7 +93,7 @@ def build_sdf_spec(*airfoil_arrays):
     spec_key = hashlib.md5(json.dumps(spec_dict, sort_keys=True).encode("utf-8")).hexdigest()[:10]
     return spec, spec_dict, spec_key
 
-
+#returns the path of stored cache (sdf bundle)
 def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, spec_key):
     cache_path = cache_dir / f"{prefix}_{split_name}_{H}x{W}_cl{clamp}_{spec_key}.npy"
     if cache_path.exists():
@@ -144,22 +144,22 @@ def prepare_data_a():
     cache_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "test", airfoils_test_np, spec, spec_key)
 
     return {
-        "airfoils_train_np": airfoils_train_np,
+        "airfoils_train_np": airfoils_train_np, #raw (x,y)
         "airfoils_val_np": airfoils_val_np,
         "airfoils_test_np": airfoils_test_np,
-        "c_train_np": c_train_np,
+        "c_train_np": c_train_np, #conditions(mach,rey)
         "c_val_np": c_val_np,
         "c_test_np": c_test_np,
         "spec": spec,
         "spec_dict": spec_dict,
-        "cache_train": cache_train,
+        "cache_train": cache_train, #directions to sdf
         "cache_val": cache_val,
         "cache_test": cache_test,
     }
 
 
 def prepare_data_b():
-    model_b_module.set_seed(seed)
+    model_b.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_b / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_b / "train_test_val_airfoils.pkl")
     condition_cols = ["mach", "reynolds", "cl_target", "alpha"]
@@ -172,13 +172,14 @@ def prepare_data_b():
     c_test_np = df_test[condition_cols].to_numpy(dtype=np.float32)
 
     spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np)
-    model_b_module.ensure_dir(cache_dir_a)
-    model_b_module.ensure_dir(cache_dir_b)
+    model_b.ensure_dir(cache_dir_a)
+    model_b.ensure_dir(cache_dir_b)
 
     cache_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
     cache_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "val", airfoils_val_np, spec, spec_key)
     cache_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "test", airfoils_test_np, spec, spec_key)
 
+    #these we need to gnerate init in first place 
     sdf_train_np = np.asarray(np.load(cache_train, mmap_mode="r"), dtype=np.float32)
     sdf_val_np = np.asarray(np.load(cache_val, mmap_mode="r"), dtype=np.float32)
     sdf_test_np = np.asarray(np.load(cache_test, mmap_mode="r"), dtype=np.float32)
@@ -192,21 +193,21 @@ def prepare_data_b():
     init_test_sdf_np = create_noisy_initial_sdf(sdf_test_np, rng_test, clamp, init_noise_std_frac_b)
 
     return {
-        "airfoils_train_np": airfoils_train_np,
+        "airfoils_train_np": airfoils_train_np, #raw (x,y) data
         "airfoils_val_np": airfoils_val_np,
         "airfoils_test_np": airfoils_test_np,
-        "c_train_np": c_train_np,
+        "c_train_np": c_train_np, #conditions (mach,rey,...)
         "c_val_np": c_val_np,
         "c_test_np": c_test_np,
         "spec": spec,
         "spec_dict": spec_dict,
-        "cache_train": cache_train,
+        "cache_train": cache_train, #direction to cache files of sdf
         "cache_val": cache_val,
         "cache_test": cache_test,
-        "sdf_train_np": sdf_train_np,
+        "sdf_train_np": sdf_train_np, #sdf files from cache
         "sdf_val_np": sdf_val_np,
         "sdf_test_np": sdf_test_np,
-        "init_train_sdf_np": init_train_sdf_np,
+        "init_train_sdf_np": init_train_sdf_np, #initial noised sdf
         "init_val_sdf_np": init_val_sdf_np,
         "init_test_sdf_np": init_test_sdf_np,
     }
@@ -262,26 +263,26 @@ def run_model_a_pipeline(prepared_a):
 def run_model_b_pipeline(prepared_b):
     for fraction in fractions:
         print(f"\nRunning Model B fraction {fraction}%")
-        model_b_module.OPT_DATA_DIR = str(data_dir_b)
-        model_b_module.CACHE_DIR = str(cache_dir_b)
-        model_b_module.TRAIN_FRACTION = fraction
-        model_b_module.OUTPUT_DIR = str(output_root_b / f"frac{fraction}")
-        model_b_module.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_b" / f"frac{fraction}")
-        model_b_module.SEED = seed
-        model_b_module.BATCH_SIZE = batch_size
-        model_b_module.EPOCHS = epochs
-        model_b_module.LR = lr
-        model_b_module.H = H
-        model_b_module.W = W
-        model_b_module.T = T
-        model_b_module.CLAMP = clamp
-        model_b_module.PAD_X_FRAC = pad_x_frac
-        model_b_module.PAD_Y_FRAC = pad_y_frac
-        model_b_module.SDF_CACHE_CHUNK_SIZE = sdf_cache_chunk_size
-        model_b_module.FORCE_TRAIN = force_train
-        model_b_module.SAVE_TRAINING_PLOTS = False
-        model_b_module.SAVE_DIFFUSION_PLOTS = True
-        model_b_module.main(prepared_b)
+        model_b.OPT_DATA_DIR = str(data_dir_b)
+        model_b.CACHE_DIR = str(cache_dir_b)
+        model_b.TRAIN_FRACTION = fraction
+        model_b.OUTPUT_DIR = str(output_root_b / f"frac{fraction}")
+        model_b.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_b" / f"frac{fraction}")
+        model_b.SEED = seed
+        model_b.BATCH_SIZE = batch_size
+        model_b.EPOCHS = epochs
+        model_b.LR = lr
+        model_b.H = H
+        model_b.W = W
+        model_b.T = T
+        model_b.CLAMP = clamp
+        model_b.PAD_X_FRAC = pad_x_frac
+        model_b.PAD_Y_FRAC = pad_y_frac
+        model_b.SDF_CACHE_CHUNK_SIZE = sdf_cache_chunk_size
+        model_b.FORCE_TRAIN = force_train
+        model_b.SAVE_TRAINING_PLOTS = False
+        model_b.SAVE_DIFFUSION_PLOTS = True
+        model_b.main(prepared_b)
 
     plot_loss_overview(
         output_root_b,

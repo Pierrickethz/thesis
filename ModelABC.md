@@ -59,15 +59,21 @@ has the goal to learn $(xT​,c)\rightarrow /hat{x}$ which is the direct approac
     - plot_reverse_diffusion_a(...)
 
 3. ### Model B
-
-## Goal
-
-Model B should keep the overall structure of Model A, but replace the purely reconstructive setup with a trajectory-aware optimization setup. The key idea is that Model B no longer sees only a clean target shape and conditions. Instead, it receives a current optimization state and learns the next optimizer step in the shared SDF representation.
-
-This keeps the project progression clean:
-
-- Model A answers: can the diffusion model reconstruct a valid airfoil/SDF from its output?
-- Model B answers: can the diffusion model propose a useful next optimization step from a partial trajectory state?
+Model B takes the current SDF state x_t, the condition vector c_batch, and the clean next state x_{t+1} during training. Noise is added to x_{t+1} to create a noisy next-state sample. The U-Net is then trained to predict that added noise, conditioned on the current state x_t, the conditions c, and the diffusion timestep t.
+    - ### Dataprep:
+        - airfoils_train_np... : raw (x,y) Airfoils 
+        - c_train_np, ... : conditions
+        - c_train_frac_np : fractional array of the sdf_train_frac_np data of the conditions
+        - cache_train ,... : path to sdf cache
+        - sdf_train_np, : actual SDF of the Airfoils 
+        - sdf_train_frac_np : random fraction of the SDF Airfoils
+        - init_train_sdf_np : initial sdf + noise for the starting point of x_current
+        - init_train_frac_np : we take randomly only the fraction of the noisy data 
+    - # build_step_pairs(noisy initial_sdf, goal_sdf, num_reference_steps=10, step_compression=1)
+        and calculate for the Global change form x_t -> x_{t+1} a trajectory and splits it into 10 step pairs 
+        here a step pair would look like 0%->10% or 90%->100% in the last step. these steps we will learn later on 
+    - # training loop:
+        takes the built step pairs, for example 20% -> 30%. Here, x_curr is the current state (e.g. 20%) and x_next_batch is the clean next state (e.g. 30%). During training, noise is added to x_next_batch, producing a noisy version at timestep t. The U-Net then tries to predict that added noise, conditioned on x_curr and the condition vector. In this way, the model learns partial local transitions instead of directly learning the full trajectory (0% -> 100%)
 
 ## Main Design Principle
 

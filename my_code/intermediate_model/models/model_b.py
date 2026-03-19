@@ -74,7 +74,7 @@ EPOCHS = 100
 LR = 1e-4
 H = 32
 W = 32
-T = 1000
+T = 100
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
@@ -82,6 +82,7 @@ SDF_CACHE_CHUNK_SIZE = 512
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
+FORWARD_PLOT_IDX = 222
 
 STEP_COMPRESSION = 1
 NUM_REFERENCE_STEPS = 10
@@ -113,21 +114,22 @@ def resolve_data_dir(repo_root: Path, data_dir_arg):
         return resolve_path_arg(data_dir_arg, repo_root)
     return (repo_root / "data" / "biased_data").resolve()
 
-
+#lets say i have 1 Airfoil: Noisy start -> optimized one
 def build_step_pairs(init_sdf_np, opt_sdf_np, conditions_np, num_reference_steps: int, step_compression: int):
-    if step_compression < 1 or step_compression > num_reference_steps:
-        raise ValueError("STEP_COMPRESSION must be in [1, NUM_REFERENCE_STEPS].")
+    
+    diff = opt_sdf_np - init_sdf_np #global difference
 
-    diff = opt_sdf_np - init_sdf_np
+    #history
     current_list = []
     next_list = []
     condition_list = []
 
+    #run over the global change by 10 steps : 0->10 , 10->20 , 20-30, ... by 10 steps and the pair we call 0->10 for example
     for step_idx in range(num_reference_steps - step_compression + 1):
         frac_curr = step_idx / float(num_reference_steps)
         frac_next = (step_idx + step_compression) / float(num_reference_steps)
-        x_curr = init_sdf_np + frac_curr * diff
-        x_next = init_sdf_np + frac_next * diff
+        x_curr = init_sdf_np + frac_curr * diff #step between 0->10 something like 3
+        x_next = init_sdf_np + frac_next * diff #then next will be 4
         current_list.append(np.asarray(x_curr, dtype=np.float32))
         next_list.append(np.asarray(x_next, dtype=np.float32))
         condition_list.append(np.asarray(conditions_np, dtype=np.float32))
@@ -135,16 +137,22 @@ def build_step_pairs(init_sdf_np, opt_sdf_np, conditions_np, num_reference_steps
     current_sdf_np = np.concatenate(current_list, axis=0)
     next_sdf_np = np.concatenate(next_list, axis=0)
     conditions_out_np = np.concatenate(condition_list, axis=0)
-    return current_sdf_np, next_sdf_np, conditions_out_np
+    return current_sdf_np, next_sdf_np, conditions_out_np #then all entries (Airfoils noisy and goal) will be 10x100 = 1000 
 
 
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                           history_path: Path, device: str, T: int, num_epochs: int, lr: float):
+    #history
     history = {
         "train_total": [],
+        "train_x": [],
+        "train_alpha": [],
         "val_total": [],
+        "val_x": [],
+        "val_alpha": [],
     }
 
+    #if trained already
     if checkpoint_path.exists():
         unet.load_state_dict(torch.load(checkpoint_path, map_location=device))
         unet.eval()
@@ -155,7 +163,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
 
+
     for epoch in range(1, num_epochs + 1):
+        #loggin
         if epoch == 1:
             print(epoch, end="")
         else:
@@ -164,47 +174,87 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         unet.train()
 
         train_total = 0.0
+        train_x = 0.0
+        train_alpha = 0.0
         n_train = 0
+
+        #train loop
         for x_curr, c_batch, x_next_batch in train_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next_batch = x_next_batch.to(device).float()
+            alpha_next_batch = c_batch[:, 3:4]
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy_next, x_next_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
-            x_next_noise_pred = unet(x_noisy_next, c_batch, x_curr, t)
-            total_loss = F.mse_loss(x_next_noise_pred, x_next_noise)
+            x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(x_next_batch, t) #take the x_next_batch add noise
+            alpha_noisy_next, alpha_next_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
+            alpha_noisy_next = alpha_noisy_next.view(bs, 1)
+            alpha_next_noise = alpha_next_noise.view(bs, 1)
+            x_next_noise_pred, alpha_next_noise_pred = unet(
+                x_noisy_next, alpha_noisy_next, c_batch, x_curr, t
+            ) #predict the specific noise t added to the x_next_batch as a trajectory path 20->>30_t
+            total_loss, loss_x, loss_alpha = sampler.loss(
+                x_noise=x_next_noise,
+                x_noise_pred=x_next_noise_pred,
+                alpha_noise=alpha_next_noise,
+                alpha_noise_pred=alpha_next_noise_pred,
+                return_components=True,
+            )
 
+            #adjust the weights    
             opt.zero_grad()
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
             opt.step()
 
             train_total += total_loss.item() * bs
+            train_x += loss_x.item() * bs
+            train_alpha += loss_alpha.item() * bs
             n_train += bs
 
         history["train_total"].append(train_total / max(1, n_train))
+        history["train_x"].append(train_x / max(1, n_train))
+        history["train_alpha"].append(train_alpha / max(1, n_train))
 
+        #validation loop
         unet.eval()
         val_total = 0.0
+        val_x = 0.0
+        val_alpha = 0.0
         n_val = 0
         with torch.no_grad():
             for x_curr, c_batch, x_next_batch in val_loader:
+
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
                 x_next_batch = x_next_batch.to(device).float()
+                alpha_next_batch = c_batch[:, 3:4]
 
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
-                x_noisy_next, x_next_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
-                x_next_noise_pred = unet(x_noisy_next, c_batch, x_curr, t)
-                total_loss = F.mse_loss(x_next_noise_pred, x_next_noise)
+                x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(x_next_batch, t)
+                alpha_noisy_next, alpha_next_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
+                alpha_noisy_next = alpha_noisy_next.view(bs, 1)
+                alpha_next_noise = alpha_next_noise.view(bs, 1)
+
+                x_next_noise_pred, alpha_next_noise_pred = unet(x_noisy_next, alpha_noisy_next, c_batch, x_curr, t)
+                total_loss, loss_x, loss_alpha = sampler.loss(
+                    x_noise=x_next_noise,
+                    x_noise_pred=x_next_noise_pred,
+                    alpha_noise=alpha_next_noise,
+                    alpha_noise_pred=alpha_next_noise_pred,
+                    return_components=True,
+                )
 
                 val_total += total_loss.item() * bs
+                val_x += loss_x.item() * bs
+                val_alpha += loss_alpha.item() * bs
                 n_val += bs
 
         history["val_total"].append(val_total / max(1, n_val))
+        history["val_x"].append(val_x / max(1, n_val))
+        history["val_alpha"].append(val_alpha / max(1, n_val))
 
     print()
     torch.save(unet.state_dict(), checkpoint_path)
@@ -215,24 +265,26 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 @torch.no_grad()
 def run_iterative_optimization_b(model, sampler, x_seed, c, step_scale,
                                  max_steps=20, stop_threshold=1e-3, step_clip=None):
+    #initial noisy airfoil
     x_curr = x_seed.clone()
     trajectory = [x_curr.clone()]
     step_predictions = []
+    alpha_curr = c[:, 3:4].clone()
 
     for _ in range(max_steps):
-        x_next_pred = sampler.sample(model=model, x_curr=x_curr, c=c)
+        x_next_pred, alpha_curr = sampler.sample(model=model, x_curr=x_curr, c=c, alpha_start=alpha_curr)#reverse diffusion 100 steps damit 10x100 = 1000 gleich wie modelA
         if step_clip is not None:
             x_next_pred = torch.clamp(x_next_pred, -step_clip, step_clip)
 
         step_predictions.append(x_next_pred.clone())
-        x_curr = x_next_pred
+        x_curr = x_next_pred #move further to the next optimization step
         trajectory.append(x_curr.clone())
 
         step_norm = (trajectory[-1] - trajectory[-2]).flatten(1).norm(dim=1).mean().item()
         if step_norm < stop_threshold:
             break
 
-    return x_curr, trajectory, step_predictions
+    return x_curr, alpha_curr, trajectory, step_predictions
 
 
 def main(prepared):
@@ -275,18 +327,19 @@ def main(prepared):
         cache_train = prepared["cache_train"]
         cache_val = prepared["cache_val"]
         cache_test = prepared["cache_test"]
-
         save_json(spec_dict, metrics_dir / "sdf_spec_b.json")
 
+        #split up the training data into fractions (by taking for example 10% of the training data (randomnly))
         n_train_total = len(sdf_train_np)
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction]
-
         init_train_frac_np = init_train_sdf_np[train_idx]
         sdf_train_frac_np = sdf_train_np[train_idx]
         c_train_frac_np = c_train_np[train_idx]
 
+        #build step pairs x_t and x_{t+1} for train- , val- and test dataset with NUM_REFERENCE_STEPS  = 10 and step = 1
+        #lets say we have 100 Airfoils then the index 1 has another array of 10 steps inside like [Airfoil1 :[0->10,10->20],...]
         train_curr_np, train_next_np, train_cond_np = build_step_pairs(
             init_train_frac_np, sdf_train_frac_np, c_train_frac_np, NUM_REFERENCE_STEPS, STEP_COMPRESSION
         )
@@ -301,6 +354,7 @@ def main(prepared):
         val_dataset = TrajectoryStepDataset(val_curr_np, val_next_np, val_cond_np)
         test_dataset = TrajectoryStepDataset(test_curr_np, test_next_np, test_cond_np)
 
+        #train loader with the three elements (x_t,x_{t+1},condition)
         train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=len(train_dataset) >= BATCH_SIZE)
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
@@ -318,6 +372,8 @@ def main(prepared):
             T=T,
             start_x=2e-5,
             end_x=6e-3,
+            start_alpha=2e-5,
+            end_alpha=6e-3,
             device=device,
         )
 
@@ -372,11 +428,20 @@ def main(prepared):
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
-            next_example = torch.from_numpy(test_next_np[:1]).to(device).float()
-            plot_forward_diffusion_b(next_example, sampler, plot_dir, filename="forward_diffusion_sdf_b.png")
+            plot_forward_diffusion_b(
+                next_sdf=test_next_np,
+                sampler=sampler,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="forward_diffusion_sdf_b.png",
+                idx=FORWARD_PLOT_IDX,
+            )
 
-            x_curr_example = torch.from_numpy(np.asarray(init_test_sdf_np[:1], dtype=np.float32)).to(device).float()
-            c_example = torch.from_numpy(np.asarray(c_test_np[:1], dtype=np.float32)).to(device).float()
+            plot_idx = max(0, min(FORWARD_PLOT_IDX, len(init_test_sdf_np) - 1))
+            x_curr_example = torch.from_numpy(np.asarray(init_test_sdf_np[plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
+            c_example = torch.from_numpy(np.asarray(c_test_np[plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             plot_reverse_diffusion_b(
                 x_curr=x_curr_example,
                 c_tensor=c_example,
@@ -407,6 +472,7 @@ def main(prepared):
                 step_clip=STEP_CLIP,
                 n_samples=5,
                 seed=SEED,
+                num_reference_steps=NUM_REFERENCE_STEPS,
             )
 
         save_json({

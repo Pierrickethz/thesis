@@ -46,13 +46,15 @@ class SimpleUNetStep_b(nn.Module):
     Inputs
     ------
     x      : noisy next-state SDF, [B, 1, H, W]
+    alpha  : noisy AoA,            [B, 1]
     c      : condition vector,     [B, c_dim]
     x_curr : current state SDF,    [B, 1, H, W]
     t      : timestep,             [B]
 
-    Output
-    ------
-    sdf_noise_pred : predicted SDF noise, [B, 1, H, W]
+    Outputs
+    -------
+    sdf_noise_pred   : predicted SDF noise,  [B, 1, H, W]
+    alpha_noise_pred : predicted AoA noise,  [B, 1]
     """
 
     def __init__(self, H=32, W=32, c_dim=4, hid_dim=64, time_dim=64, cond_dim=32):
@@ -80,8 +82,9 @@ class SimpleUNetStep_b(nn.Module):
         # input channels:
         # x      -> 1 noisy next-state sdf
         # x_curr -> 1 current-state sdf
+        # alpha  -> 1 repeated over HxW
         # c_emb  -> cond_dim repeated over HxW
-        in_ch = 1 + 1 + cond_dim
+        in_ch = 1 + 1 + 1 + cond_dim
 
         self.in_conv = nn.Conv2d(in_ch, hid_dim, kernel_size=3, padding=1)
         self.down1 = BuildBlock(hid_dim, hid_dim, hid_dim)
@@ -92,16 +95,22 @@ class SimpleUNetStep_b(nn.Module):
         self.dec2 = BuildBlock(hid_dim * 4, hid_dim, hid_dim)
         self.dec1 = BuildBlock(hid_dim * 2, hid_dim, hid_dim)
         self.sdf_head = nn.Conv2d(hid_dim, 1, kernel_size=1)
+        self.alpha_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Linear(hid_dim, 1),
+        )
 
-    def forward(self, x, c, x_curr, t):
+    def forward(self, x, alpha, c, x_curr, t):
         B, _, H, W = x.shape
 
         t_emb = time_embed(t, self.time_dim, device=x.device)
         c_emb = self.c_mlp(c)
         emb = self.emb_mlp(torch.cat([t_emb, c_emb], dim=1))
+        alpha_map = alpha.view(B, 1, 1, 1).expand(B, 1, H, W)
         c_map = c_emb.unsqueeze(-1).unsqueeze(-1).expand(B, self.cond_dim, H, W)
 
-        h = torch.cat([x, x_curr, c_map], dim=1)
+        h = torch.cat([x, x_curr, alpha_map, c_map], dim=1)
         h = self.in_conv(h)
 
         s1 = self.down1(h, emb)
@@ -118,4 +127,6 @@ class SimpleUNetStep_b(nn.Module):
         h = torch.cat([h, s1], dim=1)
         h = self.dec1(h, emb)
 
-        return self.sdf_head(h)
+        sdf_noise_pred = self.sdf_head(h)
+        alpha_noise_pred = self.alpha_head(h)
+        return sdf_noise_pred, alpha_noise_pred

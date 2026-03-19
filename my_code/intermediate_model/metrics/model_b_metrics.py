@@ -89,6 +89,8 @@ def mean_stat(dict_list, key):
 def test_evaluation_b(unet, sampler, test_loader, device: str, T: int):
     unet.eval()
     test_total = 0.0
+    test_x = 0.0
+    test_alpha = 0.0
     n_test = 0
 
     with torch.no_grad():
@@ -96,18 +98,32 @@ def test_evaluation_b(unet, sampler, test_loader, device: str, T: int):
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next_batch = x_next_batch.to(device).float()
+            alpha_next_batch = c_batch[:, 3:4]
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy, x_noise = sampler.schedule.forward_diffusion_sample(x_next_batch, t)
-            x_noise_pred = unet(x_noisy, c_batch, x_curr, t)
-            loss = F.mse_loss(x_noise_pred, x_noise)
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_next_batch, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
+            alpha_noisy = alpha_noisy.view(bs, 1)
+            alpha_noise = alpha_noise.view(bs, 1)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_curr, t)
+            loss, loss_x, loss_alpha = sampler.loss(
+                x_noise=x_noise,
+                x_noise_pred=x_noise_pred,
+                alpha_noise=alpha_noise,
+                alpha_noise_pred=alpha_noise_pred,
+                return_components=True,
+            )
 
             test_total += loss.item() * bs
+            test_x += loss_x.item() * bs
+            test_alpha += loss_alpha.item() * bs
             n_test += bs
 
     return {
         "test_total_loss": test_total / max(1, n_test),
+        "test_x_loss": test_x / max(1, n_test),
+        "test_alpha_loss": test_alpha / max(1, n_test),
         "n_test": int(n_test),
     }
 
@@ -146,6 +162,8 @@ def evaluate_block_a_b(
     step_mae_sum = 0.0
     final_sdf_mse_sum = 0.0
     final_sdf_mae_sum = 0.0
+    aoa_mae_sum = 0.0
+    aoa_rmse_sum = 0.0
     n_gen = 0
     contour_ok = 0
     optimizer_steps_total = 0
@@ -161,7 +179,7 @@ def evaluate_block_a_b(
         x_opt = torch.from_numpy(np.asarray(opt_sdf_np[start:end], dtype=np.float32)).to(device)
         c_batch = torch.from_numpy(np.asarray(c_np[start:end], dtype=np.float32)).to(device)
 
-        final_pred, trajectory, step_predictions = iterative_optimizer(
+        final_pred, alpha_final, trajectory, step_predictions = iterative_optimizer(
             model=unet,
             sampler=sampler,
             x_seed=x_init,
@@ -186,10 +204,15 @@ def evaluate_block_a_b(
         step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
         final_sdf_mse_sum += F.mse_loss(final_pred, x_opt, reduction="sum").item()
         final_sdf_mae_sum += F.l1_loss(final_pred, x_opt, reduction="sum").item()
+        alpha_true = c_batch[:, 3:4]
+        aoa_mae_sum += F.l1_loss(alpha_final.view(end - start, 1), alpha_true, reduction="sum").item()
+        aoa_rmse_sum += F.mse_loss(alpha_final.view(end - start, 1), alpha_true, reduction="sum").item()
         optimizer_steps_total += used_steps * (end - start)
 
         final_pred_np = final_pred.detach().cpu().numpy()
         x_opt_np = x_opt.detach().cpu().numpy()
+        alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
+        alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
 
         for local_idx in range(end - start):
             global_idx = start + local_idx
@@ -221,6 +244,10 @@ def evaluate_block_a_b(
 
             row = {
                 "sample_index": global_idx,
+                "aoa_true": float(alpha_true_np[local_idx]),
+                "aoa_pred": float(alpha_final_np[local_idx]),
+                "geom_gen_ok": stats_gen is not None,
+                "geom_true_ok": stats_true is not None,
                 "contour_extraction_ok": stats_gen is not None,
                 "optimizer_steps_used": used_steps,
             }
@@ -238,13 +265,15 @@ def evaluate_block_a_b(
     num_sdf_values = n_gen * sdf_numel
     block_a_metrics = {
         "generated_samples": int(n_gen),
+        "sdf_mse": float(final_sdf_mse_sum / num_sdf_values),
+        "sdf_mae": float(final_sdf_mae_sum / num_sdf_values),
+        "aoa_mae": float(aoa_mae_sum / n_gen),
+        "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),
+        "contour_extraction_success_rate": float(contour_ok / n_gen),
         "step_mse": float(step_mse_sum / num_sdf_values),
         "step_mae": float(step_mae_sum / num_sdf_values),
         "reconstructed_next_sdf_mse": float(final_sdf_mse_sum / num_sdf_values),
         "reconstructed_next_sdf_mae": float(final_sdf_mae_sum / num_sdf_values),
-        "sdf_mse": float(final_sdf_mse_sum / num_sdf_values),
-        "sdf_mae": float(final_sdf_mae_sum / num_sdf_values),
-        "contour_extraction_success_rate": float(contour_ok / n_gen),
         "avg_optimizer_steps_used": float(optimizer_steps_total / n_gen),
         "airfoil_statistics_generated_vs_true": {
             "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),

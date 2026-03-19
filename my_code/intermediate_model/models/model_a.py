@@ -288,12 +288,12 @@ def main(prepared):
         val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
         test_dataset = AirfoilConditionSDFDataset(airfoils_test_np, c_test_np, cache_test)
 
+        #get fractional data only with shuffle and pack them into train/val/test loader
         n_train_total = len(train_dataset)
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
         train_subset = Subset(train_dataset, train_idx)
-
         train_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, drop_last=len(train_subset) >= BATCH_SIZE)
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
