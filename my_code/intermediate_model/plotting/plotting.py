@@ -72,12 +72,6 @@ def _plot_sdf_snapshot_row(ax_top, ax_bottom, sdf_img, spec, sdf_to_airfoil_poin
     return im
 
 
-def _trajectory_state_from_pair(init_sdf, opt_sdf, step_idx, num_reference_steps):
-    diff = opt_sdf - init_sdf
-    frac = step_idx / float(num_reference_steps)
-    return init_sdf + frac * diff
-
-
 def plot_forward_diffusion_a(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
                              snapshot_steps=(0, 10, 30, 50, 799, 999), seed: int = 0):
@@ -326,7 +320,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
 
     x_init = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
-    final_pred, alpha_final, _, _ = iterative_optimizer(
+    final_pred, alpha_final, trajectory, _ = iterative_optimizer(
         model=unet,
         sampler=sampler,
         x_seed=x_init,
@@ -336,26 +330,30 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
         stop_threshold=stop_threshold,
         step_clip=step_clip,
     )
-    final_pred_np = final_pred.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
 
-    step_pairs = [(0, 1), (3, 4), (9, 10)]
+    selected_outer_steps = [1, 4, 10]
     trajectory_columns = [init_sample]
     titles = ["initial"]
     text_overlays = []
 
-    for start_step, end_step in step_pairs:
-        next_state = _trajectory_state_from_pair(init_sample, opt_sample, end_step, num_reference_steps)
+    for outer_step in selected_outer_steps:
+        traj_idx = min(outer_step, len(trajectory) - 1)
+        next_state = trajectory[traj_idx].detach().cpu().numpy()
         trajectory_columns.append(np.asarray(next_state, dtype=np.float32))
-        titles.append(f"{start_step * 10}->{end_step * 10}")
-
-    trajectory_columns.append(final_pred_np)
-    titles.append("final reconstruction")
+        titles.append(f"{(outer_step - 1) * 10}->{outer_step * 10} (t=0)")
 
     for row in range(n_samples):
         row_overlays = [""]
-        row_overlays.extend([f"x_curr={start_step * 10}%\nx_next={end_step * 10}%" for start_step, end_step in step_pairs])
-        row_overlays.append(f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}")
+        for outer_step in selected_outer_steps:
+            row_overlays.append(
+                f"x_curr={(outer_step - 1) * 10}%\nx_next={outer_step * 10}%"
+            )
+        row_overlays[-1] = (
+            f"x_curr={(selected_outer_steps[-1] - 1) * 10}%\n"
+            f"x_next={selected_outer_steps[-1] * 10}%\n"
+            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}"
+        )
         text_overlays.append(row_overlays)
 
     _plot_airfoil_columns(

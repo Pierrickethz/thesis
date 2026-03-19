@@ -473,7 +473,7 @@ def main(prepared):
                 max_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
-                n_samples=5,
+                n_samples=4,
                 seed=SEED,
                 num_reference_steps=NUM_REFERENCE_STEPS,
             )
