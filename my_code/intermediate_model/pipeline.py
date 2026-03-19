@@ -237,27 +237,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.SAVE_DIFFUSION_PLOTS = True
         model_a.main(prepared_a)
 
-    plot_loss_overview(
-        output_root_a,
-        fractions,
-        history_filename="training_history_a.json",
-        test_filename="test_noise_metrics_a.json",
-        save_name="loss_overview_a.png",
-    )
-    plot_image_overview(output_root_a, fractions, "forward_diffusion_sdf_a.png", "forward_overview_a.png")
-    plot_image_overview(output_root_a, fractions, "reverse_diffusion_sdf_a.png", "reverse_overview_a.png")
-    plot_image_overview(output_root_a, fractions, "true_vs_generated_airfoils_a.png", "true_vs_generated_overview_a.png")
-    cleanup_individual_plots(
-        output_root_a,
-        fractions,
-        keep_individual_diffusion_plots,
-        plot_names=[
-            "forward_diffusion_sdf_a.png",
-            "reverse_diffusion_sdf_a.png",
-            "true_vs_generated_airfoils_a.png",
-            "train_val_test_log_a.png",
-        ],
-    )
+    create_fraction_overviews(output_root_a, "a")
 
 
 def run_model_b_pipeline(prepared_b):
@@ -284,25 +264,44 @@ def run_model_b_pipeline(prepared_b):
         model_b.SAVE_DIFFUSION_PLOTS = True
         model_b.main(prepared_b)
 
+    create_fraction_overviews(output_root_b, "b")
+
+
+def create_fraction_overviews(output_root, model_suffix: str):
     plot_loss_overview(
-        output_root_b,
+        output_root,
         fractions,
-        history_filename="training_history_b.json",
-        test_filename="test_noise_metrics_b.json",
-        save_name="loss_overview_b.png",
+        history_filename=f"training_history_{model_suffix}.json",
+        test_filename=f"test_noise_metrics_{model_suffix}.json",
+        save_name=f"loss_overview_{model_suffix}.png",
     )
-    plot_image_overview(output_root_b, fractions, "forward_diffusion_sdf_b.png", "forward_overview_b.png")
-    plot_image_overview(output_root_b, fractions, "reverse_diffusion_sdf_b.png", "reverse_overview_b.png")
-    plot_image_overview(output_root_b, fractions, "true_vs_generated_airfoils_b.png", "true_vs_generated_overview_b.png")
+    plot_image_overview(
+        output_root,
+        fractions,
+        f"forward_diffusion_sdf_{model_suffix}.png",
+        f"forward_overview_{model_suffix}.png",
+    )
+    plot_image_overview(
+        output_root,
+        fractions,
+        f"reverse_diffusion_sdf_{model_suffix}.png",
+        f"reverse_overview_{model_suffix}.png",
+    )
+    plot_image_overview(
+        output_root,
+        fractions,
+        f"true_vs_generated_airfoils_{model_suffix}.png",
+        f"true_vs_generated_overview_{model_suffix}.png",
+    )
     cleanup_individual_plots(
-        output_root_b,
+        output_root,
         fractions,
         keep_individual_diffusion_plots,
         plot_names=[
-            "forward_diffusion_sdf_b.png",
-            "reverse_diffusion_sdf_b.png",
-            "true_vs_generated_airfoils_b.png",
-            "train_val_test_log_b.png",
+            f"forward_diffusion_sdf_{model_suffix}.png",
+            f"reverse_diffusion_sdf_{model_suffix}.png",
+            f"true_vs_generated_airfoils_{model_suffix}.png",
+            f"train_val_test_log_{model_suffix}.png",
         ],
     )
 
