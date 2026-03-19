@@ -452,6 +452,9 @@ def main(prepared):
                 step_scale=1.0,
                 plot_dir=plot_dir,
                 filename="reverse_diffusion_sdf_b.png",
+                max_outer_steps=MAX_INFERENCE_STEPS,
+                stop_threshold=STEP_STOP_THRESHOLD,
+                step_clip=STEP_CLIP,
             )
 
             plot_true_vs_generated_airfoils_b(

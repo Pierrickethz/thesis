@@ -162,24 +162,74 @@ def plot_forward_diffusion_b(next_sdf, sampler, spec, sdf_to_airfoil_points_xy,
 
 def plot_reverse_diffusion_b(x_curr, c_tensor, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
-                             snapshot_steps=(99, 79, 50, 30, 10, 0)):
-    alpha_start = c_tensor[:, 3:4]
-    _, _, snapshots = sampler.sample(
-        model=unet,
-        x_curr=x_curr,
-        c=c_tensor,
-        alpha_start=alpha_start,
-        snapshot_steps=snapshot_steps,
-        return_snapshots=True,
-    )
+                             snapshot_steps=(99, 50, 10, 0), max_outer_steps: int = 10,
+                             stop_threshold: float = 1e-3, step_clip=None):
+    alpha_curr = c_tensor[:, 3:4].clone()
+    x_step = x_curr.clone()
+    outer_snapshots = []
 
-    fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
-    for i, step in enumerate(snapshot_steps):
-        next_state = snapshots[step]["x"][0:1] * step_scale
-        sdf_img = next_state[0, 0].detach().cpu().numpy()
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, f"t={step}", color="#9467bd")
-        if i == 0:
-            plt.colorbar(im, ax=ax[0, i], location="left")
+    for outer_step in range(max_outer_steps):
+        x_next, alpha_next, snapshots = sampler.sample(
+            model=unet,
+            x_curr=x_step,
+            c=c_tensor,
+            alpha_start=alpha_curr,
+            snapshot_steps=snapshot_steps,
+            return_snapshots=True,
+        )
+
+        if step_clip is not None:
+            x_next = torch.clamp(x_next, -step_clip, step_clip)
+
+        outer_snapshots.append({
+            "outer_step": outer_step,
+            "snapshots": snapshots,
+            "x_prev": x_step.clone(),
+            "x_next": x_next.clone(),
+        })
+
+        step_norm = (x_next - x_step).flatten(1).norm(dim=1).mean().item()
+        x_step = x_next
+        alpha_curr = alpha_next
+        if step_norm < stop_threshold:
+            break
+
+    n_outer = len(outer_snapshots)
+    fig, ax = plt.subplots(2 * n_outer, len(snapshot_steps), figsize=(3.8 * len(snapshot_steps), 3.2 * n_outer))
+    if n_outer == 1:
+        ax = np.asarray([ax])
+
+    colorbar_im = None
+    for row_idx, outer_data in enumerate(outer_snapshots):
+        for col_idx, step in enumerate(snapshot_steps):
+            next_state = outer_data["snapshots"][step]["x"][0:1] * step_scale
+            sdf_img = next_state[0, 0].detach().cpu().numpy()
+            title = f"step {row_idx + 1} | t={step}"
+            im = _plot_sdf_snapshot_row(
+                ax[2 * row_idx, col_idx],
+                ax[2 * row_idx + 1, col_idx],
+                sdf_img,
+                spec,
+                sdf_to_airfoil_points_xy,
+                title,
+                color="#9467bd",
+            )
+            if colorbar_im is None:
+                colorbar_im = im
+
+        ax[2 * row_idx, 0].text(
+            -0.18,
+            0.5,
+            f"outer {row_idx + 1}",
+            transform=ax[2 * row_idx, 0].transAxes,
+            rotation=90,
+            va="center",
+            ha="center",
+            fontsize=10,
+        )
+
+    if colorbar_im is not None:
+        plt.colorbar(colorbar_im, ax=ax[:, -1], fraction=0.01, pad=0.01)
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
