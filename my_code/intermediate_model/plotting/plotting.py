@@ -234,7 +234,7 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
                           indices=None, text_overlays=None):
     n_samples = len(columns[0])
     n_cols = len(columns)
-    fig, ax = plt.subplots(n_samples, n_cols, figsize=(4.5 * n_cols, 2.8 * n_samples))
+    fig, ax = plt.subplots(n_samples, n_cols, figsize=(6.4 * n_cols, 4.1 * n_samples))
     if n_samples == 1:
         ax = np.asarray([ax])
 
@@ -254,7 +254,7 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
             ax[row, col].set_xlim(*AIRFOIL_XLIM)
             ax[row, col].set_ylim(*AIRFOIL_YLIM)
             if row == 0:
-                ax[row, col].set_title(titles[col])
+                ax[row, col].set_title(titles[col], fontsize=14)
             if pts is not None:
                 title_l = titles[col].lower()
                 color = "#9467bd" if any(key in title_l for key in ("generated", "reconstruction", "model_b final", "final reconstruction")) else "black"
@@ -263,13 +263,13 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
                 plot_near_zero_band(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec)
 
             if text_overlays is not None and text_overlays[row][col]:
-                ax[row, col].text(0.02, 0.92, text_overlays[row][col], transform=ax[row, col].transAxes, fontsize=8, va="top")
+                ax[row, col].text(0.02, 0.94, text_overlays[row][col], transform=ax[row, col].transAxes, fontsize=10, va="top")
 
         if indices is not None:
-            ax[row, 0].text(0.02, 0.80, f"i={indices[row]}", transform=ax[row, 0].transAxes, fontsize=8, va="top")
+            ax[row, 0].text(0.02, 0.82, f"i={indices[row]}", transform=ax[row, 0].transAxes, fontsize=10, va="top")
 
     plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=200)
+    plt.savefig(plot_dir / filename, dpi=240)
     plt.close(fig)
 
 
@@ -321,6 +321,51 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
     x_init = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     final_pred, alpha_final, trajectory, _ = iterative_optimizer(
+        model=unet,
+        sampler=sampler,
+        x_seed=x_init,
+        c=c_tensor,
+        step_scale=step_scale,
+        max_steps=max_steps,
+        stop_threshold=stop_threshold,
+        step_clip=step_clip,
+    )
+    final_pred_np = final_pred.detach().cpu().numpy()
+    alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
+
+    text_overlays = []
+    for row in range(n_samples):
+        text_overlays.append([
+            "",
+            "",
+            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
+        ])
+
+    _plot_airfoil_columns(
+        columns=[init_sample, opt_sample, final_pred_np],
+        titles=["initial noisy", "target", "generated final"],
+        plot_dir=plot_dir,
+        filename=filename,
+        spec=spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        indices=idx,
+        text_overlays=text_overlays,
+    )
+
+
+def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
+                               plot_dir: Path, device: str, filename: str, iterative_optimizer,
+                               step_scale: float, max_steps: int, stop_threshold: float,
+                               step_clip=None, n_samples: int = 4, seed: int = 42):
+    n_samples = max(1, min(n_samples, len(init_sdf)))
+    idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
+
+    init_sample = np.asarray(init_sdf[idx], dtype=np.float32)
+    c_sample = np.asarray(c_test[idx], dtype=np.float32)
+
+    x_init = torch.from_numpy(init_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+    _, alpha_final, trajectory, _ = iterative_optimizer(
         model=unet,
         sampler=sampler,
         x_seed=x_init,

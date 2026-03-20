@@ -19,6 +19,7 @@ from plotting.plotting import (
     plot_forward_diffusion_b,
     plot_reverse_diffusion_b,
     plot_training_curves,
+    plot_trajectory_airfoils_b,
     plot_true_vs_generated_airfoils_b,
 )
 
@@ -476,6 +477,24 @@ def main(prepared):
                 n_samples=4,
                 seed=SEED,
                 num_reference_steps=NUM_REFERENCE_STEPS,
+            )
+            plot_trajectory_airfoils_b(
+                init_sdf=init_test_sdf_np,
+                c_test=c_test_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="trajectory_airfoils_b.png",
+                iterative_optimizer=run_iterative_optimization_b,
+                step_scale=1.0,
+                max_steps=MAX_INFERENCE_STEPS,
+                stop_threshold=STEP_STOP_THRESHOLD,
+                step_clip=STEP_CLIP,
+                n_samples=4,
+                seed=SEED,
             )
 
         save_json({

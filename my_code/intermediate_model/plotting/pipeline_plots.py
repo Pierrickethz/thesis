@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 
 def plot_loss_overview(output_root, fractions, history_filename="training_history.json",
                        test_filename="test_noise_metrics.json", save_name="loss_overview.png"):
-    fig, axes = plt.subplots(1, len(fractions), figsize=(5 * len(fractions), 4), sharey=True)
+    fig, axes = plt.subplots(1, len(fractions), figsize=(6 * len(fractions), 4.8), sharey=True)
     if len(fractions) == 1:
         axes = [axes]
 
@@ -37,18 +37,18 @@ def plot_loss_overview(output_root, fractions, history_filename="training_histor
 
     axes[0].legend()
     fig.tight_layout()
-    fig.savefig(output_root / save_name, dpi=200)
+    fig.savefig(output_root / save_name, dpi=220)
     plt.close(fig)
 
 
 def plot_image_overview(output_root, fractions, filename, save_name):
-    fig, axes = plt.subplots(len(fractions), 1, figsize=(16, 4 * len(fractions)))
+    fig, axes = plt.subplots(len(fractions), 1, figsize=(22, 5.6 * len(fractions)))
     if len(fractions) == 1:
         axes = [axes]
 
     for ax, fraction in zip(axes, fractions):
         image_path = output_root / f"frac{fraction}" / "plots" / filename
-        ax.set_title(f"{fraction}%")
+        ax.set_title(f"{fraction}%", fontsize=18)
         ax.axis("off")
 
         if not image_path.exists():
@@ -58,7 +58,7 @@ def plot_image_overview(output_root, fractions, filename, save_name):
         ax.imshow(plt.imread(image_path))
 
     fig.tight_layout()
-    fig.savefig(output_root / save_name, dpi=200)
+    fig.savefig(output_root / save_name, dpi=220)
     plt.close(fig)
 
 

@@ -293,6 +293,13 @@ def create_fraction_overviews(output_root, model_suffix: str):
         f"true_vs_generated_airfoils_{model_suffix}.png",
         f"true_vs_generated_overview_{model_suffix}.png",
     )
+    if model_suffix == "b":
+        plot_image_overview(
+            output_root,
+            fractions,
+            "trajectory_airfoils_b.png",
+            "trajectory_overview_b.png",
+        )
     cleanup_individual_plots(
         output_root,
         fractions,
@@ -302,6 +309,11 @@ def create_fraction_overviews(output_root, model_suffix: str):
             f"reverse_diffusion_sdf_{model_suffix}.png",
             f"true_vs_generated_airfoils_{model_suffix}.png",
             f"train_val_test_log_{model_suffix}.png",
+            *(
+                ["trajectory_airfoils_b.png"]
+                if model_suffix == "b"
+                else []
+            ),
         ],
     )
 
