@@ -69,7 +69,7 @@ EPOCHS = 100
 LR = 1e-4
 H = 32
 W = 32
-T = 1000
+T = 100
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
@@ -78,11 +78,7 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
-MODEL_A_CHECKPOINT_TAG = "init_to_final_weighted_v2"
-NEAR_ZERO_BAND = 0.02
-NEAR_ZERO_WEIGHT = 6.0
-INSIDE_WEIGHT = 3.0
-ALPHA_LOSS_WEIGHT = 0.25
+MODEL_A_CHECKPOINT_TAG = "init_to_final_t100_v2"
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -138,23 +134,6 @@ class AirfoilPairConditionSDFDataset(Dataset):
         init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32))
         target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32))
         return x_init, x_target, c, init_sdf, target_sdf
-
-
-def weighted_sdf_noise_loss(
-    x_noise_pred: torch.Tensor,
-    x_noise_true: torch.Tensor,
-    clean_sdf: torch.Tensor,
-    near_zero_band: float = NEAR_ZERO_BAND,
-    near_zero_weight: float = NEAR_ZERO_WEIGHT,
-    inside_weight: float = INSIDE_WEIGHT,
-):
-    weights = torch.ones_like(clean_sdf)
-    weights = weights + near_zero_weight * (clean_sdf.abs() < near_zero_band).float()
-    weights = weights + inside_weight * (clean_sdf < 0.0).float()
-    sq_err = (x_noise_pred - x_noise_true) ** 2
-    return (weights * sq_err).sum() / weights.sum().clamp_min(1.0)
-
-
 def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                         history_path: Path, device: str, T: int, num_epochs: int, lr: float):
     history = {
@@ -211,13 +190,13 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
             x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
 
             #weighted total diffusionloss, training diffusionloss of geometry, training diffusionloss of AoA 
-            loss_x = weighted_sdf_noise_loss(
+            total_loss, loss_x, loss_alpha = sampler.loss(
+                x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
-                x_noise_true=x_noise,
-                clean_sdf=x_0,
+                alpha_noise=alpha_noise,
+                alpha_noise_pred=alpha_noise_pred,
+                return_components=True,
             )
-            loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
-            total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha
             #adjust weights of the unet
             opt.zero_grad()
             total_loss.backward()
@@ -259,13 +238,13 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
 
                 x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 
-                loss_x = weighted_sdf_noise_loss(
+                total_loss, loss_x, loss_alpha = sampler.loss( 
+                    x_noise=x_noise,
                     x_noise_pred=x_noise_pred,
-                    x_noise_true=x_noise,
-                    clean_sdf=x_0,
+                    alpha_noise=alpha_noise,
+                    alpha_noise_pred=alpha_noise_pred,
+                    return_components=True,
                 )
-                loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
-                total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
@@ -378,8 +357,6 @@ def main(prepared):
             start_alpha=2e-5,
             end_alpha=6e-3,
             device=device,
-            x_clip=CLAMP,
-            alpha_clip=5.0,
         )
 
         checkpoint_path = checkpoint_dir / f'model_a_unet_{MODEL_A_CHECKPOINT_TAG}.pt'
@@ -480,10 +457,6 @@ def main(prepared):
             'pair_counts': pair_counts,
             'seed': SEED,
             'checkpoint_tag': MODEL_A_CHECKPOINT_TAG,
-            'near_zero_band': NEAR_ZERO_BAND,
-            'near_zero_weight': NEAR_ZERO_WEIGHT,
-            'inside_weight': INSIDE_WEIGHT,
-            'alpha_loss_weight': ALPHA_LOSS_WEIGHT,
         }, output_dir / 'run_metadata.json')
     finally:
         sys.stdout = old_stdout
