@@ -30,11 +30,15 @@ class SimpleSampler_AoA_a:
         start_alpha=1e-5,
         end_alpha=5e-3,
         device="cpu",
+        x_clip=None,
+        alpha_clip=None,
     ):
         self.T = T
         self.device = device
         self.schedule_x = SimpleDiffusionSchedule(T, start_x, end_x, device=device)
         self.schedule_alpha = SimpleDiffusionSchedule(T, start_alpha, end_alpha, device=device)
+        self.x_clip = x_clip
+        self.alpha_clip = alpha_clip
 
     def loss(
         self,
@@ -61,8 +65,18 @@ class SimpleSampler_AoA_a:
         snapshots = {} if return_snapshots else None
         snapshot_steps = set(snapshot_steps or []) if return_snapshots else set()
 
-        x = torch.randn_like(x0_cond)
-        alpha = torch.randn(B, 1, device=device) if alpha_start is None else alpha_start.clone()
+        t_start = torch.full((B,), self.T - 1, device=device, dtype=torch.long)
+        x, _ = self.schedule_x.forward_diffusion_sample(x0_cond, t_start)
+        if alpha_start is None:
+            alpha_clean = c[:, 3:4].to(device).float()
+            alpha, _ = self.schedule_alpha.forward_diffusion_sample(alpha_clean, t_start)
+        else:
+            alpha = alpha_start.clone()
+
+        if self.x_clip is not None:
+            x = torch.clamp(x, -self.x_clip, self.x_clip)
+        if self.alpha_clip is not None:
+            alpha = torch.clamp(alpha, -self.alpha_clip, self.alpha_clip)
 
         if return_snapshots and (self.T - 1) in snapshot_steps:
             snapshots[self.T - 1] = {"x": x.clone(), "alpha": alpha.clone()}
@@ -78,6 +92,8 @@ class SimpleSampler_AoA_a:
             x = (1.0 / torch.sqrt(alpha_t_x)) * (
                 x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
             ) + torch.sqrt(gamma_t_x) * z_x
+            if self.x_clip is not None:
+                x = torch.clamp(x, -self.x_clip, self.x_clip)
 
             gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
             alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
@@ -86,6 +102,8 @@ class SimpleSampler_AoA_a:
             alpha = (1.0 / torch.sqrt(alpha_t_a)) * (
                 alpha - (gamma_t_a / torch.sqrt(1.0 - alpha_bar_t_a)) * alpha_noise_pred
             ) + torch.sqrt(gamma_t_a) * z_a
+            if self.alpha_clip is not None:
+                alpha = torch.clamp(alpha, -self.alpha_clip, self.alpha_clip)
 
             if return_snapshots and i in snapshot_steps:
                 snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}
