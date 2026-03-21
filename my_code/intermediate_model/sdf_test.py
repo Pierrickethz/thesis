@@ -19,6 +19,33 @@ DEFAULT_PAD_X_FRAC = 0.05
 DEFAULT_PAD_Y_FRAC = 0.10
 
 
+def sdf_stats(sdf: np.ndarray) -> dict:
+    return {
+        "min": float(np.min(sdf)),
+        "max": float(np.max(sdf)),
+        "mean": float(np.mean(sdf)),
+        "neg_frac": float(np.mean(sdf < 0.0)),
+        "near_zero_frac": float(np.mean(np.abs(sdf) < 0.01)),
+    }
+
+
+def parse_compare_preset(text: str) -> dict:
+    parts = text.split(",")
+    if len(parts) != 4:
+        raise ValueError(
+            f"Invalid preset '{text}'. Expected format HxW,clamp,pad_x,pad_y like 64x64,0.05,0.08,0.15"
+        )
+    hw, clamp, pad_x, pad_y = parts
+    h_str, w_str = hw.lower().split("x")
+    return {
+        "h": int(h_str),
+        "w": int(w_str),
+        "clamp": float(clamp),
+        "pad_x_frac": float(pad_x),
+        "pad_y_frac": float(pad_y),
+    }
+
+
 def build_sdf_spec_from_airfoil(
     airfoil_xy: np.ndarray,
     h: int,
@@ -107,6 +134,56 @@ def plot_roundtrip(
     plt.close(fig)
 
 
+def plot_roundtrip_comparison(
+    airfoil_xy: np.ndarray,
+    results: list[dict],
+    save_path: Path,
+    title: str,
+) -> None:
+    n = len(results)
+    fig, ax = plt.subplots(n, 3, figsize=(14, 4.2 * n))
+    if n == 1:
+        ax = np.asarray([ax])
+
+    for row, result in enumerate(results):
+        spec = result["spec"]
+        sdf = result["sdf"]
+        recon_xy = result["recon_xy"]
+        label = result["label"]
+
+        ax[row, 0].plot(airfoil_xy[0], airfoil_xy[1], color="black", linewidth=2.0)
+        ax[row, 0].set_title(f"input x,y\n{label}")
+        ax[row, 0].set_aspect("equal")
+        ax[row, 0].set_xlim(spec.x_min, spec.x_max)
+        ax[row, 0].set_ylim(spec.y_min, spec.y_max)
+        ax[row, 0].grid(alpha=0.2)
+
+        im = ax[row, 1].imshow(
+            sdf[0],
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+        )
+        ax[row, 1].set_title("SDF")
+        fig.colorbar(im, ax=ax[row, 1], fraction=0.046, pad=0.04)
+
+        ax[row, 2].set_title("reconstructed x,y")
+        ax[row, 2].set_aspect("equal")
+        ax[row, 2].set_xlim(spec.x_min, spec.x_max)
+        ax[row, 2].set_ylim(spec.y_min, spec.y_max)
+        ax[row, 2].grid(alpha=0.2)
+        if recon_xy is not None:
+            ax[row, 2].plot(recon_xy[0], recon_xy[1], color="#9467bd", linewidth=2.0)
+        else:
+            ax[row, 2].text(0.5, 0.5, "no contour found", transform=ax[row, 2].transAxes, ha="center", va="center")
+
+    fig.suptitle(title)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=220)
+    plt.close(fig)
+
+
 def main() -> None:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent.parent
@@ -127,64 +204,108 @@ def main() -> None:
     parser.add_argument("--level", type=float, default=0.0)
     parser.add_argument("--min-points", type=int, default=10)
     parser.add_argument("--output-dir", type=Path, default=default_output)
+    parser.add_argument(
+        "--compare-presets",
+        type=str,
+        nargs="*",
+        default=[],
+        help="Optional comparison presets like '32x32,0.05,0.08,0.15' '64x64,0.05,0.08,0.15'",
+    )
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     airfoil_xy = load_airfoil_from_pickle(args.airfoil_pkl, args.split, args.index)
-    spec = build_sdf_spec_from_airfoil(
-        airfoil_xy,
-        h=args.h,
-        w=args.w,
-        clamp=args.clamp,
-        pad_x_frac=args.pad_x_frac,
-        pad_y_frac=args.pad_y_frac,
-    )
-    sdf = SDF.airfoil_to_sdf(airfoil_xy, spec=spec)
-    recon_xy = SDF.sdf_to_airfoil_points_xy(
-        sdf,
-        spec=spec,
-        level=args.level,
-        min_points=args.min_points,
-        upsample_factor=args.upsample_factor,
-        return_all_contours=False,
-    )
+    if args.compare_presets:
+        results = []
+        for preset_text in args.compare_presets:
+            preset = parse_compare_preset(preset_text)
+            spec = build_sdf_spec_from_airfoil(
+                airfoil_xy,
+                h=preset["h"],
+                w=preset["w"],
+                clamp=preset["clamp"],
+                pad_x_frac=preset["pad_x_frac"],
+                pad_y_frac=preset["pad_y_frac"],
+            )
+            sdf = SDF.airfoil_to_sdf(airfoil_xy, spec=spec)
+            recon_xy = SDF.sdf_to_airfoil_points_xy(
+                sdf,
+                spec=spec,
+                level=args.level,
+                min_points=args.min_points,
+                upsample_factor=args.upsample_factor,
+                return_all_contours=False,
+            )
+            label = (
+                f"HxW={preset['h']}x{preset['w']} | "
+                f"clamp={preset['clamp']:.3f} | "
+                f"pad=({preset['pad_x_frac']:.3f},{preset['pad_y_frac']:.3f})"
+            )
+            results.append({
+                "spec": spec,
+                "sdf": sdf,
+                "recon_xy": recon_xy,
+                "label": label,
+                "stats": sdf_stats(sdf),
+            })
 
-    save_path = args.output_dir / f"sdf_roundtrip_{args.split}_{args.index}.png"
-    title = (
-        f"{args.split}[{args.index}] | "
-        f"HxW={args.h}x{args.w} | clamp={args.clamp:.3f} | "
-        f"pad=({args.pad_x_frac:.3f},{args.pad_y_frac:.3f})"
-    )
-    plot_roundtrip(airfoil_xy, sdf, recon_xy, spec, save_path, title)
-
-    print("Saved:", save_path)
-    print(
-        "Spec:",
-        {
-            "H": spec.H,
-            "W": spec.W,
-            "x_min": spec.x_min,
-            "x_max": spec.x_max,
-            "y_min": spec.y_min,
-            "y_max": spec.y_max,
-            "clamp": spec.clamp,
-        },
-    )
-    print(
-        "SDF stats:",
-        {
-            "min": float(np.min(sdf)),
-            "max": float(np.max(sdf)),
-            "mean": float(np.mean(sdf)),
-            "neg_frac": float(np.mean(sdf < 0.0)),
-            "near_zero_frac": float(np.mean(np.abs(sdf) < 0.01)),
-        },
-    )
-    if recon_xy is None:
-        print("Reconstruction: no contour found")
+        save_path = args.output_dir / f"sdf_roundtrip_compare_{args.split}_{args.index}.png"
+        title = f"{args.split}[{args.index}] comparison"
+        plot_roundtrip_comparison(airfoil_xy, results, save_path, title)
+        print("Saved:", save_path)
+        for result in results:
+            print(result["label"])
+            print("SDF stats:", result["stats"])
+            if result["recon_xy"] is None:
+                print("Reconstruction: no contour found")
+            else:
+                print("Reconstruction shape:", result["recon_xy"].shape)
     else:
-        print("Reconstruction shape:", recon_xy.shape)
+        spec = build_sdf_spec_from_airfoil(
+            airfoil_xy,
+            h=args.h,
+            w=args.w,
+            clamp=args.clamp,
+            pad_x_frac=args.pad_x_frac,
+            pad_y_frac=args.pad_y_frac,
+        )
+        sdf = SDF.airfoil_to_sdf(airfoil_xy, spec=spec)
+        recon_xy = SDF.sdf_to_airfoil_points_xy(
+            sdf,
+            spec=spec,
+            level=args.level,
+            min_points=args.min_points,
+            upsample_factor=args.upsample_factor,
+            return_all_contours=False,
+        )
+
+        save_path = args.output_dir / f"sdf_roundtrip_{args.split}_{args.index}.png"
+        title = (
+            f"{args.split}[{args.index}] | "
+            f"HxW={args.h}x{args.w} | clamp={args.clamp:.3f} | "
+            f"pad=({args.pad_x_frac:.3f},{args.pad_y_frac:.3f})"
+        )
+        plot_roundtrip(airfoil_xy, sdf, recon_xy, spec, save_path, title)
+
+        print("Saved:", save_path)
+        print(
+            "Spec:",
+            {
+                "H": spec.H,
+                "W": spec.W,
+                "x_min": spec.x_min,
+                "x_max": spec.x_max,
+                "y_min": spec.y_min,
+                "y_max": spec.y_max,
+                "clamp": spec.clamp,
+            },
+        )
+        print("SDF stats:", sdf_stats(sdf))
+        if recon_xy is None:
+            print("Reconstruction: no contour found")
+        else:
+            print("Reconstruction shape:", recon_xy.shape)
 
 
 if __name__ == "__main__":
