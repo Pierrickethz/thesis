@@ -78,7 +78,11 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
-MODEL_A_CHECKPOINT_TAG = "init_to_final_t100_v2"
+MODEL_A_CHECKPOINT_TAG = "init_to_final_t100_mildnoise_v3"
+A_START_X = 1e-5
+A_END_X = 1.5e-3
+A_START_ALPHA = 1e-5
+A_END_ALPHA = 1.5e-3
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -352,10 +356,10 @@ def main(prepared):
 
         sampler = sampler2D_a.SimpleSampler_AoA_a(
             T=T,
-            start_x=2e-5,
-            end_x=6e-3,
-            start_alpha=2e-5,
-            end_alpha=6e-3,
+            start_x=A_START_X,
+            end_x=A_END_X,
+            start_alpha=A_START_ALPHA,
+            end_alpha=A_END_ALPHA,
             device=device,
         )
 
@@ -457,6 +461,10 @@ def main(prepared):
             'pair_counts': pair_counts,
             'seed': SEED,
             'checkpoint_tag': MODEL_A_CHECKPOINT_TAG,
+            'start_x': A_START_X,
+            'end_x': A_END_X,
+            'start_alpha': A_START_ALPHA,
+            'end_alpha': A_END_ALPHA,
         }, output_dir / 'run_metadata.json')
     finally:
         sys.stdout = old_stdout
