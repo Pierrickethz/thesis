@@ -185,9 +185,9 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num")
         slice_to_row = {}
-        for row in case_df.itertuples():
-            slice_num = int(row.slice_num)
-            slice_to_row.setdefault(slice_num, int(row._row_idx))
+        for _, row in case_df.iterrows():
+            slice_num = int(row["slice_num"])
+            slice_to_row.setdefault(slice_num, int(row["_row_idx"]))
 
         if not slice_to_row:
             continue
