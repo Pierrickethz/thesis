@@ -358,8 +358,6 @@ def main(prepared):
             start_alpha=2e-5,
             end_alpha=6e-3,
             device=device,
-            x_clip=CLAMP,
-            alpha_clip=5.0,
         )
 
         checkpoint_path = checkpoint_dir / f'model_a_unet_{MODEL_A_CHECKPOINT_TAG}.pt'
