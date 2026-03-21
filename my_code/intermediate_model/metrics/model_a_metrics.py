@@ -102,6 +102,18 @@ def mean_stat(dict_list, key):
     return float(np.mean(vals))
 
 
+def sdf_value_stats(sdf_np: np.ndarray):
+    sdf_np = np.asarray(sdf_np, dtype=np.float32)
+    return {
+        "min": float(np.min(sdf_np)),
+        "max": float(np.max(sdf_np)),
+        "mean": float(np.mean(sdf_np)),
+        "frac_neg": float(np.mean(sdf_np < 0.0)),
+        "frac_pos": float(np.mean(sdf_np > 0.0)),
+        "frac_near_zero_1e-2": float(np.mean(np.abs(sdf_np) < 1e-2)),
+    }
+
+
 def test_evaluation(unet, sampler, test_loader, device: str, T: int):
     unet.eval()
     test_total = 0.0
@@ -162,6 +174,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     geom_true_list = []
     rows = []
     sdf_numel = None
+    diagnostic_rows = []
 
     with torch.no_grad():
         for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
@@ -230,11 +243,19 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     'geom_gen_ok': stats_gen is not None,
                     'geom_true_ok': stats_true is not None,
                 }
+
+                gen_sdf_stats = sdf_value_stats(gen_sdf_np[i])
+                true_sdf_stats = sdf_value_stats(true_sdf_np[i])
+                row.update({f'gen_sdf_{k}': v for k, v in gen_sdf_stats.items()})
+                row.update({f'true_sdf_{k}': v for k, v in true_sdf_stats.items()})
+
                 if stats_gen is not None:
                     row.update({f'gen_{k}': float(v) for k, v in stats_gen.items()})
                 if stats_true is not None:
                     row.update({f'true_{k}': float(v) for k, v in stats_true.items()})
                 rows.append(row)
+                if len(diagnostic_rows) < 5:
+                    diagnostic_rows.append(row)
 
             n_gen += bs
 
@@ -269,5 +290,26 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             'le_camber_mean_true': mean_stat(geom_true_list, 'le_camber_mean'),
         },
     }
+
+    if diagnostic_rows:
+        print("\nModel A SDF diagnostics (first generated samples):")
+        for row in diagnostic_rows:
+            print(
+                "sample={sample} "
+                "gen[min={gmin:.4f}, max={gmax:.4f}, mean={gmean:.4f}, neg={gneg:.3f}, near0={gzero:.3f}] "
+                "true[min={tmin:.4f}, max={tmax:.4f}, mean={tmean:.4f}, neg={tneg:.3f}, near0={tzero:.3f}]".format(
+                    sample=row['sample_index'],
+                    gmin=row['gen_sdf_min'],
+                    gmax=row['gen_sdf_max'],
+                    gmean=row['gen_sdf_mean'],
+                    gneg=row['gen_sdf_frac_neg'],
+                    gzero=row['gen_sdf_frac_near_zero_1e-2'],
+                    tmin=row['true_sdf_min'],
+                    tmax=row['true_sdf_max'],
+                    tmean=row['true_sdf_mean'],
+                    tneg=row['true_sdf_frac_neg'],
+                    tzero=row['true_sdf_frac_near_zero_1e-2'],
+                )
+            )
 
     return block_a_metrics, pd.DataFrame(rows)
