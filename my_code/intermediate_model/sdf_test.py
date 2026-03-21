@@ -99,7 +99,7 @@ def plot_roundtrip(
     save_path: Path,
     title: str,
 ) -> None:
-    fig, ax = plt.subplots(1, 3, figsize=(14, 4.5))
+    fig, ax = plt.subplots(1, 3, figsize=(18, 6.5))
 
     ax[0].plot(airfoil_xy[0], airfoil_xy[1], color="black", linewidth=2.0)
     ax[0].set_title("input x,y")
@@ -141,7 +141,7 @@ def plot_roundtrip_comparison(
     title: str,
 ) -> None:
     n = len(results)
-    fig, ax = plt.subplots(n, 3, figsize=(14, 4.2 * n))
+    fig, ax = plt.subplots(n, 3, figsize=(18, 6.0 * n))
     if n == 1:
         ax = np.asarray([ax])
 
