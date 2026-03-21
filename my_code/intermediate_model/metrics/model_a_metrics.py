@@ -110,11 +110,13 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
     n_test = 0
 
     with torch.no_grad():
-        for _, c_batch, sdf_batch in test_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
-            sdf_batch = sdf_batch.to(device).float()
+            init_sdf_batch = init_sdf_batch.to(device).float()
+            target_sdf_batch = target_sdf_batch.to(device).float()
 
-            x_0 = sdf_batch
+            x_0 = target_sdf_batch
+            x0_cond = init_sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -125,7 +127,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
@@ -162,11 +164,12 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     sdf_numel = None
 
     with torch.no_grad():
-        for _, c_batch, sdf_batch in test_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
-            sdf_batch = sdf_batch.to(device).float()
+            init_sdf_batch = init_sdf_batch.to(device).float()
+            target_sdf_batch = target_sdf_batch.to(device).float()
 
-            x0_cond = sdf_batch
+            x0_cond = init_sdf_batch
             alpha_true = c_batch[:, 3:4]
 
             #reverse diffusion construct gen_sdf and return the AoA
@@ -179,16 +182,16 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             bs = c_batch.shape[0]
 
             if sdf_numel is None:
-                sdf_numel = int(sdf_batch[0].numel())
+                sdf_numel = int(target_sdf_batch[0].numel())
 
-            sdf_mse_sum += F.mse_loss(gen_sdf, sdf_batch, reduction='sum').item()
-            sdf_mae_sum += F.l1_loss(gen_sdf, sdf_batch, reduction='sum').item()
+            sdf_mse_sum += F.mse_loss(gen_sdf, target_sdf_batch, reduction='sum').item()
+            sdf_mae_sum += F.l1_loss(gen_sdf, target_sdf_batch, reduction='sum').item()
             aoa_mae_sum += F.l1_loss(alpha_final.view(bs, 1), alpha_true, reduction='sum').item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(bs, 1), alpha_true, reduction='sum').item()
 
             #testbatch to a numpy array
             gen_sdf_np = gen_sdf.detach().cpu().numpy()
-            true_sdf_np = sdf_batch.detach().cpu().numpy()
+            true_sdf_np = target_sdf_batch.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
 

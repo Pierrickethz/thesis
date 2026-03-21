@@ -98,26 +98,40 @@ def load_data(data_dir: Path):
     return df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val
 
 
-class AirfoilConditionSDFDataset(Dataset):
-    def __init__(self, airfoils_np: np.ndarray, conditions_np: np.ndarray, sdf_cache_path: Path):
-        self.airfoils_np = np.asarray(airfoils_np, dtype=np.float32)
+class AirfoilPairConditionSDFDataset(Dataset):
+    def __init__(
+        self,
+        init_airfoils_np: np.ndarray,
+        target_airfoils_np: np.ndarray,
+        conditions_np: np.ndarray,
+        init_sdf_cache_path: Path,
+        target_sdf_cache_path: Path,
+    ):
+        self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
+        self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
         self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
-        self.sdf_cache_path = Path(sdf_cache_path)
-        self._sdf_np = None
+        self.init_sdf_cache_path = Path(init_sdf_cache_path)
+        self.target_sdf_cache_path = Path(target_sdf_cache_path)
+        self._init_sdf_np = None
+        self._target_sdf_np = None
 
     def _ensure_sdf_open(self):
-        if self._sdf_np is None:
-            self._sdf_np = np.load(self.sdf_cache_path, mmap_mode='r')
+        if self._init_sdf_np is None:
+            self._init_sdf_np = np.load(self.init_sdf_cache_path, mmap_mode='r')
+        if self._target_sdf_np is None:
+            self._target_sdf_np = np.load(self.target_sdf_cache_path, mmap_mode='r')
 
     def __len__(self):
         return int(self.conditions_np.shape[0])
 
     def __getitem__(self, idx: int):
         self._ensure_sdf_open()
-        x = torch.from_numpy(self.airfoils_np[idx].copy())
+        x_init = torch.from_numpy(self.init_airfoils_np[idx].copy())
+        x_target = torch.from_numpy(self.target_airfoils_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
-        sdf = torch.from_numpy(np.asarray(self._sdf_np[idx], dtype=np.float32))
-        return x, c, sdf
+        init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32))
+        target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32))
+        return x_init, x_target, c, init_sdf, target_sdf
 
 
 def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
@@ -154,11 +168,12 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         train_alpha = 0.0
         n_train = 0
 
-        for _, c_batch, sdf_batch in train_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
             c_batch = c_batch.to(device).float()
-            sdf_batch = sdf_batch.to(device).float()
-            #takes the sdf batches
-            x_0 = sdf_batch
+            init_sdf_batch = init_sdf_batch.to(device).float()
+            target_sdf_batch = target_sdf_batch.to(device).float()
+            x_0 = target_sdf_batch
+            x0_cond = init_sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
             #creating a array with randomn diffusionsteps for each sdf in the batch
@@ -172,7 +187,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
             alpha_noise = alpha_noise.view(bs, 1)
 
             #now the unet predicts the noice for the geometry (sdf) and the AoA and evaluates the loss by MSE
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
 
             #weighted total diffusionloss, training diffusionloss of geometry, training diffusionloss of AoA 
             total_loss, loss_x, loss_alpha = sampler.loss(
@@ -204,12 +219,13 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         n_val = 0
 
         with torch.no_grad():
-            for _, c_batch, sdf_batch in val_loader:
+            for _, _, c_batch, init_sdf_batch, target_sdf_batch in val_loader:
                 c_batch = c_batch.to(device).float()
-                sdf_batch = sdf_batch.to(device).float()
+                init_sdf_batch = init_sdf_batch.to(device).float()
+                target_sdf_batch = target_sdf_batch.to(device).float()
 
-               
-                x_0 = sdf_batch
+                x_0 = target_sdf_batch
+                x0_cond = init_sdf_batch
                 alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
@@ -220,7 +236,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_0, t)
+                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 
                 total_loss, loss_x, loss_alpha = sampler.loss( 
                     x_noise=x_noise,
@@ -270,23 +286,48 @@ def main(prepared):
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
         sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
 
-        airfoils_train_np = prepared['airfoils_train_np']
-        airfoils_val_np = prepared['airfoils_val_np']
-        airfoils_test_np = prepared['airfoils_test_np']
+        init_airfoils_train_np = prepared['init_airfoils_train_np']
+        target_airfoils_train_np = prepared['target_airfoils_train_np']
+        init_airfoils_val_np = prepared['init_airfoils_val_np']
+        target_airfoils_val_np = prepared['target_airfoils_val_np']
+        init_airfoils_test_np = prepared['init_airfoils_test_np']
+        target_airfoils_test_np = prepared['target_airfoils_test_np']
         c_train_np = prepared['c_train_np']
         c_val_np = prepared['c_val_np']
         c_test_np = prepared['c_test_np']
         spec = prepared['spec']
         spec_dict = prepared['spec_dict']
-        cache_train = prepared['cache_train']
-        cache_val = prepared['cache_val']
-        cache_test = prepared['cache_test']
+        cache_init_train = prepared['cache_init_train']
+        cache_target_train = prepared['cache_target_train']
+        cache_init_val = prepared['cache_init_val']
+        cache_target_val = prepared['cache_target_val']
+        cache_init_test = prepared['cache_init_test']
+        cache_target_test = prepared['cache_target_test']
+        pair_counts = prepared.get('pair_counts', {})
 
         save_json(spec_dict, metrics_dir / 'sdf_spec_a.json')
 
-        train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
-        val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
-        test_dataset = AirfoilConditionSDFDataset(airfoils_test_np, c_test_np, cache_test)
+        train_dataset = AirfoilPairConditionSDFDataset(
+            init_airfoils_train_np,
+            target_airfoils_train_np,
+            c_train_np,
+            cache_init_train,
+            cache_target_train,
+        )
+        val_dataset = AirfoilPairConditionSDFDataset(
+            init_airfoils_val_np,
+            target_airfoils_val_np,
+            c_val_np,
+            cache_init_val,
+            cache_target_val,
+        )
+        test_dataset = AirfoilPairConditionSDFDataset(
+            init_airfoils_test_np,
+            target_airfoils_test_np,
+            c_test_np,
+            cache_init_test,
+            cache_target_test,
+        )
 
         #get fractional data only with shuffle and pack them into train/val/test loader
         n_train_total = len(train_dataset)
@@ -362,10 +403,12 @@ def main(prepared):
         airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample_a.csv', index=False)
 
         if SAVE_DIFFUSION_PLOTS:
-            sdf_val_for_plot = np.load(cache_val, mmap_mode='r')
-            sdf_test_for_plot = np.load(cache_test, mmap_mode='r')
+            init_sdf_val_for_plot = np.load(cache_init_val, mmap_mode='r')
+            target_sdf_val_for_plot = np.load(cache_target_val, mmap_mode='r')
+            init_sdf_test_for_plot = np.load(cache_init_test, mmap_mode='r')
+            target_sdf_test_for_plot = np.load(cache_target_test, mmap_mode='r')
             plot_forward_diffusion_a(
-                sdf_val=sdf_val_for_plot,
+                target_sdf_val=target_sdf_val_for_plot,
                 sampler=sampler,
                 spec=spec,
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
@@ -375,7 +418,8 @@ def main(prepared):
                 idx=FORWARD_PLOT_IDX,
             )
             plot_true_vs_generated_airfoils_a(
-                sdf_test=sdf_test_for_plot,
+                init_sdf_test=init_sdf_test_for_plot,
+                target_sdf_test=target_sdf_test_for_plot,
                 c_test=c_test_np,
                 sampler=sampler,
                 unet=unet,
@@ -387,7 +431,7 @@ def main(prepared):
                 seed=SEED,
             )
             plot_reverse_diffusion_a(
-                sdf_val=sdf_val_for_plot,
+                init_sdf_val=init_sdf_val_for_plot,
                 c_val=c_val_np,
                 sampler=sampler,
                 unet=unet,
@@ -404,9 +448,13 @@ def main(prepared):
             'train_fraction': TRAIN_FRACTION,
             'n_train_fraction': n_train_fraction,
             'checkpoint_path': str(checkpoint_path),
-            'cache_train': str(cache_train),
-            'cache_val': str(cache_val),
-            'cache_test': str(cache_test),
+            'cache_init_train': str(cache_init_train),
+            'cache_target_train': str(cache_target_train),
+            'cache_init_val': str(cache_init_val),
+            'cache_target_val': str(cache_target_val),
+            'cache_init_test': str(cache_init_test),
+            'cache_target_test': str(cache_target_test),
+            'pair_counts': pair_counts,
             'seed': SEED,
         }, output_dir / 'run_metadata.json')
     finally:

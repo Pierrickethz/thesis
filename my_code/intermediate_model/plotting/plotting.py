@@ -72,11 +72,11 @@ def _plot_sdf_snapshot_row(ax_top, ax_bottom, sdf_img, spec, sdf_to_airfoil_poin
     return im
 
 
-def plot_forward_diffusion_a(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
+def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
                              snapshot_steps=(0, 10, 30, 50, 799, 999), seed: int = 0):
-    idx = max(0, min(idx, len(sdf_val) - 1))
-    sdf_sample = np.asarray(sdf_val[idx:idx + 1], dtype=np.float32)
+    idx = max(0, min(idx, len(target_sdf_val) - 1))
+    sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     sdf_vis = torch.from_numpy(sdf_sample).to(device).float()
 
     g = torch.Generator(device=device)
@@ -98,11 +98,11 @@ def plot_forward_diffusion_a(sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
     plt.close(fig)
 
 
-def plot_reverse_diffusion_a(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
+def plot_reverse_diffusion_a(init_sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
                              snapshot_steps=(999, 799, 50, 30, 10, 0)):
-    idx = max(0, min(idx, len(sdf_val) - 1))
-    sdf_sample = np.asarray(sdf_val[idx:idx + 1], dtype=np.float32)
+    idx = max(0, min(idx, len(init_sdf_val) - 1))
+    sdf_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
     c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
 
     x0_cond = torch.from_numpy(sdf_sample).to(device).float()
@@ -128,23 +128,25 @@ def plot_reverse_diffusion_a(sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil
     plt.close(fig)
 
 
-def plot_forward_diffusion_b(next_sdf, sampler, spec, sdf_to_airfoil_points_xy,
+def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
                              snapshot_steps=(0, 10, 30, 50, 79, 99), seed: int = 0):
-    idx = max(0, min(idx, len(next_sdf) - 1))
-    sdf_sample = np.asarray(next_sdf[idx:idx + 1], dtype=np.float32)
-    next_sample = torch.from_numpy(sdf_sample).to(device).float()
+    idx = max(0, min(idx, len(delta_sdf) - 1))
+    curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
+    delta_sample = np.asarray(delta_sdf[idx:idx + 1], dtype=np.float32)
+    curr_tensor = torch.from_numpy(curr_sample).to(device).float()
+    delta_tensor = torch.from_numpy(delta_sample).to(device).float()
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
-    eps = torch.randn(next_sample.shape, generator=g, device=device)
+    eps = torch.randn(delta_tensor.shape, generator=g, device=device)
 
     fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
     for i, step in enumerate(snapshot_steps):
         t = torch.tensor([step], device=device, dtype=torch.long)
-        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, next_sample.shape)
-        x_noisy = torch.sqrt(alpha_bar_t) * next_sample + torch.sqrt(1.0 - alpha_bar_t) * eps
-        sdf_img = x_noisy[0, 0].detach().cpu().numpy()
+        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_tensor.shape)
+        delta_noisy = torch.sqrt(alpha_bar_t) * delta_tensor + torch.sqrt(1.0 - alpha_bar_t) * eps
+        sdf_img = (curr_tensor + delta_noisy)[0, 0].detach().cpu().numpy()
         im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, f"t={step}")
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
@@ -196,7 +198,7 @@ def plot_reverse_diffusion_b(x_curr, c_tensor, sampler, unet, spec, sdf_to_airfo
     colorbar_im = None
     for row_idx, outer_data in enumerate(outer_snapshots):
         for col_idx, step in enumerate(snapshot_steps):
-            next_state = outer_data["snapshots"][step]["x"][0:1] * step_scale
+            next_state = outer_data["x_prev"][0:1] + outer_data["snapshots"][step]["x"][0:1] * step_scale
             sdf_img = next_state[0, 0].detach().cpu().numpy()
             title = f"step {row_idx + 1} | t={step}"
             im = _plot_sdf_snapshot_row(
@@ -273,15 +275,16 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
     plt.close(fig)
 
 
-def plot_true_vs_generated_airfoils_a(sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
+def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                       plot_dir: Path, device: str, filename: str, n_samples: int = 5, seed: int = 42):
-    n_samples = max(1, min(n_samples, len(sdf_test)))
-    idx = np.random.RandomState(seed).choice(len(sdf_test), size=n_samples, replace=False)
+    n_samples = max(1, min(n_samples, len(target_sdf_test)))
+    idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
 
-    sdf_sample = np.asarray(sdf_test[idx], dtype=np.float32)
+    init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
+    target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
 
-    x0_cond = torch.from_numpy(sdf_sample).to(device).float()
+    x0_cond = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     gen_sdf, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_tensor)
     gen_sdf_np = gen_sdf.detach().cpu().numpy()
@@ -291,12 +294,13 @@ def plot_true_vs_generated_airfoils_a(sdf_test, c_test, sampler, unet, spec, sdf
     for row in range(n_samples):
         text_overlays.append([
             "",
+            "",
             f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
         ])
 
     _plot_airfoil_columns(
-        columns=[sdf_sample, gen_sdf_np],
-        titles=["true", "generated"],
+        columns=[init_sample, target_sample, gen_sdf_np],
+        titles=["initial", "target final", "generated final"],
         plot_dir=plot_dir,
         filename=filename,
         spec=spec,
@@ -309,8 +313,7 @@ def plot_true_vs_generated_airfoils_a(sdf_test, c_test, sampler, unet, spec, sdf
 def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                       plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                       step_scale: float, max_steps: int, stop_threshold: float,
-                                      step_clip=None, n_samples: int = 5, seed: int = 42,
-                                      num_reference_steps: int = 10):
+                                      step_clip=None, n_samples: int = 5, seed: int = 42):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -343,7 +346,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
 
     _plot_airfoil_columns(
         columns=[init_sample, opt_sample, final_pred_np],
-        titles=["initial noisy", "target", "generated final"],
+        titles=["initial", "target final", "generated final"],
         plot_dir=plot_dir,
         filename=filename,
         spec=spec,
@@ -356,7 +359,8 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
 def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                step_scale: float, max_steps: int, stop_threshold: float,
-                               step_clip=None, n_samples: int = 4, seed: int = 42):
+                               step_clip=None, n_samples: int = 4, seed: int = 42,
+                               step_compression: int = 3):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -386,17 +390,17 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
         traj_idx = min(outer_step, len(trajectory) - 1)
         next_state = trajectory[traj_idx].detach().cpu().numpy()
         trajectory_columns.append(np.asarray(next_state, dtype=np.float32))
-        titles.append(f"{(outer_step - 1) * 10}->{outer_step * 10} (t=0)")
+        titles.append(f"step {outer_step}")
 
     for row in range(n_samples):
         row_overlays = [""]
         for outer_step in selected_outer_steps:
             row_overlays.append(
-                f"x_curr={(outer_step - 1) * 10}%\nx_next={outer_step * 10}%"
+                f"slice +{(outer_step - 1) * step_compression}\nslice +{outer_step * step_compression}"
             )
         row_overlays[-1] = (
-            f"x_curr={(selected_outer_steps[-1] - 1) * 10}%\n"
-            f"x_next={selected_outer_steps[-1] * 10}%\n"
+            f"slice +{(selected_outer_steps[-1] - 1) * step_compression}\n"
+            f"slice +{selected_outer_steps[-1] * step_compression}\n"
             f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}"
         )
         text_overlays.append(row_overlays)

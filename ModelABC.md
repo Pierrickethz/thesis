@@ -58,6 +58,11 @@ has the goal to learn $(xT​,c)\rightarrow /hat{x}$ which is the direct approac
     - plot_true_vs_generated_airfoils_a(...)
     - plot_reverse_diffusion_a(...)
 
+
+    - cancle intermediate designs 
+- sdf grid 6464 try -> reconstruction smoothness
+- reconstruction without diffusion and back to see the bumps or not . 
+
 3. ### Model B
 Model B takes the current SDF state x_t, the condition vector c_batch, and the clean next state x_{t+1} during training. Noise is added to x_{t+1} to create a noisy next-state sample. The U-Net is then trained to predict that added noise, conditioned on the current state x_t, the conditions c, and the diffusion timestep t.
     - ### Dataprep:
@@ -74,6 +79,10 @@ Model B takes the current SDF state x_t, the condition vector c_batch, and the c
         here a step pair would look like 0%->10% or 90%->100% in the last step. these steps we will learn later on 
     - # training loop:
         takes the built step pairs, for example 20% -> 30%. Here, x_curr is the current state (e.g. 20%) and x_next_batch is the clean next state (e.g. 30%). During training, noise is added to x_next_batch, producing a noisy version at timestep t. The U-Net then tries to predict that added noise, conditioned on x_curr and the condition vector. In this way, the model learns partial local transitions instead of directly learning the full trajectory (0% -> 100%)
+
+
+- starting with small steps 
+- (Aoa -> scalar )
 
 ## Main Design Principle
 

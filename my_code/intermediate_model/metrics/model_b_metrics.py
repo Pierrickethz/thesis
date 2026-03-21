@@ -94,15 +94,15 @@ def test_evaluation_b(unet, sampler, test_loader, device: str, T: int):
     n_test = 0
 
     with torch.no_grad():
-        for x_curr, c_batch, x_next_batch in test_loader:
+        for x_curr, c_batch, delta_batch, _ in test_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
-            x_next_batch = x_next_batch.to(device).float()
+            delta_batch = delta_batch.to(device).float()
             alpha_next_batch = c_batch[:, 3:4]
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_next_batch, t)
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(delta_batch, t)
             alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
@@ -143,8 +143,10 @@ def evaluate_block_a_b(
     unet,
     sampler,
     init_sdf_np,
-    opt_sdf_np,
+    first_next_sdf_np,
+    final_sdf_np,
     c_np,
+    inference_steps_np,
     device: str,
     spec,
     sdf_to_airfoil_points_xy,
@@ -152,7 +154,7 @@ def evaluate_block_a_b(
     step_scale: float,
     max_inference_steps: int,
     step_stop_threshold: float,
-    num_reference_steps: int,
+    step_compression: int,
     step_clip=None,
     batch_size: int = 32,
 ):
@@ -176,48 +178,54 @@ def evaluate_block_a_b(
     for start in range(0, len(init_sdf_np), batch_size):
         end = min(start + batch_size, len(init_sdf_np))
         x_init = torch.from_numpy(np.asarray(init_sdf_np[start:end], dtype=np.float32)).to(device)
-        x_opt = torch.from_numpy(np.asarray(opt_sdf_np[start:end], dtype=np.float32)).to(device)
+        x_first_next = torch.from_numpy(np.asarray(first_next_sdf_np[start:end], dtype=np.float32)).to(device)
+        x_final = torch.from_numpy(np.asarray(final_sdf_np[start:end], dtype=np.float32)).to(device)
         c_batch = torch.from_numpy(np.asarray(c_np[start:end], dtype=np.float32)).to(device)
-
-        final_pred, alpha_final, trajectory, step_predictions = iterative_optimizer(
-            model=unet,
-            sampler=sampler,
-            x_seed=x_init,
-            c=c_batch,
-            step_scale=step_scale,
-            max_steps=max_inference_steps,
-            stop_threshold=step_stop_threshold,
-            step_clip=step_clip,
-        )
-
-        if len(step_predictions) == 0:
-            first_next_pred = x_init
-            used_steps = 0
-        else:
-            first_next_pred = step_predictions[0]
-            used_steps = len(step_predictions)
-
-        true_step = x_opt - x_init
-        pred_step = first_next_pred - x_init
-
-        step_mse_sum += F.mse_loss(pred_step, true_step, reduction="sum").item()
-        step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
-        final_sdf_mse_sum += F.mse_loss(final_pred, x_opt, reduction="sum").item()
-        final_sdf_mae_sum += F.l1_loss(final_pred, x_opt, reduction="sum").item()
-        alpha_true = c_batch[:, 3:4]
-        aoa_mae_sum += F.l1_loss(alpha_final.view(end - start, 1), alpha_true, reduction="sum").item()
-        aoa_rmse_sum += F.mse_loss(alpha_final.view(end - start, 1), alpha_true, reduction="sum").item()
-        optimizer_steps_total += used_steps * (end - start)
-
-        final_pred_np = final_pred.detach().cpu().numpy()
-        x_opt_np = x_opt.detach().cpu().numpy()
-        alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
-        alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
+        inference_steps_batch = np.asarray(inference_steps_np[start:end], dtype=np.int64)
 
         for local_idx in range(end - start):
+            single_init = x_init[local_idx:local_idx + 1]
+            single_first_next = x_first_next[local_idx:local_idx + 1]
+            single_final = x_final[local_idx:local_idx + 1]
+            single_c = c_batch[local_idx:local_idx + 1]
+            rollout_steps = max(1, min(int(inference_steps_batch[local_idx]), max_inference_steps))
+
+            final_pred, alpha_final, trajectory, delta_predictions = iterative_optimizer(
+                model=unet,
+                sampler=sampler,
+                x_seed=single_init,
+                c=single_c,
+                step_scale=step_scale,
+                max_steps=rollout_steps,
+                stop_threshold=step_stop_threshold,
+                step_clip=step_clip,
+            )
+
+            if len(delta_predictions) == 0:
+                pred_step = torch.zeros_like(single_init)
+                used_steps = 0
+            else:
+                pred_step = step_scale * delta_predictions[0]
+                used_steps = len(delta_predictions)
+
+            true_step = single_first_next - single_init
+
+            step_mse_sum += F.mse_loss(pred_step, true_step, reduction="sum").item()
+            step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
+            final_sdf_mse_sum += F.mse_loss(final_pred, single_final, reduction="sum").item()
+            final_sdf_mae_sum += F.l1_loss(final_pred, single_final, reduction="sum").item()
+            alpha_true = single_c[:, 3:4]
+            aoa_mae_sum += F.l1_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
+            aoa_rmse_sum += F.mse_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
+            optimizer_steps_total += used_steps
+
+            final_pred_np = final_pred.detach().cpu().numpy()
+            x_final_np = single_final.detach().cpu().numpy()
+            alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
+            alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
             global_idx = start + local_idx
             pts_gen = sdf_to_airfoil_points_xy(
-                final_pred_np[local_idx],
+                final_pred_np[0],
                 spec=spec,
                 level=0.0,
                 min_points=10,
@@ -225,7 +233,7 @@ def evaluate_block_a_b(
                 return_all_contours=False,
             )
             pts_true = sdf_to_airfoil_points_xy(
-                x_opt_np[local_idx],
+                x_final_np[0],
                 spec=spec,
                 level=0.0,
                 min_points=10,
@@ -244,12 +252,13 @@ def evaluate_block_a_b(
 
             row = {
                 "sample_index": global_idx,
-                "aoa_true": float(alpha_true_np[local_idx]),
-                "aoa_pred": float(alpha_final_np[local_idx]),
+                "aoa_true": float(alpha_true_np[0]),
+                "aoa_pred": float(alpha_final_np[0]),
                 "geom_gen_ok": stats_gen is not None,
                 "geom_true_ok": stats_true is not None,
                 "contour_extraction_ok": stats_gen is not None,
                 "optimizer_steps_used": used_steps,
+                "step_compression": int(step_compression),
             }
             if stats_gen is not None:
                 row.update({f"gen_{k}": float(v) for k, v in stats_gen.items()})
