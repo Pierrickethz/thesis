@@ -156,74 +156,46 @@ def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfo
     plt.close(fig)
 
 
-def plot_reverse_diffusion_b(x_curr, c_tensor, sampler, unet, spec, sdf_to_airfoil_points_xy,
+def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
-                             snapshot_steps=(99, 50, 10, 0), max_outer_steps: int = 10,
-                             stop_threshold: float = 1e-3, step_clip=None,
+                             snapshot_steps=(50, 10, 0), step_clip=None,
                              delta_scale: float = 1.0):
     alpha_curr = c_tensor[:, 3:4].clone()
-    x_step = x_curr.clone()
-    outer_snapshots = []
+    _, _, snapshots = sampler.sample(
+        model=unet,
+        x_curr=x_curr,
+        c=c_tensor,
+        alpha_start=alpha_curr,
+        snapshot_steps=snapshot_steps,
+        return_snapshots=True,
+    )
 
-    for outer_step in range(max_outer_steps):
-        x_next, alpha_next, snapshots = sampler.sample(
-            model=unet,
-            x_curr=x_step,
-            c=c_tensor,
-            alpha_start=alpha_curr,
-            snapshot_steps=snapshot_steps,
-            return_snapshots=True,
-        )
-
+    columns = [x_next_true.detach().cpu().numpy()]
+    titles = ["target next"]
+    for step in snapshot_steps:
+        next_state = x_curr[0:1] + snapshots[step]["x"][0:1] * step_scale * delta_scale
         if step_clip is not None:
-            x_next = torch.clamp(x_next, -step_clip, step_clip)
+            next_state = torch.clamp(next_state, -step_clip, step_clip)
+        columns.append(next_state.detach().cpu().numpy())
+        titles.append(f"reverse t={step}")
+    columns.append(x_curr.detach().cpu().numpy())
+    titles.append("current")
 
-        outer_snapshots.append({
-            "outer_step": outer_step,
-            "snapshots": snapshots,
-            "x_prev": x_step.clone(),
-            "x_next": x_next.clone(),
-        })
-
-        step_norm = (x_next - x_step).flatten(1).norm(dim=1).mean().item()
-        x_step = x_next
-        alpha_curr = alpha_next
-        if step_norm < stop_threshold:
-            break
-
-    n_outer = len(outer_snapshots)
-    fig, ax = plt.subplots(2 * n_outer, len(snapshot_steps), figsize=(3.8 * len(snapshot_steps), 3.2 * n_outer))
-    if n_outer == 1:
-        ax = np.asarray([ax])
-
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     colorbar_im = None
-    for row_idx, outer_data in enumerate(outer_snapshots):
-        for col_idx, step in enumerate(snapshot_steps):
-            next_state = outer_data["x_prev"][0:1] + outer_data["snapshots"][step]["x"][0:1] * step_scale * delta_scale
-            sdf_img = next_state[0, 0].detach().cpu().numpy()
-            title = f"step {row_idx + 1} | t={step}"
-            im = _plot_sdf_snapshot_row(
-                ax[2 * row_idx, col_idx],
-                ax[2 * row_idx + 1, col_idx],
-                sdf_img,
-                spec,
-                sdf_to_airfoil_points_xy,
-                title,
-                color="#9467bd",
-            )
-            if colorbar_im is None:
-                colorbar_im = im
-
-        ax[2 * row_idx, 0].text(
-            -0.18,
-            0.5,
-            f"outer {row_idx + 1}",
-            transform=ax[2 * row_idx, 0].transAxes,
-            rotation=90,
-            va="center",
-            ha="center",
-            fontsize=10,
+    for col_idx, (title, sdf_batch) in enumerate(zip(titles, columns)):
+        sdf_img = np.asarray(sdf_batch[0, 0], dtype=np.float32)
+        im = _plot_sdf_snapshot_row(
+            ax[0, col_idx],
+            ax[1, col_idx],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            color="#9467bd" if col_idx not in (0, len(columns) - 1) else "black",
         )
+        if colorbar_im is None:
+            colorbar_im = im
 
     if colorbar_im is not None:
         plt.colorbar(colorbar_im, ax=ax[:, -1], fraction=0.01, pad=0.01)
@@ -315,7 +287,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
                                       plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                       step_scale: float, max_steps: int, stop_threshold: float,
                                       step_clip=None, n_samples: int = 5, seed: int = 42,
-                                      delta_scale: float = 1.0):
+                                      delta_scale: float = 1.0, intermediate_steps=(1, 2, 4)):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -338,18 +310,30 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
     )
     final_pred_np = final_pred.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
+    intermediate_steps = list(intermediate_steps)
+    columns = [init_sample]
+    titles = ["initial"]
+    for step in intermediate_steps:
+        traj_idx = min(step, len(trajectory) - 1)
+        columns.append(trajectory[traj_idx].detach().cpu().numpy())
+        titles.append(f"gen step {step}")
+    columns.extend([opt_sample, final_pred_np])
+    titles.extend(["target final", "generated final"])
 
     text_overlays = []
     for row in range(n_samples):
-        text_overlays.append([
-            "",
-            "",
-            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
-        ])
+        row_overlays = [""]
+        for step in intermediate_steps:
+            row_overlays.append(f"generated rollout {step}")
+        row_overlays.append("")
+        row_overlays.append(
+            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}"
+        )
+        text_overlays.append(row_overlays)
 
     _plot_airfoil_columns(
-        columns=[init_sample, opt_sample, final_pred_np],
-        titles=["initial", "target final", "generated final"],
+        columns=columns,
+        titles=titles,
         plot_dir=plot_dir,
         filename=filename,
         spec=spec,

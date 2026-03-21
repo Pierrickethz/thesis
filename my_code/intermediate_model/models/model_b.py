@@ -19,7 +19,6 @@ from plotting.plotting import (
     plot_forward_diffusion_b,
     plot_reverse_diffusion_b,
     plot_training_curves,
-    plot_trajectory_airfoils_b,
     plot_true_vs_generated_airfoils_b,
 )
 
@@ -430,9 +429,11 @@ def main(prepared):
 
             plot_idx = max(0, min(FORWARD_PLOT_IDX, len(test_trajectory["case_init_sdf_np"]) - 1))
             x_curr_example = torch.from_numpy(np.asarray(test_trajectory["case_init_sdf_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
+            x_next_example = torch.from_numpy(np.asarray(test_trajectory["case_first_next_sdf_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             c_example = torch.from_numpy(np.asarray(test_trajectory["case_conditions_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             plot_reverse_diffusion_b(
                 x_curr=x_curr_example,
+                x_next_true=x_next_example,
                 c_tensor=c_example,
                 sampler=sampler,
                 unet=unet,
@@ -441,8 +442,6 @@ def main(prepared):
                 step_scale=STEP_SCALE,
                 plot_dir=plot_dir,
                 filename="reverse_diffusion_sdf_b.png",
-                max_outer_steps=MAX_INFERENCE_STEPS,
-                stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
                 delta_scale=delta_scale,
             )
@@ -465,26 +464,6 @@ def main(prepared):
                 step_clip=STEP_CLIP,
                 n_samples=4,
                 seed=SEED,
-                delta_scale=delta_scale,
-            )
-            plot_trajectory_airfoils_b(
-                init_sdf=test_trajectory["case_init_sdf_np"],
-                c_test=test_trajectory["case_conditions_np"],
-                sampler=sampler,
-                unet=unet,
-                spec=spec,
-                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                plot_dir=plot_dir,
-                device=device,
-                filename="trajectory_airfoils_b.png",
-                iterative_optimizer=run_iterative_optimization_b,
-                step_scale=STEP_SCALE,
-                max_steps=MAX_INFERENCE_STEPS,
-                stop_threshold=STEP_STOP_THRESHOLD,
-                step_clip=STEP_CLIP,
-                n_samples=4,
-                seed=SEED,
-                step_compression=STEP_COMPRESSION,
                 delta_scale=delta_scale,
             )
 
