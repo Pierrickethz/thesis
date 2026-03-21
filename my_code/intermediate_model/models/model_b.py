@@ -72,8 +72,8 @@ SEED = 42
 BATCH_SIZE = 32
 EPOCHS = 100
 LR = 1e-4
-H = 32
-W = 32
+H = 64
+W = 64
 T = 100
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
@@ -91,7 +91,7 @@ USE_NOISE_AUGMENTATION = True
 NOISE_AUG_FACTOR = 1.0 / 3.0
 STEP_SCALE = 0.15
 STEP_CLIP = 0.02
-MODEL_B_CHECKPOINT_TAG = "delta_traj_v1"
+MODEL_B_CHECKPOINT_TAG = "delta_traj_64x64_v2"
 
 
 class TrajectoryStepDataset(Dataset):
