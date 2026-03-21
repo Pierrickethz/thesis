@@ -113,7 +113,7 @@ def plot_roundtrip(
         origin="lower",
         extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
         cmap="plasma",
-        aspect="auto",
+        aspect="equal",
     )
     ax[1].set_title("SDF")
     fig.colorbar(im, ax=ax[1], fraction=0.046, pad=0.04)
@@ -163,7 +163,7 @@ def plot_roundtrip_comparison(
             origin="lower",
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="plasma",
-            aspect="auto",
+            aspect="equal",
         )
         ax[row, 1].set_title("SDF")
         fig.colorbar(im, ax=ax[row, 1], fraction=0.046, pad=0.04)
