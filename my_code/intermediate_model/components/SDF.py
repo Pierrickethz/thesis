@@ -1,11 +1,9 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Optional
 import numpy as np
 import torch
 from torch import nn
-import torch.nn.functional as F
-from scipy.ndimage import zoom
 import torch.nn.functional as F
 from scipy.ndimage import zoom
 from skimage.measure import find_contours
@@ -66,7 +64,8 @@ class SDFGridSpec:
 
 #convert (x,y) -> SDF grid
 def airfoil_to_sdf(airfoil_xy: np.ndarray, spec: SDFGridSpec = SDFGridSpec()) -> np.ndarray:
-    assert airfoil_xy.ndim == 2 and airfoil_xy.shape[0] == 2, "Expected [2,P]"
+    if airfoil_xy.ndim != 2 or airfoil_xy.shape[0] != 2:
+        raise ValueError(f"Expected airfoil_xy with shape [2,P], got {airfoil_xy.shape}")
     x = airfoil_xy[0].astype(np.float64)
     y = airfoil_xy[1].astype(np.float64)
     poly = np.stack([x, y], axis=1)
@@ -95,7 +94,8 @@ def airfoil_to_sdf(airfoil_xy: np.ndarray, spec: SDFGridSpec = SDFGridSpec()) ->
 #convert batch of airfoils (N,x,y) -> batch of SDF grids 
 def batch_airfoils_to_sdf(airfoils: np.ndarray, spec: SDFGridSpec = SDFGridSpec(), verbose: bool = False) -> np.ndarray:
     airfoils = np.asarray(airfoils)
-    assert airfoils.ndim == 3 and airfoils.shape[1] == 2, "Expected [N,2,P]"
+    if airfoils.ndim != 3 or airfoils.shape[1] != 2:
+        raise ValueError(f"Expected airfoils with shape [N,2,P], got {airfoils.shape}")
     out = np.empty((airfoils.shape[0], 1, spec.H, spec.W), dtype=np.float32)
     for i in range(airfoils.shape[0]):
         out[i] = airfoil_to_sdf(airfoils[i], spec)
@@ -243,7 +243,8 @@ class SDFAutoencoder(nn.Module):
     """    
 
     def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
-        assert sdf.ndim == 4 and sdf.shape[1] == 1, "Expected [B,1,H,W]"
+        if sdf.ndim != 4 or sdf.shape[1] != 1:
+            raise ValueError(f"Expected sdf with shape [B,1,H,W], got {tuple(sdf.shape)}")
         h = self.enc(sdf)
         h = h.flatten(start_dim=1)
         return self.enc_fc(h)
