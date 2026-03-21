@@ -157,6 +157,7 @@ def evaluate_block_a_b(
     step_compression: int,
     step_clip=None,
     batch_size: int = 32,
+    delta_scale: float = 1.0,
 ):
     unet.eval()
 
@@ -199,6 +200,7 @@ def evaluate_block_a_b(
                 max_steps=rollout_steps,
                 stop_threshold=step_stop_threshold,
                 step_clip=step_clip,
+                delta_scale=delta_scale,
             )
 
             if len(delta_predictions) == 0:
@@ -259,6 +261,7 @@ def evaluate_block_a_b(
                 "contour_extraction_ok": stats_gen is not None,
                 "optimizer_steps_used": used_steps,
                 "step_compression": int(step_compression),
+                "step_scale": float(step_scale),
             }
             if stats_gen is not None:
                 row.update({f"gen_{k}": float(v) for k, v in stats_gen.items()})

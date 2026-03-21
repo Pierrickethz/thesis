@@ -90,7 +90,9 @@ MAX_INFERENCE_STEPS = 10
 STEP_STOP_THRESHOLD = 1e-3
 USE_NOISE_AUGMENTATION = True
 NOISE_AUG_FACTOR = 1.0 / 3.0
-STEP_CLIP = None
+STEP_SCALE = 0.15
+STEP_CLIP = 0.02
+MODEL_B_CHECKPOINT_TAG = "delta_traj_v1"
 
 
 class TrajectoryStepDataset(Dataset):
@@ -246,14 +248,16 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
 @torch.no_grad()
 def run_iterative_optimization_b(model, sampler, x_seed, c, step_scale,
-                                 max_steps=20, stop_threshold=1e-3, step_clip=None):
+                                 max_steps=20, stop_threshold=1e-3, step_clip=None,
+                                 delta_scale: float = 1.0):
     x_curr = x_seed.clone()
     trajectory = [x_curr.clone()]
     delta_predictions = []
-    alpha_curr = c[:, 3:4].clone()
+    alpha_fixed = c[:, 3:4].clone()
 
     for _ in range(max_steps):
-        delta_pred, alpha_curr = sampler.sample(model=model, x_curr=x_curr, c=c, alpha_start=alpha_curr)
+        delta_pred_norm, _ = sampler.sample(model=model, x_curr=x_curr, c=c, alpha_start=alpha_fixed)
+        delta_pred = delta_pred_norm * delta_scale
         if step_clip is not None:
             delta_pred = torch.clamp(delta_pred, -step_clip, step_clip)
 
@@ -266,7 +270,7 @@ def run_iterative_optimization_b(model, sampler, x_seed, c, step_scale,
         if step_norm < stop_threshold:
             break
 
-    return x_curr, alpha_curr, trajectory, delta_predictions
+    return x_curr, alpha_fixed, trajectory, delta_predictions
 
 
 def main(prepared):
@@ -312,22 +316,24 @@ def main(prepared):
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction]
+        train_delta_np = train_trajectory["pair_delta_sdf_np"][train_idx]
+        delta_scale = max(1e-6, float(np.std(train_delta_np)))
 
         train_dataset = TrajectoryStepDataset(
             train_trajectory["pair_curr_sdf_np"][train_idx],
-            train_trajectory["pair_delta_sdf_np"][train_idx],
+            train_trajectory["pair_delta_sdf_np"][train_idx] / delta_scale,
             train_trajectory["pair_next_sdf_np"][train_idx],
             train_trajectory["pair_conditions_np"][train_idx],
         )
         val_dataset = TrajectoryStepDataset(
             val_trajectory["pair_curr_sdf_np"],
-            val_trajectory["pair_delta_sdf_np"],
+            val_trajectory["pair_delta_sdf_np"] / delta_scale,
             val_trajectory["pair_next_sdf_np"],
             val_trajectory["pair_conditions_np"],
         )
         test_dataset = TrajectoryStepDataset(
             test_trajectory["pair_curr_sdf_np"],
-            test_trajectory["pair_delta_sdf_np"],
+            test_trajectory["pair_delta_sdf_np"] / delta_scale,
             test_trajectory["pair_next_sdf_np"],
             test_trajectory["pair_conditions_np"],
         )
@@ -355,8 +361,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / "model_b_unet.pt"
-        history_path = checkpoint_dir / "model_b_unet_history.json"
+        checkpoint_path = checkpoint_dir / f"model_b_unet_{MODEL_B_CHECKPOINT_TAG}.pt"
+        history_path = checkpoint_dir / f"model_b_unet_history_{MODEL_B_CHECKPOINT_TAG}.json"
 
         if FORCE_TRAIN and checkpoint_path.exists():
             checkpoint_path.unlink()
@@ -379,7 +385,8 @@ def main(prepared):
         save_json(history, metrics_dir / "training_history_b.json")
 
         test_metrics = test_evaluation_b(unet, sampler, test_loader, device, T)
-        test_metrics["step_scale"] = 1.0
+        test_metrics["step_scale"] = STEP_SCALE
+        test_metrics["delta_scale"] = delta_scale
         save_json(test_metrics, metrics_dir / "test_noise_metrics_b.json")
 
         if SAVE_TRAINING_PLOTS:
@@ -397,12 +404,13 @@ def main(prepared):
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
             iterative_optimizer=run_iterative_optimization_b,
-            step_scale=1.0,
+            step_scale=STEP_SCALE,
             max_inference_steps=MAX_INFERENCE_STEPS,
             step_stop_threshold=STEP_STOP_THRESHOLD,
             step_compression=STEP_COMPRESSION,
             step_clip=STEP_CLIP,
             batch_size=BATCH_SIZE,
+            delta_scale=delta_scale,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
@@ -430,12 +438,13 @@ def main(prepared):
                 unet=unet,
                 spec=spec,
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                step_scale=1.0,
+                step_scale=STEP_SCALE,
                 plot_dir=plot_dir,
                 filename="reverse_diffusion_sdf_b.png",
                 max_outer_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
+                delta_scale=delta_scale,
             )
 
             plot_true_vs_generated_airfoils_b(
@@ -450,12 +459,13 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_airfoils_b.png",
                 iterative_optimizer=run_iterative_optimization_b,
-                step_scale=1.0,
+                step_scale=STEP_SCALE,
                 max_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
                 n_samples=4,
                 seed=SEED,
+                delta_scale=delta_scale,
             )
             plot_trajectory_airfoils_b(
                 init_sdf=test_trajectory["case_init_sdf_np"],
@@ -468,13 +478,14 @@ def main(prepared):
                 device=device,
                 filename="trajectory_airfoils_b.png",
                 iterative_optimizer=run_iterative_optimization_b,
-                step_scale=1.0,
+                step_scale=STEP_SCALE,
                 max_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
                 n_samples=4,
                 seed=SEED,
                 step_compression=STEP_COMPRESSION,
+                delta_scale=delta_scale,
             )
 
         save_json({
@@ -493,9 +504,11 @@ def main(prepared):
             "n_test_pairs_total": int(test_trajectory["num_pairs"]),
             "n_test_cases_total": int(test_trajectory["num_cases"]),
             "seed": SEED,
-            "step_scale": 1.0,
+            "step_scale": STEP_SCALE,
+            "delta_scale": delta_scale,
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
+            "checkpoint_tag": MODEL_B_CHECKPOINT_TAG,
         }, output_dir / "run_metadata.json")
     finally:
         sys.stdout = old_stdout

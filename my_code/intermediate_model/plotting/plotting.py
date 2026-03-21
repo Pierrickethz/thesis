@@ -159,7 +159,8 @@ def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfo
 def plot_reverse_diffusion_b(x_curr, c_tensor, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
                              snapshot_steps=(99, 50, 10, 0), max_outer_steps: int = 10,
-                             stop_threshold: float = 1e-3, step_clip=None):
+                             stop_threshold: float = 1e-3, step_clip=None,
+                             delta_scale: float = 1.0):
     alpha_curr = c_tensor[:, 3:4].clone()
     x_step = x_curr.clone()
     outer_snapshots = []
@@ -198,7 +199,7 @@ def plot_reverse_diffusion_b(x_curr, c_tensor, sampler, unet, spec, sdf_to_airfo
     colorbar_im = None
     for row_idx, outer_data in enumerate(outer_snapshots):
         for col_idx, step in enumerate(snapshot_steps):
-            next_state = outer_data["x_prev"][0:1] + outer_data["snapshots"][step]["x"][0:1] * step_scale
+            next_state = outer_data["x_prev"][0:1] + outer_data["snapshots"][step]["x"][0:1] * step_scale * delta_scale
             sdf_img = next_state[0, 0].detach().cpu().numpy()
             title = f"step {row_idx + 1} | t={step}"
             im = _plot_sdf_snapshot_row(
@@ -313,7 +314,8 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
 def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                       plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                       step_scale: float, max_steps: int, stop_threshold: float,
-                                      step_clip=None, n_samples: int = 5, seed: int = 42):
+                                      step_clip=None, n_samples: int = 5, seed: int = 42,
+                                      delta_scale: float = 1.0):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -332,6 +334,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
         max_steps=max_steps,
         stop_threshold=stop_threshold,
         step_clip=step_clip,
+        delta_scale=delta_scale,
     )
     final_pred_np = final_pred.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
@@ -360,7 +363,8 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
                                plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                step_scale: float, max_steps: int, stop_threshold: float,
                                step_clip=None, n_samples: int = 4, seed: int = 42,
-                               step_compression: int = 3):
+                               step_compression: int = 3,
+                               delta_scale: float = 1.0):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -378,6 +382,7 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
         max_steps=max_steps,
         stop_threshold=stop_threshold,
         step_clip=step_clip,
+        delta_scale=delta_scale,
     )
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
 

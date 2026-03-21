@@ -77,6 +77,7 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
+MODEL_A_CHECKPOINT_TAG = "init_to_final_v1"
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -359,8 +360,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / 'model_a_unet.pt'
-        history_path = checkpoint_dir / 'model_a_unet_history.json'
+        checkpoint_path = checkpoint_dir / f'model_a_unet_{MODEL_A_CHECKPOINT_TAG}.pt'
+        history_path = checkpoint_dir / f'model_a_unet_history_{MODEL_A_CHECKPOINT_TAG}.json'
 
         #history saving
         if FORCE_TRAIN and checkpoint_path.exists():
@@ -456,6 +457,7 @@ def main(prepared):
             'cache_target_test': str(cache_target_test),
             'pair_counts': pair_counts,
             'seed': SEED,
+            'checkpoint_tag': MODEL_A_CHECKPOINT_TAG,
         }, output_dir / 'run_metadata.json')
     finally:
         sys.stdout = old_stdout

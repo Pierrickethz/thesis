@@ -13,6 +13,7 @@ from plotting.pipeline_plots import cleanup_individual_plots, plot_image_overvie
 
 
 fractions = [100, 75, 50, 25, 10]
+model_b_fractions = [100]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
@@ -377,7 +378,7 @@ def run_model_a_pipeline(prepared_a):
 
 
 def run_model_b_pipeline(prepared_b):
-    for fraction in fractions:
+    for fraction in model_b_fractions:
         print(f"\nRunning Model B fraction {fraction}%")
         model_b.OPT_DATA_DIR = str(data_dir_b)
         model_b.CACHE_DIR = str(cache_dir_b)
