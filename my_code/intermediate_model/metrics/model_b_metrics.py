@@ -163,10 +163,14 @@ def evaluate_block_a_b(
 
     step_mse_sum = 0.0
     step_mae_sum = 0.0
+    init_sdf_mse_sum = 0.0
+    init_sdf_mae_sum = 0.0
     final_sdf_mse_sum = 0.0
     final_sdf_mae_sum = 0.0
     aoa_mae_sum = 0.0
     aoa_rmse_sum = 0.0
+    improved_over_init_count = 0
+    relative_improvement_sum = 0.0
     n_gen = 0
     contour_ok = 0
     optimizer_steps_total = 0
@@ -214,12 +218,23 @@ def evaluate_block_a_b(
 
             step_mse_sum += F.mse_loss(pred_step, true_step, reduction="sum").item()
             step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
+            init_sdf_mse_sum += F.mse_loss(single_init, single_final, reduction="sum").item()
+            init_sdf_mae_sum += F.l1_loss(single_init, single_final, reduction="sum").item()
             final_sdf_mse_sum += F.mse_loss(final_pred, single_final, reduction="sum").item()
             final_sdf_mae_sum += F.l1_loss(final_pred, single_final, reduction="sum").item()
             alpha_true = single_c[:, 3:4]
             aoa_mae_sum += F.l1_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             optimizer_steps_total += used_steps
+
+            init_target_l1 = F.l1_loss(single_init, single_final, reduction="mean").item()
+            gen_target_l1 = F.l1_loss(final_pred, single_final, reduction="mean").item()
+            init_target_mse = F.mse_loss(single_init, single_final, reduction="mean").item()
+            gen_target_mse = F.mse_loss(final_pred, single_final, reduction="mean").item()
+            gen_closer_than_init = gen_target_l1 < init_target_l1
+            improved_over_init_count += int(gen_closer_than_init)
+            relative_improvement = 1.0 - (gen_target_l1 / max(init_target_l1, 1e-8))
+            relative_improvement_sum += relative_improvement
 
             final_pred_np = final_pred.detach().cpu().numpy()
             x_final_np = single_final.detach().cpu().numpy()
@@ -262,6 +277,12 @@ def evaluate_block_a_b(
                 "optimizer_steps_used": used_steps,
                 "step_compression": int(step_compression),
                 "step_scale": float(step_scale),
+                "init_target_sdf_l1_distance": float(init_target_l1),
+                "gen_target_sdf_l1_distance": float(gen_target_l1),
+                "init_target_sdf_mse_distance": float(init_target_mse),
+                "gen_target_sdf_mse_distance": float(gen_target_mse),
+                "gen_closer_than_init": bool(gen_closer_than_init),
+                "relative_distance_improvement": float(relative_improvement),
             }
             if stats_gen is not None:
                 row.update({f"gen_{k}": float(v) for k, v in stats_gen.items()})
@@ -277,8 +298,12 @@ def evaluate_block_a_b(
     num_sdf_values = n_gen * sdf_numel
     block_a_metrics = {
         "generated_samples": int(n_gen),
-        "sdf_mse": float(final_sdf_mse_sum / num_sdf_values),
-        "sdf_mae": float(final_sdf_mae_sum / num_sdf_values),
+        "init_to_target_sdf_mse_distance": float(init_sdf_mse_sum / num_sdf_values),
+        "init_to_target_sdf_l1_distance": float(init_sdf_mae_sum / num_sdf_values),
+        "gen_to_target_sdf_mse_distance": float(final_sdf_mse_sum / num_sdf_values),
+        "gen_to_target_sdf_l1_distance": float(final_sdf_mae_sum / num_sdf_values),
+        "gen_closer_than_init_rate": float(improved_over_init_count / n_gen),
+        "mean_relative_distance_improvement": float(relative_improvement_sum / n_gen),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),
         "contour_extraction_success_rate": float(contour_ok / n_gen),

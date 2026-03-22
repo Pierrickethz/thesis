@@ -83,13 +83,16 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
     g.manual_seed(seed)
     eps = torch.randn(sdf_vis.shape, generator=g, device=device)
 
-    fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
-    for i, step in enumerate(snapshot_steps):
+    columns = [("clean x0", sdf_vis[0, 0].detach().cpu().numpy())]
+    for step in snapshot_steps:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, sdf_vis.shape)
         x_noisy = torch.sqrt(alpha_bar_t) * sdf_vis + torch.sqrt(1.0 - alpha_bar_t) * eps
-        sdf_img = x_noisy[0, 0].detach().cpu().numpy()
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, f"t={step}")
+        columns.append((f"t={step}", x_noisy[0, 0].detach().cpu().numpy()))
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    for i, (title, sdf_img) in enumerate(columns):
+        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
@@ -141,13 +144,16 @@ def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfo
     g.manual_seed(seed)
     eps = torch.randn(delta_tensor.shape, generator=g, device=device)
 
-    fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
-    for i, step in enumerate(snapshot_steps):
+    columns = [("clean x0", (curr_tensor + delta_tensor)[0, 0].detach().cpu().numpy())]
+    for step in snapshot_steps:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_tensor.shape)
         delta_noisy = torch.sqrt(alpha_bar_t) * delta_tensor + torch.sqrt(1.0 - alpha_bar_t) * eps
-        sdf_img = (curr_tensor + delta_noisy)[0, 0].detach().cpu().numpy()
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, f"t={step}")
+        columns.append((f"t={step}", (curr_tensor + delta_noisy)[0, 0].detach().cpu().numpy()))
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    for i, (title, sdf_img) in enumerate(columns):
+        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
