@@ -69,7 +69,7 @@ EPOCHS = 1000
 LR = 1e-4
 H = 64
 W = 64
-T = 50
+T = 30
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
@@ -78,7 +78,7 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
-MODEL_A_CHECKPOINT_TAG = "init_to_final_t50_e1000_64x64_v6"
+MODEL_A_CHECKPOINT_TAG = "init_to_final_t30_e1000_64x64_v7"
 A_START_X = 1e-5
 A_END_X = 1.5e-3
 A_START_ALPHA = 1e-5
@@ -436,6 +436,7 @@ def main(prepared):
             )
             plot_reverse_diffusion_a(
                 init_sdf_val=init_sdf_val_for_plot,
+                target_sdf_val=target_sdf_val_for_plot,
                 c_val=c_val_np,
                 sampler=sampler,
                 unet=unet,

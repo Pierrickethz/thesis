@@ -101,14 +101,15 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
     plt.close(fig)
 
 
-def plot_reverse_diffusion_a(init_sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
+def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(49, 30, 20, 10, 5, 0)):
+                             snapshot_steps=(29, 20, 10, 5, 2, 0)):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
-    sdf_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
+    init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
+    target_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
 
-    x0_cond = torch.from_numpy(sdf_sample).to(device).float()
+    x0_cond = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
     _, _, snapshots = sampler.sample(
@@ -119,10 +120,13 @@ def plot_reverse_diffusion_a(init_sdf_val, c_val, sampler, unet, spec, sdf_to_ai
         return_snapshots=True,
     )
 
-    fig, ax = plt.subplots(2, len(snapshot_steps), figsize=(20, 3.8))
-    for i, step in enumerate(snapshot_steps):
-        sdf_img = snapshots[step]["x"][0, 0].detach().cpu().numpy()
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, f"t={step}")
+    columns = [("clean target", target_sample[0, 0])]
+    for step in snapshot_steps:
+        columns.append((f"t={step}", snapshots[step]["x"][0, 0].detach().cpu().numpy()))
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    for i, (title, sdf_img) in enumerate(columns):
+        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
