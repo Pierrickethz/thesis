@@ -83,8 +83,14 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
     g.manual_seed(seed)
     eps = torch.randn(sdf_vis.shape, generator=g, device=device)
 
-    columns = [("clean x0", sdf_vis[0, 0].detach().cpu().numpy())]
+    valid_steps = []
     for step in snapshot_steps:
+        step_i = int(step)
+        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+            valid_steps.append(step_i)
+
+    columns = [("clean x0", sdf_vis[0, 0].detach().cpu().numpy())]
+    for step in valid_steps:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, sdf_vis.shape)
         x_noisy = torch.sqrt(alpha_bar_t) * sdf_vis + torch.sqrt(1.0 - alpha_bar_t) * eps
@@ -112,16 +118,22 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
     x0_cond = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
+    valid_steps = []
+    for step in snapshot_steps:
+        step_i = int(step)
+        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+            valid_steps.append(step_i)
+
     _, _, snapshots = sampler.sample(
         model=unet,
         x0_cond=x0_cond,
         c=c_tensor,
-        snapshot_steps=snapshot_steps,
+        snapshot_steps=valid_steps,
         return_snapshots=True,
     )
 
     columns = [("clean target", target_sample[0, 0])]
-    for step in snapshot_steps:
+    for step in valid_steps:
         columns.append((f"t={step}", snapshots[step]["x"][0, 0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
