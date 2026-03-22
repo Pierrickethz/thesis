@@ -39,6 +39,7 @@ force_train = True
 
 batch_size = 32
 epochs = 100
+epochs_a = 1000
 lr = 1e-4
 H = 64
 W = 64
@@ -358,7 +359,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
         model_a.SEED = seed
         model_a.BATCH_SIZE = batch_size
-        model_a.EPOCHS = epochs
+        model_a.EPOCHS = epochs_a
         model_a.LR = lr
         model_a.H = H
         model_a.W = W
@@ -370,6 +371,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.FORCE_TRAIN = force_train
         model_a.SAVE_TRAINING_PLOTS = False
         model_a.SAVE_DIFFUSION_PLOTS = True
+        print(f"Model A config: epochs={model_a.EPOCHS}, T={model_a.T}, H={model_a.H}, W={model_a.W}, clamp={model_a.CLAMP}")
         model_a.main(prepared_a)
 
     create_fraction_overviews(output_root_a, "a")
