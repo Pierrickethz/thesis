@@ -1,7 +1,8 @@
 import math
+
 import torch
-from torch import nn
 import torch.nn.functional as F
+from torch import nn
 
 
 def time_embed(t, dim, device=None):
@@ -21,42 +22,33 @@ def time_embed(t, dim, device=None):
     return emb
 
 
-class BuildBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, emb_dim):
+class ConditionalResBlock(nn.Module):
+    def __init__(self, in_ch, out_ch, emb_dim, cond_dim):
         super().__init__()
         self.conv1 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
         self.conv2 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1)
+        self.norm1 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
+        self.norm2 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
         self.act = nn.GELU()
+
         self.emb_proj = nn.Linear(emb_dim, out_ch)
+        self.cond_proj = nn.Linear(cond_dim, out_ch)
         self.skip = nn.Conv2d(in_ch, out_ch, kernel_size=1) if in_ch != out_ch else nn.Identity()
 
-    def forward(self, x, emb):
+    def forward(self, x, emb, cond_vec):
+        cond_bias = self.emb_proj(emb) + self.cond_proj(cond_vec)
+        cond_bias = cond_bias.unsqueeze(-1).unsqueeze(-1)
+
         h = self.conv1(x)
-        h = h + self.emb_proj(emb).unsqueeze(-1).unsqueeze(-1)
+        h = self.norm1(h + cond_bias)
         h = self.act(h)
         h = self.conv2(h)
+        h = self.norm2(h + cond_bias)
         h = self.act(h)
         return h + self.skip(x)
 
 
 class SimpleUNetAoAInit_a(nn.Module):
-    """
-    Direct SDF diffusion model for Model A.
-
-    Inputs
-    ------
-    x      : noisy SDF,        [B, 1, H, W]
-    alpha  : noisy AoA,        [B, 1]
-    c      : condition vector, [B, c_dim]
-    x0     : conditioning SDF, [B, 1, H, W]
-    t      : timestep,         [B]
-
-    Outputs
-    -------
-    sdf_noise_pred   : predicted SDF noise,  [B, 1, H, W]
-    alpha_noise_pred : predicted AoA noise,  [B, 1]
-    """
-
     def __init__(
         self,
         H=32,
@@ -82,7 +74,12 @@ class SimpleUNetAoAInit_a(nn.Module):
             nn.Linear(cond_dim, cond_dim),
             nn.GELU(),
         )
-
+        self.alpha_mlp = nn.Sequential(
+            nn.Linear(1, cond_dim),
+            nn.GELU(),
+            nn.Linear(cond_dim, cond_dim),
+            nn.GELU(),
+        )
         self.emb_mlp = nn.Sequential(
             nn.Linear(time_dim + cond_dim, hid_dim),
             nn.GELU(),
@@ -90,26 +87,34 @@ class SimpleUNetAoAInit_a(nn.Module):
             nn.GELU(),
         )
 
-        # input channels:
-        # x      -> 1 noisy sdf
-        # x0     -> 1 conditioning sdf
-        # alpha  -> 1 repeated over HxW
-        # c_emb  -> cond_dim repeated over HxW
         in_ch = x_channels + x_channels + 1 + cond_dim
-
         self.in_conv = nn.Conv2d(in_ch, hid_dim, kernel_size=3, padding=1)
-        self.down1 = BuildBlock(hid_dim, hid_dim, hid_dim)
+
+        block_cond_dim = cond_dim * 2
+        self.down1 = ConditionalResBlock(hid_dim, hid_dim, hid_dim, block_cond_dim)
         self.pool1 = nn.AvgPool2d(2)
-        self.down2 = BuildBlock(hid_dim, hid_dim * 2, hid_dim)
+        self.down2 = ConditionalResBlock(hid_dim, hid_dim * 2, hid_dim, block_cond_dim)
         self.pool2 = nn.AvgPool2d(2)
-        self.mid = BuildBlock(hid_dim * 2, hid_dim * 2, hid_dim)
-        self.dec2 = BuildBlock(hid_dim * 4, hid_dim, hid_dim)
-        self.dec1 = BuildBlock(hid_dim * 2, hid_dim, hid_dim)
-        self.sdf_head = nn.Conv2d(hid_dim, x_channels, kernel_size=1)
+        self.down3 = ConditionalResBlock(hid_dim * 2, hid_dim * 4, hid_dim, block_cond_dim)
+        self.pool3 = nn.AvgPool2d(2)
+
+        self.mid = ConditionalResBlock(hid_dim * 4, hid_dim * 4, hid_dim, block_cond_dim)
+
+        self.dec3 = ConditionalResBlock(hid_dim * 8, hid_dim * 2, hid_dim, block_cond_dim)
+        self.dec2 = ConditionalResBlock(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
+        self.dec1 = ConditionalResBlock(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
+
+        self.sdf_head = nn.Sequential(
+            nn.Conv2d(hid_dim, hid_dim, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hid_dim, x_channels, kernel_size=1),
+        )
         self.alpha_head = nn.Sequential(
             nn.AdaptiveAvgPool2d((1, 1)),
             nn.Flatten(),
-            nn.Linear(hid_dim, 1),
+            nn.Linear(hid_dim, hid_dim // 2),
+            nn.GELU(),
+            nn.Linear(hid_dim // 2, 1),
         )
 
     def infer(self, x, alpha, c, x0, t):
@@ -121,8 +126,9 @@ class SimpleUNetAoAInit_a(nn.Module):
 
         t_emb = time_embed(t, self.time_dim, device=x.device)
         c_emb = self.c_mlp(c)
-        emb = torch.cat([t_emb, c_emb], dim=1)
-        emb = self.emb_mlp(emb)
+        alpha_emb = self.alpha_mlp(alpha.view(B, 1))
+        cond_vec = torch.cat([c_emb, alpha_emb], dim=1)
+        emb = self.emb_mlp(torch.cat([t_emb, c_emb], dim=1))
 
         alpha_map = alpha.view(B, 1, 1, 1).expand(B, 1, H, W)
         c_map = c_emb.unsqueeze(-1).unsqueeze(-1).expand(B, self.cond_dim, H, W)
@@ -130,19 +136,28 @@ class SimpleUNetAoAInit_a(nn.Module):
         h = torch.cat([x, x0, alpha_map, c_map], dim=1)
         h = self.in_conv(h)
 
-        s1 = self.down1(h, emb)
+        s1 = self.down1(h, emb, cond_vec)
         h = self.pool1(s1)
-        s2 = self.down2(h, emb)
+
+        s2 = self.down2(h, emb, cond_vec)
         h = self.pool2(s2)
-        h = self.mid(h, emb)
+
+        s3 = self.down3(h, emb, cond_vec)
+        h = self.pool3(s3)
+
+        h = self.mid(h, emb, cond_vec)
+
+        h = F.interpolate(h, size=s3.shape[-2:], mode="nearest")
+        h = torch.cat([h, s3], dim=1)
+        h = self.dec3(h, emb, cond_vec)
 
         h = F.interpolate(h, size=s2.shape[-2:], mode="nearest")
         h = torch.cat([h, s2], dim=1)
-        h = self.dec2(h, emb)
+        h = self.dec2(h, emb, cond_vec)
 
         h = F.interpolate(h, size=s1.shape[-2:], mode="nearest")
         h = torch.cat([h, s1], dim=1)
-        h = self.dec1(h, emb)
+        h = self.dec1(h, emb, cond_vec)
 
         sdf_noise_pred = self.sdf_head(h)
         alpha_noise_pred = self.alpha_head(h)

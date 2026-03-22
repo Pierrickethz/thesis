@@ -41,6 +41,46 @@ def plot_loss_overview(output_root, fractions, history_filename="training_histor
     plt.close(fig)
 
 
+def plot_fraction_metric_overview(output_root, fractions, metric_key, metric_filename,
+                                  save_name, title, ylabel):
+    x_vals = []
+    y_vals = []
+
+    for fraction in fractions:
+        metric_path = output_root / f"frac{fraction}" / "metrics" / metric_filename
+        if not metric_path.exists():
+            continue
+
+        with open(metric_path, "r", encoding="utf-8") as f:
+            metrics = json.load(f)
+
+        metric_value = metrics.get(metric_key)
+        if metric_value is None:
+            continue
+
+        x_vals.append(float(fraction))
+        y_vals.append(float(metric_value))
+
+    fig, ax = plt.subplots(1, 1, figsize=(8.2, 5.0))
+    if x_vals:
+        ax.plot(x_vals, y_vals, marker="o", linewidth=2)
+        for x_val, y_val in zip(x_vals, y_vals):
+            ax.annotate(f"{y_val:.3e}", (x_val, y_val), textcoords="offset points", xytext=(0, 8),
+                        ha="center", fontsize=9)
+    else:
+        ax.text(0.5, 0.5, "missing", ha="center", va="center", transform=ax.transAxes)
+
+    ax.set_title(title)
+    ax.set_xlabel("Training Fraction (%)")
+    ax.set_ylabel(ylabel)
+    ax.grid(alpha=0.3)
+    ax.set_xticks(fractions)
+
+    fig.tight_layout()
+    fig.savefig(output_root / save_name, dpi=220)
+    plt.close(fig)
+
+
 def plot_image_overview(output_root, fractions, filename, save_name):
     fig, axes = plt.subplots(len(fractions), 1, figsize=(22, 5.6 * len(fractions)))
     if len(fractions) == 1:

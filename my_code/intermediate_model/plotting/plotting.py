@@ -109,7 +109,7 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
 
 def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(29, 20, 10, 5, 2, 0)):
+                             snapshot_steps=(49, 30, 20, 10, 5, 0)):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
     target_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
@@ -149,7 +149,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
 
 def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(0, 10, 30, 50, 79, 99), seed: int = 0):
+                             snapshot_steps=(0, 5, 10, 20, 30, 49), seed: int = 0):
     idx = max(0, min(idx, len(delta_sdf) - 1))
     curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
     delta_sample = np.asarray(delta_sdf[idx:idx + 1], dtype=np.float32)
@@ -160,8 +160,14 @@ def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfo
     g.manual_seed(seed)
     eps = torch.randn(delta_tensor.shape, generator=g, device=device)
 
-    columns = [("clean x0", (curr_tensor + delta_tensor)[0, 0].detach().cpu().numpy())]
+    valid_steps = []
     for step in snapshot_steps:
+        step_i = int(step)
+        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+            valid_steps.append(step_i)
+
+    columns = [("clean x0", (curr_tensor + delta_tensor)[0, 0].detach().cpu().numpy())]
+    for step in valid_steps:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_tensor.shape)
         delta_noisy = torch.sqrt(alpha_bar_t) * delta_tensor + torch.sqrt(1.0 - alpha_bar_t) * eps
@@ -180,21 +186,27 @@ def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfo
 
 def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
-                             snapshot_steps=(50, 10, 0), step_clip=None,
+                             snapshot_steps=(49, 30, 20, 10, 5, 0), step_clip=None,
                              delta_scale: float = 1.0):
     alpha_curr = c_tensor[:, 3:4].clone()
+    valid_steps = []
+    for step in snapshot_steps:
+        step_i = int(step)
+        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+            valid_steps.append(step_i)
+
     _, _, snapshots = sampler.sample(
         model=unet,
         x_curr=x_curr,
         c=c_tensor,
         alpha_start=alpha_curr,
-        snapshot_steps=snapshot_steps,
+        snapshot_steps=valid_steps,
         return_snapshots=True,
     )
 
     columns = [x_next_true.detach().cpu().numpy()]
     titles = ["target next"]
-    for step in snapshot_steps:
+    for step in valid_steps:
         next_state = x_curr[0:1] + snapshots[step]["x"][0:1] * step_scale * delta_scale
         if step_clip is not None:
             next_state = torch.clamp(next_state, -step_clip, step_clip)

@@ -172,6 +172,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
 
     geom_gen_list = []
     geom_true_list = []
+    contour_ok = 0
     rows = []
     sdf_numel = None
     diagnostic_rows = []
@@ -232,6 +233,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
                 if stats_gen is not None:
+                    contour_ok += 1
                     geom_gen_list.append(stats_gen)
                 if stats_true is not None:
                     geom_true_list.append(stats_true)
@@ -242,6 +244,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     'aoa_pred': float(alpha_final_np[i]),
                     'geom_gen_ok': stats_gen is not None,
                     'geom_true_ok': stats_true is not None,
+                    'contour_extraction_ok': stats_gen is not None,
                 }
 
                 gen_sdf_stats = sdf_value_stats(gen_sdf_np[i])
@@ -269,6 +272,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
         'sdf_mae': float(sdf_mae_sum / num_sdf_values),
         'aoa_mae': float(aoa_mae_sum / n_gen),
         'aoa_rmse': float((aoa_rmse_sum / n_gen) ** 0.5),
+        'contour_extraction_success_rate': float(contour_ok / n_gen),
         'airfoil_statistics_generated_vs_true': {
             'max_thickness_generated': mean_stat(geom_gen_list, 'max_thickness'),
             'max_thickness_true': mean_stat(geom_true_list, 'max_thickness'),

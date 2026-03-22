@@ -8,7 +8,12 @@ import pandas as pd
 from components import SDF
 from models import model_a as model_a
 from models import model_b as model_b
-from plotting.pipeline_plots import cleanup_individual_plots, plot_image_overview, plot_loss_overview
+from plotting.pipeline_plots import (
+    cleanup_individual_plots,
+    plot_fraction_metric_overview,
+    plot_image_overview,
+    plot_loss_overview,
+)
 
 
 fractions = [100, 75, 50, 25, 10]
@@ -40,11 +45,11 @@ force_train = True
 batch_size = 32
 epochs = 100
 epochs_a = 1000
-t_a = 30
+t_a = 50
 lr = 1e-4
 H = 64
 W = 64
-T = 1000
+T = 50
 clamp = 0.10
 pad_x_frac = 0.05
 pad_y_frac = 0.10
@@ -413,6 +418,26 @@ def create_fraction_overviews(output_root, model_suffix: str):
         test_filename=f"test_noise_metrics_{model_suffix}.json",
         save_name=f"loss_overview_{model_suffix}.png",
     )
+    if model_suffix == "a":
+        plot_fraction_metric_overview(
+            output_root,
+            fractions,
+            metric_key="sdf_mse",
+            metric_filename="test_noise_metrics_a.json",
+            save_name="sdf_mse_overview_a.png",
+            title="Model A SDF MSE vs Fraction",
+            ylabel="SDF MSE",
+        )
+    elif model_suffix == "b":
+        plot_fraction_metric_overview(
+            output_root,
+            fractions,
+            metric_key="sdf_mse",
+            metric_filename="test_noise_metrics_b.json",
+            save_name="sdf_mse_overview_b.png",
+            title="Model B SDF MSE vs Fraction",
+            ylabel="SDF MSE",
+        )
     plot_image_overview(
         output_root,
         fractions,

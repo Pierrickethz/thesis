@@ -74,7 +74,7 @@ EPOCHS = 100
 LR = 1e-4
 H = 64
 W = 64
-T = 100
+T = 50
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
@@ -91,7 +91,7 @@ USE_NOISE_AUGMENTATION = True
 NOISE_AUG_FACTOR = 1.0 / 3.0
 STEP_SCALE = 0.15
 STEP_CLIP = 0.02
-MODEL_B_CHECKPOINT_TAG = "delta_traj_64x64_v2"
+MODEL_B_CHECKPOINT_TAG = "delta_traj_64x64_t50_deepercond_v4"
 
 
 class TrajectoryStepDataset(Dataset):

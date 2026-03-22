@@ -277,6 +277,8 @@ def evaluate_block_a_b(
                 "optimizer_steps_used": used_steps,
                 "step_compression": int(step_compression),
                 "step_scale": float(step_scale),
+                "sdf_mae": float(gen_target_l1),
+                "sdf_mse": float(gen_target_mse),
                 "init_target_sdf_l1_distance": float(init_target_l1),
                 "gen_target_sdf_l1_distance": float(gen_target_l1),
                 "init_target_sdf_mse_distance": float(init_target_mse),
@@ -298,6 +300,8 @@ def evaluate_block_a_b(
     num_sdf_values = n_gen * sdf_numel
     block_a_metrics = {
         "generated_samples": int(n_gen),
+        "sdf_mse": float(final_sdf_mse_sum / num_sdf_values),
+        "sdf_mae": float(final_sdf_mae_sum / num_sdf_values),
         "init_to_target_sdf_mse_distance": float(init_sdf_mse_sum / num_sdf_values),
         "init_to_target_sdf_l1_distance": float(init_sdf_mae_sum / num_sdf_values),
         "gen_to_target_sdf_mse_distance": float(final_sdf_mse_sum / num_sdf_values),
