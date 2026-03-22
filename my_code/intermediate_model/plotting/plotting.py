@@ -74,7 +74,7 @@ def _plot_sdf_snapshot_row(ax_top, ax_bottom, sdf_img, spec, sdf_to_airfoil_poin
 
 def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(0, 10, 30, 50, 799, 999), seed: int = 0):
+                             snapshot_steps=(0, 5, 10, 20, 30, 49), seed: int = 0):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
     sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     sdf_vis = torch.from_numpy(sdf_sample).to(device).float()
@@ -103,7 +103,7 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
 
 def plot_reverse_diffusion_a(init_sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(999, 799, 50, 30, 10, 0)):
+                             snapshot_steps=(49, 30, 20, 10, 5, 0)):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     sdf_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
     c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
