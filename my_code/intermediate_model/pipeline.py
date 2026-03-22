@@ -40,6 +40,7 @@ force_train = True
 batch_size = 32
 epochs = 100
 epochs_a = 1000
+t_a = 50
 lr = 1e-4
 H = 64
 W = 64
@@ -363,7 +364,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.LR = lr
         model_a.H = H
         model_a.W = W
-        model_a.T = T
+        model_a.T = t_a
         model_a.CLAMP = clamp
         model_a.PAD_X_FRAC = pad_x_frac
         model_a.PAD_Y_FRAC = pad_y_frac
