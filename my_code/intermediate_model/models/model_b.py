@@ -412,6 +412,7 @@ def main(prepared):
             delta_scale=delta_scale,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
+        save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:

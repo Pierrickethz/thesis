@@ -404,6 +404,7 @@ def main(prepared):
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         )
         save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics_a.json')
+        save_json(block_a_metrics, metrics_dir / 'generation_metrics_a.json')
         airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample_a.csv', index=False)
 
         if SAVE_DIFFUSION_PLOTS:

@@ -84,12 +84,9 @@ class SimpleUNetStep_b(nn.Module):
         self.pool1 = nn.AvgPool2d(2)
         self.down2 = ConditionalResBlock(hid_dim, hid_dim * 2, hid_dim, block_cond_dim)
         self.pool2 = nn.AvgPool2d(2)
-        self.down3 = ConditionalResBlock(hid_dim * 2, hid_dim * 4, hid_dim, block_cond_dim)
-        self.pool3 = nn.AvgPool2d(2)
 
-        self.mid = ConditionalResBlock(hid_dim * 4, hid_dim * 4, hid_dim, block_cond_dim)
+        self.mid = ConditionalResBlock(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim)
 
-        self.dec3 = ConditionalResBlock(hid_dim * 8, hid_dim * 2, hid_dim, block_cond_dim)
         self.dec2 = ConditionalResBlock(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
         self.dec1 = ConditionalResBlock(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
 
@@ -127,14 +124,7 @@ class SimpleUNetStep_b(nn.Module):
         s2 = self.down2(h, emb, cond_vec)
         h = self.pool2(s2)
 
-        s3 = self.down3(h, emb, cond_vec)
-        h = self.pool3(s3)
-
         h = self.mid(h, emb, cond_vec)
-
-        h = F.interpolate(h, size=s3.shape[-2:], mode="nearest")
-        h = torch.cat([h, s3], dim=1)
-        h = self.dec3(h, emb, cond_vec)
 
         h = F.interpolate(h, size=s2.shape[-2:], mode="nearest")
         h = torch.cat([h, s2], dim=1)
