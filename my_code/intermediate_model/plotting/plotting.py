@@ -644,19 +644,6 @@ def plot_latent_chain_a_new(
     final_col = decoded_col + 1
     _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
 
-    left_x = ax[contour_sdf_row, 1].get_position().x0 + 0.01
-    right_x = ax[contour_sdf_row, final_col].get_position().x1
-    y_line = ax[contour_sdf_row, 0].get_position().y1 - 0.008
-    fig.add_artist(
-        plt.Line2D(
-            [left_x, right_x],
-            [y_line, y_line],
-            transform=fig.transFigure,
-            color="black",
-            linewidth=1.2,
-        )
-    )
-
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
     plt.savefig(plot_dir / filename, dpi=220)
     plt.close(fig)
