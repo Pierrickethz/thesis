@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from metrics.model_a_metrics import airfoil_statistics, mean_stat, sdf_value_stats
 
 
-def test_evaluation_latent(unet, sampler, sdf_model, test_loader, device: str, T: int, alpha_stats: dict):
+def test_evaluation_latent(unet, sampler, sdf_model, test_loader, device: str, T: int):
     unet.eval()
     sdf_model.eval()
     test_total = 0.0
@@ -19,12 +19,9 @@ def test_evaluation_latent(unet, sampler, sdf_model, test_loader, device: str, T
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            c_batch_norm = c_batch.clone()
-            c_batch_norm[:, 3:4] = (c_batch_norm[:, 3:4] - alpha_stats["mean"]) / alpha_stats["std"]
-
             x0_cond = sdf_model.encode_sdf(init_sdf_batch)
             x_0 = sdf_model.encode_sdf(target_sdf_batch)
-            alpha_0 = c_batch_norm[:, 3:4]
+            alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
@@ -34,7 +31,7 @@ def test_evaluation_latent(unet, sampler, sdf_model, test_loader, device: str, T
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch_norm, x0_cond, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
@@ -56,7 +53,7 @@ def test_evaluation_latent(unet, sampler, sdf_model, test_loader, device: str, T
     }
 
 
-def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, spec, sdf_to_airfoil_points_xy, alpha_stats: dict):
+def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, spec, sdf_to_airfoil_points_xy):
     unet.eval()
     sdf_model.eval()
 
@@ -81,9 +78,6 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            c_batch_norm = c_batch.clone()
-            c_batch_norm[:, 3:4] = (c_batch_norm[:, 3:4] - alpha_stats["mean"]) / alpha_stats["std"]
-
             x0_cond = sdf_model.encode_sdf(init_sdf_batch)
             target_latent = sdf_model.encode_sdf(target_sdf_batch)
             alpha_true = c_batch[:, 3:4]
@@ -91,9 +85,8 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
             gen_latent, alpha_final = sampler.sample(
                 model=unet,
                 x0_cond=x0_cond,
-                c=c_batch_norm,
+                c=c_batch,
             )
-            alpha_final = alpha_final * alpha_stats["std"] + alpha_stats["mean"]
             gen_sdf, _, _ = sdf_model.decode_z(gen_latent)
 
             bs = c_batch.shape[0]

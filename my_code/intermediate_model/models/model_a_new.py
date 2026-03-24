@@ -105,7 +105,7 @@ SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
 MODEL_A_NEW_CHECKPOINT_TAG = "latent_sdfae_b24_t120_e160_v1"
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 3e-3
+A_NEW_END_X = 6e-3
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
@@ -277,7 +277,6 @@ def train_or_load_model_latent(
     T: int,
     num_epochs: int,
     lr: float,
-    alpha_stats: dict,
     save_checkpoint: bool = True,
 ):
     history = {
@@ -316,12 +315,10 @@ def train_or_load_model_latent(
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            c_batch_norm = normalize_condition_tensor(c_batch, alpha_stats)
-
             with torch.no_grad():
                 x0_cond = sdf_model.encode_sdf(init_sdf_batch)
                 x_0 = sdf_model.encode_sdf(target_sdf_batch)
-            alpha_0 = c_batch_norm[:, 3:4]
+            alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
@@ -331,7 +328,7 @@ def train_or_load_model_latent(
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch_norm, x0_cond, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
@@ -365,11 +362,9 @@ def train_or_load_model_latent(
                 c_batch = c_batch.to(device).float()
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
-                c_batch_norm = normalize_condition_tensor(c_batch, alpha_stats)
-
                 x0_cond = sdf_model.encode_sdf(init_sdf_batch)
                 x_0 = sdf_model.encode_sdf(target_sdf_batch)
-                alpha_0 = c_batch_norm[:, 3:4]
+                alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
@@ -379,7 +374,7 @@ def train_or_load_model_latent(
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch_norm, x0_cond, t)
+                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
                     x_noise=x_noise,
                     x_noise_pred=x_noise_pred,
@@ -445,7 +440,6 @@ def main(prepared):
         c_train_np = prepared["c_train_np"]
         c_val_np = prepared["c_val_np"]
         c_test_np = prepared["c_test_np"]
-        alpha_stats = build_alpha_stats(c_train_np)
         spec = prepared["spec"]
         spec_dict = prepared["spec_dict"]
         cache_init_train = prepared["cache_init_train"]
@@ -457,8 +451,6 @@ def main(prepared):
         pair_counts = prepared.get("pair_counts", {})
 
         save_json(spec_dict, metrics_dir / "sdf_spec_a_new.json")
-        save_json(alpha_stats, metrics_dir / "alpha_stats_a_new.json")
-
         train_dataset = AirfoilPairConditionSDFDataset(
             init_airfoils_train_np,
             target_airfoils_train_np,
@@ -527,18 +519,11 @@ def main(prepared):
         latent_cache_target_test = latent_cache_dir / f"target_test_latent_b{SDF_AE_BOTTLENECK_DIM}.npy"
 
         encode_or_load_latents(sdf_model, cache_init_train, latent_cache_init_train, device=device)
-        target_latent_train_np = encode_or_load_latents(sdf_model, cache_target_train, latent_cache_target_train, device=device)
+        encode_or_load_latents(sdf_model, cache_target_train, latent_cache_target_train, device=device)
         encode_or_load_latents(sdf_model, cache_init_val, latent_cache_init_val, device=device)
         encode_or_load_latents(sdf_model, cache_target_val, latent_cache_target_val, device=device)
         encode_or_load_latents(sdf_model, cache_init_test, latent_cache_init_test, device=device)
         encode_or_load_latents(sdf_model, cache_target_test, latent_cache_target_test, device=device)
-
-        latent_stats_np = build_latent_stats(target_latent_train_np)
-        latent_stats = {
-            "mean": torch.from_numpy(latent_stats_np["mean"]).to(device),
-            "std": torch.from_numpy(latent_stats_np["std"]).to(device),
-            "clip_k": latent_stats_np["clip_k"],
-        }
 
         unet = unet2D_a_new.SimpleLatentUNetAoAInit_a_new(
             latent_dim=SDF_AE_BOTTLENECK_DIM,
@@ -556,7 +541,6 @@ def main(prepared):
             end_alpha=A_NEW_END_ALPHA,
             device=device,
         )
-        sampler.latent_stats = latent_stats
 
         checkpoint_path = checkpoint_dir / f"model_a_new_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_new_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
@@ -578,13 +562,12 @@ def main(prepared):
             T=T,
             num_epochs=EPOCHS,
             lr=LR,
-            alpha_stats=alpha_stats,
             save_checkpoint=SAVE_DIFFUSION_CHECKPOINT,
         )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
 
-        test_metrics = test_evaluation_latent(unet, sampler, sdf_model, test_loader, device, T, alpha_stats)
+        test_metrics = test_evaluation_latent(unet, sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
 
         if SAVE_TRAINING_PLOTS:
@@ -602,7 +585,6 @@ def main(prepared):
             device=device,
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            alpha_stats=alpha_stats,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
@@ -647,8 +629,6 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="true_vs_generated_airfoils_a_new.png",
-                alpha_mean=alpha_stats["mean"],
-                alpha_std=alpha_stats["std"],
                 seed=SEED,
             )
             plot_reverse_diffusion_a_new(
@@ -663,8 +643,6 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="reverse_diffusion_latent_a_new.png",
-                alpha_mean=alpha_stats["mean"],
-                alpha_std=alpha_stats["std"],
                 idx=FORWARD_PLOT_IDX,
             )
 
@@ -683,11 +661,6 @@ def main(prepared):
                 "cache_target_test": str(cache_target_test),
                 "pair_counts": pair_counts,
                 "seed": SEED,
-                "alpha_mean": alpha_stats["mean"],
-                "alpha_std": alpha_stats["std"],
-                "latent_clip_k": latent_stats_np["clip_k"],
-                "latent_mean_abs": float(np.mean(np.abs(latent_stats_np["mean"]))),
-                "latent_std_mean": float(np.mean(latent_stats_np["std"])),
                 "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
                 "latent_dim": SDF_AE_BOTTLENECK_DIM,
                 "latent_img_dim": SDF_AE_LATENT_IMG_DIM,

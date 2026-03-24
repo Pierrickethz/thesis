@@ -35,7 +35,6 @@ class SimpleSampler_AoA_a_new:
         self.device = device
         self.schedule_x = SimpleDiffusionSchedule1D(T, start_x, end_x, device=device)
         self.schedule_alpha = SimpleDiffusionSchedule1D(T, start_alpha, end_alpha, device=device)
-        self.latent_stats = None
 
     def loss(
         self,
@@ -62,14 +61,7 @@ class SimpleSampler_AoA_a_new:
         snapshots = {} if return_snapshots else None
         snapshot_steps = set(snapshot_steps or []) if return_snapshots else set()
 
-        if self.latent_stats is not None:
-            mean = self.latent_stats["mean"].to(device)
-            std = self.latent_stats["std"].to(device)
-            clip_k = float(self.latent_stats.get("clip_k", 3.0))
-            x = torch.randn_like(x0_cond) * std + mean
-            x = torch.max(torch.min(x, mean + clip_k * std), mean - clip_k * std)
-        else:
-            x = torch.randn_like(x0_cond)
+        x = torch.randn_like(x0_cond)
         alpha = torch.randn(batch_size, 1, device=device) if alpha_start is None else alpha_start.clone()
 
         if return_snapshots and (self.T - 1) in snapshot_steps:
@@ -86,12 +78,6 @@ class SimpleSampler_AoA_a_new:
             x = (1.0 / torch.sqrt(alpha_t_x)) * (
                 x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
             ) + torch.sqrt(gamma_t_x) * z_x
-            if self.latent_stats is not None:
-                mean = self.latent_stats["mean"].to(device)
-                std = self.latent_stats["std"].to(device)
-                clip_k = float(self.latent_stats.get("clip_k", 3.0))
-                x = torch.max(torch.min(x, mean + clip_k * std), mean - clip_k * std)
-
             gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
             alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
             alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)
