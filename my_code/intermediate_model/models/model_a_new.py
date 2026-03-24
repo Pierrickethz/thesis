@@ -58,8 +58,8 @@ SEED = 42
 BATCH_SIZE = 32
 EPOCHS = 160
 LR = 3e-4
-H = 64
-W = 64
+H = 96
+W = 96
 T = 120
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
@@ -82,7 +82,7 @@ SDF_AE_CHANNELS = (16, 32, 64)
 SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
-SDF_AE_CHECKPOINT_TAG = "64x64_latent128_b32_v1_basemse"
+SDF_AE_CHECKPOINT_TAG = "96x96_latent128_b32_v1_basemse"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
@@ -370,6 +370,7 @@ def train_or_load_model_latent(
 def main(prepared):
     from plotting.plotting import (
         plot_forward_diffusion_a_new,
+        plot_sdf_test_samples,
         plot_reverse_diffusion_a_new,
         plot_sdf_autoencoder_reconstructions,
         plot_training_curves,
@@ -384,6 +385,7 @@ def main(prepared):
     checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "checkpoints" / "model_a_new")
     cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "cache" / "model_a_new")
     plot_dir = ensure_dir(output_dir / "plots")
+    sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
     latent_cache_dir = ensure_dir(cache_dir / "latents")
     log_path = output_dir / "run.log"
@@ -572,6 +574,15 @@ def main(prepared):
                 device=device,
                 filename="sdf_ae_reconstructions_a_new.png",
                 seed=SEED,
+            )
+            plot_sdf_test_samples(
+                sdf_batch=target_sdf_test_for_plot,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=sdf_test_plot_dir,
+                n_samples=5,
+                seed=SEED,
+                prefix="target_sdf_test_a_new",
             )
             plot_forward_diffusion_a_new(
                 target_sdf_val=target_sdf_val_for_plot,

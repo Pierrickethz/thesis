@@ -424,6 +424,58 @@ def plot_sdf_autoencoder_reconstructions(
     )
 
 
+def plot_sdf_test_samples(
+    sdf_batch,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    n_samples: int = 5,
+    seed: int = 42,
+    prefix: str = "sdf_test",
+):
+    plot_dir.mkdir(parents=True, exist_ok=True)
+    n_samples = max(1, min(n_samples, len(sdf_batch)))
+    idx = np.random.RandomState(seed).choice(len(sdf_batch), size=n_samples, replace=False)
+
+    for row_idx, sample_idx in enumerate(idx):
+        sdf_img = np.asarray(sdf_batch[sample_idx, 0], dtype=np.float32)
+        fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+
+        im = ax[0].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+        )
+        ax[0].set_title(f"test sdf #{sample_idx}")
+        ax[0].set_xlabel("x")
+        ax[0].set_ylabel("y")
+        plt.colorbar(im, ax=ax[0], location="left")
+
+        pts = sdf_to_airfoil_points_xy(
+            sdf_img,
+            spec=spec,
+            level=0.0,
+            min_points=10,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        ax[1].axis("equal")
+        ax[1].set_xlim(*AIRFOIL_XLIM)
+        ax[1].set_ylim(*AIRFOIL_YLIM)
+        ax[1].axis("off")
+        ax[1].set_title(f"contour #{sample_idx}")
+        if pts is not None:
+            ax[1].plot(pts[0], pts[1], color="#9467bd", linewidth=2.0)
+        else:
+            plot_near_zero_band(ax[1], sdf_img, spec)
+
+        plt.tight_layout()
+        plt.savefig(plot_dir / f"{prefix}_{row_idx:02d}_idx{sample_idx}.png", dpi=220)
+        plt.close(fig)
+
+
 def plot_forward_diffusion_a_new(
     target_sdf_val,
     sdf_model,
