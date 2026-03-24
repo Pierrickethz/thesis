@@ -377,6 +377,210 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
     )
 
 
+def _decode_latent_batch(sdf_model, latent_tensor):
+    with torch.no_grad():
+        sdf_tensor, _, _ = sdf_model.decode_z(latent_tensor)
+    return sdf_tensor.detach().cpu().numpy()
+
+
+def plot_sdf_autoencoder_reconstructions(
+    sdf_batch,
+    sdf_model,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    n_samples: int = 5,
+    seed: int = 42,
+):
+    n_samples = max(1, min(n_samples, len(sdf_batch)))
+    idx = np.random.RandomState(seed).choice(len(sdf_batch), size=n_samples, replace=False)
+    sdf_sample = np.asarray(sdf_batch[idx], dtype=np.float32)
+    sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
+
+    with torch.no_grad():
+        latent = sdf_model.encode_sdf(sdf_tensor)
+        recon_sdf, _, _ = sdf_model.decode_z(latent)
+
+    recon_np = recon_sdf.detach().cpu().numpy()
+    text_overlays = []
+    latent_np = latent.detach().cpu().numpy()
+    for row in range(n_samples):
+        text_overlays.append([
+            f"latent norm={np.linalg.norm(latent_np[row]):.3f}",
+            "",
+        ])
+
+    _plot_airfoil_columns(
+        columns=[sdf_sample, recon_np],
+        titles=["target SDF decode", "AE reconstruction"],
+        plot_dir=plot_dir,
+        filename=filename,
+        spec=spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        indices=idx,
+        text_overlays=text_overlays,
+    )
+
+
+def plot_forward_diffusion_a_new(
+    target_sdf_val,
+    sdf_model,
+    sampler,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    idx: int = 222,
+    snapshot_steps=(0, 5, 10, 20, 30, 49),
+    seed: int = 0,
+):
+    idx = max(0, min(idx, len(target_sdf_val) - 1))
+    sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
+    sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
+
+    with torch.no_grad():
+        latent = sdf_model.encode_sdf(sdf_tensor)
+
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    eps = torch.randn(latent.shape, generator=g, device=device)
+
+    valid_steps = []
+    for step in snapshot_steps:
+        step_i = int(step)
+        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+            valid_steps.append(step_i)
+
+    columns = [("clean x0", sdf_sample[0, 0])]
+    for step in valid_steps:
+        t = torch.tensor([step], device=device, dtype=torch.long)
+        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
+        noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
+        noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
+        columns.append((f"latent t={step}", noisy_sdf))
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    for i, (title, sdf_img) in enumerate(columns):
+        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        if i == 0:
+            plt.colorbar(im, ax=ax[0, i], location="left")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_reverse_diffusion_a_new(
+    init_sdf_val,
+    target_sdf_val,
+    c_val,
+    sdf_model,
+    sampler,
+    unet,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    idx: int = 222,
+    snapshot_steps=(49, 30, 20, 10, 5, 0),
+):
+    idx = max(0, min(idx, len(init_sdf_val) - 1))
+    init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
+    target_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
+    c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
+
+    x0_sdf = torch.from_numpy(init_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+    with torch.no_grad():
+        x0_cond = sdf_model.encode_sdf(x0_sdf)
+
+    valid_steps = []
+    for step in snapshot_steps:
+        step_i = int(step)
+        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+            valid_steps.append(step_i)
+
+    gen_latent, _, snapshots = sampler.sample(
+        model=unet,
+        x0_cond=x0_cond,
+        c=c_tensor,
+        snapshot_steps=valid_steps,
+        return_snapshots=True,
+    )
+    _ = gen_latent
+
+    columns = [("clean target", target_sample[0, 0])]
+    for step in valid_steps:
+        sdf_img = _decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0]
+        columns.append((f"latent reverse t={step}", sdf_img))
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    for i, (title, sdf_img) in enumerate(columns):
+        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        if i == 0:
+            plt.colorbar(im, ax=ax[0, i], location="left")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_true_vs_generated_airfoils_a_new(
+    init_sdf_test,
+    target_sdf_test,
+    c_test,
+    sdf_model,
+    sampler,
+    unet,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    n_samples: int = 5,
+    seed: int = 42,
+):
+    n_samples = max(1, min(n_samples, len(target_sdf_test)))
+    idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
+
+    init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
+    target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)
+    c_sample = np.asarray(c_test[idx], dtype=np.float32)
+
+    x0_sdf = torch.from_numpy(init_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+    with torch.no_grad():
+        x0_cond = sdf_model.encode_sdf(x0_sdf)
+        gen_latent, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_tensor)
+        gen_sdf, _, _ = sdf_model.decode_z(gen_latent)
+
+    gen_sdf_np = gen_sdf.detach().cpu().numpy()
+    alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
+
+    text_overlays = []
+    for row in range(n_samples):
+        text_overlays.append([
+            "",
+            "",
+            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
+        ])
+
+    _plot_airfoil_columns(
+        columns=[init_sample, target_sample, gen_sdf_np],
+        titles=["initial", "target final", "generated final"],
+        plot_dir=plot_dir,
+        filename=filename,
+        spec=spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        indices=idx,
+        text_overlays=text_overlays,
+    )
+
+
 def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                step_scale: float, max_steps: int, stop_threshold: float,

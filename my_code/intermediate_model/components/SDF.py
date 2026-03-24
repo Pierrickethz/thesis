@@ -6,8 +6,11 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from scipy.ndimage import zoom
-from skimage.measure import find_contours
-from matplotlib.path import Path as MplPath
+
+try:
+    from skimage.measure import find_contours as _skimage_find_contours
+except Exception:
+    _skimage_find_contours = None
 
 """The functions `airfoil_to_sdf` and `batch_airfoils_to_sdf` convert airfoil coordinate representations into
 Signed Distance Fields (SDFs), which are used as the input representation for the SDF autoencoder.
@@ -52,6 +55,43 @@ def _min_dist_points_to_segments(points_xy: np.ndarray, seg_a: np.ndarray, seg_b
     return np.sqrt(d2.min(axis=1))
 
 
+def _points_in_polygon(points_xy: np.ndarray, poly_xy: np.ndarray) -> np.ndarray:
+    x = points_xy[:, 0]
+    y = points_xy[:, 1]
+    poly_x = poly_xy[:, 0]
+    poly_y = poly_xy[:, 1]
+    n = len(poly_xy)
+    inside = np.zeros(len(points_xy), dtype=bool)
+
+    j = n - 1
+    for i in range(n):
+        yi = poly_y[i]
+        yj = poly_y[j]
+        xi = poly_x[i]
+        xj = poly_x[j]
+        intersects = ((yi > y) != (yj > y)) & (
+            x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi
+        )
+        inside ^= intersects
+        j = i
+    return inside
+
+
+def _near_zero_contour_fallback(sdf_hi: np.ndarray, level: float, min_points: int):
+    near = np.argwhere(np.abs(sdf_hi - level) <= max(1e-3, 0.05 * np.std(sdf_hi)))
+    if near.shape[0] < min_points:
+        return []
+
+    rows = near[:, 0].astype(np.float32)
+    cols = near[:, 1].astype(np.float32)
+    center_row = rows.mean()
+    center_col = cols.mean()
+    angles = np.arctan2(rows - center_row, cols - center_col)
+    order = np.argsort(angles)
+    contour = np.stack([rows[order], cols[order]], axis=1)
+    return [contour]
+
+
 @dataclass
 class SDFGridSpec:
     H: int = 32
@@ -80,8 +120,7 @@ def airfoil_to_sdf(airfoil_xy: np.ndarray, spec: SDFGridSpec = SDFGridSpec()) ->
 
     d = _min_dist_points_to_segments(pts, seg_a, seg_b)
 
-    path = MplPath(poly, closed=True)
-    inside = path.contains_points(pts)
+    inside = _points_in_polygon(pts, poly)
     sdf = d.copy()
     sdf[inside] *= -1.0
 
@@ -146,7 +185,10 @@ def sdf_to_airfoil_points_xy(
 
     Hh, Wh = sdf_hi.shape
 
-    contours = find_contours(sdf_hi, level=level)
+    if _skimage_find_contours is not None:
+        contours = _skimage_find_contours(sdf_hi, level=level)
+    else:
+        contours = _near_zero_contour_fallback(sdf_hi, level=level, min_points=min_points)
     contours = [c for c in contours if len(c) >= min_points]
 
     if len(contours) == 0:
