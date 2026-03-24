@@ -88,6 +88,7 @@ def _plot_sdf_snapshot_row(
     color="#9467bd",
     show_all_contours=False,
     overlay_near_zero=False,
+    contour_points_only=False,
 ):
     im = ax_top.imshow(
         sdf_img,
@@ -107,7 +108,10 @@ def _plot_sdf_snapshot_row(
         contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1)
         if contours_xy:
             for contour_xy in contours_xy:
-                ax_bottom.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
+                if contour_points_only:
+                    ax_bottom.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
+                else:
+                    ax_bottom.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
         if overlay_near_zero or not contours_xy:
             plot_near_zero_band(ax_bottom, sdf_img, spec)
     else:
@@ -161,6 +165,7 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
             title,
             show_all_contours=(i > 0),
             overlay_near_zero=(i > 0),
+            contour_points_only=(i > 0),
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
@@ -210,6 +215,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
             title,
             show_all_contours=(i > 0),
             overlay_near_zero=(i > 0),
+            contour_points_only=(i > 0),
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
