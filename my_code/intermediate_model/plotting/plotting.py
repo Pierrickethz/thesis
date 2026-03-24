@@ -485,6 +485,8 @@ def plot_reverse_diffusion_a_new(
     plot_dir: Path,
     device: str,
     filename: str,
+    alpha_mean: float,
+    alpha_std: float,
     idx: int = 222,
     snapshot_steps=(49, 30, 20, 10, 5, 0),
 ):
@@ -495,6 +497,7 @@ def plot_reverse_diffusion_a_new(
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
+    c_tensor[:, 3:4] = (c_tensor[:, 3:4] - alpha_mean) / alpha_std
     with torch.no_grad():
         x0_cond = sdf_model.encode_sdf(x0_sdf)
 
@@ -541,6 +544,8 @@ def plot_true_vs_generated_airfoils_a_new(
     plot_dir: Path,
     device: str,
     filename: str,
+    alpha_mean: float,
+    alpha_std: float,
     n_samples: int = 5,
     seed: int = 42,
 ):
@@ -553,9 +558,11 @@ def plot_true_vs_generated_airfoils_a_new(
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
+    c_tensor[:, 3:4] = (c_tensor[:, 3:4] - alpha_mean) / alpha_std
     with torch.no_grad():
         x0_cond = sdf_model.encode_sdf(x0_sdf)
         gen_latent, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_tensor)
+        alpha_final = alpha_final * alpha_std + alpha_mean
         gen_sdf, _, _ = sdf_model.decode_z(gen_latent)
 
     gen_sdf_np = gen_sdf.detach().cpu().numpy()

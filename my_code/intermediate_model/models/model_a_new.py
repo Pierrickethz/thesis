@@ -48,6 +48,28 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
+def build_alpha_stats(c_train_np: np.ndarray):
+    alpha_np = np.asarray(c_train_np[:, 3], dtype=np.float32)
+    alpha_mean = float(np.mean(alpha_np))
+    alpha_std = float(np.std(alpha_np))
+    alpha_std = max(alpha_std, 1e-6)
+    return {"mean": alpha_mean, "std": alpha_std}
+
+
+def normalize_alpha_tensor(alpha: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
+    return (alpha - alpha_stats["mean"]) / alpha_stats["std"]
+
+
+def denormalize_alpha_tensor(alpha: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
+    return alpha * alpha_stats["std"] + alpha_stats["mean"]
+
+
+def normalize_condition_tensor(c: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
+    c_norm = c.clone()
+    c_norm[:, 3:4] = normalize_alpha_tensor(c_norm[:, 3:4], alpha_stats)
+    return c_norm
+
+
 DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -244,6 +266,7 @@ def train_or_load_model_latent(
     T: int,
     num_epochs: int,
     lr: float,
+    alpha_stats: dict,
     save_checkpoint: bool = True,
 ):
     history = {
@@ -282,11 +305,12 @@ def train_or_load_model_latent(
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
+            c_batch_norm = normalize_condition_tensor(c_batch, alpha_stats)
 
             with torch.no_grad():
                 x0_cond = sdf_model.encode_sdf(init_sdf_batch)
                 x_0 = sdf_model.encode_sdf(target_sdf_batch)
-            alpha_0 = c_batch[:, 3:4]
+            alpha_0 = c_batch_norm[:, 3:4]
 
             bs = c_batch.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
@@ -296,7 +320,7 @@ def train_or_load_model_latent(
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch_norm, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,
@@ -330,10 +354,11 @@ def train_or_load_model_latent(
                 c_batch = c_batch.to(device).float()
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
+                c_batch_norm = normalize_condition_tensor(c_batch, alpha_stats)
 
                 x0_cond = sdf_model.encode_sdf(init_sdf_batch)
                 x_0 = sdf_model.encode_sdf(target_sdf_batch)
-                alpha_0 = c_batch[:, 3:4]
+                alpha_0 = c_batch_norm[:, 3:4]
 
                 bs = c_batch.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
@@ -343,7 +368,7 @@ def train_or_load_model_latent(
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch_norm, x0_cond, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
                     x_noise=x_noise,
                     x_noise_pred=x_noise_pred,
