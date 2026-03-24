@@ -283,7 +283,19 @@ def plot_forward_diffusion_b(current_sdf, delta_sdf, sampler, spec, sdf_to_airfo
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        im = _plot_sdf_snapshot_row(
+            ax[0, i],
+            ax[1, i],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            show_all_contours=(i > 0),
+            overlay_near_zero=(i > 0),
+            contour_points_only=(i > 0),
+            show_near_zero_xy=(i > 0),
+            max_contours=5,
+        )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
@@ -627,7 +639,19 @@ def plot_forward_diffusion_a_new(
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        im = _plot_sdf_snapshot_row(
+            ax[0, i],
+            ax[1, i],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            show_all_contours=(i > 0),
+            overlay_near_zero=(i > 0),
+            contour_points_only=(i > 0),
+            show_near_zero_xy=(i > 0),
+            max_contours=5,
+        )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
