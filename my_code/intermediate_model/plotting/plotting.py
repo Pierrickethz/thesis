@@ -402,6 +402,183 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
     plt.close(fig)
 
 
+def _plot_xy_panel(ax, airfoil_xy, title, color="black"):
+    ax.axis("equal")
+    ax.axis("off")
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_title(title)
+    if airfoil_xy is None:
+        ax.text(0.5, 0.5, "n/a", transform=ax.transAxes, ha="center", va="center")
+        return
+    pts = np.asarray(airfoil_xy, dtype=np.float32)
+    if pts.ndim == 3:
+        pts = pts[0]
+    ax.plot(pts[0], pts[1], color=color, linewidth=2.0)
+
+
+def _plot_text_panel(ax, title, text=""):
+    ax.axis("off")
+    ax.set_title(title)
+    if text:
+        ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center")
+
+
+def _latent_montage(latent_img):
+    latent_img = np.asarray(latent_img, dtype=np.float32)
+    if latent_img.ndim != 3:
+        raise ValueError(f"Expected latent_img [C,H,W], got {latent_img.shape}")
+    channels, h, w = latent_img.shape
+    if channels == 1:
+        return latent_img[0]
+    tiles = []
+    for ch in range(channels):
+        tiles.append(latent_img[ch])
+    while len(tiles) < 4:
+        tiles.append(np.zeros((h, w), dtype=np.float32))
+    top = np.concatenate([tiles[0], tiles[1]], axis=1)
+    bottom = np.concatenate([tiles[2], tiles[3]], axis=1)
+    return np.concatenate([top, bottom], axis=0)
+
+
+def plot_latent_chain_a_new(
+    init_airfoils_xy,
+    init_sdf,
+    c_test,
+    sdf_model,
+    sampler,
+    unet,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    idx: int = 0,
+    forward_steps=(0, 20, 30, 60, 120),
+    reverse_steps=(120, 60, 30, 20, 0),
+    seed: int = 0,
+):
+    idx = max(0, min(idx, len(init_sdf) - 1))
+    init_xy = np.asarray(init_airfoils_xy[idx], dtype=np.float32)
+    init_sdf_sample = np.asarray(init_sdf[idx:idx + 1], dtype=np.float32)
+    c_sample = np.asarray(c_test[idx:idx + 1], dtype=np.float32)
+
+    sdf_tensor = torch.from_numpy(init_sdf_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+    with torch.no_grad():
+        latent = sdf_model.encode_sdf(sdf_tensor)
+
+    latent_np = latent[0].detach().cpu().numpy()
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    eps = torch.randn(latent.shape, generator=g, device=device)
+
+    valid_forward = []
+    forward_labels = {}
+    for step in forward_steps:
+        requested = int(step)
+        step_i = min(max(requested, 0), sampler.T - 1)
+        if step_i not in valid_forward:
+            valid_forward.append(step_i)
+        forward_labels[step_i] = requested
+
+    forward_decoded = []
+    for step in valid_forward:
+        t = torch.tensor([step], device=device, dtype=torch.long)
+        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
+        noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
+        noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
+        forward_decoded.append((f"fwd {forward_labels.get(step, step)}", noisy_sdf))
+
+    valid_reverse = []
+    reverse_labels = {}
+    for step in reverse_steps:
+        requested = int(step)
+        step_i = min(max(requested, 0), sampler.T - 1)
+        if step_i not in valid_reverse:
+            valid_reverse.append(step_i)
+        reverse_labels[step_i] = requested
+
+    gen_latent, _, snapshots = sampler.sample(
+        model=unet,
+        x0_cond=latent,
+        c=c_tensor,
+        snapshot_steps=valid_reverse,
+        return_snapshots=True,
+    )
+    gen_sdf = _decode_latent_batch(sdf_model, gen_latent)[0, 0]
+    gen_xy = sdf_to_airfoil_points_xy(
+        gen_sdf,
+        spec=spec,
+        level=0.0,
+        min_points=10,
+        upsample_factor=8,
+        return_all_contours=False,
+    )
+
+    n_cols = 3 + len(valid_forward) + len(valid_reverse) + 2
+    fig, ax = plt.subplots(2, n_cols, figsize=(3.1 * n_cols, 7.0))
+
+    col = 0
+    _plot_text_panel(ax[0, col], "initial (x,y)", f"idx={idx}")
+    _plot_xy_panel(ax[1, col], init_xy, "initial (x,y)")
+    col += 1
+
+    _plot_sdf_snapshot_row(ax[0, col], ax[1, col], init_sdf_sample[0, 0], spec, sdf_to_airfoil_points_xy, "initial sdf")
+    col += 1
+
+    latent_im = ax[0, col].imshow(_latent_montage(latent_np), origin="lower", cmap="plasma", aspect="auto")
+    ax[0, col].set_title("encoded latent")
+    ax[0, col].axis("off")
+    ax[1, col].axis("off")
+    ax[1, col].text(0.5, 0.5, f"shape={tuple(latent_np.shape)}\nnorm={np.linalg.norm(latent_np):.3f}", transform=ax[1, col].transAxes, ha="center", va="center")
+    plt.colorbar(latent_im, ax=ax[:, col], fraction=0.03, pad=0.01)
+    col += 1
+
+    for title, sdf_img in forward_decoded:
+        _plot_sdf_snapshot_row(
+            ax[0, col],
+            ax[1, col],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            show_all_contours=True,
+            overlay_near_zero=True,
+            contour_points_only=True,
+            show_near_zero_xy=True,
+            max_contours=5,
+        )
+        col += 1
+
+    for step in valid_reverse:
+        sdf_img = _decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0]
+        _plot_sdf_snapshot_row(
+            ax[0, col],
+            ax[1, col],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            f"rev {reverse_labels.get(step, step)}",
+            show_all_contours=True,
+            overlay_near_zero=True,
+            contour_points_only=True,
+            show_near_zero_xy=True,
+            max_contours=5,
+        )
+        col += 1
+
+    _plot_sdf_snapshot_row(ax[0, col], ax[1, col], gen_sdf, spec, sdf_to_airfoil_points_xy, "decoded final")
+    col += 1
+
+    _plot_text_panel(ax[0, col], "decoded (x,y)")
+    _plot_xy_panel(ax[1, col], gen_xy, "decoded (x,y)", color="#9467bd")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
 def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                       plot_dir: Path, device: str, filename: str, n_samples: int = 5, seed: int = 42):
     n_samples = max(1, min(n_samples, len(target_sdf_test)))

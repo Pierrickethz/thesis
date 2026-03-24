@@ -341,6 +341,7 @@ def train_or_load_model_latent(
 def main(prepared):
     from plotting.plotting import (
         plot_forward_diffusion_a_new,
+        plot_latent_chain_a_new,
         plot_reverse_diffusion_a_new,
         plot_sdf_autoencoder_reconstructions,
         plot_sdf_test_samples,
@@ -565,6 +566,21 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="true_vs_generated_airfoils_a_new.png",
+                seed=SEED,
+            )
+            plot_latent_chain_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                init_sdf=init_sdf_test_for_plot,
+                c_test=c_test_np,
+                sdf_model=sdf_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="latent_chain_a_new.png",
+                idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
                 seed=SEED,
             )
             plot_reverse_diffusion_a_new(
