@@ -68,6 +68,7 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
+SAVE_DIFFUSION_CHECKPOINT = True
 MODEL_A_NEW_CHECKPOINT_TAG = "latent_sdfae_b24_t120_e160_v1"
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 6e-3
@@ -240,6 +241,7 @@ def train_or_load_model_latent(
     T: int,
     num_epochs: int,
     lr: float,
+    save_checkpoint: bool = True,
 ):
     history = {
         "train_total": [],
@@ -250,7 +252,7 @@ def train_or_load_model_latent(
         "val_alpha": [],
     }
 
-    if checkpoint_path.exists():
+    if save_checkpoint and checkpoint_path.exists():
         unet.load_state_dict(torch.load(checkpoint_path, map_location=device))
         unet.eval()
         if history_path.exists():
@@ -358,8 +360,9 @@ def train_or_load_model_latent(
 
     print()
 
-    torch.save(unet.state_dict(), checkpoint_path)
-    save_json(history, history_path)
+    if save_checkpoint:
+        torch.save(unet.state_dict(), checkpoint_path)
+        save_json(history, history_path)
     return history
 
 
@@ -525,6 +528,7 @@ def main(prepared):
             T=T,
             num_epochs=EPOCHS,
             lr=LR,
+            save_checkpoint=SAVE_DIFFUSION_CHECKPOINT,
         )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")

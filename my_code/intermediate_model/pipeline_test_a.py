@@ -18,7 +18,8 @@ def main():
     model_a_new.OUTPUT_DIR = str(output_root / f"frac{fraction}")
     model_a_new.CHECKPOINT_DIR = str(checkpoint_root / f"frac{fraction}")
     model_a_new.SEED = seed
-    model_a_new.FORCE_TRAIN = False
+    model_a_new.FORCE_TRAIN = True
+    model_a_new.SAVE_DIFFUSION_CHECKPOINT = False
     model_a_new.SAVE_TRAINING_PLOTS = True
     model_a_new.SAVE_DIFFUSION_PLOTS = True
 
