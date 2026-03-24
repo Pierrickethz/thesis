@@ -336,9 +336,7 @@ class SDFAutoencoder(nn.Module):
         recon: torch.Tensor,
         target: torch.Tensor,
         near_zero_threshold: float = 0.015,
-        near_zero_weight: float = 4.0,
-        tail_focus_start: float = 0.70,
-        tail_focus_weight: float = 2.0,
+        near_zero_weight: float = 0.0,
     ):
         base_loss = F.mse_loss(recon, target)
 
@@ -349,17 +347,8 @@ class SDFAutoencoder(nn.Module):
         else:
             near_zero_loss = torch.zeros((), device=target.device, dtype=target.dtype)
 
-        width = target.shape[-1]
-        x_coords = torch.linspace(0.0, 1.0, width, device=target.device, dtype=target.dtype)
-        tail_mask_1d = (x_coords >= tail_focus_start).float().view(1, 1, 1, width)
-        tail_mask = near_zero_mask * tail_mask_1d
-        if tail_mask.sum() > 0:
-            tail_loss = ((recon - target) ** 2 * tail_mask).sum() / tail_mask.sum()
-        else:
-            tail_loss = torch.zeros((), device=target.device, dtype=target.dtype)
-
-        total_loss = base_loss + near_zero_weight * near_zero_loss + tail_focus_weight * tail_loss
-        return total_loss, base_loss, near_zero_loss, tail_loss
+        total_loss = base_loss + near_zero_weight * near_zero_loss
+        return total_loss, base_loss, near_zero_loss
 
     """Learns the mapping that reconstruct the input SDF vom compressed / Flatten latent representation to the original SDF Grid
 this we achive by: 1. Encoding the input SDF grid into a latent vector `z` using the encoder part of the network.
@@ -385,9 +374,7 @@ The best model state (with the lowest validation loss) is saved and loaded at th
         verbose_every: int = 10,
         snapshot_epochs=None, #store intermediate model states at these epochs
         near_zero_threshold: float = 0.015,
-        near_zero_weight: float = 4.0,
-        tail_focus_start: float = 0.70,
-        tail_focus_weight: float = 2.0,
+        near_zero_weight: float = 0.0,
     ):
         from torch.utils.data import DataLoader, TensorDataset
 
@@ -404,9 +391,7 @@ The best model state (with the lowest validation loss) is saved and loaded at th
         opt = torch.optim.Adam(model.parameters(), lr=lr)
         hist_train, hist_val = [], []
         hist_train_base, hist_train_near = [], []
-        hist_train_tail = []
         hist_val_base, hist_val_near = [], []
-        hist_val_tail = []
         best_val = float("inf")
         best_state = None
         snapshots = {}
@@ -416,17 +401,14 @@ The best model state (with the lowest validation loss) is saved and loaded at th
             tr = 0.0
             tr_base = 0.0
             tr_near = 0.0
-            tr_tail = 0.0
             for (xb,) in train_loader:
                 xb = xb.to(device)
                 recon, _, _, _, _ = model(xb) #calles the forward function of the model which encodes and decodes the input SDF grid
-                loss, base_loss, near_zero_loss, tail_loss = model.reconstruction_loss(
+                loss, base_loss, near_zero_loss = model.reconstruction_loss(
                     recon,
                     xb,
                     near_zero_threshold=near_zero_threshold,
                     near_zero_weight=near_zero_weight,
-                    tail_focus_start=tail_focus_start,
-                    tail_focus_weight=tail_focus_weight,
                 )
 
                 opt.zero_grad()
@@ -438,46 +420,37 @@ The best model state (with the lowest validation loss) is saved and loaded at th
                 tr += float(loss.detach().cpu().item())
                 tr_base += float(base_loss.detach().cpu().item())
                 tr_near += float(near_zero_loss.detach().cpu().item())
-                tr_tail += float(tail_loss.detach().cpu().item())
             tr /= max(1, len(train_loader))
             tr_base /= max(1, len(train_loader))
             tr_near /= max(1, len(train_loader))
-            tr_tail /= max(1, len(train_loader))
             hist_train.append(tr)
             hist_train_base.append(tr_base)
             hist_train_near.append(tr_near)
-            hist_train_tail.append(tr_tail)
 
             if val_loader is not None:
                 model.eval()
                 va = 0.0
                 va_base = 0.0
                 va_near = 0.0
-                va_tail = 0.0
                 with torch.no_grad():
                     for (xb,) in val_loader:
                         xb = xb.to(device)
                         recon, _, _, _, _ = model(xb)
-                        loss, base_loss, near_zero_loss, tail_loss = model.reconstruction_loss(
+                        loss, base_loss, near_zero_loss = model.reconstruction_loss(
                             recon,
                             xb,
                             near_zero_threshold=near_zero_threshold,
                             near_zero_weight=near_zero_weight,
-                            tail_focus_start=tail_focus_start,
-                            tail_focus_weight=tail_focus_weight,
                         )
                         va += float(loss.detach().cpu().item())
                         va_base += float(base_loss.detach().cpu().item())
                         va_near += float(near_zero_loss.detach().cpu().item())
-                        va_tail += float(tail_loss.detach().cpu().item())
                 va /= max(1, len(val_loader))
                 va_base /= max(1, len(val_loader))
                 va_near /= max(1, len(val_loader))
-                va_tail /= max(1, len(val_loader))
                 hist_val.append(va)
                 hist_val_base.append(va_base)
                 hist_val_near.append(va_near)
-                hist_val_tail.append(va_tail)
 
                 if va < best_val:
                     best_val = va
@@ -487,12 +460,12 @@ The best model state (with the lowest validation loss) is saved and loaded at th
                 if val_loader is None:
                     print(
                         f"Epoch {ep:4d} | train {tr:.6e} | "
-                        f"base {tr_base:.6e} | near0 {tr_near:.6e} | tail {tr_tail:.6e}"
+                        f"base {tr_base:.6e} | near0 {tr_near:.6e}"
                     )
                 else:
                     print(
                         f"Epoch {ep:4d} | train {tr:.6e} | val {hist_val[-1]:.6e} | "
-                        f"base {hist_val_base[-1]:.6e} | near0 {hist_val_near[-1]:.6e} | tail {hist_val_tail[-1]:.6e}"
+                        f"base {hist_val_base[-1]:.6e} | near0 {hist_val_near[-1]:.6e}"
                     )
             if snapshot_epochs and ep in snapshot_epochs:
                 snapshots[ep] = {k: v.detach().cpu().clone() for k,v in model.state_dict().items()}
@@ -505,14 +478,10 @@ The best model state (with the lowest validation loss) is saved and loaded at th
             "val": hist_val,
             "train_base": hist_train_base,
             "train_near_zero": hist_train_near,
-            "train_tail": hist_train_tail,
             "val_base": hist_val_base,
             "val_near_zero": hist_val_near,
-            "val_tail": hist_val_tail,
             "near_zero_threshold": near_zero_threshold,
             "near_zero_weight": near_zero_weight,
-            "tail_focus_start": tail_focus_start,
-            "tail_focus_weight": tail_focus_weight,
         },snapshots
 
 
