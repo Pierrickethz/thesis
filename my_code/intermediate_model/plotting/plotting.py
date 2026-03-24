@@ -29,6 +29,16 @@ def plot_near_zero_band(ax, sdf_img, spec):
     ax.scatter(xs, ys, s=3, color="#9467bd", alpha=0.8)
 
 
+def _near_zero_points_xy(sdf_img, spec, eps=BOUNDARY_EPS):
+    mask = np.abs(np.asarray(sdf_img, dtype=np.float32)) <= eps
+    if not np.any(mask):
+        return None
+    ys, xs = np.where(mask)
+    xs = spec.x_min + (xs / max(1, sdf_img.shape[1] - 1)) * (spec.x_max - spec.x_min)
+    ys = spec.y_min + (ys / max(1, sdf_img.shape[0] - 1)) * (spec.y_max - spec.y_min)
+    return np.stack([xs, ys], axis=0).astype(np.float32)
+
+
 def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
@@ -89,6 +99,7 @@ def _plot_sdf_snapshot_row(
     show_all_contours=False,
     overlay_near_zero=False,
     contour_points_only=False,
+    show_near_zero_xy=False,
 ):
     im = ax_top.imshow(
         sdf_img,
@@ -112,6 +123,10 @@ def _plot_sdf_snapshot_row(
                     ax_bottom.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
                 else:
                     ax_bottom.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
+        if show_near_zero_xy:
+            near_xy = _near_zero_points_xy(sdf_img, spec)
+            if near_xy is not None:
+                ax_bottom.scatter(near_xy[0], near_xy[1], s=4, color=color, alpha=0.35)
         if overlay_near_zero or not contours_xy:
             plot_near_zero_band(ax_bottom, sdf_img, spec)
     else:
@@ -166,6 +181,7 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
             show_all_contours=(i > 0),
             overlay_near_zero=(i > 0),
             contour_points_only=(i > 0),
+            show_near_zero_xy=(i > 0),
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
@@ -216,6 +232,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
             show_all_contours=(i > 0),
             overlay_near_zero=(i > 0),
             contour_points_only=(i > 0),
+            show_near_zero_xy=(i > 0),
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
