@@ -43,7 +43,7 @@ class SimpleSampler_AoA_a_new:
         alpha_noise,
         alpha_noise_pred,
         weight_x=1.0,
-        weight_alpha=0.25,
+        weight_alpha=1.0,
         return_components=False,
     ):
         loss_x = F.mse_loss(x_noise_pred, x_noise)
