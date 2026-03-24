@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 
-class SimpleDiffusionSchedule:
+class SimpleDiffusionSchedule1D:
     def __init__(self, T, gamma_start, gamma_end, device="cpu"):
         self.T = T
         self.device = device
@@ -21,20 +21,20 @@ class SimpleDiffusionSchedule:
         return xt, noise
 
 
-class SimpleSampler_AoA_a:
+class SimpleSampler_AoA_a_new:
     def __init__(
         self,
         T,
-        start_x=1e-5,
-        end_x=5e-3,
+        start_x=1e-4,
+        end_x=6e-3,
         start_alpha=1e-5,
-        end_alpha=5e-3,
+        end_alpha=1.5e-3,
         device="cpu",
     ):
         self.T = T
         self.device = device
-        self.schedule_x = SimpleDiffusionSchedule(T, start_x, end_x, device=device)
-        self.schedule_alpha = SimpleDiffusionSchedule(T, start_alpha, end_alpha, device=device)
+        self.schedule_x = SimpleDiffusionSchedule1D(T, start_x, end_x, device=device)
+        self.schedule_alpha = SimpleDiffusionSchedule1D(T, start_alpha, end_alpha, device=device)
 
     def loss(
         self,
@@ -55,20 +55,20 @@ class SimpleSampler_AoA_a:
 
     @torch.no_grad()
     def sample(self, model, x0_cond, c, alpha_start=None, snapshot_steps=None, return_snapshots=False):
-        B = x0_cond.shape[0]
+        batch_size = x0_cond.shape[0]
         device = x0_cond.device
 
         snapshots = {} if return_snapshots else None
         snapshot_steps = set(snapshot_steps or []) if return_snapshots else set()
 
         x = torch.randn_like(x0_cond)
-        alpha = torch.randn(B, 1, device=device) if alpha_start is None else alpha_start.clone()
+        alpha = torch.randn(batch_size, 1, device=device) if alpha_start is None else alpha_start.clone()
 
         if return_snapshots and (self.T - 1) in snapshot_steps:
             snapshots[self.T - 1] = {"x": x.clone(), "alpha": alpha.clone()}
 
         for i in reversed(range(self.T)):
-            t = torch.full((B,), i, device=device, dtype=torch.long)
+            t = torch.full((batch_size,), i, device=device, dtype=torch.long)
             x_noise_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
 
             gamma_t_x = self.schedule_x.get(self.schedule_x.gammas, t, x.shape)
@@ -78,7 +78,6 @@ class SimpleSampler_AoA_a:
             x = (1.0 / torch.sqrt(alpha_t_x)) * (
                 x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
             ) + torch.sqrt(gamma_t_x) * z_x
-
             gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
             alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
             alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)

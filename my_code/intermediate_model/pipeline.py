@@ -438,22 +438,31 @@ def create_fraction_overviews(output_root, model_suffix: str):
             title="Model B SDF MSE vs Fraction",
             ylabel="SDF MSE",
         )
+    if model_suffix == "a":
+        forward_name = "forward_diffusion_latent_a.png"
+        reverse_name = "reverse_diffusion_latent_a.png"
+        generated_name = "true_vs_generated_airfoils_a.png"
+    else:
+        forward_name = "sdf_ae_reconstructions_b.png"
+        reverse_name = "sdf_ae_reconstructions_b.png"
+        generated_name = "true_vs_generated_airfoils_b.png"
+
     plot_image_overview(
         output_root,
         fractions,
-        f"forward_diffusion_sdf_{model_suffix}.png",
+        forward_name,
         f"forward_overview_{model_suffix}.png",
     )
     plot_image_overview(
         output_root,
         fractions,
-        f"reverse_diffusion_sdf_{model_suffix}.png",
+        reverse_name,
         f"reverse_overview_{model_suffix}.png",
     )
     plot_image_overview(
         output_root,
         fractions,
-        f"true_vs_generated_airfoils_{model_suffix}.png",
+        generated_name,
         f"true_vs_generated_overview_{model_suffix}.png",
     )
     cleanup_individual_plots(
@@ -461,9 +470,9 @@ def create_fraction_overviews(output_root, model_suffix: str):
         fractions,
         keep_individual_diffusion_plots,
         plot_names=[
-            f"forward_diffusion_sdf_{model_suffix}.png",
-            f"reverse_diffusion_sdf_{model_suffix}.png",
-            f"true_vs_generated_airfoils_{model_suffix}.png",
+            forward_name,
+            reverse_name,
+            generated_name,
             f"train_val_test_log_{model_suffix}.png",
         ],
     )

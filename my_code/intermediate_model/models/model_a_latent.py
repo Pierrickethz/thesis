@@ -12,8 +12,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF
-from components import sampler2D_a_new, unet2D_a_new
-from metrics.model_a_new_metrics import evaluate_block_a_latent, test_evaluation_latent
+from components import sampler2D_a, unet2D_a
+from metrics.model_a_latent_metrics import evaluate_block_a_latent, test_evaluation_latent
 
 
 class Tee:
@@ -381,10 +381,10 @@ def main(prepared):
     module_root = script_path.parent.parent.resolve()
     repo_root = module_root.parent.resolve()
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
-    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_a_new")
-    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "checkpoints" / "model_a_new")
+    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_a")
+    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "checkpoints" / "model_a")
     shared_ae_dir = ensure_dir(repo_root / "checkpoints" / "shared_latent_ae")
-    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "cache" / "model_a_new")
+    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "cache" / "model_a")
     plot_dir = ensure_dir(output_dir / "plots")
     sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
@@ -420,7 +420,7 @@ def main(prepared):
         cache_target_test = prepared["cache_target_test"]
         pair_counts = prepared.get("pair_counts", {})
 
-        save_json(spec_dict, metrics_dir / "sdf_spec_a_new.json")
+        save_json(spec_dict, metrics_dir / "sdf_spec_a.json")
         train_dataset = AirfoilPairConditionSDFDataset(
             init_airfoils_train_np,
             target_airfoils_train_np,
@@ -476,10 +476,10 @@ def main(prepared):
             device=device,
             save_checkpoint=SAVE_AE_CHECKPOINT,
         )
-        save_json(ae_history, metrics_dir / "sdf_ae_history_a_new.json")
+        save_json(ae_history, metrics_dir / "sdf_ae_history_a.json")
 
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
-        save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
+        save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a.json")
 
         latent_cache_init_train = latent_cache_dir / f"init_train_latent_b{SDF_AE_BOTTLENECK_DIM}.npy"
         latent_cache_target_train = latent_cache_dir / f"target_train_latent_b{SDF_AE_BOTTLENECK_DIM}.npy"
@@ -495,7 +495,7 @@ def main(prepared):
         encode_or_load_latents(sdf_model, cache_init_test, latent_cache_init_test, device=device)
         encode_or_load_latents(sdf_model, cache_target_test, latent_cache_target_test, device=device)
 
-        unet = unet2D_a_new.SimpleLatentUNetAoAInit_a_new(
+        unet = unet2D_a.SimpleLatentUNetAoAInit_a_new(
             latent_dim=SDF_AE_BOTTLENECK_DIM,
             c_dim=4,
             hid_dim=64,
@@ -503,7 +503,7 @@ def main(prepared):
             cond_dim=32,
         ).to(device)
 
-        sampler = sampler2D_a_new.SimpleSampler_AoA_a_new(
+        sampler = sampler2D_a.SimpleSampler_AoA_a_new(
             T=T,
             start_x=A_NEW_START_X,
             end_x=A_NEW_END_X,
@@ -512,8 +512,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / f"model_a_new_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
-        history_path = checkpoint_dir / f"model_a_new_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
+        checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
+        history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
         if FORCE_TRAIN and checkpoint_path.exists():
             checkpoint_path.unlink()
@@ -534,18 +534,18 @@ def main(prepared):
             lr=LR,
             save_checkpoint=SAVE_DIFFUSION_CHECKPOINT,
         )
-        pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
-        save_json(history, metrics_dir / "training_history_a_new.json")
+        pd.DataFrame(history).to_csv(metrics_dir / "training_history_a.csv", index=False)
+        save_json(history, metrics_dir / "training_history_a.json")
 
         test_metrics = test_evaluation_latent(unet, sampler, sdf_model, test_loader, device, T)
-        save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
+        save_json(test_metrics, metrics_dir / "test_noise_metrics_a.json")
 
         if SAVE_TRAINING_PLOTS:
             history_for_plot = {
                 "train_total": history["train_total"],
                 "val_total": history["val_total"],
             }
-            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_a_new.png")
+            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_a.png")
 
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent(
             unet=unet,
@@ -556,9 +556,9 @@ def main(prepared):
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         )
-        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
-        save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
-        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a.json")
+        save_json(block_a_metrics, metrics_dir / "generation_metrics_a.json")
+        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a.csv", index=False)
 
         if SAVE_DIFFUSION_PLOTS:
             init_sdf_val_for_plot = np.load(cache_init_val, mmap_mode="r")
@@ -573,7 +573,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
-                filename="sdf_ae_reconstructions_a_new.png",
+                filename="sdf_ae_reconstructions_a.png",
                 seed=SEED,
             )
             plot_sdf_test_samples(
@@ -583,7 +583,7 @@ def main(prepared):
                 plot_dir=sdf_test_plot_dir,
                 n_samples=5,
                 seed=SEED,
-                prefix="target_sdf_test_a_new",
+                prefix="target_sdf_test_a",
             )
             plot_forward_diffusion_a_new(
                 target_sdf_val=target_sdf_val_for_plot,
@@ -593,7 +593,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
-                filename="forward_diffusion_latent_a_new.png",
+                filename="forward_diffusion_latent_a.png",
                 idx=FORWARD_PLOT_IDX,
             )
             plot_true_vs_generated_airfoils_a_new(
@@ -607,7 +607,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
-                filename="true_vs_generated_airfoils_a_new.png",
+                filename="true_vs_generated_airfoils_a.png",
                 seed=SEED,
             )
             plot_reverse_diffusion_a_new(
@@ -621,7 +621,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
-                filename="reverse_diffusion_latent_a_new.png",
+                filename="reverse_diffusion_latent_a.png",
                 idx=FORWARD_PLOT_IDX,
             )
 

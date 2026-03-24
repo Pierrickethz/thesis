@@ -11,9 +11,9 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from components import SDF
-from components import sampler2D_a_new, unet2D_a_new
+from components import sampler2D_a, unet2D_a
 from metrics.model_b_metrics import airfoil_statistics, mean_stat, save_rows_to_csv
-from models import model_a_new as latent_shared
+from models import model_a_latent as latent_shared
 from plotting.plotting import _plot_airfoil_columns, plot_sdf_autoencoder_reconstructions, plot_training_curves
 
 
@@ -597,14 +597,14 @@ def main(prepared):
         save_json(ae_history, metrics_dir / "sdf_ae_history_b.json")
         save_json(latent_shared.evaluate_sdf_autoencoder(sdf_model, sdf_test_np, device=device), metrics_dir / "sdf_ae_test_metrics_b.json")
 
-        unet = unet2D_a_new.SimpleLatentUNetAoAInit_a_new(
+        unet = unet2D_a.SimpleLatentUNetAoAInit_a_new(
             latent_dim=SDF_AE_BOTTLENECK_DIM,
             c_dim=train_trajectory["pair_conditions_np"].shape[1],
             hid_dim=64,
             time_dim=64,
             cond_dim=32,
         ).to(device)
-        sampler = sampler2D_a_new.SimpleSampler_AoA_a_new(
+        sampler = sampler2D_a.SimpleSampler_AoA_a_new(
             T=T,
             start_x=A_START_X,
             end_x=A_END_X,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from models import model_a_new as _impl
+from models import model_a_latent as _impl
 
 
 DATA_DIR = _impl.DATA_DIR
