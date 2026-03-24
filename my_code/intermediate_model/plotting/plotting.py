@@ -549,6 +549,15 @@ def plot_latent_chain_a_new(
         for col in range(n_cols):
             ax[row, col].axis("off")
 
+    def add_separator(after_col: int, label: str | None = None):
+        bbox = ax[0, after_col].get_position()
+        x = bbox.x1 + 0.003
+        y0 = ax[total_rows - 1, after_col].get_position().y0
+        y1 = ax[0, after_col].get_position().y1
+        fig.add_artist(plt.Line2D([x, x], [y0, y1], transform=fig.transFigure, color="0.65", linewidth=1.0))
+        if label:
+            fig.text(x + 0.004, y1 + 0.005, label, fontsize=10, ha="left", va="bottom")
+
     sdf_row = 1 if total_rows > 1 else 0
     contour_sdf_row = n_latent_rows
     contour_xy_row = n_latent_rows + 1
@@ -565,19 +574,28 @@ def plot_latent_chain_a_new(
     ax[sdf_row, 1].set_title("sdf")
     ax[sdf_row, 1].axis("off")
     ax[sdf_row, 1].text(0.02, 0.98, f"idx={idx}", transform=ax[sdf_row, 1].transAxes, va="top", fontsize=10)
-    plt.colorbar(sdf_im, ax=ax[:n_latent_rows, 1], fraction=0.025, pad=0.01, location="left")
-
     for row in range(n_latent_rows):
         latent_ax = ax[row, 2]
         latent_ax.imshow(latent_np[row], origin="lower", cmap="plasma", aspect="auto")
         latent_ax.set_title(f"l{row + 1}")
         latent_ax.axis("off")
 
+    fig.text(
+        ax[0, 2].get_position().x0,
+        ax[0, 2].get_position().y1 + 0.01,
+        "encoded latent",
+        fontsize=10,
+        ha="left",
+        va="bottom",
+    )
+
     first_chain_col = 3
+    n_forward_cols = len(forward_decoded)
+    first_reverse_col = first_chain_col + n_forward_cols
     for i, (title, latent_img, sdf_img) in enumerate(zip(chain_titles, chain_latents, chain_sdfs)):
         col = first_chain_col + i
         for row in range(n_latent_rows):
-            chain_im = ax[row, col].imshow(
+            ax[row, col].imshow(
                 latent_img[row],
                 origin="lower",
                 cmap="plasma",
@@ -586,10 +604,8 @@ def plot_latent_chain_a_new(
             if row == 0:
                 ax[row, col].set_title(title)
             ax[row, col].axis("off")
-        if i == 0:
-            plt.colorbar(chain_im, ax=ax[:n_latent_rows, col], fraction=0.025, pad=0.01)
 
-        ax[contour_sdf_row, col].imshow(
+        step_sdf_im = ax[contour_sdf_row, col].imshow(
             sdf_img,
             origin="lower",
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
@@ -597,6 +613,8 @@ def plot_latent_chain_a_new(
             aspect="auto",
         )
         ax[contour_sdf_row, col].axis("off")
+        if i == 0:
+            plt.colorbar(step_sdf_im, ax=ax[contour_sdf_row, :], fraction=0.018, pad=0.01, location="left")
 
         ax[contour_xy_row, col].axis("equal")
         ax[contour_xy_row, col].axis("off")
@@ -613,7 +631,7 @@ def plot_latent_chain_a_new(
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
-        decoded_im = ax[row, decoded_col].imshow(
+        ax[row, decoded_col].imshow(
             gen_latent[0, row].detach().cpu().numpy(),
             origin="lower",
             cmap="plasma",
@@ -622,9 +640,8 @@ def plot_latent_chain_a_new(
         if row == 0:
             ax[row, decoded_col].set_title("decoded")
         ax[row, decoded_col].axis("off")
-    plt.colorbar(decoded_im, ax=ax[:n_latent_rows, decoded_col], fraction=0.025, pad=0.01)
 
-    ax[contour_sdf_row, decoded_col].imshow(
+    decoded_sdf_im = ax[contour_sdf_row, decoded_col].imshow(
         gen_sdf,
         origin="lower",
         extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
@@ -632,6 +649,7 @@ def plot_latent_chain_a_new(
         aspect="auto",
     )
     ax[contour_sdf_row, decoded_col].axis("off")
+    plt.colorbar(decoded_sdf_im, ax=ax[contour_sdf_row, decoded_col], fraction=0.018, pad=0.01)
 
     ax[contour_xy_row, decoded_col].axis("equal")
     ax[contour_xy_row, decoded_col].axis("off")
@@ -642,6 +660,40 @@ def plot_latent_chain_a_new(
 
     final_col = decoded_col + 1
     _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
+
+    fig.text(
+        ax[0, first_chain_col].get_position().x0,
+        ax[0, first_chain_col].get_position().y1 + 0.01,
+        "forward diffusion",
+        fontsize=10,
+        ha="left",
+        va="bottom",
+    )
+    if n_forward_cols < n_chain_cols:
+        fig.text(
+            ax[0, first_reverse_col].get_position().x0,
+            ax[0, first_reverse_col].get_position().y1 + 0.01,
+            "reverse diffusion",
+            fontsize=10,
+            ha="left",
+            va="bottom",
+        )
+    fig.text(
+        ax[0, decoded_col].get_position().x0,
+        ax[0, decoded_col].get_position().y1 + 0.01,
+        "decoded latent / sdf",
+        fontsize=10,
+        ha="left",
+        va="bottom",
+    )
+
+    add_separator(1, "encode")
+    if n_forward_cols > 0:
+        add_separator(2, None)
+        add_separator(first_chain_col + n_forward_cols - 1, None)
+    if n_forward_cols < n_chain_cols:
+        add_separator(decoded_col - 1, None)
+    add_separator(decoded_col, "decode")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
     plt.savefig(plot_dir / filename, dpi=220)
