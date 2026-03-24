@@ -1,0 +1,229 @@
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from components import SDF
+from models import model_a_new
+
+
+fractions = [100]
+
+repo_root = Path(__file__).resolve().parent.parent.parent
+
+
+def resolve_existing_dir(*candidates):
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.exists():
+            return path
+    return Path(candidates[0])
+
+
+data_dir_a = resolve_existing_dir(
+    "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
+    repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
+)
+cache_dir_a = repo_root / "my_code" / "cache" / "sdf_a_new"
+output_root_a = repo_root / "outputs" / "model_a_new"
+
+force_train = True
+
+batch_size = 32
+epochs_a = 160
+t_a = 120
+lr = 3e-4
+H = 64
+W = 64
+clamp = 0.10
+pad_x_frac = 0.05
+pad_y_frac = 0.10
+sdf_cache_chunk_size = 512
+seed = 42
+
+
+def build_sdf_spec(*airfoil_arrays):
+    if len(airfoil_arrays) == 0:
+        raise ValueError("build_sdf_spec requires at least one airfoil array.")
+
+    airfoil_arrays = [np.asarray(arr, dtype=np.float32) for arr in airfoil_arrays]
+    merged = np.concatenate(airfoil_arrays, axis=2) if len(airfoil_arrays) > 1 else airfoil_arrays[0]
+
+    xmin = float(merged[:, 0, :].min())
+    xmax = float(merged[:, 0, :].max())
+    ymin = float(merged[:, 1, :].min())
+    ymax = float(merged[:, 1, :].max())
+
+    px = pad_x_frac * (xmax - xmin + 1e-9)
+    py = pad_y_frac * (ymax - ymin + 1e-9)
+
+    spec = SDF.SDFGridSpec(
+        H=H,
+        W=W,
+        x_min=xmin - px,
+        x_max=xmax + px,
+        y_min=ymin - py,
+        y_max=ymax + py,
+        clamp=clamp,
+    )
+    spec_dict = {
+        "H": H,
+        "W": W,
+        "clamp": clamp,
+        "x_min": float(spec.x_min),
+        "x_max": float(spec.x_max),
+        "y_min": float(spec.y_min),
+        "y_max": float(spec.y_max),
+    }
+    spec_key = hashlib.md5(json.dumps(spec_dict, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+    return spec, spec_dict, spec_key
+
+
+def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, spec_key):
+    cache_path = cache_dir / f"{prefix}_{split_name}_{H}x{W}_cl{clamp}_{spec_key}.npy"
+    if cache_path.exists():
+        sdf_np = np.load(cache_path, mmap_mode="r")
+        print(f"loaded {split_name} sdf: {sdf_np.shape}")
+    else:
+        n_samples = int(airfoils_np.shape[0])
+        sdf_np = np.lib.format.open_memmap(
+            cache_path,
+            mode="w+",
+            dtype=np.float32,
+            shape=(n_samples, 1, spec.H, spec.W),
+        )
+        for start in range(0, n_samples, sdf_cache_chunk_size):
+            end = min(start + sdf_cache_chunk_size, n_samples)
+            sdf_np[start:end] = SDF.batch_airfoils_to_sdf(airfoils_np[start:end], spec, verbose=False)
+            sdf_np.flush()
+        sdf_np = np.load(cache_path, mmap_mode="r")
+    return cache_path
+
+
+def build_model_a_pairs(df_split, airfoils_split, split_name: str):
+    df_split = df_split.reset_index(drop=True).copy()
+    airfoils_np = np.asarray(airfoils_split, dtype=np.float32)
+    df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
+
+    init_rows = (
+        df_split.loc[df_split["initial"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+    final_rows = (
+        df_split.loc[df_split["final"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+
+    pair_rows = init_rows[["case_num", "_row_idx"]].merge(
+        final_rows[["case_num", "_row_idx"]],
+        on="case_num",
+        how="inner",
+        suffixes=("_init", "_final"),
+    ).sort_values("case_num")
+
+    if pair_rows.empty:
+        raise RuntimeError(f"No Model A pairs found in split '{split_name}'.")
+
+    init_idx = pair_rows["_row_idx_init"].to_numpy(dtype=np.int64)
+    final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
+    condition_cols = ["mach", "reynolds", "cl_target", "alpha"]
+
+    return {
+        "init_airfoils_np": airfoils_np[init_idx],
+        "target_airfoils_np": airfoils_np[final_idx],
+        "conditions_np": df_split.loc[final_idx, condition_cols].to_numpy(dtype=np.float32),
+        "num_pairs": int(len(pair_rows)),
+    }
+
+
+def prepare_data_a_new():
+    model_a_new.set_seed(seed)
+    df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
+    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_a / "train_test_val_airfoils.pkl")
+
+    train_pairs = build_model_a_pairs(df_train, airfoils_train, "train")
+    val_pairs = build_model_a_pairs(df_val, airfoils_val, "val")
+    test_pairs = build_model_a_pairs(df_test, airfoils_test, "test")
+
+    init_airfoils_train_np = train_pairs["init_airfoils_np"]
+    target_airfoils_train_np = train_pairs["target_airfoils_np"]
+    init_airfoils_val_np = val_pairs["init_airfoils_np"]
+    target_airfoils_val_np = val_pairs["target_airfoils_np"]
+    init_airfoils_test_np = test_pairs["init_airfoils_np"]
+    target_airfoils_test_np = test_pairs["target_airfoils_np"]
+    c_train_np = train_pairs["conditions_np"]
+    c_val_np = val_pairs["conditions_np"]
+    c_test_np = test_pairs["conditions_np"]
+
+    spec, spec_dict, spec_key = build_sdf_spec(init_airfoils_train_np, target_airfoils_train_np)
+    model_a_new.ensure_dir(cache_dir_a)
+
+    cache_init_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "train", init_airfoils_train_np, spec, spec_key)
+    cache_target_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "train", target_airfoils_train_np, spec, spec_key)
+    cache_init_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "val", init_airfoils_val_np, spec, spec_key)
+    cache_target_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "val", target_airfoils_val_np, spec, spec_key)
+    cache_init_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "test", init_airfoils_test_np, spec, spec_key)
+    cache_target_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "test", target_airfoils_test_np, spec, spec_key)
+
+    return {
+        "init_airfoils_train_np": init_airfoils_train_np,
+        "target_airfoils_train_np": target_airfoils_train_np,
+        "init_airfoils_val_np": init_airfoils_val_np,
+        "target_airfoils_val_np": target_airfoils_val_np,
+        "init_airfoils_test_np": init_airfoils_test_np,
+        "target_airfoils_test_np": target_airfoils_test_np,
+        "c_train_np": c_train_np,
+        "c_val_np": c_val_np,
+        "c_test_np": c_test_np,
+        "spec": spec,
+        "spec_dict": spec_dict,
+        "cache_init_train": cache_init_train,
+        "cache_target_train": cache_target_train,
+        "cache_init_val": cache_init_val,
+        "cache_target_val": cache_target_val,
+        "cache_init_test": cache_init_test,
+        "cache_target_test": cache_target_test,
+        "pair_counts": {
+            "train": train_pairs["num_pairs"],
+            "val": val_pairs["num_pairs"],
+            "test": test_pairs["num_pairs"],
+        },
+    }
+
+
+def main():
+    prepared_a = prepare_data_a_new()
+
+    for fraction in fractions:
+        print(f"\nRunning Model A New fraction {fraction}% with spatial latent 16x16x4")
+        model_a_new.DATA_DIR = str(data_dir_a)
+        model_a_new.CACHE_DIR = str(cache_dir_a)
+        model_a_new.TRAIN_FRACTION = fraction
+        model_a_new.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
+        model_a_new.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a_new" / f"frac{fraction}")
+        model_a_new.SEED = seed
+        model_a_new.BATCH_SIZE = batch_size
+        model_a_new.EPOCHS = epochs_a
+        model_a_new.LR = lr
+        model_a_new.H = H
+        model_a_new.W = W
+        model_a_new.T = t_a
+        model_a_new.CLAMP = clamp
+        model_a_new.PAD_X_FRAC = pad_x_frac
+        model_a_new.PAD_Y_FRAC = pad_y_frac
+        model_a_new.FORCE_TRAIN = force_train
+        model_a_new.SAVE_TRAINING_PLOTS = False
+        model_a_new.SAVE_DIFFUSION_PLOTS = True
+        print(
+            f"Model A New config: epochs={model_a_new.EPOCHS}, T={model_a_new.T}, "
+            f"H={model_a_new.H}, W={model_a_new.W}, latent=16x16x4"
+        )
+        model_a_new.main(prepared_a)
+
+
+if __name__ == "__main__":
+    main()
