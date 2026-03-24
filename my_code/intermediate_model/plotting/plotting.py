@@ -482,11 +482,13 @@ def plot_latent_chain_a_new(
             valid_forward.append(step_i)
         forward_labels[step_i] = requested
 
+    forward_latents = []
     forward_decoded = []
     for step in valid_forward:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
+        forward_latents.append((f"fwd {forward_labels.get(step, step)}", noisy_latent[0].detach().cpu().numpy()))
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
         forward_decoded.append((f"fwd {forward_labels.get(step, step)}", noisy_sdf))
 
@@ -517,24 +519,27 @@ def plot_latent_chain_a_new(
     )
 
     chain_titles = []
+    chain_latents = []
     chain_sdfs = []
-    for title, sdf_img in forward_decoded:
+    for (title, latent_img), (_, sdf_img) in zip(forward_latents, forward_decoded):
         chain_titles.append(title)
+        chain_latents.append(latent_img)
         chain_sdfs.append(sdf_img)
     for step in valid_reverse:
-        chain_titles.append(f"rev {reverse_labels.get(step, step)}")
+        title = f"rev {reverse_labels.get(step, step)}"
+        chain_titles.append(title)
+        chain_latents.append(snapshots[step]["x"][0].detach().cpu().numpy())
         chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0])
 
     n_latent_rows = int(latent_np.shape[0])
-    top_rows = max(4, n_latent_rows)
-    total_rows = top_rows + 2
+    total_rows = n_latent_rows + 2
     n_chain_cols = len(chain_titles)
     n_cols = 5 + n_chain_cols
 
     fig, ax = plt.subplots(
         total_rows,
         n_cols,
-        figsize=(2.7 * n_cols, 2.0 * total_rows),
+        figsize=(2.55 * n_cols, 1.95 * total_rows),
         constrained_layout=True,
     )
     if total_rows == 1:
@@ -544,9 +549,9 @@ def plot_latent_chain_a_new(
         for col in range(n_cols):
             ax[row, col].axis("off")
 
-    sdf_row = min(1, total_rows - 1)
-    contour_top_row = top_rows
-    contour_bottom_row = min(total_rows - 1, top_rows + 1)
+    sdf_row = 1 if total_rows > 1 else 0
+    contour_sdf_row = n_latent_rows
+    contour_xy_row = n_latent_rows + 1
 
     _plot_xy_panel(ax[sdf_row, 0], init_xy, "initial", color="black")
 
@@ -560,7 +565,7 @@ def plot_latent_chain_a_new(
     ax[sdf_row, 1].set_title("sdf")
     ax[sdf_row, 1].axis("off")
     ax[sdf_row, 1].text(0.02, 0.98, f"idx={idx}", transform=ax[sdf_row, 1].transAxes, va="top", fontsize=10)
-    plt.colorbar(sdf_im, ax=ax[:top_rows, 1], fraction=0.025, pad=0.01, location="left")
+    plt.colorbar(sdf_im, ax=ax[:n_latent_rows, 1], fraction=0.025, pad=0.01, location="left")
 
     for row in range(n_latent_rows):
         latent_ax = ax[row, 2]
@@ -569,56 +574,71 @@ def plot_latent_chain_a_new(
         latent_ax.axis("off")
 
     first_chain_col = 3
-    for i, (title, sdf_img) in enumerate(zip(chain_titles, chain_sdfs)):
+    for i, (title, latent_img, sdf_img) in enumerate(zip(chain_titles, chain_latents, chain_sdfs)):
         col = first_chain_col + i
-        chain_im = ax[sdf_row, col].imshow(
+        for row in range(n_latent_rows):
+            chain_im = ax[row, col].imshow(
+                latent_img[row],
+                origin="lower",
+                cmap="plasma",
+                aspect="auto",
+            )
+            if row == 0:
+                ax[row, col].set_title(title)
+            ax[row, col].axis("off")
+        if i == 0:
+            plt.colorbar(chain_im, ax=ax[:n_latent_rows, col], fraction=0.025, pad=0.01)
+
+        ax[contour_sdf_row, col].imshow(
             sdf_img,
             origin="lower",
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="plasma",
             aspect="auto",
         )
-        ax[sdf_row, col].set_title(title)
-        ax[sdf_row, col].axis("off")
-        if i == 0:
-            plt.colorbar(chain_im, ax=ax[:top_rows, col], fraction=0.025, pad=0.01)
+        ax[contour_sdf_row, col].axis("off")
 
-        _plot_sdf_snapshot_row(
-            ax[contour_top_row, col],
-            ax[contour_bottom_row, col],
-            sdf_img,
-            spec,
-            sdf_to_airfoil_points_xy,
-            "",
-            show_all_contours=True,
-            overlay_near_zero=True,
-            contour_points_only=True,
-            show_near_zero_xy=True,
-            max_contours=5,
-        )
-        ax[contour_top_row, col].axis("off")
+        ax[contour_xy_row, col].axis("equal")
+        ax[contour_xy_row, col].axis("off")
+        ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
+        ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
+        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1, max_contours=5)
+        if contours_xy:
+            for contour_xy in contours_xy:
+                ax[contour_xy_row, col].plot(contour_xy[0], contour_xy[1], color="#9467bd", linewidth=1.4, alpha=0.95)
+        else:
+            near_xy = _near_zero_points_xy(sdf_img, spec)
+            if near_xy is not None:
+                ax[contour_xy_row, col].scatter(near_xy[0], near_xy[1], s=4, color="#9467bd", alpha=0.45)
 
     decoded_col = first_chain_col + n_chain_cols
-    decoded_im = ax[sdf_row, decoded_col].imshow(
+    for row in range(n_latent_rows):
+        decoded_im = ax[row, decoded_col].imshow(
+            gen_latent[0, row].detach().cpu().numpy(),
+            origin="lower",
+            cmap="plasma",
+            aspect="auto",
+        )
+        if row == 0:
+            ax[row, decoded_col].set_title("decoded")
+        ax[row, decoded_col].axis("off")
+    plt.colorbar(decoded_im, ax=ax[:n_latent_rows, decoded_col], fraction=0.025, pad=0.01)
+
+    ax[contour_sdf_row, decoded_col].imshow(
         gen_sdf,
         origin="lower",
         extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
         cmap="plasma",
         aspect="auto",
     )
-    ax[sdf_row, decoded_col].set_title("decoded")
-    ax[sdf_row, decoded_col].axis("off")
-    plt.colorbar(decoded_im, ax=ax[:top_rows, decoded_col], fraction=0.025, pad=0.01)
+    ax[contour_sdf_row, decoded_col].axis("off")
 
-    _plot_sdf_snapshot_row(
-        ax[contour_top_row, decoded_col],
-        ax[contour_bottom_row, decoded_col],
-        gen_sdf,
-        spec,
-        sdf_to_airfoil_points_xy,
-        "",
-    )
-    ax[contour_top_row, decoded_col].axis("off")
+    ax[contour_xy_row, decoded_col].axis("equal")
+    ax[contour_xy_row, decoded_col].axis("off")
+    ax[contour_xy_row, decoded_col].set_xlim(*AIRFOIL_XLIM)
+    ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
+    if gen_xy is not None:
+        ax[contour_xy_row, decoded_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=1.8)
 
     final_col = decoded_col + 1
     _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
