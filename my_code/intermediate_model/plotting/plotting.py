@@ -517,12 +517,20 @@ def plot_latent_chain_a_new(
     )
 
     n_latent_cols = int(latent_np.shape[0])
-    n_cols = 4 + len(valid_forward) + len(valid_reverse)
+    chain_titles = []
+    chain_sdfs = []
+    for title, sdf_img in forward_decoded:
+        chain_titles.append(title)
+        chain_sdfs.append(sdf_img)
+    for step in valid_reverse:
+        chain_titles.append(f"rev {reverse_labels.get(step, step)}")
+        chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0])
+
+    n_chain_cols = len(chain_titles)
+    n_cols = 2 + n_latent_cols + n_chain_cols + 2
     fig, ax = plt.subplots(n_latent_cols, n_cols, figsize=(3.0 * n_cols, 2.8 * n_latent_cols))
     if n_latent_cols == 1:
         ax = np.asarray([ax])
-
-    decoded_col = 2 + n_latent_cols - 1
 
     for row in range(n_latent_cols):
         for col in range(n_cols):
@@ -555,15 +563,7 @@ def plot_latent_chain_a_new(
         ax[row, latent_col].set_title(f"l{row + 1}")
         ax[row, latent_col].axis("off")
 
-    chain_cols = list(range(2 + n_latent_cols, n_cols - 1))
-    chain_titles = []
-    chain_sdfs = []
-    for title, sdf_img in forward_decoded:
-        chain_titles.append(title)
-        chain_sdfs.append(sdf_img)
-    for step in valid_reverse:
-        chain_titles.append(f"rev {reverse_labels.get(step, step)}")
-        chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0])
+    chain_cols = list(range(2 + n_latent_cols, 2 + n_latent_cols + n_chain_cols))
 
     for i, (title, sdf_img) in enumerate(zip(chain_titles, chain_sdfs)):
         col = chain_cols[i]
@@ -588,26 +588,28 @@ def plot_latent_chain_a_new(
                 _plot_text_panel(ax[row, col], "", "")
             break
 
+    decoded_col = 2 + n_latent_cols + n_chain_cols
     _plot_sdf_snapshot_row(
-        ax[n_latent_cols // 2 - 1 if n_latent_cols > 2 else 0, n_cols - 1],
-        ax[n_latent_cols // 2, n_cols - 1],
+        ax[n_latent_cols // 2 - 1 if n_latent_cols > 2 else 0, decoded_col],
+        ax[n_latent_cols // 2, decoded_col],
         gen_sdf,
         spec,
         sdf_to_airfoil_points_xy,
         "decoded",
     )
 
+    final_col = decoded_col + 1
     if n_latent_cols >= 2:
         final_row = min(n_latent_cols - 1, n_latent_cols // 2 + 1)
     else:
         final_row = 0
-    ax[final_row, n_cols - 1].axis("equal")
-    ax[final_row, n_cols - 1].axis("off")
-    ax[final_row, n_cols - 1].set_xlim(*AIRFOIL_XLIM)
-    ax[final_row, n_cols - 1].set_ylim(*AIRFOIL_YLIM)
+    ax[final_row, final_col].axis("equal")
+    ax[final_row, final_col].axis("off")
+    ax[final_row, final_col].set_xlim(*AIRFOIL_XLIM)
+    ax[final_row, final_col].set_ylim(*AIRFOIL_YLIM)
     if gen_xy is not None:
-        ax[final_row, n_cols - 1].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=2.0)
-        ax[final_row, n_cols - 1].set_title("final")
+        ax[final_row, final_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=2.0)
+        ax[final_row, final_col].set_title("final")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14, y=0.98)
     plt.tight_layout()
