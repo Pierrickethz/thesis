@@ -44,12 +44,12 @@ force_train = True
 
 batch_size = 32
 epochs = 100
-epochs_a = 100
-t_a = 50
-lr = 1e-4
+epochs_a = 160
+t_a = 120
+lr = 3e-4
 H = 64
 W = 64
-T = 50
+T = 120
 clamp = 0.10
 pad_x_frac = 0.05
 pad_y_frac = 0.10
@@ -439,8 +439,8 @@ def create_fraction_overviews(output_root, model_suffix: str):
             ylabel="SDF MSE",
         )
     if model_suffix == "a":
-        forward_name = "forward_diffusion_latent_a.png"
-        reverse_name = "reverse_diffusion_latent_a.png"
+        forward_name = "forward_diffusion_sdf_a.png"
+        reverse_name = "reverse_diffusion_sdf_a.png"
         generated_name = "true_vs_generated_airfoils_a.png"
     else:
         forward_name = "sdf_ae_reconstructions_b.png"

@@ -593,7 +593,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
-                filename="forward_diffusion_latent_a.png",
+                filename="forward_diffusion_sdf_a.png",
                 idx=FORWARD_PLOT_IDX,
             )
             plot_true_vs_generated_airfoils_a_new(
@@ -621,7 +621,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=plot_dir,
                 device=device,
-                filename="reverse_diffusion_latent_a.png",
+                filename="reverse_diffusion_sdf_a.png",
                 idx=FORWARD_PLOT_IDX,
             )
 
