@@ -81,6 +81,8 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_CHECKPOINT_TAG = "64x64_latent128_b24_v1"
+SDF_AE_NEAR_ZERO_THRESHOLD = 0.015
+SDF_AE_NEAR_ZERO_WEIGHT = 4.0
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -160,6 +162,8 @@ def train_or_load_sdf_autoencoder(
         device=device,
         grad_clip=1.0,
         verbose_every=10,
+        near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
+        near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
     )
     torch.save(sdf_model.state_dict(), checkpoint_path)
     save_json(history, history_path)
