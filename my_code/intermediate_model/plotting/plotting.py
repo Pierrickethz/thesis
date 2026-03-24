@@ -486,7 +486,7 @@ def plot_forward_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(0, 5, 10, 20, 30, 49),
+    snapshot_steps=(120, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
@@ -501,10 +501,13 @@ def plot_forward_diffusion_a_new(
     eps = torch.randn(latent.shape, generator=g, device=device)
 
     valid_steps = []
+    step_labels = {}
     for step in snapshot_steps:
-        step_i = int(step)
-        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+        requested = int(step)
+        step_i = min(max(requested, 0), sampler.T - 1)
+        if step_i not in valid_steps:
             valid_steps.append(step_i)
+        step_labels[step_i] = requested
 
     columns = [("clean x0", sdf_sample[0, 0])]
     for step in valid_steps:
@@ -512,7 +515,7 @@ def plot_forward_diffusion_a_new(
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
-        columns.append((f"latent t={step}", noisy_sdf))
+        columns.append((f"latent t={step_labels.get(step, step)}", noisy_sdf))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
@@ -538,7 +541,7 @@ def plot_reverse_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(49, 30, 20, 10, 5, 0),
+    snapshot_steps=(120, 60, 30, 20, 0),
 ):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
@@ -551,10 +554,13 @@ def plot_reverse_diffusion_a_new(
         x0_cond = sdf_model.encode_sdf(x0_sdf)
 
     valid_steps = []
+    step_labels = {}
     for step in snapshot_steps:
-        step_i = int(step)
-        if 0 <= step_i < sampler.T and step_i not in valid_steps:
+        requested = int(step)
+        step_i = min(max(requested, 0), sampler.T - 1)
+        if step_i not in valid_steps:
             valid_steps.append(step_i)
+        step_labels[step_i] = requested
 
     gen_latent, _, snapshots = sampler.sample(
         model=unet,
@@ -568,7 +574,7 @@ def plot_reverse_diffusion_a_new(
     columns = [("clean target", target_sample[0, 0])]
     for step in valid_steps:
         sdf_img = _decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0]
-        columns.append((f"latent reverse t={step}", sdf_img))
+        columns.append((f"latent reverse t={step_labels.get(step, step)}", sdf_img))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
