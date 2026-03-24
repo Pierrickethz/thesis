@@ -4,6 +4,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from pathlib import Path
+from scipy.ndimage import zoom
+
+try:
+    from skimage.measure import find_contours as _skimage_find_contours
+except Exception:
+    _skimage_find_contours = None
 
 
 AIRFOIL_XLIM = (-0.02, 1.02)
@@ -21,6 +27,36 @@ def plot_near_zero_band(ax, sdf_img, spec):
     xs = spec.x_min + (xs / max(1, sdf_img.shape[1] - 1)) * (spec.x_max - spec.x_min)
     ys = spec.y_min + (ys / max(1, sdf_img.shape[0] - 1)) * (spec.y_max - spec.y_min)
     ax.scatter(xs, ys, s=3, color="#9467bd", alpha=0.8)
+
+
+def _all_contours_xy(sdf_img, spec, level=0.0, min_points=10, upsample_factor=8):
+    sdf_img = np.asarray(sdf_img, dtype=np.float32)
+    sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
+    if _skimage_find_contours is None:
+        pts = sdf_to_airfoil_points_xy(
+            sdf_img,
+            spec=spec,
+            level=level,
+            min_points=min_points,
+            upsample_factor=upsample_factor,
+            return_all_contours=True,
+        )
+        return [] if pts is None else [pts]
+
+    contours = _skimage_find_contours(sdf_hi, level=level)
+    contours = [c for c in contours if len(c) >= min_points]
+    if not contours:
+        return []
+
+    hh, ww = sdf_hi.shape
+    contours_xy = []
+    for pts in contours:
+        rows = pts[:, 0]
+        cols = pts[:, 1]
+        xs = spec.x_min + (cols / max(1, ww - 1)) * (spec.x_max - spec.x_min)
+        ys = spec.y_min + (rows / max(1, hh - 1)) * (spec.y_max - spec.y_min)
+        contours_xy.append(np.stack([xs, ys], axis=0).astype(np.float32))
+    return contours_xy
 
 
 def plot_training_curves(history, test_total: float, plot_dir: Path, filename: str):
@@ -42,7 +78,16 @@ def plot_training_curves(history, test_total: float, plot_dir: Path, filename: s
     plt.close()
 
 
-def _plot_sdf_snapshot_row(ax_top, ax_bottom, sdf_img, spec, sdf_to_airfoil_points_xy, title, color="#9467bd"):
+def _plot_sdf_snapshot_row(
+    ax_top,
+    ax_bottom,
+    sdf_img,
+    spec,
+    sdf_to_airfoil_points_xy,
+    title,
+    color="#9467bd",
+    show_all_contours=False,
+):
     im = ax_top.imshow(
         sdf_img,
         origin="lower",
@@ -53,22 +98,30 @@ def _plot_sdf_snapshot_row(ax_top, ax_bottom, sdf_img, spec, sdf_to_airfoil_poin
     ax_top.set_title(title)
     ax_top.axis("off")
 
-    pts = sdf_to_airfoil_points_xy(
-        sdf_img,
-        spec=spec,
-        level=0.0,
-        min_points=10,
-        upsample_factor=8,
-        return_all_contours=False,
-    )
     ax_bottom.axis("equal")
     ax_bottom.axis("off")
     ax_bottom.set_xlim(*AIRFOIL_XLIM)
     ax_bottom.set_ylim(*AIRFOIL_YLIM)
-    if pts is not None:
-        ax_bottom.plot(pts[0], pts[1], color=color, linewidth=2.0)
+    if show_all_contours:
+        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=10, upsample_factor=8)
+        if contours_xy:
+            for contour_xy in contours_xy:
+                ax_bottom.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
+        else:
+            plot_near_zero_band(ax_bottom, sdf_img, spec)
     else:
-        plot_near_zero_band(ax_bottom, sdf_img, spec)
+        pts = sdf_to_airfoil_points_xy(
+            sdf_img,
+            spec=spec,
+            level=0.0,
+            min_points=10,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        if pts is not None:
+            ax_bottom.plot(pts[0], pts[1], color=color, linewidth=2.0)
+        else:
+            plot_near_zero_band(ax_bottom, sdf_img, spec)
     return im
 
 
@@ -98,7 +151,15 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        im = _plot_sdf_snapshot_row(
+            ax[0, i],
+            ax[1, i],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            show_all_contours=(i > 0),
+        )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
@@ -138,7 +199,15 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        im = _plot_sdf_snapshot_row(
+            ax[0, i],
+            ax[1, i],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            show_all_contours=(i > 0),
+        )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
