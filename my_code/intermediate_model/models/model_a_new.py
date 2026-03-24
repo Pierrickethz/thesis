@@ -383,6 +383,7 @@ def main(prepared):
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
     output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_a_new")
     checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "checkpoints" / "model_a_new")
+    shared_ae_dir = ensure_dir(repo_root / "checkpoints" / "shared_latent_ae")
     cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "cache" / "model_a_new")
     plot_dir = ensure_dir(output_dir / "plots")
     sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
@@ -459,8 +460,8 @@ def main(prepared):
             channels=SDF_AE_CHANNELS,
             compress_latent=True,
         ).to(device)
-        ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
-        ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
+        ae_checkpoint_path = shared_ae_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+        ae_history_path = shared_ae_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
 
         target_sdf_train_np = np.load(cache_target_train, mmap_mode="r")
         target_sdf_val_np = np.load(cache_target_val, mmap_mode="r")
