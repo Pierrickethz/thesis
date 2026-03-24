@@ -68,6 +68,7 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
+SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
 MODEL_A_NEW_CHECKPOINT_TAG = "latent_sdfae_b24_t120_e160_v1"
 A_NEW_START_X = 1e-4
@@ -142,10 +143,11 @@ def train_or_load_sdf_autoencoder(
     checkpoint_path: Path,
     history_path: Path,
     device: str,
+    save_checkpoint: bool = True,
 ):
     history = {"train": [], "val": []}
 
-    if checkpoint_path.exists():
+    if save_checkpoint and checkpoint_path.exists():
         sdf_model.load_state_dict(torch.load(checkpoint_path, map_location=device))
         sdf_model.eval()
         if history_path.exists():
@@ -166,8 +168,9 @@ def train_or_load_sdf_autoencoder(
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
     )
-    torch.save(sdf_model.state_dict(), checkpoint_path)
-    save_json(history, history_path)
+    if save_checkpoint:
+        torch.save(sdf_model.state_dict(), checkpoint_path)
+        save_json(history, history_path)
     return sdf_model, history
 
 
@@ -471,6 +474,7 @@ def main(prepared):
             checkpoint_path=ae_checkpoint_path,
             history_path=ae_history_path,
             device=device,
+            save_checkpoint=SAVE_AE_CHECKPOINT,
         )
         save_json(ae_history, metrics_dir / "sdf_ae_history_a_new.json")
 
