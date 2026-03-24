@@ -39,7 +39,7 @@ def _near_zero_points_xy(sdf_img, spec, eps=BOUNDARY_EPS):
     return np.stack([xs, ys], axis=0).astype(np.float32)
 
 
-def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1):
+def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1, max_contours=None):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     if _skimage_find_contours is None:
@@ -57,6 +57,10 @@ def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1):
     contours = [c for c in contours if len(c) >= min_points]
     if not contours:
         return []
+
+    contours = sorted(contours, key=len, reverse=True)
+    if max_contours is not None:
+        contours = contours[:max_contours]
 
     hh, ww = sdf_hi.shape
     contours_xy = []
@@ -100,6 +104,7 @@ def _plot_sdf_snapshot_row(
     overlay_near_zero=False,
     contour_points_only=False,
     show_near_zero_xy=False,
+    max_contours=5,
 ):
     im = ax_top.imshow(
         sdf_img,
@@ -116,7 +121,13 @@ def _plot_sdf_snapshot_row(
     ax_bottom.set_xlim(*AIRFOIL_XLIM)
     ax_bottom.set_ylim(*AIRFOIL_YLIM)
     if show_all_contours:
-        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1)
+        contours_xy = _all_contours_xy(
+            sdf_img,
+            spec=spec,
+            min_points=3,
+            upsample_factor=1,
+            max_contours=max_contours,
+        )
         if contours_xy:
             for contour_xy in contours_xy:
                 if contour_points_only:
@@ -182,6 +193,7 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
             overlay_near_zero=(i > 0),
             contour_points_only=(i > 0),
             show_near_zero_xy=(i > 0),
+            max_contours=5,
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
@@ -233,6 +245,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
             overlay_near_zero=(i > 0),
             contour_points_only=(i > 0),
             show_near_zero_xy=(i > 0),
+            max_contours=5,
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
