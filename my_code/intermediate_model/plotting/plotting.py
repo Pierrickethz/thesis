@@ -29,7 +29,7 @@ def plot_near_zero_band(ax, sdf_img, spec):
     ax.scatter(xs, ys, s=3, color="#9467bd", alpha=0.8)
 
 
-def _all_contours_xy(sdf_img, spec, level=0.0, min_points=10, upsample_factor=8):
+def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     if _skimage_find_contours is None:
@@ -87,6 +87,7 @@ def _plot_sdf_snapshot_row(
     title,
     color="#9467bd",
     show_all_contours=False,
+    overlay_near_zero=False,
 ):
     im = ax_top.imshow(
         sdf_img,
@@ -103,11 +104,11 @@ def _plot_sdf_snapshot_row(
     ax_bottom.set_xlim(*AIRFOIL_XLIM)
     ax_bottom.set_ylim(*AIRFOIL_YLIM)
     if show_all_contours:
-        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=10, upsample_factor=8)
+        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1)
         if contours_xy:
             for contour_xy in contours_xy:
                 ax_bottom.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
-        else:
+        if overlay_near_zero or not contours_xy:
             plot_near_zero_band(ax_bottom, sdf_img, spec)
     else:
         pts = sdf_to_airfoil_points_xy(
@@ -159,6 +160,7 @@ def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_point
             sdf_to_airfoil_points_xy,
             title,
             show_all_contours=(i > 0),
+            overlay_near_zero=(i > 0),
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
@@ -207,6 +209,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
             sdf_to_airfoil_points_xy,
             title,
             show_all_contours=(i > 0),
+            overlay_near_zero=(i > 0),
         )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
