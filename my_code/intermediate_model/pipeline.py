@@ -142,7 +142,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     final_rows = (
         df_split.loc[df_split["final"] == 1]
         .sort_values(["case_num", "slice_num"])
-        .drop_duplicates(subset=["case_num"], keep="last")
+        .drop_duplicates(subset=["case_num"], keep="first")
     )
 
     pair_rows = init_rows[["case_num", "_row_idx"]].merge(
