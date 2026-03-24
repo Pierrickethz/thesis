@@ -516,7 +516,6 @@ def plot_latent_chain_a_new(
         return_all_contours=False,
     )
 
-    n_latent_cols = int(latent_np.shape[0])
     chain_titles = []
     chain_sdfs = []
     for title, sdf_img in forward_decoded:
@@ -526,93 +525,105 @@ def plot_latent_chain_a_new(
         chain_titles.append(f"rev {reverse_labels.get(step, step)}")
         chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0])
 
+    n_latent_rows = int(latent_np.shape[0])
+    top_rows = max(4, n_latent_rows)
+    total_rows = top_rows + 2
     n_chain_cols = len(chain_titles)
-    n_cols = 2 + n_latent_cols + n_chain_cols + 2
-    fig, ax = plt.subplots(n_latent_cols, n_cols, figsize=(3.0 * n_cols, 2.8 * n_latent_cols))
-    if n_latent_cols == 1:
+    n_cols = 5 + n_chain_cols
+
+    fig, ax = plt.subplots(
+        total_rows,
+        n_cols,
+        figsize=(2.7 * n_cols, 2.0 * total_rows),
+        constrained_layout=True,
+    )
+    if total_rows == 1:
         ax = np.asarray([ax])
 
-    for row in range(n_latent_cols):
+    for row in range(total_rows):
         for col in range(n_cols):
             ax[row, col].axis("off")
 
-    for row in range(n_latent_cols):
-        if row == n_latent_cols // 2:
-            ax[row, 0].set_title("initial")
-            _plot_xy_panel(ax[row, 0], init_xy, "initial", color="black")
-        else:
-            _plot_text_panel(ax[row, 0], "", "")
+    sdf_row = min(1, total_rows - 1)
+    contour_top_row = top_rows
+    contour_bottom_row = min(total_rows - 1, top_rows + 1)
 
-        if row == n_latent_cols // 2:
-            sdf_im = ax[row, 1].imshow(
-                init_sdf_sample[0, 0],
-                origin="lower",
-                extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
-                cmap="plasma",
-                aspect="auto",
-            )
-            ax[row, 1].set_title("sdf")
-            ax[row, 1].axis("off")
-            plt.colorbar(sdf_im, ax=ax[:, 1], fraction=0.025, pad=0.01, location="left")
-        else:
-            _plot_text_panel(ax[row, 1], "", "")
+    _plot_xy_panel(ax[sdf_row, 0], init_xy, "initial", color="black")
 
-        latent_ch = latent_np[row]
-        latent_col = 2 + row
-        ax[row, latent_col].imshow(latent_ch, origin="lower", cmap="plasma", aspect="auto")
-        ax[row, latent_col].set_title(f"l{row + 1}")
-        ax[row, latent_col].axis("off")
+    sdf_im = ax[sdf_row, 1].imshow(
+        init_sdf_sample[0, 0],
+        origin="lower",
+        extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+        cmap="plasma",
+        aspect="auto",
+    )
+    ax[sdf_row, 1].set_title("sdf")
+    ax[sdf_row, 1].axis("off")
+    ax[sdf_row, 1].text(0.02, 0.98, f"idx={idx}", transform=ax[sdf_row, 1].transAxes, va="top", fontsize=10)
+    plt.colorbar(sdf_im, ax=ax[:top_rows, 1], fraction=0.025, pad=0.01, location="left")
 
-    chain_cols = list(range(2 + n_latent_cols, 2 + n_latent_cols + n_chain_cols))
+    for row in range(n_latent_rows):
+        latent_ax = ax[row, 2]
+        latent_ax.imshow(latent_np[row], origin="lower", cmap="plasma", aspect="auto")
+        latent_ax.set_title(f"l{row + 1}")
+        latent_ax.axis("off")
 
+    first_chain_col = 3
     for i, (title, sdf_img) in enumerate(zip(chain_titles, chain_sdfs)):
-        col = chain_cols[i]
-        for row in range(n_latent_cols):
-            if row == n_latent_cols // 2:
-                _plot_sdf_snapshot_row(
-                    ax[row - 1 if n_latent_cols > 2 and row - 1 >= 0 else row, col],
-                    ax[row, col],
-                    sdf_img,
-                    spec,
-                    sdf_to_airfoil_points_xy,
-                    title,
-                    show_all_contours=True,
-                    overlay_near_zero=True,
-                    contour_points_only=True,
-                    show_near_zero_xy=True,
-                    max_contours=5,
-                )
-                if n_latent_cols > 2 and row - 1 >= 0:
-                    ax[row - 1, col].set_title(title)
-            else:
-                _plot_text_panel(ax[row, col], "", "")
-            break
+        col = first_chain_col + i
+        chain_im = ax[sdf_row, col].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+        )
+        ax[sdf_row, col].set_title(title)
+        ax[sdf_row, col].axis("off")
+        if i == 0:
+            plt.colorbar(chain_im, ax=ax[:top_rows, col], fraction=0.025, pad=0.01)
 
-    decoded_col = 2 + n_latent_cols + n_chain_cols
+        _plot_sdf_snapshot_row(
+            ax[contour_top_row, col],
+            ax[contour_bottom_row, col],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            "",
+            show_all_contours=True,
+            overlay_near_zero=True,
+            contour_points_only=True,
+            show_near_zero_xy=True,
+            max_contours=5,
+        )
+        ax[contour_top_row, col].axis("off")
+
+    decoded_col = first_chain_col + n_chain_cols
+    decoded_im = ax[sdf_row, decoded_col].imshow(
+        gen_sdf,
+        origin="lower",
+        extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+        cmap="plasma",
+        aspect="auto",
+    )
+    ax[sdf_row, decoded_col].set_title("decoded")
+    ax[sdf_row, decoded_col].axis("off")
+    plt.colorbar(decoded_im, ax=ax[:top_rows, decoded_col], fraction=0.025, pad=0.01)
+
     _plot_sdf_snapshot_row(
-        ax[n_latent_cols // 2 - 1 if n_latent_cols > 2 else 0, decoded_col],
-        ax[n_latent_cols // 2, decoded_col],
+        ax[contour_top_row, decoded_col],
+        ax[contour_bottom_row, decoded_col],
         gen_sdf,
         spec,
         sdf_to_airfoil_points_xy,
-        "decoded",
+        "",
     )
+    ax[contour_top_row, decoded_col].axis("off")
 
     final_col = decoded_col + 1
-    if n_latent_cols >= 2:
-        final_row = min(n_latent_cols - 1, n_latent_cols // 2 + 1)
-    else:
-        final_row = 0
-    ax[final_row, final_col].axis("equal")
-    ax[final_row, final_col].axis("off")
-    ax[final_row, final_col].set_xlim(*AIRFOIL_XLIM)
-    ax[final_row, final_col].set_ylim(*AIRFOIL_YLIM)
-    if gen_xy is not None:
-        ax[final_row, final_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=2.0)
-        ax[final_row, final_col].set_title("final")
+    _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
 
-    fig.suptitle(f"latent chain idx={idx}", fontsize=14, y=0.98)
-    plt.tight_layout()
+    fig.suptitle(f"latent chain idx={idx}", fontsize=14)
     plt.savefig(plot_dir / filename, dpi=220)
     plt.close(fig)
 
