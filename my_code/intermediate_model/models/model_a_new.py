@@ -48,39 +48,6 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
-def build_alpha_stats(c_train_np: np.ndarray):
-    alpha_np = np.asarray(c_train_np[:, 3], dtype=np.float32)
-    alpha_mean = float(np.mean(alpha_np))
-    alpha_std = float(np.std(alpha_np))
-    alpha_std = max(alpha_std, 1e-6)
-    return {"mean": alpha_mean, "std": alpha_std}
-
-
-def build_latent_stats(latent_np: np.ndarray, clip_k: float = 3.0):
-    latent_np = np.asarray(latent_np, dtype=np.float32)
-    std = np.std(latent_np, axis=0).astype(np.float32)
-    std = np.maximum(std, 1e-6)
-    return {
-        "mean": latent_np.mean(axis=0).astype(np.float32),
-        "std": std,
-        "clip_k": float(clip_k),
-    }
-
-
-def normalize_alpha_tensor(alpha: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
-    return (alpha - alpha_stats["mean"]) / alpha_stats["std"]
-
-
-def denormalize_alpha_tensor(alpha: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
-    return alpha * alpha_stats["std"] + alpha_stats["mean"]
-
-
-def normalize_condition_tensor(c: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
-    c_norm = c.clone()
-    c_norm[:, 3:4] = normalize_alpha_tensor(c_norm[:, 3:4], alpha_stats)
-    return c_norm
-
-
 DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
