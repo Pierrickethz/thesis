@@ -516,7 +516,8 @@ def plot_latent_chain_a_new(
         return_all_contours=False,
     )
 
-    n_cols = 3 + len(valid_forward) + len(valid_reverse) + 2
+    n_latent_cols = int(latent_np.shape[0])
+    n_cols = 2 + n_latent_cols + len(valid_forward) + len(valid_reverse) + 2
     fig, ax = plt.subplots(2, n_cols, figsize=(3.1 * n_cols, 7.0))
 
     col = 0
@@ -524,16 +525,33 @@ def plot_latent_chain_a_new(
     _plot_xy_panel(ax[1, col], init_xy, "initial (x,y)")
     col += 1
 
-    _plot_sdf_snapshot_row(ax[0, col], ax[1, col], init_sdf_sample[0, 0], spec, sdf_to_airfoil_points_xy, "initial sdf")
+    sdf_im = _plot_sdf_snapshot_row(
+        ax[0, col],
+        ax[1, col],
+        init_sdf_sample[0, 0],
+        spec,
+        sdf_to_airfoil_points_xy,
+        "initial sdf",
+    )
+    plt.colorbar(sdf_im, ax=ax[:, col], fraction=0.03, pad=0.01, location="left")
     col += 1
 
-    latent_im = ax[0, col].imshow(_latent_montage(latent_np), origin="lower", cmap="plasma", aspect="auto")
-    ax[0, col].set_title("encoded latent")
-    ax[0, col].axis("off")
-    ax[1, col].axis("off")
-    ax[1, col].text(0.5, 0.5, f"shape={tuple(latent_np.shape)}\nnorm={np.linalg.norm(latent_np):.3f}", transform=ax[1, col].transAxes, ha="center", va="center")
-    plt.colorbar(latent_im, ax=ax[:, col], fraction=0.03, pad=0.01)
-    col += 1
+    for ch in range(n_latent_cols):
+        latent_ch = latent_np[ch]
+        ax[0, col].imshow(latent_ch, origin="lower", cmap="plasma", aspect="auto")
+        ax[0, col].set_title(f"latent c{ch + 1}")
+        ax[0, col].axis("off")
+        ax[1, col].axis("off")
+        ax[1, col].text(
+            0.5,
+            0.5,
+            f"min={latent_ch.min():.3f}\nmax={latent_ch.max():.3f}\nstd={latent_ch.std():.3f}",
+            transform=ax[1, col].transAxes,
+            ha="center",
+            va="center",
+            fontsize=10,
+        )
+        col += 1
 
     for title, sdf_img in forward_decoded:
         _plot_sdf_snapshot_row(
