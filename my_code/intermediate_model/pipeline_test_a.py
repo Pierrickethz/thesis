@@ -5,8 +5,8 @@ import pipeline
 
 
 def main():
-    pipeline.H = 96
-    pipeline.W = 96
+    pipeline.H = 70
+    pipeline.W = 70
     prepared_a = pipeline.prepare_data_a()
 
     fraction = 100
@@ -20,8 +20,8 @@ def main():
     model_a_new.OUTPUT_DIR = str(output_root / f"frac{fraction}")
     model_a_new.CHECKPOINT_DIR = str(checkpoint_root / f"frac{fraction}")
     model_a_new.SEED = pipeline.seed
-    model_a_new.H = 96
-    model_a_new.W = 96
+    model_a_new.H = 70
+    model_a_new.W = 70
     model_a_new.FORCE_TRAIN = True
     model_a_new.SAVE_AE_CHECKPOINT = False
     model_a_new.SAVE_DIFFUSION_CHECKPOINT = False
