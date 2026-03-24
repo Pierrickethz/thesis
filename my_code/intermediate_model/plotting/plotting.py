@@ -539,9 +539,10 @@ def plot_latent_chain_a_new(
     fig, ax = plt.subplots(
         total_rows,
         n_cols,
-        figsize=(2.55 * n_cols, 1.95 * total_rows),
+        figsize=(2.9 * n_cols, 2.0 * total_rows),
         constrained_layout=True,
     )
+    fig.set_constrained_layout_pads(w_pad=0.08, h_pad=0.06, wspace=0.08, hspace=0.06)
     if total_rows == 1:
         ax = np.asarray([ax])
 
@@ -554,7 +555,7 @@ def plot_latent_chain_a_new(
         x = bbox.x1 + 0.003
         y0 = ax[total_rows - 1, after_col].get_position().y0
         y1 = ax[0, after_col].get_position().y1
-        fig.add_artist(plt.Line2D([x, x], [y0, y1], transform=fig.transFigure, color="0.65", linewidth=1.0))
+        fig.add_artist(plt.Line2D([x, x], [y0, y1], transform=fig.transFigure, color="black", linewidth=1.2))
         if label:
             fig.text(x + 0.004, y1 + 0.005, label, fontsize=10, ha="left", va="bottom")
 
@@ -638,7 +639,7 @@ def plot_latent_chain_a_new(
             aspect="auto",
         )
         if row == 0:
-            ax[row, decoded_col].set_title("decoded")
+            ax[row, decoded_col].set_title("final latent")
         ax[row, decoded_col].axis("off")
 
     decoded_sdf_im = ax[contour_sdf_row, decoded_col].imshow(
@@ -649,6 +650,7 @@ def plot_latent_chain_a_new(
         aspect="auto",
     )
     ax[contour_sdf_row, decoded_col].axis("off")
+    ax[contour_sdf_row, decoded_col].set_title("decoded sdf")
     plt.colorbar(decoded_sdf_im, ax=ax[contour_sdf_row, decoded_col], fraction=0.018, pad=0.01)
 
     ax[contour_xy_row, decoded_col].axis("equal")
@@ -681,7 +683,7 @@ def plot_latent_chain_a_new(
     fig.text(
         ax[0, decoded_col].get_position().x0,
         ax[0, decoded_col].get_position().y1 + 0.01,
-        "decoded latent / sdf",
+        "final latent -> decoded sdf",
         fontsize=10,
         ha="left",
         va="bottom",
