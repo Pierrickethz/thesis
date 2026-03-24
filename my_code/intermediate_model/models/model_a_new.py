@@ -434,6 +434,7 @@ def main(prepared):
         c_train_np = prepared["c_train_np"]
         c_val_np = prepared["c_val_np"]
         c_test_np = prepared["c_test_np"]
+        alpha_stats = build_alpha_stats(c_train_np)
         spec = prepared["spec"]
         spec_dict = prepared["spec_dict"]
         cache_init_train = prepared["cache_init_train"]
@@ -445,6 +446,7 @@ def main(prepared):
         pair_counts = prepared.get("pair_counts", {})
 
         save_json(spec_dict, metrics_dir / "sdf_spec_a_new.json")
+        save_json(alpha_stats, metrics_dir / "alpha_stats_a_new.json")
 
         train_dataset = AirfoilPairConditionSDFDataset(
             init_airfoils_train_np,
@@ -557,12 +559,13 @@ def main(prepared):
             T=T,
             num_epochs=EPOCHS,
             lr=LR,
+            alpha_stats=alpha_stats,
             save_checkpoint=SAVE_DIFFUSION_CHECKPOINT,
         )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
 
-        test_metrics = test_evaluation_latent(unet, sampler, sdf_model, test_loader, device, T)
+        test_metrics = test_evaluation_latent(unet, sampler, sdf_model, test_loader, device, T, alpha_stats)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
 
         if SAVE_TRAINING_PLOTS:
@@ -580,6 +583,7 @@ def main(prepared):
             device=device,
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            alpha_stats=alpha_stats,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
@@ -624,6 +628,8 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="true_vs_generated_airfoils_a_new.png",
+                alpha_mean=alpha_stats["mean"],
+                alpha_std=alpha_stats["std"],
                 seed=SEED,
             )
             plot_reverse_diffusion_a_new(
@@ -638,6 +644,8 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="reverse_diffusion_latent_a_new.png",
+                alpha_mean=alpha_stats["mean"],
+                alpha_std=alpha_stats["std"],
                 idx=FORWARD_PLOT_IDX,
             )
 
@@ -656,6 +664,8 @@ def main(prepared):
                 "cache_target_test": str(cache_target_test),
                 "pair_counts": pair_counts,
                 "seed": SEED,
+                "alpha_mean": alpha_stats["mean"],
+                "alpha_std": alpha_stats["std"],
                 "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
                 "latent_dim": SDF_AE_BOTTLENECK_DIM,
                 "latent_img_dim": SDF_AE_LATENT_IMG_DIM,
