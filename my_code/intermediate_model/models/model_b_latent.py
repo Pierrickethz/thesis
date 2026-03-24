@@ -47,7 +47,7 @@ STEP_CLIP = None
 MODEL_B_CHECKPOINT_TAG = "latent_traj_sharedae_t120_v1"
 
 A_START_X = 1e-4
-A_END_X = 6e-3
+A_END_X = 1e-2
 A_START_ALPHA = 1e-5
 A_END_ALPHA = 1.5e-3
 
