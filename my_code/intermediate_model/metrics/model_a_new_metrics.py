@@ -71,6 +71,8 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
     rows = []
     sdf_numel = None
     latent_dim = None
+    all_alpha_true = []
+    all_alpha_pred = []
 
     with torch.no_grad():
         for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
@@ -107,6 +109,8 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
             target_latent_np = target_latent.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
+            all_alpha_true.append(alpha_true_np.copy())
+            all_alpha_pred.append(alpha_final_np.copy())
 
             for i in range(bs):
                 pts_gen = sdf_to_airfoil_points_xy(
@@ -158,6 +162,9 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
         raise RuntimeError("No samples evaluated in latent Block A.")
 
     num_sdf_values = n_gen * sdf_numel
+    alpha_true_all = np.concatenate(all_alpha_true, axis=0)
+    alpha_pred_all = np.concatenate(all_alpha_pred, axis=0)
+    alpha_corr = float(np.corrcoef(alpha_true_all, alpha_pred_all)[0, 1]) if n_gen > 1 else float("nan")
     metrics = {
         "generated_samples": int(n_gen),
         "sdf_mse": float(sdf_mse_sum / num_sdf_values),
@@ -165,6 +172,12 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
         "latent_mse": float(latent_mse_sum / (n_gen * latent_dim)),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),
+        "aoa_true_mean": float(np.mean(alpha_true_all)),
+        "aoa_true_std": float(np.std(alpha_true_all)),
+        "aoa_pred_mean": float(np.mean(alpha_pred_all)),
+        "aoa_pred_std": float(np.std(alpha_pred_all)),
+        "aoa_bias": float(np.mean(alpha_pred_all - alpha_true_all)),
+        "aoa_corr": alpha_corr,
         "contour_extraction_success_rate": float(contour_ok / n_gen),
         "airfoil_statistics_generated_vs_true": {
             "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
@@ -187,4 +200,10 @@ def evaluate_block_a_latent(unet, sampler, sdf_model, test_loader, device: str, 
             "le_camber_mean_true": mean_stat(geom_true_list, "le_camber_mean"),
         },
     }
+    print(
+        "\nModel A New AoA diagnostics: "
+        f"true mean={metrics['aoa_true_mean']:.3f}, true std={metrics['aoa_true_std']:.3f}, "
+        f"pred mean={metrics['aoa_pred_mean']:.3f}, pred std={metrics['aoa_pred_std']:.3f}, "
+        f"bias={metrics['aoa_bias']:.3f}, corr={metrics['aoa_corr']:.3f}"
+    )
     return metrics, pd.DataFrame(rows)
