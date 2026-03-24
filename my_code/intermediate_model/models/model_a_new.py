@@ -56,6 +56,17 @@ def build_alpha_stats(c_train_np: np.ndarray):
     return {"mean": alpha_mean, "std": alpha_std}
 
 
+def build_latent_stats(latent_np: np.ndarray, clip_k: float = 3.0):
+    latent_np = np.asarray(latent_np, dtype=np.float32)
+    std = np.std(latent_np, axis=0).astype(np.float32)
+    std = np.maximum(std, 1e-6)
+    return {
+        "mean": latent_np.mean(axis=0).astype(np.float32),
+        "std": std,
+        "clip_k": float(clip_k),
+    }
+
+
 def normalize_alpha_tensor(alpha: torch.Tensor, alpha_stats: dict) -> torch.Tensor:
     return (alpha - alpha_stats["mean"]) / alpha_stats["std"]
 
@@ -94,7 +105,7 @@ SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
 MODEL_A_NEW_CHECKPOINT_TAG = "latent_sdfae_b24_t120_e160_v1"
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 6e-3
+A_NEW_END_X = 3e-3
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
@@ -516,11 +527,18 @@ def main(prepared):
         latent_cache_target_test = latent_cache_dir / f"target_test_latent_b{SDF_AE_BOTTLENECK_DIM}.npy"
 
         encode_or_load_latents(sdf_model, cache_init_train, latent_cache_init_train, device=device)
-        encode_or_load_latents(sdf_model, cache_target_train, latent_cache_target_train, device=device)
+        target_latent_train_np = encode_or_load_latents(sdf_model, cache_target_train, latent_cache_target_train, device=device)
         encode_or_load_latents(sdf_model, cache_init_val, latent_cache_init_val, device=device)
         encode_or_load_latents(sdf_model, cache_target_val, latent_cache_target_val, device=device)
         encode_or_load_latents(sdf_model, cache_init_test, latent_cache_init_test, device=device)
         encode_or_load_latents(sdf_model, cache_target_test, latent_cache_target_test, device=device)
+
+        latent_stats_np = build_latent_stats(target_latent_train_np)
+        latent_stats = {
+            "mean": torch.from_numpy(latent_stats_np["mean"]).to(device),
+            "std": torch.from_numpy(latent_stats_np["std"]).to(device),
+            "clip_k": latent_stats_np["clip_k"],
+        }
 
         unet = unet2D_a_new.SimpleLatentUNetAoAInit_a_new(
             latent_dim=SDF_AE_BOTTLENECK_DIM,
@@ -538,6 +556,7 @@ def main(prepared):
             end_alpha=A_NEW_END_ALPHA,
             device=device,
         )
+        sampler.latent_stats = latent_stats
 
         checkpoint_path = checkpoint_dir / f"model_a_new_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_new_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
@@ -666,6 +685,9 @@ def main(prepared):
                 "seed": SEED,
                 "alpha_mean": alpha_stats["mean"],
                 "alpha_std": alpha_stats["std"],
+                "latent_clip_k": latent_stats_np["clip_k"],
+                "latent_mean_abs": float(np.mean(np.abs(latent_stats_np["mean"]))),
+                "latent_std_mean": float(np.mean(latent_stats_np["std"])),
                 "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
                 "latent_dim": SDF_AE_BOTTLENECK_DIM,
                 "latent_img_dim": SDF_AE_LATENT_IMG_DIM,
