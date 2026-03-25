@@ -928,7 +928,6 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
     final_pred, alpha_final, trajectory, _ = iterative_optimizer(
         model=unet,
         sampler=sampler,
-        sdf_model=sdf_model,
         x_seed=x_init,
         c=c_tensor,
         step_scale=step_scale,
