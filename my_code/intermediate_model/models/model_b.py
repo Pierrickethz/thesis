@@ -92,7 +92,7 @@ SAVE_DIFFUSION_PLOTS = True
 FORWARD_PLOT_IDX = 222
 
 STEP_COMPRESSION = 1
-MAX_INFERENCE_STEPS = 10
+MAX_INFERENCE_STEPS = 60
 STEP_STOP_THRESHOLD = 1e-3
 USE_NOISE_AUGMENTATION = True
 NOISE_AUG_FACTOR = 1.0 / 3.0
@@ -245,31 +245,31 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         n_train = 0
 
         #train loop
-        for x_curr, c_batch, delta_batch, x_next in train_loader:
+        for x_curr, c_batch, _delta_batch, x_next in train_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
-            alpha_next_batch = c_batch[:, 3:4]
+            alpha_next = c_batch[:, 3:4]
 
             with torch.no_grad():
-                x_curr_latent = sdf_model.encode_sdf(x_curr)
-                x_next_latent = sdf_model.encode_sdf(x_next)
-                delta_latent = (x_next_latent - x_curr_latent) / latent_delta_scale
+                z_curr = sdf_model.encode_sdf(x_curr)
+                z_next = sdf_model.encode_sdf(x_next)
+                delta_z = (z_next - z_curr) / latent_delta_scale
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_latent, t)
-            alpha_noisy_next, alpha_next_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
-            alpha_noisy_next = alpha_noisy_next.view(bs, 1)
-            alpha_next_noise = alpha_next_noise.view(bs, 1)
-            x_next_noise_pred, alpha_next_noise_pred = unet(
-                x_noisy_next, alpha_noisy_next, c_batch, x_curr_latent, t
+            delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+            alpha_noisy = alpha_noisy.view(bs, 1)
+            alpha_noise = alpha_noise.view(bs, 1)
+            z_next_noise_pred, alpha_noise_pred = unet(
+                delta_noisy_z, alpha_noisy, c_batch, z_curr, t
             )
             total_loss, loss_x, loss_alpha = sampler.loss(
-                x_noise=x_next_noise,
-                x_noise_pred=x_next_noise_pred,
-                alpha_noise=alpha_next_noise,
-                alpha_noise_pred=alpha_next_noise_pred,
+                x_noise=z_next_noise,
+                x_noise_pred=z_next_noise_pred,
+                alpha_noise=alpha_noise,
+                alpha_noise_pred=alpha_noise_pred,
                 return_components=True,
             )
 
@@ -295,30 +295,30 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_alpha = 0.0
         n_val = 0
         with torch.no_grad():
-            for x_curr, c_batch, delta_batch, x_next in val_loader:
+            for x_curr, c_batch, _delta_batch, x_next in val_loader:
 
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
                 x_next = x_next.to(device).float()
-                alpha_next_batch = c_batch[:, 3:4]
+                alpha_next = c_batch[:, 3:4]
 
-                x_curr_latent = sdf_model.encode_sdf(x_curr)
-                x_next_latent = sdf_model.encode_sdf(x_next)
-                delta_latent = (x_next_latent - x_curr_latent) / latent_delta_scale
+                z_curr = sdf_model.encode_sdf(x_curr)
+                z_next = sdf_model.encode_sdf(x_next)
+                delta_z = (z_next - z_curr) / latent_delta_scale
 
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
-                x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_latent, t)
-                alpha_noisy_next, alpha_next_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
-                alpha_noisy_next = alpha_noisy_next.view(bs, 1)
-                alpha_next_noise = alpha_next_noise.view(bs, 1)
+                delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+                alpha_noisy = alpha_noisy.view(bs, 1)
+                alpha_noise = alpha_noise.view(bs, 1)
 
-                x_next_noise_pred, alpha_next_noise_pred = unet(x_noisy_next, alpha_noisy_next, c_batch, x_curr_latent, t)
+                z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_batch, z_curr, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
-                    x_noise=x_next_noise,
-                    x_noise_pred=x_next_noise_pred,
-                    alpha_noise=alpha_next_noise,
-                    alpha_noise_pred=alpha_next_noise_pred,
+                    x_noise=z_next_noise,
+                    x_noise_pred=z_next_noise_pred,
+                    alpha_noise=alpha_noise,
+                    alpha_noise_pred=alpha_noise_pred,
                     return_components=True,
                 )
 
@@ -340,25 +340,25 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scal
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
                                  delta_scale: float = 1.0):
     x_curr_sdf = x_seed.clone()
-    x_curr_latent = sdf_model.encode_sdf(x_curr_sdf)
+    z_curr = sdf_model.encode_sdf(x_curr_sdf)
     trajectory = [x_curr_sdf.clone()]
     delta_predictions = []
     alpha_fixed = c[:, 3:4].clone()
 
     for _ in range(max_steps):
-        delta_pred_norm, _ = sampler.sample(model=model, x0_cond=x_curr_latent, c=c, alpha_start=alpha_fixed)
-        delta_pred = delta_pred_norm * delta_scale
+        delta_z_pred_norm, _ = sampler.sample(model=model, x0_cond=z_curr, c=c, alpha_start=alpha_fixed)
+        delta_z_pred = delta_z_pred_norm * delta_scale
         if step_clip is not None:
-            delta_pred = torch.clamp(delta_pred, -step_clip, step_clip)
+            delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
-        x_next_latent = x_curr_latent + step_scale * delta_pred
-        x_next_pred, _, _ = sdf_model.decode_z(x_next_latent)
-        delta_predictions.append(delta_pred.clone())
+        z_next = z_curr + step_scale * delta_z_pred
+        x_next_pred, _, _ = sdf_model.decode_z(z_next)
+        delta_predictions.append(delta_z_pred.clone())
         x_curr_sdf = x_next_pred
-        x_curr_latent = x_next_latent
+        z_curr = z_next
         trajectory.append(x_curr_sdf.clone())
 
-        step_norm = (step_scale * delta_pred).flatten(1).norm(dim=1).mean().item()
+        step_norm = (step_scale * delta_z_pred).flatten(1).norm(dim=1).mean().item()
         if step_norm < stop_threshold:
             break
 
