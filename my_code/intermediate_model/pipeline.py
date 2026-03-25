@@ -362,7 +362,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.CACHE_DIR = str(cache_dir_a)
         model_a.TRAIN_FRACTION = fraction
         model_a.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
+        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a_copy" / f"frac{fraction}")
         model_a.SEED = seed
         model_a.BATCH_SIZE = batch_size
         model_a.EPOCHS = epochs_a
@@ -374,7 +374,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.PAD_X_FRAC = pad_x_frac
         model_a.PAD_Y_FRAC = pad_y_frac
         model_a.SDF_CACHE_CHUNK_SIZE = sdf_cache_chunk_size
-        model_a.FORCE_TRAIN = force_train
+        model_a.FORCE_TRAIN = False
         model_a.SAVE_TRAINING_PLOTS = False
         model_a.SAVE_DIFFUSION_PLOTS = True
         print(
