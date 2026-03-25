@@ -33,7 +33,7 @@ data_dir_a = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
     repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
 )
-cache_dir_a = repo_root / "my_code" / "cache" / "sdf_a"
+cache_dir_a = repo_root / "my_code" / "cache" / "sdf_a_copy"
 output_root_a = repo_root / "outputs" / "model_a"
 
 data_dir_b = data_dir_a
@@ -278,12 +278,12 @@ def prepare_data_a():
     spec, spec_dict, spec_key = build_sdf_spec(init_airfoils_train_np, target_airfoils_train_np)
     model_a.ensure_dir(cache_dir_a)
 
-    cache_init_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init", "train", init_airfoils_train_np, spec, spec_key)
-    cache_target_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target", "train", target_airfoils_train_np, spec, spec_key)
-    cache_init_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init", "val", init_airfoils_val_np, spec, spec_key)
-    cache_target_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target", "val", target_airfoils_val_np, spec, spec_key)
-    cache_init_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init", "test", init_airfoils_test_np, spec, spec_key)
-    cache_target_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target", "test", target_airfoils_test_np, spec, spec_key)
+    cache_init_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "train", init_airfoils_train_np, spec, spec_key)
+    cache_target_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "train", target_airfoils_train_np, spec, spec_key)
+    cache_init_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "val", init_airfoils_val_np, spec, spec_key)
+    cache_target_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "val", target_airfoils_val_np, spec, spec_key)
+    cache_init_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "test", init_airfoils_test_np, spec, spec_key)
+    cache_target_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "test", target_airfoils_test_np, spec, spec_key)
 
     return {
         "init_airfoils_train_np": init_airfoils_train_np,
