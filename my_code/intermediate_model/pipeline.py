@@ -45,7 +45,7 @@ force_train = True
 batch_size = 32
 epochs = 100
 epochs_a = 160
-t_a = 120
+t_a = 150
 lr = 3e-4
 H = 64
 W = 64
@@ -362,7 +362,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.CACHE_DIR = str(cache_dir_a)
         model_a.TRAIN_FRACTION = fraction
         model_a.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a_copy" / f"frac{fraction}")
+        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
         model_a.SEED = seed
         model_a.BATCH_SIZE = batch_size
         model_a.EPOCHS = epochs_a
