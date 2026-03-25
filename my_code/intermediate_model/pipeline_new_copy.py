@@ -215,9 +215,11 @@ def main():
         model_a_new_copy.CLAMP = clamp
         model_a_new_copy.PAD_X_FRAC = pad_x_frac
         model_a_new_copy.PAD_Y_FRAC = pad_y_frac
-        model_a_new_copy.FORCE_TRAIN = force_train
+        model_a_new_copy.FORCE_TRAIN = True
         model_a_new_copy.SAVE_TRAINING_PLOTS = False
         model_a_new_copy.SAVE_DIFFUSION_PLOTS = True
+        model_a_new_copy.SAVE_AE_CHECKPOINT = False
+        model_a_new_copy.SAVE_DIFFUSION_CHECKPOINT = False
         print(
             f"Model A New Copy config: epochs={model_a_new_copy.EPOCHS}, T={model_a_new_copy.T}, "
             f"H={model_a_new_copy.H}, W={model_a_new_copy.W}, latent=16x16x4"

@@ -374,9 +374,11 @@ def run_model_a_pipeline(prepared_a):
         model_a.PAD_X_FRAC = pad_x_frac
         model_a.PAD_Y_FRAC = pad_y_frac
         model_a.SDF_CACHE_CHUNK_SIZE = sdf_cache_chunk_size
-        model_a.FORCE_TRAIN = False
+        model_a.FORCE_TRAIN = True
         model_a.SAVE_TRAINING_PLOTS = False
         model_a.SAVE_DIFFUSION_PLOTS = True
+        model_a.SAVE_AE_CHECKPOINT = False
+        model_a.SAVE_DIFFUSION_CHECKPOINT = False
         print(
             f"Model A config: epochs={model_a.EPOCHS}, T={model_a.T}, H={model_a.H}, W={model_a.W}, "
             f"clamp={model_a.CLAMP}, checkpoint_dir={model_a.CHECKPOINT_DIR}, force_train={model_a.FORCE_TRAIN}"
@@ -409,6 +411,8 @@ def run_model_b_pipeline(prepared_b):
         model_b.FORCE_TRAIN = force_train
         model_b.SAVE_TRAINING_PLOTS = False
         model_b.SAVE_DIFFUSION_PLOTS = True
+        model_b.SAVE_AE_CHECKPOINT = False
+        model_b.SAVE_DIFFUSION_CHECKPOINT = False
         model_b.main(prepared_b)
         print(f"Model B plots saved to: {Path(model_b.OUTPUT_DIR) / 'plots'}")
 
