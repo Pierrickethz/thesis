@@ -33,7 +33,7 @@ force_train = True
 
 batch_size = 32
 epochs_a = 160
-t_a = 120
+t_a = 150
 lr = 3e-4
 H = 64
 W = 64
