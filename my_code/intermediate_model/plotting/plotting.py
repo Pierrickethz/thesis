@@ -649,6 +649,185 @@ def plot_latent_chain_a_new(
     plt.close(fig)
 
 
+def plot_latent_chain_b_new(
+    current_sdf,
+    c_test,
+    sdf_model,
+    sampler,
+    unet,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    idx: int = 0,
+    forward_steps=(0, 20, 30, 60, 120),
+    reverse_steps=(120, 60, 30, 20, 0),
+    seed: int = 0,
+):
+    idx = max(0, min(idx, len(current_sdf) - 1))
+    current_sdf_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
+    c_sample = np.asarray(c_test[idx:idx + 1], dtype=np.float32)
+    init_xy = sdf_to_airfoil_points_xy(current_sdf_sample[0, 0], spec=spec, level=0.0, min_points=10, upsample_factor=8)
+
+    sdf_tensor = torch.from_numpy(current_sdf_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+    with torch.no_grad():
+        latent = sdf_model.encode_sdf(sdf_tensor)
+
+    latent_np = latent[0].detach().cpu().numpy()
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    eps = torch.randn(latent.shape, generator=g, device=device)
+
+    valid_forward = []
+    forward_labels = {}
+    for step in forward_steps:
+        requested = int(step)
+        step_i = min(max(requested, 0), sampler.T - 1)
+        if step_i not in valid_forward:
+            valid_forward.append(step_i)
+        forward_labels[step_i] = requested
+
+    forward_latents = []
+    forward_decoded = []
+    for step in valid_forward:
+        t = torch.tensor([step], device=device, dtype=torch.long)
+        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
+        noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
+        forward_latents.append((f"fwd {forward_labels.get(step, step)}", noisy_latent[0].detach().cpu().numpy()))
+        forward_decoded.append((f"fwd {forward_labels.get(step, step)}", _decode_latent_batch(sdf_model, noisy_latent)[0, 0]))
+
+    valid_reverse = []
+    reverse_labels = {}
+    for step in reverse_steps:
+        requested = int(step)
+        step_i = min(max(requested, 0), sampler.T - 1)
+        if step_i not in valid_reverse:
+            valid_reverse.append(step_i)
+        reverse_labels[step_i] = requested
+
+    gen_latent, _, snapshots = sampler.sample(
+        model=unet,
+        x0_cond=latent,
+        c=c_tensor,
+        snapshot_steps=valid_reverse,
+        return_snapshots=True,
+    )
+    gen_sdf = _decode_latent_batch(sdf_model, gen_latent)[0, 0]
+    gen_xy = sdf_to_airfoil_points_xy(gen_sdf, spec=spec, level=0.0, min_points=10, upsample_factor=8)
+
+    chain_titles = []
+    chain_latents = []
+    chain_sdfs = []
+    for (title, latent_img), (_, sdf_img) in zip(forward_latents, forward_decoded):
+        chain_titles.append(title)
+        chain_latents.append(latent_img)
+        chain_sdfs.append(sdf_img)
+    for step in valid_reverse:
+        title = f"rev {reverse_labels.get(step, step)}"
+        chain_titles.append(title)
+        chain_latents.append(snapshots[step]["x"][0].detach().cpu().numpy())
+        chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0])
+
+    n_latent_rows = int(latent_np.shape[0])
+    total_rows = n_latent_rows + 2
+    n_chain_cols = len(chain_titles)
+    n_cols = 5 + n_chain_cols
+
+    fig, ax = plt.subplots(
+        total_rows,
+        n_cols,
+        figsize=(2.9 * n_cols, 2.0 * total_rows),
+        constrained_layout=True,
+    )
+    fig.set_constrained_layout_pads(w_pad=0.08, h_pad=0.06, wspace=0.08, hspace=0.06)
+    if total_rows == 1:
+        ax = np.asarray([ax])
+
+    for row in range(total_rows):
+        for col in range(n_cols):
+            ax[row, col].axis("off")
+
+    sdf_row = 1 if total_rows > 1 else 0
+    contour_sdf_row = n_latent_rows
+    contour_xy_row = n_latent_rows + 1
+
+    _plot_xy_panel(ax[sdf_row, 0], init_xy, "current", color="black")
+
+    ax[sdf_row, 1].imshow(
+        current_sdf_sample[0, 0],
+        origin="lower",
+        extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+        cmap="plasma",
+        aspect="auto",
+    )
+    ax[sdf_row, 1].set_title("slice 5 sdf")
+    ax[sdf_row, 1].axis("off")
+    ax[sdf_row, 1].text(0.02, 0.98, f"idx={idx}", transform=ax[sdf_row, 1].transAxes, va="top", fontsize=10)
+
+    for row in range(n_latent_rows):
+        ax[row, 2].imshow(latent_np[row], origin="lower", cmap="plasma", aspect="auto")
+        ax[row, 2].set_title(f"l{row + 1}")
+        ax[row, 2].axis("off")
+
+    first_chain_col = 3
+    for i, (title, latent_img, sdf_img) in enumerate(zip(chain_titles, chain_latents, chain_sdfs)):
+        col = first_chain_col + i
+        for row in range(n_latent_rows):
+            ax[row, col].imshow(latent_img[row], origin="lower", cmap="plasma", aspect="auto")
+            if row == 0:
+                ax[row, col].set_title(title)
+            ax[row, col].axis("off")
+
+        ax[contour_sdf_row, col].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+        )
+        ax[contour_sdf_row, col].axis("off")
+        ax[contour_xy_row, col].axis("equal")
+        ax[contour_xy_row, col].axis("off")
+        ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
+        ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
+        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1, max_contours=5)
+        if contours_xy:
+            for contour_xy in contours_xy:
+                ax[contour_xy_row, col].plot(contour_xy[0], contour_xy[1], color="#9467bd", linewidth=1.4, alpha=0.95)
+
+    decoded_col = first_chain_col + n_chain_cols
+    for row in range(n_latent_rows):
+        ax[row, decoded_col].imshow(gen_latent[0, row].detach().cpu().numpy(), origin="lower", cmap="plasma", aspect="auto")
+        if row == 0:
+            ax[row, decoded_col].set_title("final latent")
+        ax[row, decoded_col].axis("off")
+
+    ax[contour_sdf_row, decoded_col].imshow(
+        gen_sdf,
+        origin="lower",
+        extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+        cmap="plasma",
+        aspect="auto",
+    )
+    ax[contour_sdf_row, decoded_col].set_title("decoded sdf")
+    ax[contour_sdf_row, decoded_col].axis("off")
+    ax[contour_xy_row, decoded_col].axis("equal")
+    ax[contour_xy_row, decoded_col].axis("off")
+    ax[contour_xy_row, decoded_col].set_xlim(*AIRFOIL_XLIM)
+    ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
+    if gen_xy is not None:
+        ax[contour_xy_row, decoded_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=1.8)
+
+    final_col = decoded_col + 1
+    _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "slice 6 pred", color="#9467bd")
+
+    fig.suptitle(f"latent chain b idx={idx}", fontsize=14)
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
 def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                       plot_dir: Path, device: str, filename: str, n_samples: int = 5, seed: int = 42):
     n_samples = max(1, min(n_samples, len(target_sdf_test)))

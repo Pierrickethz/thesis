@@ -10,11 +10,11 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from components import SDF
-from components import sampler2D_a, unet2D_a
+from components import SDF, SDF_new
+from components import sampler2D_a_new, unet2D_a_new
 from metrics.model_b_metrics import airfoil_statistics, mean_stat, save_rows_to_csv
-from models import model_a_latent as latent_shared
-from plotting.plotting import _plot_airfoil_columns, plot_sdf_autoencoder_reconstructions, plot_training_curves
+from models import model_a_new as latent_shared
+from plotting.plotting import _plot_airfoil_columns, plot_latent_chain_b_new, plot_training_curves
 
 
 OPT_DATA_DIR = None
@@ -45,19 +45,23 @@ STEP_STOP_THRESHOLD = 1e-3
 STEP_SCALE = 1.0
 STEP_CLIP = None
 MODEL_B_CHECKPOINT_TAG = "latent_traj_sharedae_t120_v1"
+CHAIN_PLOT_IDXS = [0, 1, 2]
+CHAIN_PLOT_SLICE_CURR = 5
+CHAIN_PLOT_SLICE_NEXT = 6
 
 A_START_X = 1e-4
 A_END_X = 1e-2
 A_START_ALPHA = 1e-5
 A_END_ALPHA = 1.5e-3
 
-SDF_AE_LATENT_IMG_DIM = 128
-SDF_AE_BOTTLENECK_DIM = 24
+SDF_AE_LATENT_H = 16
+SDF_AE_LATENT_W = 16
+SDF_AE_LATENT_CHANNELS = 4
 SDF_AE_CHANNELS = (16, 32, 64)
 SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
-SDF_AE_CHECKPOINT_TAG = "64x64_latent128_b24_v3_basemse"
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 SAVE_AE_CHECKPOINT = True
@@ -568,13 +572,13 @@ def main(prepared):
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        sdf_model = SDF.SDFAutoencoder(
+        sdf_model = SDF_new.SpatialSDFAutoencoder(
             H=H,
             W=W,
-            latent_img_dim=SDF_AE_LATENT_IMG_DIM,
-            bottleneck_dim=SDF_AE_BOTTLENECK_DIM,
+            latent_channels=SDF_AE_LATENT_CHANNELS,
+            latent_h=SDF_AE_LATENT_H,
+            latent_w=SDF_AE_LATENT_W,
             channels=SDF_AE_CHANNELS,
-            compress_latent=True,
         ).to(device)
 
         latent_shared.SDF_AE_EPOCHS = SDF_AE_EPOCHS
@@ -597,14 +601,14 @@ def main(prepared):
         save_json(ae_history, metrics_dir / "sdf_ae_history_b.json")
         save_json(latent_shared.evaluate_sdf_autoencoder(sdf_model, sdf_test_np, device=device), metrics_dir / "sdf_ae_test_metrics_b.json")
 
-        unet = unet2D_a.SimpleLatentUNetAoAInit_a_new(
-            latent_dim=SDF_AE_BOTTLENECK_DIM,
+        unet = unet2D_a_new.SpatialLatentUNetAoAInit_a_new(
+            latent_channels=SDF_AE_LATENT_CHANNELS,
             c_dim=train_trajectory["pair_conditions_np"].shape[1],
             hid_dim=64,
             time_dim=64,
             cond_dim=32,
         ).to(device)
-        sampler = sampler2D_a.SimpleSampler_AoA_a_new(
+        sampler = sampler2D_a_new.SpatialSampler_AoA_a_new(
             T=T,
             start_x=A_START_X,
             end_x=A_END_X,
@@ -656,16 +660,6 @@ def main(prepared):
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
 
         if SAVE_DIFFUSION_PLOTS:
-            plot_sdf_autoencoder_reconstructions(
-                sdf_batch=sdf_test_np,
-                sdf_model=sdf_model,
-                spec=spec,
-                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                plot_dir=plot_dir,
-                device=device,
-                filename="sdf_ae_reconstructions_b.png",
-                seed=SEED,
-            )
             plot_true_vs_generated_airfoils_b_latent(
                 init_sdf=test_trajectory["case_init_sdf_np"],
                 opt_sdf=test_trajectory["case_final_sdf_np"],
@@ -681,6 +675,28 @@ def main(prepared):
                 n_samples=4,
                 seed=SEED,
             )
+            pair_mask = (
+                (test_trajectory["pair_slice_curr_np"] == CHAIN_PLOT_SLICE_CURR)
+                & (test_trajectory["pair_slice_next_np"] == CHAIN_PLOT_SLICE_NEXT)
+            )
+            pair_indices = np.where(pair_mask)[0]
+            if len(pair_indices) == 0:
+                pair_indices = np.arange(min(len(test_trajectory["pair_curr_sdf_np"]), len(CHAIN_PLOT_IDXS)))
+            for out_idx, pair_idx in enumerate(pair_indices[: len(CHAIN_PLOT_IDXS)]):
+                plot_latent_chain_b_new(
+                    current_sdf=test_trajectory["pair_curr_sdf_np"],
+                    c_test=test_trajectory["pair_conditions_np"],
+                    sdf_model=sdf_model,
+                    sampler=sampler,
+                    unet=unet,
+                    spec=spec,
+                    sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                    plot_dir=plot_dir,
+                    device=device,
+                    filename=f"latent_chain_b_idx{int(pair_idx):03d}.png",
+                    idx=int(pair_idx),
+                    seed=SEED + out_idx,
+                )
 
         save_json({
             "data_dir": str(data_dir),
@@ -696,8 +712,7 @@ def main(prepared):
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
             "checkpoint_tag": MODEL_B_CHECKPOINT_TAG,
-            "latent_dim": SDF_AE_BOTTLENECK_DIM,
-            "latent_img_dim": SDF_AE_LATENT_IMG_DIM,
+            "latent_shape": [SDF_AE_LATENT_CHANNELS, SDF_AE_LATENT_H, SDF_AE_LATENT_W],
         }, output_dir / "run_metadata.json")
     finally:
         sys.stdout = old_stdout
