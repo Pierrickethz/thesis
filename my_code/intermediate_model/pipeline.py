@@ -11,7 +11,7 @@ from models import model_b as model_b
 from plotting.pipeline_plots import plot_image_overview, plot_loss_overview
 
 
-fractions = [100, 75, 50, 25, 10]
+fractions = [100]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
