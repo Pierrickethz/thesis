@@ -16,7 +16,7 @@ from plotting.pipeline_plots import (
 )
 
 
-fractions = [100, 75, 50, 25, 10]
+fractions = [100]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
@@ -59,7 +59,7 @@ keep_individual_diffusion_plots = False
 init_noise_std_frac_b = 0.15
 
 run_model_a = True
-run_model_b = True
+run_model_b = False
 run_model_c = False #not ready yet
 
 
@@ -411,11 +411,20 @@ def run_model_b_pipeline(prepared_b):
 
 
 def create_fraction_overviews(output_root, model_suffix: str):
+    if model_suffix == "a":
+        history_filename = "training_history_a_new.json"
+        test_filename = "test_noise_metrics_a_new.json"
+        train_val_plot_name = "train_val_test_log_a_new.png"
+    else:
+        history_filename = f"training_history_{model_suffix}.json"
+        test_filename = f"test_noise_metrics_{model_suffix}.json"
+        train_val_plot_name = f"train_val_test_log_{model_suffix}.png"
+
     plot_loss_overview(
         output_root,
         fractions,
-        history_filename=f"training_history_{model_suffix}.json",
-        test_filename=f"test_noise_metrics_{model_suffix}.json",
+        history_filename=history_filename,
+        test_filename=test_filename,
         save_name=f"loss_overview_{model_suffix}.png",
     )
     if model_suffix == "a":
@@ -423,7 +432,7 @@ def create_fraction_overviews(output_root, model_suffix: str):
             output_root,
             fractions,
             metric_key="sdf_mse",
-            metric_filename="test_noise_metrics_a.json",
+            metric_filename="test_noise_metrics_a_new.json",
             save_name="sdf_mse_overview_a.png",
             title="Model A SDF MSE vs Fraction",
             ylabel="SDF MSE",
@@ -439,9 +448,9 @@ def create_fraction_overviews(output_root, model_suffix: str):
             ylabel="SDF MSE",
         )
     if model_suffix == "a":
-        forward_name = "forward_diffusion_sdf_a.png"
-        reverse_name = "reverse_diffusion_sdf_a.png"
-        generated_name = "true_vs_generated_airfoils_a.png"
+        forward_name = "forward_diffusion_sdf_a_new.png"
+        reverse_name = "reverse_diffusion_sdf_a_new.png"
+        generated_name = "true_vs_generated_airfoils_a_new.png"
     else:
         forward_name = "sdf_ae_reconstructions_b.png"
         reverse_name = "sdf_ae_reconstructions_b.png"
@@ -473,7 +482,7 @@ def create_fraction_overviews(output_root, model_suffix: str):
             forward_name,
             reverse_name,
             generated_name,
-            f"train_val_test_log_{model_suffix}.png",
+            train_val_plot_name,
         ],
     )
 
