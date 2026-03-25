@@ -12,8 +12,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF
-from components import SDF_new, sampler2D_a_new, unet2D_a_new
-from metrics.model_a_new_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+from new.components import SDF_new, sampler2D_a_new, unet2D_a_new
+from new.metrics.model_a_new_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
 
 
 class Tee:
@@ -350,7 +350,7 @@ def main(prepared):
     )
 
     script_path = Path(__file__).resolve()
-    module_root = script_path.parent.parent.resolve()
+    module_root = script_path.parent.parent.parent.resolve()
     repo_root = module_root.parent.resolve()
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
     output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_a_new")

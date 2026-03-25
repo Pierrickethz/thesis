@@ -6,12 +6,12 @@ import numpy as np
 import pandas as pd
 
 from components import SDF
-from models import model_a_new
+from new.models import model_a_new
 
 
 fractions = [100]
 
-repo_root = Path(__file__).resolve().parent.parent.parent
+repo_root = Path(__file__).resolve().parent.parent.parent.parent
 
 
 def resolve_existing_dir(*candidates):

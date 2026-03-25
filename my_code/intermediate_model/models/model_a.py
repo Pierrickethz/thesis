@@ -11,9 +11,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from components import SDF
-from components import SDF_new, sampler2D_a_new, unet2D_a_new
-from metrics.model_a_new_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+from components import SDF, sampler2D_a, unet2D_a
+from metrics.model_a_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
 
 
 class Tee:
@@ -156,7 +155,7 @@ def train_or_load_sdf_autoencoder(
                 history = json.load(f)
         return sdf_model, history
 
-    sdf_model, history, _ = SDF_new.SpatialSDFAutoencoder.train_model(
+    sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=sdf_model,
         sdf_train_np=train_sdf_np,
         sdf_val_np=val_sdf_np,
@@ -190,7 +189,7 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
             recon, _, _ = sdf_model.decode_z(latent)
             mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
             mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
-            _, valid_mask = SDF_new.sdf_validity_rate(recon)
+            _, valid_mask = SDF.sdf_validity_rate(recon)
             valid_sum += float(valid_mask.float().sum().item())
             n_items += int(batch.shape[0])
 
@@ -422,7 +421,7 @@ def main(prepared):
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        sdf_model = SDF_new.SpatialSDFAutoencoder(
+        sdf_model = SDF.SpatialSDFAutoencoder(
             H=H,
             W=W,
             latent_channels=SDF_AE_LATENT_CHANNELS,
@@ -456,7 +455,7 @@ def main(prepared):
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
 
-        unet = unet2D_a_new.SpatialLatentUNetAoAInit_a_new(
+        unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
             latent_channels=SDF_AE_LATENT_CHANNELS,
             c_dim=4,
             hid_dim=64,
@@ -464,7 +463,7 @@ def main(prepared):
             cond_dim=32,
         ).to(device)
 
-        sampler = sampler2D_a_new.SpatialSampler_AoA_a_new(
+        sampler = sampler2D_a.SpatialSampler_AoA_a_new(
             T=T,
             start_x=A_NEW_START_X,
             end_x=A_NEW_END_X,
