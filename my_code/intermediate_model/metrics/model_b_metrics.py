@@ -86,27 +86,32 @@ def mean_stat(dict_list, key):
     return float(np.mean(vals))
 
 
-def test_evaluation_b(unet, sampler, test_loader, device: str, T: int):
+def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int, latent_delta_scale: float):
     unet.eval()
+    sdf_model.eval()
     test_total = 0.0
     test_x = 0.0
     test_alpha = 0.0
     n_test = 0
 
     with torch.no_grad():
-        for x_curr, c_batch, delta_batch, _ in test_loader:
+        for x_curr, c_batch, _delta_batch, x_next in test_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
-            delta_batch = delta_batch.to(device).float()
+            x_next = x_next.to(device).float()
             alpha_next_batch = c_batch[:, 3:4]
+
+            x_curr_latent = sdf_model.encode_sdf(x_curr)
+            x_next_latent = sdf_model.encode_sdf(x_next)
+            delta_latent = (x_next_latent - x_curr_latent) / latent_delta_scale
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(delta_batch, t)
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(delta_latent, t)
             alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_curr, t)
+            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x_curr_latent, t)
             loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_noise,
                 x_noise_pred=x_noise_pred,

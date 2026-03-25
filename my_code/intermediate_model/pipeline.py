@@ -43,13 +43,13 @@ output_root_b = repo_root / "outputs" / "model_b"
 force_train = True
 
 batch_size = 32
-epochs = 100
+epochs = 160
 epochs_a = 160
 t_a = 150
 lr = 3e-4
 H = 64
 W = 64
-T = 120
+T = 150
 clamp = 0.10
 pad_x_frac = 0.05
 pad_y_frac = 0.10
@@ -321,12 +321,11 @@ def prepare_data_b():
     airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
 
     spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np)
-    model_b.ensure_dir(cache_dir_a)
     model_b.ensure_dir(cache_dir_b)
 
-    cache_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "train", airfoils_train_np, spec, spec_key)
-    cache_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "val", airfoils_val_np, spec, spec_key)
-    cache_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a", "test", airfoils_test_np, spec, spec_key)
+    cache_train = load_or_create_sdf_cache(cache_dir_b, "sdf_b", "train", airfoils_train_np, spec, spec_key)
+    cache_val = load_or_create_sdf_cache(cache_dir_b, "sdf_b", "val", airfoils_val_np, spec, spec_key)
+    cache_test = load_or_create_sdf_cache(cache_dir_b, "sdf_b", "test", airfoils_test_np, spec, spec_key)
 
     #these we need to gnerate init in first place 
     sdf_train_np = np.asarray(np.load(cache_train, mmap_mode="r"), dtype=np.float32)
@@ -451,7 +450,7 @@ def create_fraction_overviews(output_root, model_suffix: str):
             output_root,
             fractions,
             metric_key="sdf_mse",
-            metric_filename="test_noise_metrics_b.json",
+            metric_filename="generation_metrics_b.json",
             save_name="sdf_mse_overview_b.png",
             title="Model B SDF MSE vs Fraction",
             ylabel="SDF MSE",

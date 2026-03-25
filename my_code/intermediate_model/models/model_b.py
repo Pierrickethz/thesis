@@ -9,15 +9,15 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from components import SDF
-from components import sampler2D_b, unet2D_b
+from components import SDF, sampler2D_a, unet2D_a
 from metrics.model_b_metrics import evaluate_block_a_b, save_rows_to_csv, test_evaluation_b
 from plotting.plotting import (
     plot_forward_diffusion_b,
+    plot_latent_chain_b,
     plot_reverse_diffusion_b,
+    plot_sdf_autoencoder_reconstructions,
     plot_training_curves,
     plot_true_vs_generated_airfoils_b,
 )
@@ -43,6 +43,13 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except Exception:
+        pass
 
 
 def ensure_dir(path: Path) -> Path:
@@ -70,11 +77,11 @@ CACHE_DIR = None
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-EPOCHS = 100
-LR = 1e-4
+EPOCHS = 160
+LR = 3e-4
 H = 64
 W = 64
-T = 50
+T = 150
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
@@ -84,14 +91,25 @@ SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
 FORWARD_PLOT_IDX = 222
 
-STEP_COMPRESSION = 3
+STEP_COMPRESSION = 1
 MAX_INFERENCE_STEPS = 10
 STEP_STOP_THRESHOLD = 1e-3
 USE_NOISE_AUGMENTATION = True
 NOISE_AUG_FACTOR = 1.0 / 3.0
-STEP_SCALE = 0.15
-STEP_CLIP = 0.02
-MODEL_B_CHECKPOINT_TAG = "delta_traj_64x64_t50_deepercond_v4"
+STEP_SCALE = 1.0
+STEP_CLIP = None
+MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
+
+SDF_AE_LATENT_H = 16
+SDF_AE_LATENT_W = 16
+SDF_AE_LATENT_CHANNELS = 4
+SDF_AE_CHANNELS = (16, 32, 64)
+SDF_AE_EPOCHS = 120
+SDF_AE_BATCH_SIZE = 64
+SDF_AE_LR = 1e-3
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_b"
+SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
+SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
 
 class TrajectoryStepDataset(Dataset):
@@ -123,8 +141,82 @@ def resolve_data_dir(repo_root: Path, data_dir_arg):
         return resolve_path_arg(data_dir_arg, repo_root)
     return (repo_root / "data" / "biased_data").resolve()
 
+
+def train_or_load_sdf_autoencoder(
+    sdf_model,
+    train_sdf_np,
+    val_sdf_np,
+    checkpoint_path: Path,
+    history_path: Path,
+    device: str,
+    save_checkpoint: bool = True,
+):
+    history = {"train": [], "val": []}
+
+    sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
+        model=sdf_model,
+        sdf_train_np=train_sdf_np,
+        sdf_val_np=val_sdf_np,
+        epochs=SDF_AE_EPOCHS,
+        batch_size=SDF_AE_BATCH_SIZE,
+        lr=SDF_AE_LR,
+        device=device,
+        grad_clip=1.0,
+        verbose_every=10,
+        near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
+        near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
+    )
+    return sdf_model, history
+
+
+def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 128):
+    sdf_model.eval()
+    mse_sum = 0.0
+    mae_sum = 0.0
+    n_items = 0
+    valid_sum = 0.0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            latent = sdf_model.encode_sdf(batch)
+            recon, _, _ = sdf_model.decode_z(latent)
+            mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
+            mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
+            _, valid_mask = SDF.sdf_validity_rate(recon)
+            valid_sum += float(valid_mask.float().sum().item())
+            n_items += int(batch.shape[0])
+
+    num_values = n_items * int(np.prod(sdf_np.shape[1:]))
+    return {
+        "recon_mse": float(mse_sum / num_values),
+        "recon_mae": float(mae_sum / num_values),
+        "recon_valid_sdf_rate": float(valid_sum / n_items),
+        "n_test": int(n_items),
+    }
+
+
+def compute_latent_delta_scale(sdf_model, current_sdf_np, next_sdf_np, device: str, batch_size: int = 128):
+    sdf_model.eval()
+    sq_sum = 0.0
+    n_vals = 0
+    with torch.no_grad():
+        for start in range(0, len(current_sdf_np), batch_size):
+            end = min(start + batch_size, len(current_sdf_np))
+            curr = torch.from_numpy(np.asarray(current_sdf_np[start:end], dtype=np.float32)).to(device)
+            nxt = torch.from_numpy(np.asarray(next_sdf_np[start:end], dtype=np.float32)).to(device)
+            curr_lat = sdf_model.encode_sdf(curr)
+            next_lat = sdf_model.encode_sdf(nxt)
+            delta = next_lat - curr_lat
+            sq_sum += float((delta ** 2).sum().item())
+            n_vals += int(delta.numel())
+    return max(1e-6, float(np.sqrt(sq_sum / max(1, n_vals))))
+
+
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
-                          history_path: Path, device: str, T: int, num_epochs: int, lr: float):
+                          history_path: Path, device: str, T: int, num_epochs: int, lr: float,
+                          sdf_model, latent_delta_scale: float):
     #history
     history = {
         "train_total": [],
@@ -153,21 +245,26 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         n_train = 0
 
         #train loop
-        for x_curr, c_batch, delta_batch, _ in train_loader:
+        for x_curr, c_batch, delta_batch, x_next in train_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
-            delta_batch = delta_batch.to(device).float()
+            x_next = x_next.to(device).float()
             alpha_next_batch = c_batch[:, 3:4]
+
+            with torch.no_grad():
+                x_curr_latent = sdf_model.encode_sdf(x_curr)
+                x_next_latent = sdf_model.encode_sdf(x_next)
+                delta_latent = (x_next_latent - x_curr_latent) / latent_delta_scale
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-            x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_batch, t)
+            x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_latent, t)
             alpha_noisy_next, alpha_next_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
             alpha_noisy_next = alpha_noisy_next.view(bs, 1)
             alpha_next_noise = alpha_next_noise.view(bs, 1)
             x_next_noise_pred, alpha_next_noise_pred = unet(
-                x_noisy_next, alpha_noisy_next, c_batch, x_curr, t
-            ) #predict the specific noise t added to the x_next_batch as a trajectory path 20->>30_t
+                x_noisy_next, alpha_noisy_next, c_batch, x_curr_latent, t
+            )
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=x_next_noise,
                 x_noise_pred=x_next_noise_pred,
@@ -198,21 +295,25 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_alpha = 0.0
         n_val = 0
         with torch.no_grad():
-            for x_curr, c_batch, delta_batch, _ in val_loader:
+            for x_curr, c_batch, delta_batch, x_next in val_loader:
 
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
-                delta_batch = delta_batch.to(device).float()
+                x_next = x_next.to(device).float()
                 alpha_next_batch = c_batch[:, 3:4]
+
+                x_curr_latent = sdf_model.encode_sdf(x_curr)
+                x_next_latent = sdf_model.encode_sdf(x_next)
+                delta_latent = (x_next_latent - x_curr_latent) / latent_delta_scale
 
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
-                x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_batch, t)
+                x_noisy_next, x_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_latent, t)
                 alpha_noisy_next, alpha_next_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next_batch, t)
                 alpha_noisy_next = alpha_noisy_next.view(bs, 1)
                 alpha_next_noise = alpha_next_noise.view(bs, 1)
 
-                x_next_noise_pred, alpha_next_noise_pred = unet(x_noisy_next, alpha_noisy_next, c_batch, x_curr, t)
+                x_next_noise_pred, alpha_next_noise_pred = unet(x_noisy_next, alpha_noisy_next, c_batch, x_curr_latent, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
                     x_noise=x_next_noise,
                     x_noise_pred=x_next_noise_pred,
@@ -235,30 +336,33 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
 
 @torch.no_grad()
-def run_iterative_optimization_b(model, sampler, x_seed, c, step_scale,
+def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scale,
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
                                  delta_scale: float = 1.0):
-    x_curr = x_seed.clone()
-    trajectory = [x_curr.clone()]
+    x_curr_sdf = x_seed.clone()
+    x_curr_latent = sdf_model.encode_sdf(x_curr_sdf)
+    trajectory = [x_curr_sdf.clone()]
     delta_predictions = []
     alpha_fixed = c[:, 3:4].clone()
 
     for _ in range(max_steps):
-        delta_pred_norm, _ = sampler.sample(model=model, x_curr=x_curr, c=c, alpha_start=alpha_fixed)
+        delta_pred_norm, _ = sampler.sample(model=model, x0_cond=x_curr_latent, c=c, alpha_start=alpha_fixed)
         delta_pred = delta_pred_norm * delta_scale
         if step_clip is not None:
             delta_pred = torch.clamp(delta_pred, -step_clip, step_clip)
 
-        x_next_pred = x_curr + step_scale * delta_pred
+        x_next_latent = x_curr_latent + step_scale * delta_pred
+        x_next_pred, _, _ = sdf_model.decode_z(x_next_latent)
         delta_predictions.append(delta_pred.clone())
-        x_curr = x_next_pred
-        trajectory.append(x_curr.clone())
+        x_curr_sdf = x_next_pred
+        x_curr_latent = x_next_latent
+        trajectory.append(x_curr_sdf.clone())
 
         step_norm = (step_scale * delta_pred).flatten(1).norm(dim=1).mean().item()
         if step_norm < stop_threshold:
             break
 
-    return x_curr, alpha_fixed, trajectory, delta_predictions
+    return x_curr_sdf, alpha_fixed, trajectory, delta_predictions
 
 
 def main(prepared):
@@ -304,24 +408,57 @@ def main(prepared):
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction]
-        train_delta_np = train_trajectory["pair_delta_sdf_np"][train_idx]
-        delta_scale = max(1e-6, float(np.std(train_delta_np)))
+        train_pair_curr_np = train_trajectory["pair_curr_sdf_np"][train_idx]
+        train_pair_next_np = train_trajectory["pair_next_sdf_np"][train_idx]
+
+        sdf_model = SDF.SpatialSDFAutoencoder(
+            H=H,
+            W=W,
+            latent_channels=SDF_AE_LATENT_CHANNELS,
+            latent_h=SDF_AE_LATENT_H,
+            latent_w=SDF_AE_LATENT_W,
+            channels=SDF_AE_CHANNELS,
+        ).to(device)
+
+        ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+        ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
+        sdf_model, ae_history = train_or_load_sdf_autoencoder(
+            sdf_model=sdf_model,
+            train_sdf_np=sdf_train_np,
+            val_sdf_np=sdf_val_np,
+            checkpoint_path=ae_checkpoint_path,
+            history_path=ae_history_path,
+            device=device,
+            save_checkpoint=False,
+        )
+        save_json(ae_history, metrics_dir / "sdf_ae_history_b.json")
+
+        ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, sdf_test_np, device=device)
+        save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_b.json")
+
+        latent_delta_scale = compute_latent_delta_scale(
+            sdf_model=sdf_model,
+            current_sdf_np=train_pair_curr_np,
+            next_sdf_np=train_pair_next_np,
+            device=device,
+            batch_size=SDF_AE_BATCH_SIZE,
+        )
 
         train_dataset = TrajectoryStepDataset(
-            train_trajectory["pair_curr_sdf_np"][train_idx],
-            train_trajectory["pair_delta_sdf_np"][train_idx] / delta_scale,
-            train_trajectory["pair_next_sdf_np"][train_idx],
+            train_pair_curr_np,
+            train_trajectory["pair_delta_sdf_np"][train_idx],
+            train_pair_next_np,
             train_trajectory["pair_conditions_np"][train_idx],
         )
         val_dataset = TrajectoryStepDataset(
             val_trajectory["pair_curr_sdf_np"],
-            val_trajectory["pair_delta_sdf_np"] / delta_scale,
+            val_trajectory["pair_delta_sdf_np"],
             val_trajectory["pair_next_sdf_np"],
             val_trajectory["pair_conditions_np"],
         )
         test_dataset = TrajectoryStepDataset(
             test_trajectory["pair_curr_sdf_np"],
-            test_trajectory["pair_delta_sdf_np"] / delta_scale,
+            test_trajectory["pair_delta_sdf_np"],
             test_trajectory["pair_next_sdf_np"],
             test_trajectory["pair_conditions_np"],
         )
@@ -331,49 +468,50 @@ def main(prepared):
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        unet = unet2D_b.SimpleUNetStep_b(
-            H=H,
-            W=W,
+        unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
+            latent_channels=SDF_AE_LATENT_CHANNELS,
             c_dim=train_trajectory["pair_conditions_np"].shape[1],
             hid_dim=64,
             time_dim=64,
             cond_dim=32,
         ).to(device)
 
-        sampler = sampler2D_b.SimpleSampler_B(
+        sampler = sampler2D_a.SpatialSampler_AoA_a_new(
             T=T,
-            start_x=2e-5,
-            end_x=6e-3,
-            start_alpha=2e-5,
-            end_alpha=6e-3,
+            start_x=1e-4,
+            end_x=8e-3,
+            start_alpha=1e-5,
+            end_alpha=1.5e-3,
             device=device,
         )
-
-        checkpoint_path = checkpoint_dir / f"model_b_unet_{MODEL_B_CHECKPOINT_TAG}.pt"
-        history_path = checkpoint_dir / f"model_b_unet_history_{MODEL_B_CHECKPOINT_TAG}.json"
 
         history = train_or_load_model_b(
             unet=unet,
             sampler=sampler,
             train_loader=train_loader,
             val_loader=val_loader,
-            checkpoint_path=checkpoint_path,
-            history_path=history_path,
+            checkpoint_path=checkpoint_dir / f"model_b_unet_{MODEL_B_CHECKPOINT_TAG}.pt",
+            history_path=checkpoint_dir / f"model_b_unet_history_{MODEL_B_CHECKPOINT_TAG}.json",
             device=device,
             T=T,
             num_epochs=EPOCHS,
             lr=LR,
+            sdf_model=sdf_model,
+            latent_delta_scale=latent_delta_scale,
         )
 
         save_json(history, metrics_dir / "training_history_b.json")
 
-        test_metrics = test_evaluation_b(unet, sampler, test_loader, device, T)
+        test_metrics = test_evaluation_b(unet, sampler, sdf_model, test_loader, device, T, latent_delta_scale)
         test_metrics["step_scale"] = STEP_SCALE
-        test_metrics["delta_scale"] = delta_scale
+        test_metrics["delta_scale"] = latent_delta_scale
         save_json(test_metrics, metrics_dir / "test_noise_metrics_b.json")
 
         if SAVE_TRAINING_PLOTS:
             plot_training_curves(history, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_b.png")
+
+        def latent_iterative_optimizer(**kwargs):
+            return run_iterative_optimization_b(sdf_model=sdf_model, **kwargs)
 
         block_a_metrics, rows = evaluate_block_a_b(
             unet=unet,
@@ -386,22 +524,35 @@ def main(prepared):
             device=device,
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            iterative_optimizer=run_iterative_optimization_b,
+            iterative_optimizer=latent_iterative_optimizer,
             step_scale=STEP_SCALE,
             max_inference_steps=MAX_INFERENCE_STEPS,
             step_stop_threshold=STEP_STOP_THRESHOLD,
             step_compression=STEP_COMPRESSION,
             step_clip=STEP_CLIP,
             batch_size=BATCH_SIZE,
-            delta_scale=delta_scale,
+            delta_scale=latent_delta_scale,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
+        save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
+            plot_sdf_autoencoder_reconstructions(
+                sdf_batch=sdf_test_np,
+                sdf_model=sdf_model,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="sdf_ae_reconstructions_b.png",
+                seed=SEED,
+            )
+
             plot_forward_diffusion_b(
                 current_sdf=test_trajectory["pair_curr_sdf_np"],
-                delta_sdf=test_trajectory["pair_delta_sdf_np"],
+                next_sdf=test_trajectory["pair_next_sdf_np"],
+                sdf_model=sdf_model,
                 sampler=sampler,
                 spec=spec,
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
@@ -409,6 +560,7 @@ def main(prepared):
                 device=device,
                 filename="forward_diffusion_sdf_b.png",
                 idx=FORWARD_PLOT_IDX,
+                delta_scale=latent_delta_scale,
             )
 
             plot_idx = max(0, min(FORWARD_PLOT_IDX, len(test_trajectory["case_init_sdf_np"]) - 1))
@@ -419,6 +571,7 @@ def main(prepared):
                 x_curr=x_curr_example,
                 x_next_true=x_next_example,
                 c_tensor=c_example,
+                sdf_model=sdf_model,
                 sampler=sampler,
                 unet=unet,
                 spec=spec,
@@ -427,13 +580,14 @@ def main(prepared):
                 plot_dir=plot_dir,
                 filename="reverse_diffusion_sdf_b.png",
                 step_clip=STEP_CLIP,
-                delta_scale=delta_scale,
+                delta_scale=latent_delta_scale,
             )
 
             plot_true_vs_generated_airfoils_b(
                 init_sdf=test_trajectory["case_init_sdf_np"],
                 opt_sdf=test_trajectory["case_final_sdf_np"],
                 c_test=test_trajectory["case_conditions_np"],
+                sdf_model=sdf_model,
                 sampler=sampler,
                 unet=unet,
                 spec=spec,
@@ -441,21 +595,49 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="true_vs_generated_airfoils_b.png",
-                iterative_optimizer=run_iterative_optimization_b,
+                iterative_optimizer=latent_iterative_optimizer,
                 step_scale=STEP_SCALE,
                 max_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
                 n_samples=4,
                 seed=SEED,
-                delta_scale=delta_scale,
+                delta_scale=latent_delta_scale,
+                intermediate_steps=(),
             )
+
+            chain_pair_count = len(test_trajectory["pair_curr_sdf_np"])
+            if chain_pair_count > 0:
+                candidate_idx = [0, chain_pair_count // 2, chain_pair_count - 1]
+                chain_indices = []
+                for idx_val in candidate_idx:
+                    idx_i = max(0, min(int(idx_val), chain_pair_count - 1))
+                    if idx_i not in chain_indices:
+                        chain_indices.append(idx_i)
+                for chain_idx in chain_indices:
+                    plot_latent_chain_b(
+                        current_sdf=test_trajectory["pair_curr_sdf_np"],
+                        next_sdf=test_trajectory["pair_next_sdf_np"],
+                        c_test=test_trajectory["pair_conditions_np"],
+                        sdf_model=sdf_model,
+                        sampler=sampler,
+                        unet=unet,
+                        spec=spec,
+                        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                        plot_dir=plot_dir,
+                        device=device,
+                        filename=f"latent_chain_b_idx{chain_idx:03d}.png",
+                        idx=chain_idx,
+                        forward_steps=(0, 30, 150),
+                        reverse_steps=(150, 30, 0),
+                        delta_scale=latent_delta_scale,
+                        seed=SEED,
+                    )
 
         save_json({
             "data_dir": str(data_dir),
             "train_fraction": TRAIN_FRACTION,
             "n_train_fraction": n_train_fraction,
-            "checkpoint_path": str(checkpoint_path),
             "cache_train": str(cache_train),
             "cache_val": str(cache_val),
             "cache_test": str(cache_test),
@@ -468,7 +650,7 @@ def main(prepared):
             "n_test_cases_total": int(test_trajectory["num_cases"]),
             "seed": SEED,
             "step_scale": STEP_SCALE,
-            "delta_scale": delta_scale,
+            "delta_scale": latent_delta_scale,
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
             "checkpoint_tag": MODEL_B_CHECKPOINT_TAG,
