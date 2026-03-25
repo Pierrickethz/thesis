@@ -32,9 +32,9 @@ output_root_a = repo_root / "outputs" / "model_a_copy"
 force_train = True
 
 batch_size = 32
-epochs_a = 200
+epochs_a = 160
 t_a = 150
-lr = 3e-4
+lr = 2e-4
 H = 64
 W = 64
 clamp = 0.10
