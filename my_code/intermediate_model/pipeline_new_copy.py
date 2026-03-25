@@ -199,7 +199,7 @@ def main():
     prepared_a = prepare_data_a_new()
 
     for fraction in fractions:
-        print(f"\nRunning Model A New Copy fraction {fraction}% with spatial latent 16x16x6")
+        print(f"\nRunning Model A New Copy fraction {fraction}% with spatial latent 16x16x4")
         model_a_new_copy.DATA_DIR = str(data_dir_a)
         model_a_new_copy.CACHE_DIR = str(cache_dir_a)
         model_a_new_copy.TRAIN_FRACTION = fraction
@@ -222,7 +222,7 @@ def main():
         model_a_new_copy.SAVE_DIFFUSION_CHECKPOINT = False
         print(
             f"Model A New Copy config: epochs={model_a_new_copy.EPOCHS}, T={model_a_new_copy.T}, "
-            f"H={model_a_new_copy.H}, W={model_a_new_copy.W}, latent=16x16x6"
+            f"H={model_a_new_copy.H}, W={model_a_new_copy.W}, latent=16x16x4"
         )
         model_a_new_copy.main(prepared_a)
 
