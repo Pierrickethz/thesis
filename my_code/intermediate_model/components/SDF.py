@@ -596,6 +596,22 @@ class SpatialSDFAutoencoder(nn.Module):
         raise ValueError("encode expects [B,2,P] coords or [B,1,H,W] sdf")
 
     @staticmethod
+    def reconstruction_loss(
+        recon: torch.Tensor,
+        target: torch.Tensor,
+        near_zero_threshold: float = 0.015,
+        near_zero_weight: float = 0.0,
+    ):
+        base_loss = F.mse_loss(recon, target)
+        near_zero_mask = (target.abs() <= near_zero_threshold).float()
+        if near_zero_mask.sum() > 0:
+            near_zero_loss = ((recon - target) ** 2 * near_zero_mask).sum() / near_zero_mask.sum()
+        else:
+            near_zero_loss = torch.zeros((), device=target.device, dtype=target.dtype)
+        total_loss = base_loss + near_zero_weight * near_zero_loss
+        return total_loss, base_loss, near_zero_loss
+
+    @staticmethod
     def train_model(
         model: "SpatialSDFAutoencoder",
         sdf_train_np: np.ndarray,
