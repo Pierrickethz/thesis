@@ -72,7 +72,7 @@ SAVE_DIFFUSION_CHECKPOINT = True
 MODEL_A_CHECKPOINT_TAG = "spatial16x16x4_t120_e160_v1"
 CHAIN_PLOT_IDXS = [5, 50, 139]
 A_START_X = 1e-4
-A_END_X = 1e-2
+A_END_X = 6e-3
 A_START_ALPHA = 1e-5
 A_END_ALPHA = 1.5e-3
 
@@ -341,6 +341,7 @@ def train_or_load_model_latent(
 def main(prepared):
     from plotting.plotting import (
         plot_latent_chain_a_new as plot_latent_chain_a,
+        stack_pngs_vertical,
         plot_true_vs_generated_airfoils_a_new as plot_true_vs_generated_airfoils_a,
         plot_training_curves,
     )
@@ -533,7 +534,9 @@ def main(prepared):
                 filename="true_vs_generated_airfoils_a.png",
                 seed=SEED,
             )
+            chain_paths = []
             for chain_idx in CHAIN_PLOT_IDXS:
+                chain_path = plot_dir / f"latent_chain_a_idx{int(chain_idx):03d}.png"
                 plot_latent_chain_a(
                     init_airfoils_xy=init_airfoils_test_np,
                     init_sdf=init_sdf_test_for_plot,
@@ -545,10 +548,17 @@ def main(prepared):
                     sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                     plot_dir=plot_dir,
                     device=device,
-                    filename=f"latent_chain_a_idx{int(chain_idx):03d}.png",
+                    filename=chain_path.name,
                     idx=min(int(chain_idx), len(init_sdf_test_for_plot) - 1),
                     seed=SEED,
                 )
+                chain_paths.append(chain_path)
+
+            stack_pngs_vertical(
+                chain_paths,
+                plot_dir / "latent_chain_a.png",
+                delete_sources=True,
+            )
 
         save_json(
             {

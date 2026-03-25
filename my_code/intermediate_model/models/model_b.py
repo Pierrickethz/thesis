@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 from components import SDF, sampler2D_a, unet2D_a
 from metrics.model_b_metrics import airfoil_statistics, mean_stat, save_rows_to_csv
 from models import model_a as latent_shared
-from plotting.plotting import _plot_airfoil_columns, plot_latent_chain_b_new as plot_latent_chain_b, plot_training_curves
+from plotting.plotting import _plot_airfoil_columns, plot_latent_chain_b_new as plot_latent_chain_b, plot_training_curves, stack_pngs_vertical
 
 
 OPT_DATA_DIR = None
@@ -49,7 +49,7 @@ CHAIN_PLOT_SLICE_CURR = 5
 CHAIN_PLOT_SLICE_NEXT = 6
 
 A_START_X = 1e-4
-A_END_X = 1e-2
+A_END_X = 6e-3
 A_START_ALPHA = 1e-5
 A_END_ALPHA = 1.5e-3
 
@@ -681,7 +681,9 @@ def main(prepared):
             pair_indices = np.where(pair_mask)[0]
             if len(pair_indices) == 0:
                 pair_indices = np.arange(min(len(test_trajectory["pair_curr_sdf_np"]), len(CHAIN_PLOT_IDXS)))
+            chain_paths = []
             for out_idx, pair_idx in enumerate(pair_indices[: len(CHAIN_PLOT_IDXS)]):
+                chain_path = plot_dir / f"latent_chain_b_idx{int(pair_idx):03d}.png"
                 plot_latent_chain_b(
                     current_sdf=test_trajectory["pair_curr_sdf_np"],
                     c_test=test_trajectory["pair_conditions_np"],
@@ -692,10 +694,17 @@ def main(prepared):
                     sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                     plot_dir=plot_dir,
                     device=device,
-                    filename=f"latent_chain_b_idx{int(pair_idx):03d}.png",
+                    filename=chain_path.name,
                     idx=int(pair_idx),
                     seed=SEED + out_idx,
                 )
+                chain_paths.append(chain_path)
+
+            stack_pngs_vertical(
+                chain_paths,
+                plot_dir / "latent_chain_b.png",
+                delete_sources=True,
+            )
 
         save_json({
             "data_dir": str(data_dir),

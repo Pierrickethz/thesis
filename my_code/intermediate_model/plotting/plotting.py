@@ -92,6 +92,32 @@ def plot_training_curves(history, test_total: float, plot_dir: Path, filename: s
     plt.close()
 
 
+def stack_pngs_vertical(image_paths, output_path: Path, delete_sources: bool = False):
+    image_paths = [Path(p) for p in image_paths if Path(p).exists()]
+    if not image_paths:
+        return
+
+    imgs = [plt.imread(path) for path in image_paths]
+    max_w = max(int(img.shape[1]) for img in imgs)
+    padded = []
+    for img in imgs:
+        if img.ndim == 2:
+            img = np.stack([img, img, img, np.ones_like(img)], axis=-1)
+        h, w = img.shape[:2]
+        if w < max_w:
+            pad = np.ones((h, max_w - w, img.shape[2]), dtype=img.dtype)
+            padded.append(np.concatenate([img, pad], axis=1))
+        else:
+            padded.append(img)
+
+    stacked = np.concatenate(padded, axis=0)
+    plt.imsave(output_path, stacked)
+
+    if delete_sources:
+        for path in image_paths:
+            path.unlink(missing_ok=True)
+
+
 def _plot_sdf_snapshot_row(
     ax_top,
     ax_bottom,
