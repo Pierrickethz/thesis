@@ -8,10 +8,15 @@ import pandas as pd
 from components import SDF
 from models import model_a as model_a
 from models import model_b as model_b
-from plotting.pipeline_plots import plot_image_overview, plot_loss_overview
+from plotting.pipeline_plots import (
+    cleanup_individual_plots,
+    plot_fraction_metric_overview,
+    plot_image_overview,
+    plot_loss_overview,
+)
 
 
-fractions = [100]
+fractions = [100, 75, 50, 25, 10]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
@@ -372,7 +377,6 @@ def run_model_a_pipeline(prepared_a):
         model_a.FORCE_TRAIN = force_train
         model_a.SAVE_TRAINING_PLOTS = False
         model_a.SAVE_DIFFUSION_PLOTS = True
-        model_a.CHAIN_PLOT_IDXS = [5, 50, 139]
         print(f"Model A config: epochs={model_a.EPOCHS}, T={model_a.T}, H={model_a.H}, W={model_a.W}, clamp={model_a.CLAMP}")
         model_a.main(prepared_a)
 
@@ -401,9 +405,6 @@ def run_model_b_pipeline(prepared_b):
         model_b.FORCE_TRAIN = force_train
         model_b.SAVE_TRAINING_PLOTS = False
         model_b.SAVE_DIFFUSION_PLOTS = True
-        model_b.CHAIN_PLOT_IDXS = [0, 1, 2]
-        model_b.CHAIN_PLOT_SLICE_CURR = 5
-        model_b.CHAIN_PLOT_SLICE_NEXT = 6
         model_b.main(prepared_b)
 
     create_fraction_overviews(output_root_b, "b")
@@ -418,15 +419,62 @@ def create_fraction_overviews(output_root, model_suffix: str):
         save_name=f"loss_overview_{model_suffix}.png",
     )
     if model_suffix == "a":
+        plot_fraction_metric_overview(
+            output_root,
+            fractions,
+            metric_key="sdf_mse",
+            metric_filename="test_noise_metrics_a.json",
+            save_name="sdf_mse_overview_a.png",
+            title="Model A SDF MSE vs Fraction",
+            ylabel="SDF MSE",
+        )
+    elif model_suffix == "b":
+        plot_fraction_metric_overview(
+            output_root,
+            fractions,
+            metric_key="sdf_mse",
+            metric_filename="test_noise_metrics_b.json",
+            save_name="sdf_mse_overview_b.png",
+            title="Model B SDF MSE vs Fraction",
+            ylabel="SDF MSE",
+        )
+    if model_suffix == "a":
+        forward_name = "forward_diffusion_sdf_a.png"
+        reverse_name = "reverse_diffusion_sdf_a.png"
         generated_name = "true_vs_generated_airfoils_a.png"
     else:
+        forward_name = "sdf_ae_reconstructions_b.png"
+        reverse_name = "sdf_ae_reconstructions_b.png"
         generated_name = "true_vs_generated_airfoils_b.png"
 
     plot_image_overview(
         output_root,
         fractions,
+        forward_name,
+        f"forward_overview_{model_suffix}.png",
+    )
+    plot_image_overview(
+        output_root,
+        fractions,
+        reverse_name,
+        f"reverse_overview_{model_suffix}.png",
+    )
+    plot_image_overview(
+        output_root,
+        fractions,
         generated_name,
         f"true_vs_generated_overview_{model_suffix}.png",
+    )
+    cleanup_individual_plots(
+        output_root,
+        fractions,
+        keep_individual_diffusion_plots,
+        plot_names=[
+            forward_name,
+            reverse_name,
+            generated_name,
+            f"train_val_test_log_{model_suffix}.png",
+        ],
     )
 
 
@@ -440,7 +488,6 @@ def main():
         run_model_a_pipeline(prepared_a)
 
     if run_model_b:
-        model_b.STEP_COMPRESSION = 1
         prepared_b = prepare_data_b()
         run_model_b_pipeline(prepared_b)
 

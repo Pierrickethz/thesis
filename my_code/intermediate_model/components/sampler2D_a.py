@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 
-class SimpleDiffusionScheduleND:
+class SimpleDiffusionSchedule1D:
     def __init__(self, T, gamma_start, gamma_end, device="cpu"):
         self.T = T
         self.device = device
@@ -21,7 +21,7 @@ class SimpleDiffusionScheduleND:
         return xt, noise
 
 
-class SpatialSampler_AoA_a:
+class SimpleSampler_AoA_a_new:
     def __init__(
         self,
         T,
@@ -33,8 +33,8 @@ class SpatialSampler_AoA_a:
     ):
         self.T = T
         self.device = device
-        self.schedule_x = SimpleDiffusionScheduleND(T, start_x, end_x, device=device)
-        self.schedule_alpha = SimpleDiffusionScheduleND(T, start_alpha, end_alpha, device=device)
+        self.schedule_x = SimpleDiffusionSchedule1D(T, start_x, end_x, device=device)
+        self.schedule_alpha = SimpleDiffusionSchedule1D(T, start_alpha, end_alpha, device=device)
 
     def loss(
         self,
@@ -78,7 +78,6 @@ class SpatialSampler_AoA_a:
             x = (1.0 / torch.sqrt(alpha_t_x)) * (
                 x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
             ) + torch.sqrt(gamma_t_x) * z_x
-
             gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
             alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
             alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)
@@ -93,6 +92,3 @@ class SpatialSampler_AoA_a:
         if return_snapshots:
             return x, alpha, snapshots
         return x, alpha
-
-
-SpatialSampler_AoA_a_new = SpatialSampler_AoA_a
