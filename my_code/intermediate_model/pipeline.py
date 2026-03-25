@@ -377,8 +377,12 @@ def run_model_a_pipeline(prepared_a):
         model_a.FORCE_TRAIN = force_train
         model_a.SAVE_TRAINING_PLOTS = False
         model_a.SAVE_DIFFUSION_PLOTS = True
-        print(f"Model A config: epochs={model_a.EPOCHS}, T={model_a.T}, H={model_a.H}, W={model_a.W}, clamp={model_a.CLAMP}")
+        print(
+            f"Model A config: epochs={model_a.EPOCHS}, T={model_a.T}, H={model_a.H}, W={model_a.W}, "
+            f"clamp={model_a.CLAMP}, checkpoint_dir={model_a.CHECKPOINT_DIR}, force_train={model_a.FORCE_TRAIN}"
+        )
         model_a.main(prepared_a)
+        print(f"Model A plots saved to: {Path(model_a.OUTPUT_DIR) / 'plots'}")
 
     create_fraction_overviews(output_root_a, "a")
 
@@ -406,6 +410,7 @@ def run_model_b_pipeline(prepared_b):
         model_b.SAVE_TRAINING_PLOTS = False
         model_b.SAVE_DIFFUSION_PLOTS = True
         model_b.main(prepared_b)
+        print(f"Model B plots saved to: {Path(model_b.OUTPUT_DIR) / 'plots'}")
 
     create_fraction_overviews(output_root_b, "b")
 

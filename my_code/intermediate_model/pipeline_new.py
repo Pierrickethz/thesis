@@ -223,6 +223,7 @@ def main():
             f"H={model_a_new.H}, W={model_a_new.W}, latent=16x16x4"
         )
         model_a_new.main(prepared_a)
+        print(f"Model A New plots saved to: {Path(model_a_new.OUTPUT_DIR) / 'plots'}")
 
 
 if __name__ == "__main__":
