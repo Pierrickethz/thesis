@@ -16,7 +16,7 @@ from plotting.pipeline_plots import (
 )
 
 
-fractions = [100]
+fractions = [100, 75, 50, 25, 10]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
@@ -59,7 +59,7 @@ keep_individual_diffusion_plots = False
 init_noise_std_frac_b = 0.15
 
 run_model_a = True
-run_model_b = False
+run_model_b = True
 run_model_c = False #not ready yet
 
 
