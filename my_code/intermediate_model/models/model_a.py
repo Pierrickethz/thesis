@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from models import model_a_new as _impl
+from models import model_a_new_copy as _impl
 
 
 DATA_DIR = _impl.DATA_DIR
