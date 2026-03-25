@@ -418,7 +418,7 @@ def create_fraction_overviews(output_root, model_suffix: str):
         save_name=f"loss_overview_{model_suffix}.png",
     )
     if model_suffix == "a":
-        generated_name = "true_vs_generated_airfoils_a_new.png"
+        generated_name = "true_vs_generated_airfoils_a.png"
     else:
         generated_name = "true_vs_generated_airfoils_b.png"
 
