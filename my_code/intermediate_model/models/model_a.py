@@ -13,6 +13,15 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF, sampler2D_a, unet2D_a
 from metrics.model_a_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+from plotting.plotting import (
+    plot_forward_diffusion_a_new,
+    plot_latent_chain_a_new,
+    plot_reverse_diffusion_a_new,
+    plot_sdf_autoencoder_reconstructions,
+    plot_sdf_test_samples,
+    plot_training_curves,
+    plot_true_vs_generated_airfoils_a_new,
+)
 
 
 class Tee:
@@ -154,14 +163,6 @@ def train_or_load_sdf_autoencoder(
 ):
     history = {"train": [], "val": []}
 
-    if save_checkpoint and checkpoint_path.exists():
-        sdf_model.load_state_dict(torch.load(checkpoint_path, map_location=device))
-        sdf_model.eval()
-        if history_path.exists():
-            with open(history_path, "r", encoding="utf-8") as f:
-                history = json.load(f)
-        return sdf_model, history
-
     sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=sdf_model,
         sdf_train_np=train_sdf_np,
@@ -175,9 +176,6 @@ def train_or_load_sdf_autoencoder(
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
     )
-    if save_checkpoint:
-        torch.save(sdf_model.state_dict(), checkpoint_path)
-        save_json(history, history_path)
     return sdf_model, history
 
 
@@ -231,14 +229,6 @@ def train_or_load_model_latent(
         "val_latent": [],
         "val_alpha": [],
     }
-
-    if save_checkpoint and checkpoint_path.exists():
-        unet.load_state_dict(torch.load(checkpoint_path, map_location=device))
-        unet.eval()
-        if history_path.exists():
-            with open(history_path, "r", encoding="utf-8") as f:
-                history = json.load(f)
-        return history
 
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
 
@@ -338,23 +328,10 @@ def train_or_load_model_latent(
 
     print()
 
-    if save_checkpoint:
-        torch.save(unet.state_dict(), checkpoint_path)
-        save_json(history, history_path)
     return history
 
 
 def main(prepared):
-    from plotting.plotting import (
-        plot_forward_diffusion_a_new,
-        plot_latent_chain_a_new,
-        plot_reverse_diffusion_a_new,
-        plot_sdf_autoencoder_reconstructions,
-        plot_sdf_test_samples,
-        plot_training_curves,
-        plot_true_vs_generated_airfoils_a_new,
-    )
-
     script_path = Path(__file__).resolve()
     module_root = script_path.parent.parent.resolve()
     repo_root = module_root.parent.resolve()
@@ -443,11 +420,6 @@ def main(prepared):
         target_sdf_val_np = np.load(cache_target_val, mmap_mode="r")
         target_sdf_test_np = np.load(cache_target_test, mmap_mode="r")
 
-        if FORCE_TRAIN and SAVE_AE_CHECKPOINT and ae_checkpoint_path.exists():
-            ae_checkpoint_path.unlink()
-            if ae_history_path.exists():
-                ae_history_path.unlink()
-
         sdf_model, ae_history = train_or_load_sdf_autoencoder(
             sdf_model=sdf_model,
             train_sdf_np=target_sdf_train_np,
@@ -481,11 +453,6 @@ def main(prepared):
 
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
-
-        if FORCE_TRAIN and SAVE_DIFFUSION_CHECKPOINT and checkpoint_path.exists():
-            checkpoint_path.unlink()
-            if history_path.exists():
-                history_path.unlink()
 
         history = train_or_load_model_latent(
             unet=unet,

@@ -135,15 +135,6 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         "val_alpha": [],
     }
 
-    #if trained already
-    if checkpoint_path.exists():
-        unet.load_state_dict(torch.load(checkpoint_path, map_location=device))
-        unet.eval()
-        if history_path.exists():
-            with open(history_path, "r", encoding="utf-8") as f:
-                history = json.load(f)
-        return history
-
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
 
 
@@ -240,8 +231,6 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         history["val_alpha"].append(val_alpha / max(1, n_val))
 
     print()
-    torch.save(unet.state_dict(), checkpoint_path)
-    save_json(history, history_path)
     return history
 
 
@@ -362,11 +351,6 @@ def main(prepared):
 
         checkpoint_path = checkpoint_dir / f"model_b_unet_{MODEL_B_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_b_unet_history_{MODEL_B_CHECKPOINT_TAG}.json"
-
-        if FORCE_TRAIN and checkpoint_path.exists():
-            checkpoint_path.unlink()
-            if history_path.exists():
-                history_path.unlink()
 
         history = train_or_load_model_b(
             unet=unet,
