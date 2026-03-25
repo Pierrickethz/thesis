@@ -212,11 +212,11 @@ def evaluate_block_a_b(
                 delta_scale=delta_scale,
             )
 
-            if len(delta_predictions) == 0:
+            if len(trajectory) <= 1:
                 pred_step = torch.zeros_like(single_init)
                 used_steps = 0
             else:
-                pred_step = step_scale * delta_predictions[0]
+                pred_step = trajectory[1] - single_init
                 used_steps = len(delta_predictions)
 
             true_step = single_first_next - single_init
