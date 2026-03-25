@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from components import SDF
-from models import model_a_new_copy
+from models import model_a
 
 
 fractions = [100]
@@ -141,7 +141,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
 
 
 def prepare_data_a_new():
-    model_a_new_copy.set_seed(seed)
+    model_a.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_a / "train_test_val_airfoils.pkl")
 
@@ -160,7 +160,7 @@ def prepare_data_a_new():
     c_test_np = test_pairs["conditions_np"]
 
     spec, spec_dict, spec_key = build_sdf_spec(init_airfoils_train_np, target_airfoils_train_np)
-    model_a_new_copy.ensure_dir(cache_dir_a)
+    model_a.ensure_dir(cache_dir_a)
 
     cache_init_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "train", init_airfoils_train_np, spec, spec_key)
     cache_target_train = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "train", target_airfoils_train_np, spec, spec_key)
@@ -200,31 +200,31 @@ def main():
 
     for fraction in fractions:
         print(f"\nRunning Model A New Copy fraction {fraction}% with spatial latent 16x16x4")
-        model_a_new_copy.DATA_DIR = str(data_dir_a)
-        model_a_new_copy.CACHE_DIR = str(cache_dir_a)
-        model_a_new_copy.TRAIN_FRACTION = fraction
-        model_a_new_copy.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a_new_copy.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a_copy" / f"frac{fraction}")
-        model_a_new_copy.SEED = seed
-        model_a_new_copy.BATCH_SIZE = batch_size
-        model_a_new_copy.EPOCHS = epochs_a
-        model_a_new_copy.LR = lr
-        model_a_new_copy.H = H
-        model_a_new_copy.W = W
-        model_a_new_copy.T = t_a
-        model_a_new_copy.CLAMP = clamp
-        model_a_new_copy.PAD_X_FRAC = pad_x_frac
-        model_a_new_copy.PAD_Y_FRAC = pad_y_frac
-        model_a_new_copy.FORCE_TRAIN = True
-        model_a_new_copy.SAVE_TRAINING_PLOTS = False
-        model_a_new_copy.SAVE_DIFFUSION_PLOTS = True
-        model_a_new_copy.SAVE_AE_CHECKPOINT = False
-        model_a_new_copy.SAVE_DIFFUSION_CHECKPOINT = False
+        model_a.DATA_DIR = str(data_dir_a)
+        model_a.CACHE_DIR = str(cache_dir_a)
+        model_a.TRAIN_FRACTION = fraction
+        model_a.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
+        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a_copy" / f"frac{fraction}")
+        model_a.SEED = seed
+        model_a.BATCH_SIZE = batch_size
+        model_a.EPOCHS = epochs_a
+        model_a.LR = lr
+        model_a.H = H
+        model_a.W = W
+        model_a.T = t_a
+        model_a.CLAMP = clamp
+        model_a.PAD_X_FRAC = pad_x_frac
+        model_a.PAD_Y_FRAC = pad_y_frac
+        model_a.FORCE_TRAIN = True
+        model_a.SAVE_TRAINING_PLOTS = False
+        model_a.SAVE_DIFFUSION_PLOTS = True
+        model_a.SAVE_AE_CHECKPOINT = False
+        model_a.SAVE_DIFFUSION_CHECKPOINT = False
         print(
-            f"Model A New Copy config: epochs={model_a_new_copy.EPOCHS}, T={model_a_new_copy.T}, "
-            f"H={model_a_new_copy.H}, W={model_a_new_copy.W}, latent=16x16x4"
+            f"Model A New Copy config: epochs={model_a.EPOCHS}, T={model_a.T}, "
+            f"H={model_a.H}, W={model_a.W}, latent=16x16x4"
         )
-        model_a_new_copy.main(prepared_a)
+        model_a.main(prepared_a)
 
 
 if __name__ == "__main__":

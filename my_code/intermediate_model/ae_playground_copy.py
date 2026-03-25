@@ -10,7 +10,7 @@ import torch
 import pipeline_new_copy as base
 from components import SDF
 from components import SDF_new_copy
-from models import model_a_new_copy
+from models import model_a
 from plotting.plotting_copy import plot_sdf_autoencoder_reconstructions
 
 
@@ -21,19 +21,19 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Playground for SDF -> latent -> SDF only.")
     parser.add_argument("--output-name", default="ae_playground_copy", help="Output folder name under outputs/.")
     parser.add_argument("--train-fraction", type=float, default=100.0)
-    parser.add_argument("--epochs", type=int, default=model_a_new_copy.SDF_AE_EPOCHS)
-    parser.add_argument("--batch-size", type=int, default=model_a_new_copy.SDF_AE_BATCH_SIZE)
-    parser.add_argument("--lr", type=float, default=model_a_new_copy.SDF_AE_LR)
-    parser.add_argument("--near-zero-threshold", type=float, default=model_a_new_copy.SDF_AE_NEAR_ZERO_THRESHOLD)
-    parser.add_argument("--near-zero-weight", type=float, default=model_a_new_copy.SDF_AE_NEAR_ZERO_WEIGHT)
-    parser.add_argument("--latent-channels", type=int, default=model_a_new_copy.SDF_AE_LATENT_CHANNELS)
-    parser.add_argument("--latent-h", type=int, default=model_a_new_copy.SDF_AE_LATENT_H)
-    parser.add_argument("--latent-w", type=int, default=model_a_new_copy.SDF_AE_LATENT_W)
+    parser.add_argument("--epochs", type=int, default=model_a.SDF_AE_EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=model_a.SDF_AE_BATCH_SIZE)
+    parser.add_argument("--lr", type=float, default=model_a.SDF_AE_LR)
+    parser.add_argument("--near-zero-threshold", type=float, default=model_a.SDF_AE_NEAR_ZERO_THRESHOLD)
+    parser.add_argument("--near-zero-weight", type=float, default=model_a.SDF_AE_NEAR_ZERO_WEIGHT)
+    parser.add_argument("--latent-channels", type=int, default=model_a.SDF_AE_LATENT_CHANNELS)
+    parser.add_argument("--latent-h", type=int, default=model_a.SDF_AE_LATENT_H)
+    parser.add_argument("--latent-w", type=int, default=model_a.SDF_AE_LATENT_W)
     parser.add_argument(
         "--channels",
         type=int,
         nargs=3,
-        default=list(model_a_new_copy.SDF_AE_CHANNELS),
+        default=list(model_a.SDF_AE_CHANNELS),
         metavar=("C1", "C2", "C3"),
         help="AE encoder/decoder channels.",
     )
@@ -86,7 +86,7 @@ def evaluate_latent_stats(model, sdf_np, device: str, batch_size: int = 128):
 def main():
     args = parse_args()
 
-    model_a_new_copy.set_seed(args.seed)
+    model_a.set_seed(args.seed)
     prepared = base.prepare_data_a_new()
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -144,7 +144,7 @@ def main():
             torch.save(ae.state_dict(), checkpoint_path)
             save_json(history, history_path)
 
-    test_metrics = model_a_new_copy.evaluate_sdf_autoencoder(ae, test_sdf_np, device=device)
+    test_metrics = model_a.evaluate_sdf_autoencoder(ae, test_sdf_np, device=device)
     latent_stats = evaluate_latent_stats(ae, test_sdf_np, device=device)
 
     plot_sdf_autoencoder_reconstructions(
