@@ -35,8 +35,8 @@ batch_size = 32
 epochs_a = 160
 t_a = 150
 lr = 3e-4
-H = 80
-W = 80
+H = 64
+W = 64
 clamp = 0.10
 pad_x_frac = 0.05
 pad_y_frac = 0.10
@@ -199,7 +199,7 @@ def main():
     prepared_a = prepare_data_a_new()
 
     for fraction in fractions:
-        print(f"\nRunning Model A New Copy fraction {fraction}% with spatial latent 20x20x4")
+        print(f"\nRunning Model A New Copy fraction {fraction}% with spatial latent 16x16x4")
         model_a_new_copy.DATA_DIR = str(data_dir_a)
         model_a_new_copy.CACHE_DIR = str(cache_dir_a)
         model_a_new_copy.TRAIN_FRACTION = fraction
@@ -222,7 +222,7 @@ def main():
         model_a_new_copy.SAVE_DIFFUSION_CHECKPOINT = False
         print(
             f"Model A New Copy config: epochs={model_a_new_copy.EPOCHS}, T={model_a_new_copy.T}, "
-            f"H={model_a_new_copy.H}, W={model_a_new_copy.W}, latent=20x20x4"
+            f"H={model_a_new_copy.H}, W={model_a_new_copy.W}, latent=16x16x4"
         )
         model_a_new_copy.main(prepared_a)
 
