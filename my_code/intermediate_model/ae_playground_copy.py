@@ -9,9 +9,9 @@ import torch
 
 import pipeline_new_copy as base
 from components import SDF
-from components import SDF_new_copy
+from components import SDF_new
 from models import model_a
-from plotting.plotting_copy import plot_sdf_autoencoder_reconstructions
+from plotting.plotting import plot_sdf_autoencoder_reconstructions
 
 
 repo_root = Path(__file__).resolve().parent.parent.parent
@@ -110,7 +110,7 @@ def main():
     val_sdf_np = np.asarray(target_sdf_val_np, dtype=np.float32)
     test_sdf_np = np.asarray(target_sdf_test_np, dtype=np.float32)
 
-    ae = SDF_new_copy.SpatialSDFAutoencoder(
+    ae = SDF_new.SpatialSDFAutoencoder(
         H=base.H,
         W=base.W,
         latent_channels=args.latent_channels,
@@ -127,7 +127,7 @@ def main():
                 history = json.load(f)
 
     if not args.skip_train:
-        ae, history, _ = SDF_new_copy.SpatialSDFAutoencoder.train_model(
+        ae, history, _ = SDF_new.SpatialSDFAutoencoder.train_model(
             model=ae,
             sdf_train_np=train_sdf_np,
             sdf_val_np=val_sdf_np,

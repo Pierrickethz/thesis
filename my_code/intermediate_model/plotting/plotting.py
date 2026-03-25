@@ -454,8 +454,8 @@ def plot_latent_chain_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 20, 30, 60, 120),
-    reverse_steps=(120, 60, 30, 20, 0),
+    forward_steps=(0, 20, 30, 60, 150),
+    reverse_steps=(150, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(init_sdf) - 1))
@@ -853,7 +853,7 @@ def plot_forward_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(120, 60, 30, 20, 0),
+    snapshot_steps=(150, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
@@ -920,7 +920,7 @@ def plot_reverse_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(120, 60, 30, 20, 0),
+    snapshot_steps=(150, 60, 30, 20, 0),
 ):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
