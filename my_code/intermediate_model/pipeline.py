@@ -441,7 +441,7 @@ def create_fraction_overviews(output_root, model_suffix: str):
             output_root,
             fractions,
             metric_key="sdf_mse",
-            metric_filename="test_noise_metrics_a_new.json",
+            metric_filename="generation_metrics_a_new.json",
             save_name="sdf_mse_overview_a.png",
             title="Model A SDF MSE vs Fraction",
             ylabel="SDF MSE",
