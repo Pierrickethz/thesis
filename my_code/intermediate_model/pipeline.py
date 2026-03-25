@@ -362,7 +362,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.CACHE_DIR = str(cache_dir_a)
         model_a.TRAIN_FRACTION = fraction
         model_a.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_a" / f"frac{fraction}")
+        model_a.CHECKPOINT_DIR = None
         model_a.SEED = seed
         model_a.BATCH_SIZE = batch_size
         model_a.EPOCHS = epochs_a
@@ -396,7 +396,7 @@ def run_model_b_pipeline(prepared_b):
         model_b.CACHE_DIR = str(cache_dir_b)
         model_b.TRAIN_FRACTION = fraction
         model_b.OUTPUT_DIR = str(output_root_b / f"frac{fraction}")
-        model_b.CHECKPOINT_DIR = str(repo_root / "checkpoints" / "model_b" / f"frac{fraction}")
+        model_b.CHECKPOINT_DIR = None
         model_b.SEED = seed
         model_b.BATCH_SIZE = batch_size
         model_b.EPOCHS = epochs
