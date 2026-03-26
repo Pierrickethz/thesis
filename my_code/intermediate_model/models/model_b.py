@@ -126,7 +126,8 @@ NOISE_AUG_FACTOR = 1.0 / 3.0
 STEP_SCALE = 1.0
 STEP_CLIP = None
 MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
-LATENT_DELTA_SCALE_MULTIPLIER = 0.5
+LATENT_DELTA_SCALE_MULTIPLIER = 0.25
+DELTA_Z_RECON_LOSS_WEIGHT = 1.0
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -239,6 +240,11 @@ def compute_latent_delta_scale(sdf_model, current_sdf_np, next_sdf_np, device: s
     return max(1e-6, float(np.sqrt(sq_sum / max(1, n_vals))))
 
 
+def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
+    alpha_bar_t = schedule_x.get(schedule_x.alpha_bars, t, delta_noisy_z.shape)
+    return (delta_noisy_z - torch.sqrt(1.0 - alpha_bar_t) * z_next_noise_pred) / torch.sqrt(alpha_bar_t)
+
+
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                           history_path: Path, device: str, T: int, num_epochs: int, lr: float,
                           sdf_model, latent_delta_scale: float):
@@ -247,9 +253,11 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         "train_total": [],
         "train_x": [],
         "train_alpha": [],
+        "train_delta_z": [],
         "val_total": [],
         "val_x": [],
         "val_alpha": [],
+        "val_delta_z": [],
     }
 
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
@@ -267,6 +275,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         train_total = 0.0
         train_x = 0.0
         train_alpha = 0.0
+        train_delta_z = 0.0
         n_train = 0
 
         #train loop
@@ -297,6 +306,14 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 alpha_noise_pred=alpha_noise_pred,
                 return_components=True,
             )
+            delta_z_pred = reconstruct_clean_delta(
+                delta_noisy_z=delta_noisy_z,
+                z_next_noise_pred=z_next_noise_pred,
+                t=t,
+                schedule_x=sampler.schedule_x,
+            )
+            loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
+            total_loss = total_loss + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_z
 
             #adjust the weights    
             opt.zero_grad()
@@ -307,17 +324,20 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             train_total += total_loss.item() * bs
             train_x += loss_x.item() * bs
             train_alpha += loss_alpha.item() * bs
+            train_delta_z += loss_delta_z.item() * bs
             n_train += bs
 
         history["train_total"].append(train_total / max(1, n_train))
         history["train_x"].append(train_x / max(1, n_train))
         history["train_alpha"].append(train_alpha / max(1, n_train))
+        history["train_delta_z"].append(train_delta_z / max(1, n_train))
 
         #validation loop
         unet.eval()
         val_total = 0.0
         val_x = 0.0
         val_alpha = 0.0
+        val_delta_z = 0.0
         n_val = 0
         with torch.no_grad():
             for x_curr, c_batch, x_next in val_loader:
@@ -346,15 +366,25 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                     alpha_noise_pred=alpha_noise_pred,
                     return_components=True,
                 )
+                delta_z_pred = reconstruct_clean_delta(
+                    delta_noisy_z=delta_noisy_z,
+                    z_next_noise_pred=z_next_noise_pred,
+                    t=t,
+                    schedule_x=sampler.schedule_x,
+                )
+                loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
+                total_loss = total_loss + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_z
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
                 val_alpha += loss_alpha.item() * bs
+                val_delta_z += loss_delta_z.item() * bs
                 n_val += bs
 
         history["val_total"].append(val_total / max(1, n_val))
         history["val_x"].append(val_x / max(1, n_val))
         history["val_alpha"].append(val_alpha / max(1, n_val))
+        history["val_delta_z"].append(val_delta_z / max(1, n_val))
 
     print()
     return history
@@ -472,6 +502,10 @@ def main(prepared):
             batch_size=SDF_AE_BATCH_SIZE,
         )
         latent_delta_scale *= LATENT_DELTA_SCALE_MULTIPLIER
+        print(
+            f"\nModel B latent delta scale: raw train delta RMS scaled to {latent_delta_scale:.6e} "
+            f"(multiplier={LATENT_DELTA_SCALE_MULTIPLIER:.3f})"
+        )
 
         train_dataset = TrajectoryStepDataset(
             train_pair_curr_np,
@@ -532,6 +566,13 @@ def main(prepared):
         test_metrics["step_scale"] = STEP_SCALE
         test_metrics["delta_scale"] = latent_delta_scale
         save_json(test_metrics, metrics_dir / "test_noise_metrics_b.json")
+        print(
+            "Model B test noise metrics: "
+            f"total={test_metrics['test_total_loss']:.6e}, "
+            f"x={test_metrics['test_x_loss']:.6e}, "
+            f"alpha={test_metrics['test_alpha_loss']:.6e}, "
+            f"delta_z={test_metrics.get('test_delta_z_loss', float('nan')):.6e}"
+        )
 
         if SAVE_TRAINING_PLOTS:
             plot_training_curves(history, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_b.png")
@@ -563,11 +604,24 @@ def main(prepared):
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
+        print(
+            "Model B generation metrics: "
+            f"sdf_mse={block_a_metrics['sdf_mse']:.6e}, "
+            f"step_mse={block_a_metrics['step_mse']:.6e}, "
+            f"closer_than_init={block_a_metrics['gen_closer_than_init_rate']:.3f}, "
+            f"delta_norm_ratio_mean={block_a_metrics.get('delta_z_norm_ratio_mean', float('nan')):.3f}"
+        )
 
         analysis_case_idx, analysis_case_num, analysis_pair_idx, analysis_slice_curr, analysis_slice_next = _resolve_analysis_indices(
             test_trajectory,
             ANALYSIS_SAMPLE_IDX,
         )
+        if analysis_case_idx is not None:
+            print(
+                "Model B analysis sample: "
+                f"case_idx={analysis_case_idx}, case_num={analysis_case_num}, "
+                f"pair_idx={analysis_pair_idx}, slice_curr={analysis_slice_curr}, slice_next={analysis_slice_next}"
+            )
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
             plot_sdf_autoencoder_reconstructions(
@@ -688,6 +742,16 @@ def main(prepared):
                 if analysis_slice_next is not None:
                     analysis_row["slice_next"] = int(analysis_slice_next)
                 save_json(analysis_row, metrics_dir / f"sample_metrics_b_idx{analysis_idx:03d}.json")
+                print(
+                    "Model B analysis metrics: "
+                    f"sdf_mse={analysis_row.get('sdf_mse', float('nan')):.6e}, "
+                    f"init_target_mse={analysis_row.get('init_target_sdf_mse_distance', float('nan')):.6e}, "
+                    f"delta_true={analysis_row.get('delta_z_true_norm', float('nan')):.6e}, "
+                    f"delta_pred={analysis_row.get('delta_z_pred_norm', float('nan')):.6e}, "
+                    f"delta_ratio={analysis_row.get('delta_z_norm_ratio', float('nan')):.3f}, "
+                    f"alpha_true={analysis_row.get('aoa_true', float('nan')):.3f}, "
+                    f"alpha_pred={analysis_row.get('aoa_pred', float('nan')):.3f}"
+                )
 
         save_json({
             "data_dir": str(data_dir),

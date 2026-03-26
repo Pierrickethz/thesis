@@ -5,6 +5,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
+    alpha_bar_t = schedule_x.get(schedule_x.alpha_bars, t, delta_noisy_z.shape)
+    return (delta_noisy_z - torch.sqrt(1.0 - alpha_bar_t) * z_next_noise_pred) / torch.sqrt(alpha_bar_t)
+
 
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
     if points_xy is None or points_xy.shape[1] < 20:
@@ -92,6 +96,7 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
     test_total = 0.0
     test_x = 0.0
     test_alpha = 0.0
+    test_delta_z = 0.0
     n_test = 0
 
     with torch.no_grad():
@@ -119,16 +124,26 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
                 alpha_noise_pred=alpha_noise_pred,
                 return_components=True,
             )
+            delta_z_pred = reconstruct_clean_delta(
+                delta_noisy_z=delta_noisy_z,
+                z_next_noise_pred=z_next_noise_pred,
+                t=t,
+                schedule_x=sampler.schedule_x,
+            )
+            loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
+            loss = loss + loss_delta_z
 
             test_total += loss.item() * bs
             test_x += loss_x.item() * bs
             test_alpha += loss_alpha.item() * bs
+            test_delta_z += loss_delta_z.item() * bs
             n_test += bs
 
     return {
         "test_total_loss": test_total / max(1, n_test),
         "test_x_loss": test_x / max(1, n_test),
         "test_alpha_loss": test_alpha / max(1, n_test),
+        "test_delta_z_loss": test_delta_z / max(1, n_test),
         "n_test": int(n_test),
     }
 
@@ -180,6 +195,9 @@ def evaluate_block_a_b(
     n_gen = 0
     contour_ok = 0
     optimizer_steps_total = 0
+    delta_z_true_norm_sum = 0.0
+    delta_z_pred_norm_sum = 0.0
+    delta_z_norm_ratio_sum = 0.0
 
     geom_gen_list = []
     geom_true_list = []
@@ -221,6 +239,9 @@ def evaluate_block_a_b(
                 used_steps = len(delta_predictions)
 
             true_step = single_first_next - single_init
+            delta_z_true_norm = float(torch.norm(true_step).item())
+            delta_z_pred_norm = float(torch.norm(pred_step).item())
+            delta_z_norm_ratio = float(delta_z_pred_norm / max(delta_z_true_norm, 1e-8))
 
             step_mse_sum += F.mse_loss(pred_step, true_step, reduction="sum").item()
             step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
@@ -232,6 +253,9 @@ def evaluate_block_a_b(
             aoa_mae_sum += F.l1_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             optimizer_steps_total += used_steps
+            delta_z_true_norm_sum += delta_z_true_norm
+            delta_z_pred_norm_sum += delta_z_pred_norm
+            delta_z_norm_ratio_sum += delta_z_norm_ratio
 
             init_target_l1 = F.l1_loss(single_init, single_final, reduction="mean").item()
             gen_target_l1 = F.l1_loss(final_pred, single_final, reduction="mean").item()
@@ -291,6 +315,9 @@ def evaluate_block_a_b(
                 "gen_target_sdf_mse_distance": float(gen_target_mse),
                 "gen_closer_than_init": bool(gen_closer_than_init),
                 "relative_distance_improvement": float(relative_improvement),
+                "delta_z_true_norm": delta_z_true_norm,
+                "delta_z_pred_norm": delta_z_pred_norm,
+                "delta_z_norm_ratio": delta_z_norm_ratio,
             }
             if stats_gen is not None:
                 row.update({f"gen_{k}": float(v) for k, v in stats_gen.items()})
@@ -322,6 +349,9 @@ def evaluate_block_a_b(
         "reconstructed_next_sdf_mse": float(final_sdf_mse_sum / num_sdf_values),
         "reconstructed_next_sdf_mae": float(final_sdf_mae_sum / num_sdf_values),
         "avg_optimizer_steps_used": float(optimizer_steps_total / n_gen),
+        "delta_z_true_norm_mean": float(delta_z_true_norm_sum / n_gen),
+        "delta_z_pred_norm_mean": float(delta_z_pred_norm_sum / n_gen),
+        "delta_z_norm_ratio_mean": float(delta_z_norm_ratio_sum / n_gen),
         "airfoil_statistics_generated_vs_true": {
             "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
             "max_thickness_true": mean_stat(geom_true_list, "max_thickness"),
