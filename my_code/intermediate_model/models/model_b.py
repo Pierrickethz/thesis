@@ -69,6 +69,32 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
     return path.resolve()
 
 
+def _resolve_analysis_indices(test_trajectory, analysis_idx):
+    if analysis_idx is None or len(test_trajectory["case_init_sdf_np"]) == 0:
+        return None, None, None, None, None
+
+    case_count = len(test_trajectory["case_init_sdf_np"])
+    case_idx = max(0, min(int(analysis_idx), case_count - 1))
+    case_num = int(test_trajectory["case_nums_np"][case_idx])
+
+    pair_case_nums = np.asarray(test_trajectory["pair_case_nums_np"], dtype=np.int64)
+    pair_slice_curr = np.asarray(test_trajectory["pair_slice_curr_np"], dtype=np.int64)
+    pair_slice_next = np.asarray(test_trajectory["pair_slice_next_np"], dtype=np.int64)
+    candidate_pairs = np.where(pair_case_nums == case_num)[0]
+    if candidate_pairs.size == 0:
+        return case_idx, case_num, None, None, None
+
+    order = np.argsort(pair_slice_curr[candidate_pairs], kind="stable")
+    pair_idx = int(candidate_pairs[order[0]])
+    return (
+        case_idx,
+        case_num,
+        pair_idx,
+        int(pair_slice_curr[pair_idx]),
+        int(pair_slice_next[pair_idx]),
+    )
+
+
 OPT_DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -538,6 +564,11 @@ def main(prepared):
         save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
         save_rows_to_csv(rows, metrics_dir / "block_a_airfoil_statistics_per_sample_b.csv")
 
+        analysis_case_idx, analysis_case_num, analysis_pair_idx, analysis_slice_curr, analysis_slice_next = _resolve_analysis_indices(
+            test_trajectory,
+            ANALYSIS_SAMPLE_IDX,
+        )
+
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
             plot_sdf_autoencoder_reconstructions(
                 sdf_batch=sdf_test_np,
@@ -560,11 +591,14 @@ def main(prepared):
                 plot_dir=plot_dir,
                 device=device,
                 filename="forward_diffusion_sdf_b.png",
-                idx=FORWARD_PLOT_IDX,
+                idx=analysis_pair_idx if analysis_pair_idx is not None else FORWARD_PLOT_IDX,
                 delta_scale=latent_delta_scale,
             )
 
-            plot_idx = max(0, min(FORWARD_PLOT_IDX, len(test_trajectory["case_init_sdf_np"]) - 1))
+            plot_idx = analysis_case_idx if analysis_case_idx is not None else max(
+                0,
+                min(FORWARD_PLOT_IDX, len(test_trajectory["case_init_sdf_np"]) - 1),
+            )
             x_curr_example = torch.from_numpy(np.asarray(test_trajectory["case_init_sdf_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             x_next_example = torch.from_numpy(np.asarray(test_trajectory["case_first_next_sdf_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             c_example = torch.from_numpy(np.asarray(test_trajectory["case_conditions_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
@@ -606,13 +640,13 @@ def main(prepared):
                 seed=SEED,
                 delta_scale=latent_delta_scale,
                 intermediate_steps=(),
-                selected_indices=[ANALYSIS_SAMPLE_IDX] if ANALYSIS_SAMPLE_IDX is not None else None,
+                selected_indices=[analysis_case_idx] if analysis_case_idx is not None else None,
             )
 
             chain_pair_count = len(test_trajectory["pair_curr_sdf_np"])
             if chain_pair_count > 0:
-                if ANALYSIS_SAMPLE_IDX is not None:
-                    chain_indices = [max(0, min(int(ANALYSIS_SAMPLE_IDX), chain_pair_count - 1))]
+                if analysis_pair_idx is not None:
+                    chain_indices = [analysis_pair_idx]
                 else:
                     candidate_idx = [0, chain_pair_count // 2, chain_pair_count - 1]
                     chain_indices = []
@@ -641,10 +675,19 @@ def main(prepared):
                     )
 
         if ANALYSIS_SAMPLE_IDX is not None:
-            analysis_idx = max(0, min(int(ANALYSIS_SAMPLE_IDX), len(rows) - 1))
+            analysis_idx = analysis_case_idx if analysis_case_idx is not None else max(0, min(int(ANALYSIS_SAMPLE_IDX), len(rows) - 1))
             analysis_rows = [row for row in rows if int(row.get("sample_index", -1)) == analysis_idx]
             if analysis_rows:
-                save_json(analysis_rows[0], metrics_dir / f"sample_metrics_b_idx{analysis_idx:03d}.json")
+                analysis_row = dict(analysis_rows[0])
+                if analysis_case_num is not None:
+                    analysis_row["case_num"] = int(analysis_case_num)
+                if analysis_pair_idx is not None:
+                    analysis_row["pair_index"] = int(analysis_pair_idx)
+                if analysis_slice_curr is not None:
+                    analysis_row["slice_curr"] = int(analysis_slice_curr)
+                if analysis_slice_next is not None:
+                    analysis_row["slice_next"] = int(analysis_slice_next)
+                save_json(analysis_row, metrics_dir / f"sample_metrics_b_idx{analysis_idx:03d}.json")
 
         save_json({
             "data_dir": str(data_dir),
