@@ -258,9 +258,12 @@ def main():
         model_b.SAVE_AE_CHECKPOINT = False
         model_b.SAVE_DIFFUSION_CHECKPOINT = False
         model_b.MAX_INFERENCE_STEPS = 1
+        model_b.FORWARD_PLOT_IDX = 51
+        model_b.ANALYSIS_SAMPLE_IDX = 51
         print(
             f"Model B one-step config: epochs={model_b.EPOCHS}, T={model_b.T}, H={model_b.H}, W={model_b.W}, "
-            f"step_compression={model_b.STEP_COMPRESSION}, max_inference_steps={model_b.MAX_INFERENCE_STEPS}"
+            f"step_compression={model_b.STEP_COMPRESSION}, max_inference_steps={model_b.MAX_INFERENCE_STEPS}, "
+            f"analysis_idx={model_b.ANALYSIS_SAMPLE_IDX}"
         )
         model_b.main(prepared_b)
         print(f"Model B one-step plots saved to: {Path(model_b.OUTPUT_DIR) / 'plots'}")

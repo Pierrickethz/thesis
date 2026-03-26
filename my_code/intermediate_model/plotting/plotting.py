@@ -915,9 +915,15 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
                                       sdf_model,
                                       step_scale: float, max_steps: int, stop_threshold: float,
                                       step_clip=None, n_samples: int = 5, seed: int = 42,
-                                      delta_scale: float = 1.0, intermediate_steps=()):
-    n_samples = max(1, min(n_samples, len(init_sdf)))
-    idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
+                                      delta_scale: float = 1.0, intermediate_steps=(), selected_indices=None):
+    if selected_indices is not None:
+        idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
+        idx = np.clip(idx, 0, len(init_sdf) - 1)
+        idx = np.unique(idx)
+        n_samples = len(idx)
+    else:
+        n_samples = max(1, min(n_samples, len(init_sdf)))
+        idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
     init_sample = np.asarray(init_sdf[idx], dtype=np.float32)
     opt_sample = np.asarray(opt_sdf[idx], dtype=np.float32)

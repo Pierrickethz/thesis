@@ -90,6 +90,7 @@ FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
 FORWARD_PLOT_IDX = 222
+ANALYSIS_SAMPLE_IDX = None
 
 STEP_COMPRESSION = 1
 MAX_INFERENCE_STEPS = 60
@@ -99,6 +100,7 @@ NOISE_AUG_FACTOR = 1.0 / 3.0
 STEP_SCALE = 1.0
 STEP_CLIP = None
 MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
+LATENT_DELTA_SCALE_MULTIPLIER = 0.5
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -443,6 +445,7 @@ def main(prepared):
             device=device,
             batch_size=SDF_AE_BATCH_SIZE,
         )
+        latent_delta_scale *= LATENT_DELTA_SCALE_MULTIPLIER
 
         train_dataset = TrajectoryStepDataset(
             train_pair_curr_np,
@@ -599,20 +602,24 @@ def main(prepared):
                 max_steps=MAX_INFERENCE_STEPS,
                 stop_threshold=STEP_STOP_THRESHOLD,
                 step_clip=STEP_CLIP,
-                n_samples=4,
+                n_samples=1 if ANALYSIS_SAMPLE_IDX is not None else 4,
                 seed=SEED,
                 delta_scale=latent_delta_scale,
                 intermediate_steps=(),
+                selected_indices=[ANALYSIS_SAMPLE_IDX] if ANALYSIS_SAMPLE_IDX is not None else None,
             )
 
             chain_pair_count = len(test_trajectory["pair_curr_sdf_np"])
             if chain_pair_count > 0:
-                candidate_idx = [0, chain_pair_count // 2, chain_pair_count - 1]
-                chain_indices = []
-                for idx_val in candidate_idx:
-                    idx_i = max(0, min(int(idx_val), chain_pair_count - 1))
-                    if idx_i not in chain_indices:
-                        chain_indices.append(idx_i)
+                if ANALYSIS_SAMPLE_IDX is not None:
+                    chain_indices = [max(0, min(int(ANALYSIS_SAMPLE_IDX), chain_pair_count - 1))]
+                else:
+                    candidate_idx = [0, chain_pair_count // 2, chain_pair_count - 1]
+                    chain_indices = []
+                    for idx_val in candidate_idx:
+                        idx_i = max(0, min(int(idx_val), chain_pair_count - 1))
+                        if idx_i not in chain_indices:
+                            chain_indices.append(idx_i)
                 for chain_idx in chain_indices:
                     plot_latent_chain_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],
@@ -633,6 +640,12 @@ def main(prepared):
                         seed=SEED,
                     )
 
+        if ANALYSIS_SAMPLE_IDX is not None:
+            analysis_idx = max(0, min(int(ANALYSIS_SAMPLE_IDX), len(rows) - 1))
+            analysis_rows = [row for row in rows if int(row.get("sample_index", -1)) == analysis_idx]
+            if analysis_rows:
+                save_json(analysis_rows[0], metrics_dir / f"sample_metrics_b_idx{analysis_idx:03d}.json")
+
         save_json({
             "data_dir": str(data_dir),
             "train_fraction": TRAIN_FRACTION,
@@ -650,6 +663,7 @@ def main(prepared):
             "seed": SEED,
             "step_scale": STEP_SCALE,
             "delta_scale": latent_delta_scale,
+            "latent_delta_scale_multiplier": LATENT_DELTA_SCALE_MULTIPLIER,
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
             "checkpoint_tag": MODEL_B_CHECKPOINT_TAG,
