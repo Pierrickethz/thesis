@@ -241,6 +241,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
         "pair_curr_sdf_np": np.asarray(sdf_np[pair_curr_idx], dtype=np.float32),
         "pair_next_sdf_np": np.asarray(sdf_np[pair_next_idx], dtype=np.float32),
         "pair_conditions_np": df_split.loc[pair_curr_idx, condition_cols].to_numpy(dtype=np.float32),
+        "pair_next_conditions_np": df_split.loc[pair_next_idx, condition_cols].to_numpy(dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),

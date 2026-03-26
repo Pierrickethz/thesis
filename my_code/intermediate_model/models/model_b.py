@@ -127,7 +127,8 @@ STEP_SCALE = 1.0
 STEP_CLIP = None
 MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
 LATENT_DELTA_SCALE_MULTIPLIER = 0.25
-DELTA_Z_RECON_LOSS_WEIGHT = 1.0
+DELTA_Z_RECON_LOSS_WEIGHT = 5.0
+ALPHA_NEXT_LOSS_WEIGHT = 1.0
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -147,10 +148,12 @@ class TrajectoryStepDataset(Dataset):
         current_sdf_np: np.ndarray,
         next_sdf_np: np.ndarray,
         conditions_np: np.ndarray,
+        next_conditions_np: np.ndarray,
     ):
         self.current_sdf_np = np.asarray(current_sdf_np, dtype=np.float32)
         self.next_sdf_np = np.asarray(next_sdf_np, dtype=np.float32)
         self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
+        self.next_conditions_np = np.asarray(next_conditions_np, dtype=np.float32)
 
     def __len__(self):
         return int(self.conditions_np.shape[0])
@@ -159,7 +162,8 @@ class TrajectoryStepDataset(Dataset):
         x_curr = torch.from_numpy(self.current_sdf_np[idx].copy())
         x_next = torch.from_numpy(self.next_sdf_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
-        return x_curr, c, x_next
+        c_next = torch.from_numpy(self.next_conditions_np[idx].copy())
+        return x_curr, c, x_next, c_next
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -279,11 +283,12 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         n_train = 0
 
         #train loop
-        for x_curr, c_batch, x_next in train_loader:
+        for x_curr, c_batch, x_next, c_next_batch in train_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
-            alpha_curr = c_batch[:, 3:4]
+            c_next_batch = c_next_batch.to(device).float()
+            alpha_next = c_next_batch[:, 3:4]
 
             with torch.no_grad():
                 z_curr = sdf_model.encode_sdf(x_curr)
@@ -293,7 +298,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
             delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_curr, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
             z_next_noise_pred, alpha_noise_pred = unet(
@@ -304,6 +309,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 x_noise_pred=z_next_noise_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
+                weight_alpha=ALPHA_NEXT_LOSS_WEIGHT,
                 return_components=True,
             )
             delta_z_pred = reconstruct_clean_delta(
@@ -340,12 +346,13 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_delta_z = 0.0
         n_val = 0
         with torch.no_grad():
-            for x_curr, c_batch, x_next in val_loader:
+            for x_curr, c_batch, x_next, c_next_batch in val_loader:
 
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
                 x_next = x_next.to(device).float()
-                alpha_curr = c_batch[:, 3:4]
+                c_next_batch = c_next_batch.to(device).float()
+                alpha_next = c_next_batch[:, 3:4]
 
                 z_curr = sdf_model.encode_sdf(x_curr)
                 z_next = sdf_model.encode_sdf(x_next)
@@ -354,7 +361,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
                 delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_curr, t)
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
@@ -364,6 +371,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                     x_noise_pred=z_next_noise_pred,
                     alpha_noise=alpha_noise,
                     alpha_noise_pred=alpha_noise_pred,
+                    weight_alpha=ALPHA_NEXT_LOSS_WEIGHT,
                     return_components=True,
                 )
                 delta_z_pred = reconstruct_clean_delta(
@@ -511,16 +519,19 @@ def main(prepared):
             train_pair_curr_np,
             train_pair_next_np,
             train_trajectory["pair_conditions_np"][train_idx],
+            train_trajectory["pair_next_conditions_np"][train_idx],
         )
         val_dataset = TrajectoryStepDataset(
             val_trajectory["pair_curr_sdf_np"],
             val_trajectory["pair_next_sdf_np"],
             val_trajectory["pair_conditions_np"],
+            val_trajectory["pair_next_conditions_np"],
         )
         test_dataset = TrajectoryStepDataset(
             test_trajectory["pair_curr_sdf_np"],
             test_trajectory["pair_next_sdf_np"],
             test_trajectory["pair_conditions_np"],
+            test_trajectory["pair_next_conditions_np"],
         )
 
         #train loader with the three elements (x_t,x_{t+1},condition)

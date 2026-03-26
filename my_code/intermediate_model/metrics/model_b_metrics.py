@@ -100,11 +100,12 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
     n_test = 0
 
     with torch.no_grad():
-        for x_curr, c_batch, x_next in test_loader:
+        for x_curr, c_batch, x_next, c_next_batch in test_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
-            alpha_curr = c_batch[:, 3:4]
+            c_next_batch = c_next_batch.to(device).float()
+            alpha_next = c_next_batch[:, 3:4]
 
             z_curr = sdf_model.encode_sdf(x_curr)
             z_next = sdf_model.encode_sdf(x_next)
@@ -113,7 +114,7 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
             delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_curr, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
             z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_batch, z_curr, t)
@@ -122,6 +123,7 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
                 x_noise_pred=z_next_noise_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
+                weight_alpha=1.0,
                 return_components=True,
             )
             delta_z_pred = reconstruct_clean_delta(
