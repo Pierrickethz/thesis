@@ -116,12 +116,10 @@ class TrajectoryStepDataset(Dataset):
     def __init__(
         self,
         current_sdf_np: np.ndarray,
-        delta_sdf_np: np.ndarray,
         next_sdf_np: np.ndarray,
         conditions_np: np.ndarray,
     ):
         self.current_sdf_np = np.asarray(current_sdf_np, dtype=np.float32)
-        self.delta_sdf_np = np.asarray(delta_sdf_np, dtype=np.float32)
         self.next_sdf_np = np.asarray(next_sdf_np, dtype=np.float32)
         self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
 
@@ -130,10 +128,9 @@ class TrajectoryStepDataset(Dataset):
 
     def __getitem__(self, idx: int):
         x_curr = torch.from_numpy(self.current_sdf_np[idx].copy())
-        delta = torch.from_numpy(self.delta_sdf_np[idx].copy())
         x_next = torch.from_numpy(self.next_sdf_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
-        return x_curr, c, delta, x_next
+        return x_curr, c, x_next
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -245,11 +242,11 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         n_train = 0
 
         #train loop
-        for x_curr, c_batch, _delta_batch, x_next in train_loader:
+        for x_curr, c_batch, x_next in train_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
-            alpha_next = c_batch[:, 3:4]
+            alpha_curr = c_batch[:, 3:4]
 
             with torch.no_grad():
                 z_curr = sdf_model.encode_sdf(x_curr)
@@ -259,7 +256,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
             delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_curr, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
             z_next_noise_pred, alpha_noise_pred = unet(
@@ -295,12 +292,12 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_alpha = 0.0
         n_val = 0
         with torch.no_grad():
-            for x_curr, c_batch, _delta_batch, x_next in val_loader:
+            for x_curr, c_batch, x_next in val_loader:
 
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
                 x_next = x_next.to(device).float()
-                alpha_next = c_batch[:, 3:4]
+                alpha_curr = c_batch[:, 3:4]
 
                 z_curr = sdf_model.encode_sdf(x_curr)
                 z_next = sdf_model.encode_sdf(x_next)
@@ -309,7 +306,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
                 delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_curr, t)
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
@@ -343,10 +340,12 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scal
     z_curr = sdf_model.encode_sdf(x_curr_sdf)
     trajectory = [x_curr_sdf.clone()]
     delta_predictions = []
-    alpha_fixed = c[:, 3:4].clone()
+    c_curr = c.clone()
+    alpha_curr = c_curr[:, 3:4].clone()
 
     for _ in range(max_steps):
-        delta_z_pred_norm, _ = sampler.sample(model=model, x0_cond=z_curr, c=c, alpha_start=alpha_fixed)
+        c_curr[:, 3:4] = alpha_curr
+        delta_z_pred_norm, alpha_next = sampler.sample(model=model, x0_cond=z_curr, c=c_curr, alpha_start=alpha_curr)
         delta_z_pred = delta_z_pred_norm * delta_scale
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
@@ -356,13 +355,14 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scal
         delta_predictions.append(delta_z_pred.clone())
         x_curr_sdf = x_next_pred
         z_curr = z_next
+        alpha_curr = alpha_next.view(-1, 1)
         trajectory.append(x_curr_sdf.clone())
 
         step_norm = (step_scale * delta_z_pred).flatten(1).norm(dim=1).mean().item()
         if step_norm < stop_threshold:
             break
 
-    return x_curr_sdf, alpha_fixed, trajectory, delta_predictions
+    return x_curr_sdf, alpha_curr, trajectory, delta_predictions
 
 
 def main(prepared):
@@ -446,19 +446,16 @@ def main(prepared):
 
         train_dataset = TrajectoryStepDataset(
             train_pair_curr_np,
-            train_trajectory["pair_delta_sdf_np"][train_idx],
             train_pair_next_np,
             train_trajectory["pair_conditions_np"][train_idx],
         )
         val_dataset = TrajectoryStepDataset(
             val_trajectory["pair_curr_sdf_np"],
-            val_trajectory["pair_delta_sdf_np"],
             val_trajectory["pair_next_sdf_np"],
             val_trajectory["pair_conditions_np"],
         )
         test_dataset = TrajectoryStepDataset(
             test_trajectory["pair_curr_sdf_np"],
-            test_trajectory["pair_delta_sdf_np"],
             test_trajectory["pair_next_sdf_np"],
             test_trajectory["pair_conditions_np"],
         )
@@ -520,6 +517,7 @@ def main(prepared):
             first_next_sdf_np=test_trajectory["case_first_next_sdf_np"],
             final_sdf_np=test_trajectory["case_final_sdf_np"],
             c_np=test_trajectory["case_conditions_np"],
+            final_c_np=test_trajectory["case_final_conditions_np"],
             inference_steps_np=test_trajectory["case_inference_steps_np"],
             device=device,
             spec=spec,
@@ -587,6 +585,7 @@ def main(prepared):
                 init_sdf=test_trajectory["case_init_sdf_np"],
                 opt_sdf=test_trajectory["case_final_sdf_np"],
                 c_test=test_trajectory["case_conditions_np"],
+                c_true=test_trajectory["case_final_conditions_np"],
                 sdf_model=sdf_model,
                 sampler=sampler,
                 unet=unet,

@@ -95,11 +95,11 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
     n_test = 0
 
     with torch.no_grad():
-        for x_curr, c_batch, _delta_batch, x_next in test_loader:
+        for x_curr, c_batch, x_next in test_loader:
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
-            alpha_next = c_batch[:, 3:4]
+            alpha_curr = c_batch[:, 3:4]
 
             z_curr = sdf_model.encode_sdf(x_curr)
             z_next = sdf_model.encode_sdf(x_next)
@@ -108,7 +108,7 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
             delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_curr, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
             z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_batch, z_curr, t)
@@ -151,6 +151,7 @@ def evaluate_block_a_b(
     first_next_sdf_np,
     final_sdf_np,
     c_np,
+    final_c_np,
     inference_steps_np,
     device: str,
     spec,
@@ -227,7 +228,7 @@ def evaluate_block_a_b(
             init_sdf_mae_sum += F.l1_loss(single_init, single_final, reduction="sum").item()
             final_sdf_mse_sum += F.mse_loss(final_pred, single_final, reduction="sum").item()
             final_sdf_mae_sum += F.l1_loss(final_pred, single_final, reduction="sum").item()
-            alpha_true = single_c[:, 3:4]
+            alpha_true = torch.from_numpy(np.asarray(final_c_np[start + local_idx:start + local_idx + 1, 3:4], dtype=np.float32)).to(device)
             aoa_mae_sum += F.l1_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             optimizer_steps_total += used_steps

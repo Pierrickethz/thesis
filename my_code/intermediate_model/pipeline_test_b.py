@@ -160,7 +160,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
         case_start_idx.append(start_idx)
         case_first_next_idx.append(first_next_idx)
         case_final_idx.append(final_idx)
-        case_conditions.append(df_split.loc[final_idx, condition_cols].to_numpy(dtype=np.float32))
+        case_conditions.append(df_split.loc[start_idx, condition_cols].to_numpy(dtype=np.float32))
         case_inference_steps.append(max(1, int(np.ceil((final_slice - start_slice) / float(step_compression)))))
         case_nums.append(int(case_num))
 
@@ -172,8 +172,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
     return {
         "pair_curr_sdf_np": np.asarray(sdf_np[pair_curr_idx], dtype=np.float32),
         "pair_next_sdf_np": np.asarray(sdf_np[pair_next_idx], dtype=np.float32),
-        "pair_delta_sdf_np": np.asarray(sdf_np[pair_next_idx] - sdf_np[pair_curr_idx], dtype=np.float32),
-        "pair_conditions_np": df_split.loc[pair_next_idx, condition_cols].to_numpy(dtype=np.float32),
+        "pair_conditions_np": df_split.loc[pair_curr_idx, condition_cols].to_numpy(dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
@@ -181,6 +180,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
         "case_first_next_sdf_np": np.asarray(sdf_np[case_first_next_idx], dtype=np.float32),
         "case_final_sdf_np": np.asarray(sdf_np[case_final_idx], dtype=np.float32),
         "case_conditions_np": case_conditions_np,
+        "case_final_conditions_np": df_split.loc[case_final_idx, condition_cols].to_numpy(dtype=np.float32),
         "case_inference_steps_np": np.asarray(case_inference_steps, dtype=np.int64),
         "case_nums_np": np.asarray(case_nums, dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),

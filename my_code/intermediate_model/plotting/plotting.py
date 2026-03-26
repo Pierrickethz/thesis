@@ -910,7 +910,7 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
     )
 
 
-def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
+def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler, unet, spec, sdf_to_airfoil_points_xy,
                                       plot_dir: Path, device: str, filename: str, iterative_optimizer,
                                       sdf_model,
                                       step_scale: float, max_steps: int, stop_threshold: float,
@@ -922,6 +922,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
     init_sample = np.asarray(init_sdf[idx], dtype=np.float32)
     opt_sample = np.asarray(opt_sdf[idx], dtype=np.float32)
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
+    c_true_sample = np.asarray(c_true[idx], dtype=np.float32)
 
     x_init = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
@@ -954,7 +955,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, 
             row_overlays.append(f"generated rollout {step}")
         row_overlays.append("")
         row_overlays.append(
-            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}"
+            f"alpha true={c_true_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}"
         )
         text_overlays.append(row_overlays)
 
