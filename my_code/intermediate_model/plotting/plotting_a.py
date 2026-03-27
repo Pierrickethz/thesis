@@ -168,31 +168,15 @@ def _plot_sdf_snapshot_row(
     )
     ax_top.set_title(title)
     ax_top.axis("off")
-
-    if show_all_contours:
-        _plot_sdf_contours_panel(
-            ax_bottom,
-            sdf_img,
-            spec,
-            color=color,
-            contour_points_only=contour_points_only,
-            max_contours=max_contours,
-            show_near_zero_xy=show_near_zero_xy,
-        )
-        if overlay_near_zero:
-            plot_near_zero_band(ax_bottom, sdf_img, spec)
-    else:
-        _plot_sdf_contours_panel(
-            ax_bottom,
-            sdf_img,
-            spec,
-            color=color,
-            contour_points_only=False,
-            max_contours=max_contours,
-            show_near_zero_xy=True,
-        )
-        if overlay_near_zero:
-            plot_near_zero_band(ax_bottom, sdf_img, spec)
+    _plot_sdf_contours_panel(
+        ax_bottom,
+        sdf_img,
+        spec,
+        color=color,
+        contour_points_only=False,
+        max_contours=max_contours,
+        show_near_zero_xy=False,
+    )
     return im
 
 
