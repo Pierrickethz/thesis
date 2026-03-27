@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from components import SDF, sampler2D_a, unet2D_a
+from components import AE, SDF, sampler2D_a, unet2D_a
 from metrics.model_a_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
 from plotting.plotting_a import (
     plot_forward_diffusion_a_new,
@@ -98,7 +98,7 @@ SDF_AE_CHANNELS = (16, 32, 64)
 SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
+SDF_AE_CHECKPOINT_TAG = AE.DEFAULT_CHECKPOINT_TAG
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
@@ -150,61 +150,6 @@ class AirfoilPairConditionSDFDataset(Dataset):
         init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32))
         target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32))
         return x_init, x_target, c, init_sdf, target_sdf
-
-
-def train_or_load_sdf_autoencoder(
-    sdf_model,
-    train_sdf_np,
-    val_sdf_np,
-    checkpoint_path: Path,
-    history_path: Path,
-    device: str,
-    save_checkpoint: bool = True,
-):
-    history = {"train": [], "val": []}
-
-    sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
-        model=sdf_model,
-        sdf_train_np=train_sdf_np,
-        sdf_val_np=val_sdf_np,
-        epochs=SDF_AE_EPOCHS,
-        batch_size=SDF_AE_BATCH_SIZE,
-        lr=SDF_AE_LR,
-        device=device,
-        grad_clip=1.0,
-        verbose_every=10,
-        near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
-        near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
-    )
-    return sdf_model, history
-
-
-def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 128):
-    sdf_model.eval()
-    mse_sum = 0.0
-    mae_sum = 0.0
-    n_items = 0
-    valid_sum = 0.0
-
-    with torch.no_grad():
-        for start in range(0, len(sdf_np), batch_size):
-            end = min(start + batch_size, len(sdf_np))
-            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
-            latent = sdf_model.encode_sdf(batch)
-            recon, _, _ = sdf_model.decode_z(latent)
-            mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
-            mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
-            _, valid_mask = SDF.sdf_validity_rate(recon)
-            valid_sum += float(valid_mask.float().sum().item())
-            n_items += int(batch.shape[0])
-
-    num_values = n_items * int(np.prod(sdf_np.shape[1:]))
-    return {
-        "recon_mse": float(mse_sum / num_values),
-        "recon_mae": float(mae_sum / num_values),
-        "recon_valid_sdf_rate": float(valid_sum / n_items),
-        "n_test": int(n_items),
-    }
 
 
 def train_or_load_model_latent(
@@ -405,33 +350,43 @@ def main(prepared):
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        sdf_model = SDF.SpatialSDFAutoencoder(
+        sdf_model = AE.build_autoencoder(
             H=H,
             W=W,
             latent_channels=SDF_AE_LATENT_CHANNELS,
             latent_h=SDF_AE_LATENT_H,
             latent_w=SDF_AE_LATENT_W,
             channels=SDF_AE_CHANNELS,
-        ).to(device)
-        ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
-        ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
+            device=device,
+        )
 
         target_sdf_train_np = np.load(cache_target_train, mmap_mode="r")
         target_sdf_val_np = np.load(cache_target_val, mmap_mode="r")
         target_sdf_test_np = np.load(cache_target_test, mmap_mode="r")
 
-        sdf_model, ae_history = train_or_load_sdf_autoencoder(
-            sdf_model=sdf_model,
+        sdf_model, ae_history, ae_checkpoint_path = AE.load_or_train_autoencoder(
             train_sdf_np=target_sdf_train_np,
             val_sdf_np=target_sdf_val_np,
-            checkpoint_path=ae_checkpoint_path,
-            history_path=ae_history_path,
             device=device,
+            checkpoint_tag=SDF_AE_CHECKPOINT_TAG,
+            force_train=FORCE_TRAIN,
             save_checkpoint=SAVE_AE_CHECKPOINT,
+            H=H,
+            W=W,
+            latent_channels=SDF_AE_LATENT_CHANNELS,
+            latent_h=SDF_AE_LATENT_H,
+            latent_w=SDF_AE_LATENT_W,
+            channels=SDF_AE_CHANNELS,
+            epochs=SDF_AE_EPOCHS,
+            batch_size=SDF_AE_BATCH_SIZE,
+            lr=SDF_AE_LR,
+            near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
+            near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
         )
         save_json(ae_history, metrics_dir / "sdf_ae_history_a_new.json")
 
-        ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
+        ae_test_metrics = AE.evaluate_autoencoder(sdf_model, target_sdf_test_np, device=device)
+        ae_test_metrics["checkpoint_path"] = str(ae_checkpoint_path)
         save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
 
         unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(

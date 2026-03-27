@@ -628,7 +628,7 @@ def plot_latent_chain_b(
     contour_sdf_row = n_latent_rows
     contour_xy_row = n_latent_rows + 1
 
-    _plot_sdf_contours_panel(ax[sdf_row, 0], curr_sample[0], spec, color="black")
+    _plot_sdf_contours_panel(ax[sdf_row, 0], curr_sample[0, 0], spec, color="black")
     ax[sdf_row, 0].set_title("current")
 
     sdf_im = ax[sdf_row, 1].imshow(
