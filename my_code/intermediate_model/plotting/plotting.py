@@ -283,34 +283,67 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
             valid_steps.append(step_i)
         step_labels[step_i] = requested
 
-    columns = [("clean next", next_sample[0, 0])]
+    columns = [("current", curr_sample[0, 0], "sdf")]
     for step in valid_steps:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_latent.shape)
         noisy_delta = torch.sqrt(alpha_bar_t) * delta_latent + torch.sqrt(1.0 - alpha_bar_t) * eps
         noisy_next_latent = curr_latent + noisy_delta * delta_scale
         noisy_next_sdf = _decode_latent_batch(sdf_model, noisy_next_latent)[0, 0]
-        columns.append((f"latent t={step_labels.get(step, step)}", noisy_next_sdf))
+        columns.append((f"fwd delta t={step_labels.get(step, step)}", noisy_next_sdf - curr_sample[0, 0], "delta"))
+    columns.append(("next", next_sample[0, 0], "sdf"))
 
-    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
-    for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(
-            ax[0, i],
-            ax[1, i],
-            sdf_img,
-            spec,
-            sdf_to_airfoil_points_xy,
-            title,
-            show_all_contours=(i > 0),
-            overlay_near_zero=(i > 0),
-            contour_points_only=(i > 0),
-            show_near_zero_xy=(i > 0),
-            max_contours=5,
-        )
-        if i == 0:
-            plt.colorbar(im, ax=ax[0, i], location="left")
+    delta_abs = max(
+        1e-6,
+        max(float(np.max(np.abs(col[1]))) for col in columns if col[2] == "delta"),
+    )
+    fig, ax = plt.subplots(2, len(columns), figsize=(4.1 * len(columns), 4.0), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
+    colorbar_im = None
+    for i, (title, sdf_img, mode) in enumerate(columns):
+        if mode == "sdf":
+            im = ax[0, i].imshow(
+                sdf_img,
+                origin="lower",
+                extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+                cmap="plasma",
+                aspect="auto",
+            )
+            ax[0, i].axis("off")
+            ax[0, i].set_title(title)
+            xy = sdf_to_airfoil_points_xy(sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
+            ax[1, i].axis("equal")
+            ax[1, i].axis("off")
+            ax[1, i].set_xlim(*AIRFOIL_XLIM)
+            ax[1, i].set_ylim(*AIRFOIL_YLIM)
+            if xy is not None:
+                ax[1, i].plot(xy[0], xy[1], color="black", linewidth=1.8)
+            if i == 0:
+                ax[0, i].text(0.02, 0.98, f"idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
+        else:
+            im = ax[0, i].imshow(
+                sdf_img,
+                origin="lower",
+                extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+                cmap="coolwarm",
+                aspect="auto",
+                vmin=-delta_abs,
+                vmax=delta_abs,
+            )
+            ax[0, i].axis("off")
+            ax[0, i].set_title(title)
+            ax[1, i].axis("equal")
+            ax[1, i].axis("off")
+            ax[1, i].set_xlim(*AIRFOIL_XLIM)
+            ax[1, i].set_ylim(*AIRFOIL_YLIM)
+            near_xy = _near_zero_points_xy(sdf_img, spec)
+            if near_xy is not None:
+                ax[1, i].scatter(near_xy[0], near_xy[1], s=4, color="#9467bd", alpha=0.45)
+        if colorbar_im is None or mode == "delta":
+            colorbar_im = im
 
-    plt.tight_layout()
+    if colorbar_im is not None:
+        plt.colorbar(colorbar_im, ax=ax[:, -1], fraction=0.018, pad=0.01)
     plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)
 
@@ -340,38 +373,66 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         return_snapshots=True,
     )
 
-    columns = [x_next_true.detach().cpu().numpy()]
-    titles = ["target next"]
+    curr_sdf = x_curr.detach().cpu().numpy()[0, 0]
+    next_true_sdf = x_next_true.detach().cpu().numpy()[0, 0]
+    columns = [("current", curr_sdf, "sdf")]
     for step in valid_steps:
         next_latent = x_curr_latent[0:1] + snapshots[step]["x"][0:1] * step_scale * delta_scale
         next_state = torch.from_numpy(_decode_latent_batch(sdf_model, next_latent)).to(x_curr.device)
         if step_clip is not None:
             next_state = torch.clamp(next_state, -step_clip, step_clip)
-        columns.append(next_state.detach().cpu().numpy())
-        titles.append(f"latent reverse t={step_labels.get(step, step)}")
-    columns.append(x_curr.detach().cpu().numpy())
-    titles.append("current")
+        columns.append((f"rev delta t={step_labels.get(step, step)}", next_state.detach().cpu().numpy()[0, 0] - curr_sdf, "delta"))
+    columns.append(("next", next_true_sdf, "sdf"))
 
-    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    delta_abs = max(
+        1e-6,
+        max(float(np.max(np.abs(col[1]))) for col in columns if col[2] == "delta"),
+    )
+    fig, ax = plt.subplots(2, len(columns), figsize=(4.1 * len(columns), 4.0), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
     colorbar_im = None
-    for col_idx, (title, sdf_batch) in enumerate(zip(titles, columns)):
-        sdf_img = np.asarray(sdf_batch[0, 0], dtype=np.float32)
-        im = _plot_sdf_snapshot_row(
-            ax[0, col_idx],
-            ax[1, col_idx],
-            sdf_img,
-            spec,
-            sdf_to_airfoil_points_xy,
-            title,
-            color="#9467bd" if col_idx not in (0, len(columns) - 1) else "black",
-        )
-        if colorbar_im is None:
+    for col_idx, (title, sdf_img, mode) in enumerate(columns):
+        if mode == "sdf":
+            im = ax[0, col_idx].imshow(
+                sdf_img,
+                origin="lower",
+                extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+                cmap="plasma",
+                aspect="auto",
+            )
+            ax[0, col_idx].axis("off")
+            ax[0, col_idx].set_title(title)
+            xy = sdf_to_airfoil_points_xy(sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
+            ax[1, col_idx].axis("equal")
+            ax[1, col_idx].axis("off")
+            ax[1, col_idx].set_xlim(*AIRFOIL_XLIM)
+            ax[1, col_idx].set_ylim(*AIRFOIL_YLIM)
+            if xy is not None:
+                ax[1, col_idx].plot(xy[0], xy[1], color="black" if col_idx in (0, len(columns) - 1) else "#9467bd", linewidth=1.8)
+        else:
+            im = ax[0, col_idx].imshow(
+                sdf_img,
+                origin="lower",
+                extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+                cmap="coolwarm",
+                aspect="auto",
+                vmin=-delta_abs,
+                vmax=delta_abs,
+            )
+            ax[0, col_idx].axis("off")
+            ax[0, col_idx].set_title(title)
+            ax[1, col_idx].axis("equal")
+            ax[1, col_idx].axis("off")
+            ax[1, col_idx].set_xlim(*AIRFOIL_XLIM)
+            ax[1, col_idx].set_ylim(*AIRFOIL_YLIM)
+            near_xy = _near_zero_points_xy(sdf_img, spec)
+            if near_xy is not None:
+                ax[1, col_idx].scatter(near_xy[0], near_xy[1], s=4, color="#9467bd", alpha=0.45)
+        if colorbar_im is None or mode == "delta":
             colorbar_im = im
 
     if colorbar_im is not None:
-        plt.colorbar(colorbar_im, ax=ax[:, -1], fraction=0.01, pad=0.01)
-
-    plt.tight_layout()
+        plt.colorbar(colorbar_im, ax=ax[:, -1], fraction=0.018, pad=0.01)
     plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)
 

@@ -68,6 +68,13 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
     return path.resolve()
 
 
+def _pick_debug_sample_index(x_curr, x_next):
+    step_norm = torch.norm((x_next - x_curr).flatten(1), dim=1)
+    if step_norm.numel() == 0:
+        return 0
+    return int(torch.argmax(step_norm).item())
+
+
 OPT_DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -338,9 +345,10 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             n_train += bs
 
             if batch_idx == 0:
-                sample_idx = 0
+                sample_idx = _pick_debug_sample_index(x_curr, x_next)
                 train_debug_line = (
-                    f"train_dbg zc={torch.norm(z_curr[sample_idx]).item():.3e}"
+                    f"train_dbg i={sample_idx}"
+                    f" zc={torch.norm(z_curr[sample_idx]).item():.3e}"
                     f" zn={torch.norm(z_next[sample_idx]).item():.3e}"
                     f" dz_raw={torch.norm((z_next[sample_idx] - z_curr[sample_idx])).item():.3e}"
                     f" scale={latent_delta_scale:.3e}"
@@ -433,9 +441,10 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 n_val += bs
 
                 if batch_idx == 0:
-                    sample_idx = 0
+                    sample_idx = _pick_debug_sample_index(x_curr, x_next)
                     val_debug_line = (
-                        f"val_dbg zc={torch.norm(z_curr[sample_idx]).item():.3e}"
+                        f"val_dbg i={sample_idx}"
+                        f" zc={torch.norm(z_curr[sample_idx]).item():.3e}"
                         f" zn={torch.norm(z_next[sample_idx]).item():.3e}"
                         f" dz_raw={torch.norm((z_next[sample_idx] - z_curr[sample_idx])).item():.3e}"
                         f" scale={latent_delta_scale:.3e}"
@@ -721,6 +730,40 @@ def main(prepared):
                 f"case_idx={analysis_case_idx}, case_num={analysis_case_num}, "
                 f"pair_idx={analysis_pair_idx}, slice_curr={analysis_slice_curr}, slice_next={analysis_slice_next}"
             )
+            with torch.no_grad():
+                x_curr_analysis = torch.from_numpy(
+                    np.asarray(test_trajectory["case_init_sdf_np"][analysis_case_idx:analysis_case_idx + 1], dtype=np.float32)
+                ).to(device).float()
+                x_next_analysis = torch.from_numpy(
+                    np.asarray(test_trajectory["case_first_next_sdf_np"][analysis_case_idx:analysis_case_idx + 1], dtype=np.float32)
+                ).to(device).float()
+                c_analysis = torch.from_numpy(
+                    np.asarray(test_trajectory["case_conditions_np"][analysis_case_idx:analysis_case_idx + 1], dtype=np.float32)
+                ).to(device).float()
+                z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
+                z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
+                delta_z_true_norm = (z_next_analysis - z_curr_analysis) / latent_delta_scale
+                delta_z_sampled_norm, alpha_analysis = sampler.sample(
+                    model=unet,
+                    x0_cond=z_curr_analysis,
+                    c=c_analysis,
+                    alpha_start=None,
+                )
+                delta_z_sampled = delta_z_sampled_norm * latent_delta_scale
+                z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
+                x_next_sampled, _, _ = sdf_model.decode_z(z_next_sampled)
+                print(
+                    "Model B sampling debug: "
+                    f"zc={torch.norm(z_curr_analysis).item():.6e}, "
+                    f"zn={torch.norm(z_next_analysis).item():.6e}, "
+                    f"dz_true_raw={torch.norm(z_next_analysis - z_curr_analysis).item():.6e}, "
+                    f"dz_true_norm={torch.norm(delta_z_true_norm).item():.6e}, "
+                    f"dz_sampled_norm={torch.norm(delta_z_sampled_norm).item():.6e}, "
+                    f"dz_sampled_raw={torch.norm(delta_z_sampled).item():.6e}, "
+                    f"true_sdf_step={torch.norm(x_next_analysis - x_curr_analysis).item():.6e}, "
+                    f"pred_sdf_step={torch.norm(x_next_sampled - x_curr_analysis).item():.6e}, "
+                    f"alpha_sampled={alpha_analysis.view(-1)[0].item():.6f}"
+                )
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
             plot_sdf_autoencoder_reconstructions(
