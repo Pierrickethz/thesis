@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from pathlib import Path
 from scipy.ndimage import zoom
+from components import SDF
 from metrics.model_b_metrics import predict_delta_transition_b
 
 try:
@@ -88,6 +89,21 @@ def _plot_sdf_contours_panel(
     ax.axis("off")
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
+
+    pts = SDF.sdf_to_airfoil_points_xy(
+        sdf_img,
+        spec=spec,
+        level=0.0,
+        min_points=10,
+        upsample_factor=8,
+        return_all_contours=False,
+    )
+    if pts is not None:
+        if contour_points_only:
+            ax.scatter(pts[0], pts[1], s=5, color=color, alpha=0.9)
+        else:
+            ax.plot(pts[0], pts[1], color=color, linewidth=1.7, alpha=0.95)
+        return
 
     contours_xy = _all_contours_xy(
         sdf_img,
