@@ -112,6 +112,40 @@ def chamfer_distance_xy(original_xy: np.ndarray, recon_xy: np.ndarray | None, n_
     }
 
 
+def contour_weighted_sdf_metrics(
+    sdf_true: np.ndarray,
+    recon_xy: np.ndarray | None,
+    spec: SDF.SDFGridSpec,
+    near_zero_sigma: float = 0.01,
+) -> dict | None:
+    if recon_xy is None:
+        return None
+
+    sdf_true = np.asarray(sdf_true, dtype=np.float32)
+    sdf_recon = SDF.airfoil_to_sdf(np.asarray(recon_xy, dtype=np.float32), spec=spec)
+    diff = sdf_recon - sdf_true
+
+    abs_true = np.abs(sdf_true)
+    weights = np.exp(-abs_true / max(near_zero_sigma, 1e-8)).astype(np.float32)
+    weights = weights / max(float(weights.mean()), 1e-8)
+
+    weighted_mse = float(np.mean(weights * (diff ** 2)))
+    weighted_mae = float(np.mean(weights * np.abs(diff)))
+
+    near_mask = abs_true < near_zero_sigma
+    near_zero_mse = float(np.mean((diff[near_mask] ** 2))) if np.any(near_mask) else np.nan
+    near_zero_mae = float(np.mean(np.abs(diff[near_mask]))) if np.any(near_mask) else np.nan
+
+    return {
+        "weighted_sdf_mse": weighted_mse,
+        "weighted_sdf_mae": weighted_mae,
+        "near_zero_sigma": float(near_zero_sigma),
+        "near_zero_frac": float(np.mean(near_mask)),
+        "near_zero_sdf_mse": near_zero_mse,
+        "near_zero_sdf_mae": near_zero_mae,
+    }
+
+
 def parse_compare_preset(text: str) -> dict:
     parts = text.split(",")
     if len(parts) != 4:
@@ -335,6 +369,7 @@ def main() -> None:
                 "recon_xy": recon_xy,
                 "label": label,
                 "stats": sdf_stats(sdf),
+                "weighted_sdf_metrics": contour_weighted_sdf_metrics(sdf, recon_xy, spec),
                 "xy_metrics": xy_roundtrip_metrics(airfoil_xy, recon_xy),
                 "chamfer_metrics": chamfer_distance_xy(airfoil_xy, recon_xy),
             })
@@ -350,6 +385,7 @@ def main() -> None:
                 print("Reconstruction: no contour found")
             else:
                 print("Reconstruction shape:", result["recon_xy"].shape)
+                print("Contour-weighted SDF metrics:", result["weighted_sdf_metrics"])
                 print("XY roundtrip metrics:", result["xy_metrics"])
                 print("Chamfer metrics:", result["chamfer_metrics"])
     else:
@@ -397,6 +433,7 @@ def main() -> None:
             print("Reconstruction: no contour found")
         else:
             print("Reconstruction shape:", recon_xy.shape)
+            print("Contour-weighted SDF metrics:", contour_weighted_sdf_metrics(sdf, recon_xy, spec))
             print("XY roundtrip metrics:", xy_roundtrip_metrics(airfoil_xy, recon_xy))
             print("Chamfer metrics:", chamfer_distance_xy(airfoil_xy, recon_xy))
 
