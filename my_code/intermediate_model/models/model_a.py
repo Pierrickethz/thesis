@@ -79,6 +79,7 @@ T = 150
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
+CONTOUR_LOSS_SIGMA = 0.01
 FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = True
 SAVE_TRAINING_PLOTS = False
@@ -101,6 +102,15 @@ SDF_AE_LR = 1e-3
 SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
+
+
+def build_contour_weight_map(target_sdf_batch: torch.Tensor, latent_shape, sigma: float = CONTOUR_LOSS_SIGMA) -> torch.Tensor:
+    abs_sdf = target_sdf_batch.abs()
+    weights = torch.exp(-abs_sdf / max(float(sigma), 1e-8))
+    weights = weights / torch.clamp(weights.mean(dim=(1, 2, 3), keepdim=True), min=1e-8)
+    weights = F.interpolate(weights, size=latent_shape[-2:], mode="bilinear", align_corners=False)
+    weights = weights.expand(-1, latent_shape[1], -1, -1)
+    return weights
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -261,6 +271,7 @@ def train_or_load_model_latent(
             alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
+            x_weight_map = build_contour_weight_map(target_sdf_batch, x_0.shape)
 
             x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
@@ -268,6 +279,7 @@ def train_or_load_model_latent(
                 x_noise_pred=x_noise_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
+                x_weight_map=x_weight_map,
                 return_components=True,
             )
 
@@ -307,6 +319,7 @@ def train_or_load_model_latent(
                 alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
+                x_weight_map = build_contour_weight_map(target_sdf_batch, x_0.shape)
 
                 x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
@@ -314,6 +327,7 @@ def train_or_load_model_latent(
                     x_noise_pred=x_noise_pred,
                     alpha_noise=alpha_noise,
                     alpha_noise_pred=alpha_noise_pred,
+                    x_weight_map=x_weight_map,
                     return_components=True,
                 )
 

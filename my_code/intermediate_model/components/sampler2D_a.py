@@ -44,9 +44,15 @@ class SpatialSampler_AoA_a_new:
         alpha_noise_pred,
         weight_x=1.0,
         weight_alpha=0.25,
+        x_weight_map=None,
         return_components=False,
     ):
-        loss_x = F.mse_loss(x_noise_pred, x_noise)
+        if x_weight_map is None:
+            loss_x = F.mse_loss(x_noise_pred, x_noise)
+        else:
+            sq = (x_noise_pred - x_noise) ** 2
+            weights = x_weight_map.to(sq.device, dtype=sq.dtype)
+            loss_x = torch.mean(weights * sq)
         loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
         total = weight_x * loss_x + weight_alpha * loss_alpha
         if return_components:
