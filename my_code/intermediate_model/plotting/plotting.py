@@ -74,6 +74,42 @@ def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1, 
     return contours_xy
 
 
+def _plot_sdf_contours_panel(
+    ax,
+    sdf_img,
+    spec,
+    color="#9467bd",
+    contour_points_only=False,
+    max_contours=5,
+    show_near_zero_xy=True,
+):
+    sdf_img = np.asarray(sdf_img, dtype=np.float32)
+    ax.axis("equal")
+    ax.axis("off")
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+
+    contours_xy = _all_contours_xy(
+        sdf_img,
+        spec=spec,
+        min_points=3,
+        upsample_factor=1,
+        max_contours=max_contours,
+    )
+    if contours_xy:
+        for contour_xy in contours_xy:
+            if contour_points_only:
+                ax.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
+            else:
+                ax.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
+    if show_near_zero_xy:
+        near_xy = _near_zero_points_xy(sdf_img, spec)
+        if near_xy is not None:
+            ax.scatter(near_xy[0], near_xy[1], s=4, color=color, alpha=0.35)
+    if not contours_xy:
+        plot_near_zero_band(ax, sdf_img, spec)
+
+
 def plot_training_curves(history, test_total: float, plot_dir: Path, filename: str):
     if len(history.get("train_total", [])) == 0:
         return
@@ -117,42 +153,29 @@ def _plot_sdf_snapshot_row(
     ax_top.set_title(title)
     ax_top.axis("off")
 
-    ax_bottom.axis("equal")
-    ax_bottom.axis("off")
-    ax_bottom.set_xlim(*AIRFOIL_XLIM)
-    ax_bottom.set_ylim(*AIRFOIL_YLIM)
     if show_all_contours:
-        contours_xy = _all_contours_xy(
+        _plot_sdf_contours_panel(
+            ax_bottom,
             sdf_img,
-            spec=spec,
-            min_points=3,
-            upsample_factor=1,
+            spec,
+            color=color,
+            contour_points_only=contour_points_only,
             max_contours=max_contours,
+            show_near_zero_xy=show_near_zero_xy,
         )
-        if contours_xy:
-            for contour_xy in contours_xy:
-                if contour_points_only:
-                    ax_bottom.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
-                else:
-                    ax_bottom.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
-        if show_near_zero_xy:
-            near_xy = _near_zero_points_xy(sdf_img, spec)
-            if near_xy is not None:
-                ax_bottom.scatter(near_xy[0], near_xy[1], s=4, color=color, alpha=0.35)
-        if overlay_near_zero or not contours_xy:
+        if overlay_near_zero:
             plot_near_zero_band(ax_bottom, sdf_img, spec)
     else:
-        pts = sdf_to_airfoil_points_xy(
+        _plot_sdf_contours_panel(
+            ax_bottom,
             sdf_img,
-            spec=spec,
-            level=0.0,
-            min_points=10,
-            upsample_factor=8,
-            return_all_contours=False,
+            spec,
+            color=color,
+            contour_points_only=False,
+            max_contours=max_contours,
+            show_near_zero_xy=True,
         )
-        if pts is not None:
-            ax_bottom.plot(pts[0], pts[1], color=color, linewidth=2.0)
-        else:
+        if overlay_near_zero:
             plot_near_zero_band(ax_bottom, sdf_img, spec)
     return im
 
@@ -312,13 +335,7 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
             )
             ax[0, i].axis("off")
             ax[0, i].set_title(title)
-            xy = sdf_to_airfoil_points_xy(sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
-            ax[1, i].axis("equal")
-            ax[1, i].axis("off")
-            ax[1, i].set_xlim(*AIRFOIL_XLIM)
-            ax[1, i].set_ylim(*AIRFOIL_YLIM)
-            if xy is not None:
-                ax[1, i].plot(xy[0], xy[1], color="black", linewidth=1.8)
+            _plot_sdf_contours_panel(ax[1, i], sdf_img, spec, color="black")
             if i == 0:
                 ax[0, i].text(0.02, 0.98, f"idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
         else:
@@ -403,13 +420,12 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
             )
             ax[0, col_idx].axis("off")
             ax[0, col_idx].set_title(title)
-            xy = sdf_to_airfoil_points_xy(sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
-            ax[1, col_idx].axis("equal")
-            ax[1, col_idx].axis("off")
-            ax[1, col_idx].set_xlim(*AIRFOIL_XLIM)
-            ax[1, col_idx].set_ylim(*AIRFOIL_YLIM)
-            if xy is not None:
-                ax[1, col_idx].plot(xy[0], xy[1], color="black" if col_idx in (0, len(columns) - 1) else "#9467bd", linewidth=1.8)
+            _plot_sdf_contours_panel(
+                ax[1, col_idx],
+                sdf_img,
+                spec,
+                color="black" if col_idx in (0, len(columns) - 1) else "#9467bd",
+            )
         else:
             im = ax[0, col_idx].imshow(
                 sdf_img,
@@ -514,14 +530,6 @@ def plot_latent_chain_b(
     )
     gen_next_latent = curr_latent + gen_delta_latent * delta_scale
     gen_next_sdf = _decode_latent_batch(sdf_model, gen_next_latent)[0, 0]
-    gen_xy = sdf_to_airfoil_points_xy(
-        gen_next_sdf,
-        spec=spec,
-        level=0.0,
-        min_points=10,
-        upsample_factor=8,
-        return_all_contours=False,
-    )
 
     chain_titles = []
     chain_latents = []
@@ -560,8 +568,8 @@ def plot_latent_chain_b(
     contour_sdf_row = n_latent_rows
     contour_xy_row = n_latent_rows + 1
 
-    curr_xy = sdf_to_airfoil_points_xy(curr_sample[0], spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
-    _plot_xy_panel(ax[sdf_row, 0], curr_xy, "current", color="black")
+    _plot_sdf_contours_panel(ax[sdf_row, 0], curr_sample[0], spec, color="black")
+    ax[sdf_row, 0].set_title("current")
 
     sdf_im = ax[sdf_row, 1].imshow(
         next_sample[0, 0],
@@ -635,11 +643,11 @@ def plot_latent_chain_b(
     ax[contour_xy_row, decoded_col].axis("off")
     ax[contour_xy_row, decoded_col].set_xlim(*AIRFOIL_XLIM)
     ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
-    if gen_xy is not None:
-        ax[contour_xy_row, decoded_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=1.8)
+    _plot_sdf_contours_panel(ax[contour_xy_row, decoded_col], gen_next_sdf, spec, color="#9467bd")
 
     final_col = decoded_col + 1
-    _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
+    _plot_sdf_contours_panel(ax[sdf_row, final_col], gen_next_sdf, spec, color="#9467bd")
+    ax[sdf_row, final_col].set_title("final")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
     plt.savefig(plot_dir / filename, dpi=220)
@@ -714,15 +722,6 @@ def plot_step_debug_b(
     fig, ax = plt.subplots(2, len(columns), figsize=(4.2 * len(columns), 4.0), constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
 
-    pred_xy = sdf_to_airfoil_points_xy(
-        pred_sdf_img,
-        spec=spec,
-        level=0.0,
-        min_points=10,
-        upsample_factor=8,
-        return_all_contours=False,
-    )
-
     for col_idx, (title, sdf_img, cmap, delta_vmax) in enumerate(columns):
         kwargs = {}
         if delta_vmax is not None:
@@ -749,16 +748,11 @@ def plot_step_debug_b(
         ax[1, col_idx].set_ylim(*AIRFOIL_YLIM)
 
         if col_idx == 0:
-            curr_xy = sdf_to_airfoil_points_xy(curr_sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
-            if curr_xy is not None:
-                ax[1, col_idx].plot(curr_xy[0], curr_xy[1], color="black", linewidth=1.8)
+            _plot_sdf_contours_panel(ax[1, col_idx], curr_sdf_img, spec, color="black")
         elif col_idx == 1:
-            next_xy = sdf_to_airfoil_points_xy(next_sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
-            if next_xy is not None:
-                ax[1, col_idx].plot(next_xy[0], next_xy[1], color="black", linewidth=1.8)
+            _plot_sdf_contours_panel(ax[1, col_idx], next_sdf_img, spec, color="black")
         elif col_idx == 2:
-            if pred_xy is not None:
-                ax[1, col_idx].plot(pred_xy[0], pred_xy[1], color="#9467bd", linewidth=1.8)
+            _plot_sdf_contours_panel(ax[1, col_idx], pred_sdf_img, spec, color="#9467bd")
         else:
             near_xy = _near_zero_points_xy(sdf_img, spec)
             if near_xy is not None:
@@ -779,7 +773,7 @@ def plot_step_debug_b(
 
 
 def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, sdf_to_airfoil_points_xy,
-                          indices=None, text_overlays=None):
+                          indices=None, text_overlays=None, use_chain_contours: bool = True):
     n_samples = len(columns[0])
     n_cols = len(columns)
     fig, ax = plt.subplots(n_samples, n_cols, figsize=(6.4 * n_cols, 4.1 * n_samples))
@@ -789,26 +783,19 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
     for row in range(n_samples):
         for col, sdf_batch in enumerate(columns):
             sdf_img = sdf_batch[row]
-            pts = sdf_to_airfoil_points_xy(
-                sdf_img,
-                spec=spec,
-                level=0.0,
-                min_points=10,
-                upsample_factor=8,
-                return_all_contours=False,
-            )
             ax[row, col].axis("equal")
             ax[row, col].axis("off")
             ax[row, col].set_xlim(*AIRFOIL_XLIM)
             ax[row, col].set_ylim(*AIRFOIL_YLIM)
             if row == 0:
                 ax[row, col].set_title(titles[col], fontsize=14)
-            if pts is not None:
-                title_l = titles[col].lower()
-                color = "#9467bd" if any(key in title_l for key in ("generated", "reconstruction", "model_b final", "final reconstruction")) else "black"
-                ax[row, col].plot(pts[0], pts[1], color=color, linewidth=2.0)
+            title_l = titles[col].lower()
+            color = "#9467bd" if any(key in title_l for key in ("generated", "reconstruction", "model_b final", "final reconstruction")) else "black"
+            if use_chain_contours:
+                sdf_2d = sdf_img[0] if sdf_img.ndim == 3 else sdf_img
+                _plot_sdf_contours_panel(ax[row, col], sdf_2d, spec, color=color)
             else:
-                plot_near_zero_band(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec)
+                _plot_sdf_contours_panel(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec, color=color)
 
             if text_overlays is not None and text_overlays[row][col]:
                 ax[row, col].text(0.02, 0.94, text_overlays[row][col], transform=ax[row, col].transAxes, fontsize=10, va="top")
@@ -928,14 +915,6 @@ def plot_latent_chain_a_new(
         return_snapshots=True,
     )
     gen_sdf = _decode_latent_batch(sdf_model, gen_latent)[0, 0]
-    gen_xy = sdf_to_airfoil_points_xy(
-        gen_sdf,
-        spec=spec,
-        level=0.0,
-        min_points=10,
-        upsample_factor=8,
-        return_all_contours=False,
-    )
 
     chain_titles = []
     chain_latents = []
@@ -1061,7 +1040,8 @@ def plot_latent_chain_a_new(
         ax[contour_xy_row, decoded_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=1.8)
 
     final_col = decoded_col + 1
-    _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
+    _plot_sdf_contours_panel(ax[sdf_row, final_col], gen_sdf, spec, color="#9467bd")
+    ax[sdf_row, final_col].set_title("final")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
     plt.savefig(plot_dir / filename, dpi=220)
@@ -1100,6 +1080,7 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         indices=idx,
         text_overlays=text_overlays,
+        use_chain_contours=True,
     )
 
 
@@ -1385,7 +1366,19 @@ def plot_reverse_diffusion_a_new(
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(ax[0, i], ax[1, i], sdf_img, spec, sdf_to_airfoil_points_xy, title)
+        im = _plot_sdf_snapshot_row(
+            ax[0, i],
+            ax[1, i],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy,
+            title,
+            show_all_contours=(i > 0),
+            overlay_near_zero=(i > 0),
+            contour_points_only=(i > 0),
+            show_near_zero_xy=(i > 0),
+            max_contours=5,
+        )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
@@ -1450,6 +1443,7 @@ def plot_true_vs_generated_airfoils_a_new(
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         indices=idx,
         text_overlays=text_overlays,
+        use_chain_contours=True,
     )
 
 
