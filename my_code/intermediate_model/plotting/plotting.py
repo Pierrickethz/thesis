@@ -641,14 +641,7 @@ def plot_latent_chain_b(
         ax[contour_xy_row, col].axis("off")
         ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
         ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
-        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1, max_contours=5)
-        if contours_xy:
-            for contour_xy in contours_xy:
-                ax[contour_xy_row, col].plot(contour_xy[0], contour_xy[1], color="#9467bd", linewidth=1.4, alpha=0.95)
-        else:
-            near_xy = _near_zero_points_xy(sdf_img, spec)
-            if near_xy is not None:
-                ax[contour_xy_row, col].scatter(near_xy[0], near_xy[1], s=4, color="#9467bd", alpha=0.45)
+        _plot_sdf_contours_panel(ax[contour_xy_row, col], sdf_img, spec, color="#9467bd")
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
