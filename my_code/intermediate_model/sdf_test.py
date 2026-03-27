@@ -48,6 +48,45 @@ def sdf_stats(sdf: np.ndarray) -> dict:
     }
 
 
+def resample_curve_xy(points_xy: np.ndarray, n_points: int = 256) -> np.ndarray | None:
+    points_xy = np.asarray(points_xy, dtype=np.float32)
+    if points_xy.ndim != 2 or points_xy.shape[0] != 2 or points_xy.shape[1] < 2:
+        return None
+
+    diffs = np.diff(points_xy, axis=1)
+    seg_lengths = np.sqrt((diffs ** 2).sum(axis=0))
+    arc = np.concatenate([[0.0], np.cumsum(seg_lengths)])
+    total = float(arc[-1])
+    if total <= 1e-12:
+        return None
+
+    target_arc = np.linspace(0.0, total, n_points, dtype=np.float32)
+    x_resampled = np.interp(target_arc, arc, points_xy[0])
+    y_resampled = np.interp(target_arc, arc, points_xy[1])
+    return np.stack([x_resampled, y_resampled], axis=0).astype(np.float32)
+
+
+def xy_roundtrip_metrics(original_xy: np.ndarray, recon_xy: np.ndarray | None, n_points: int = 256) -> dict | None:
+    if recon_xy is None:
+        return None
+
+    orig_resampled = resample_curve_xy(original_xy, n_points=n_points)
+    recon_resampled = resample_curve_xy(recon_xy, n_points=n_points)
+    if orig_resampled is None or recon_resampled is None:
+        return None
+
+    diff = recon_resampled - orig_resampled
+    sq = diff ** 2
+    return {
+        "xy_mse": float(np.mean(sq)),
+        "x_mse": float(np.mean(sq[0])),
+        "y_mse": float(np.mean(sq[1])),
+        "xy_rmse": float(np.sqrt(np.mean(sq))),
+        "mean_point_l2": float(np.mean(np.sqrt(np.sum(sq, axis=0)))),
+        "resample_points": int(n_points),
+    }
+
+
 def parse_compare_preset(text: str) -> dict:
     parts = text.split(",")
     if len(parts) != 4:
@@ -271,6 +310,7 @@ def main() -> None:
                 "recon_xy": recon_xy,
                 "label": label,
                 "stats": sdf_stats(sdf),
+                "xy_metrics": xy_roundtrip_metrics(airfoil_xy, recon_xy),
             })
 
         save_path = args.output_dir / f"sdf_roundtrip_compare_{args.split}_{args.index}.png"
@@ -284,6 +324,7 @@ def main() -> None:
                 print("Reconstruction: no contour found")
             else:
                 print("Reconstruction shape:", result["recon_xy"].shape)
+                print("XY roundtrip metrics:", result["xy_metrics"])
     else:
         spec = build_sdf_spec_from_airfoil(
             airfoil_xy,
@@ -329,6 +370,7 @@ def main() -> None:
             print("Reconstruction: no contour found")
         else:
             print("Reconstruction shape:", recon_xy.shape)
+            print("XY roundtrip metrics:", xy_roundtrip_metrics(airfoil_xy, recon_xy))
 
 
 if __name__ == "__main__":
