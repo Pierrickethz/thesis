@@ -10,7 +10,12 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from components import SDF, sampler2D_a, unet2D_a
-from metrics.model_b_metrics import evaluate_block_a_b, save_rows_to_csv, test_evaluation_b
+from metrics.model_b_metrics import (
+    evaluate_block_a_b,
+    predict_delta_transition_b,
+    save_rows_to_csv,
+    test_evaluation_b,
+)
 from plotting.plotting_b import (
     plot_forward_diffusion_b,
     plot_latent_chain_b,
@@ -494,19 +499,26 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 @torch.no_grad()
 def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, step_scale,
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
-                                 delta_scale: float = 1.0):
+                                 delta_scale: float = 1.0, return_debug: bool = False):
     x_curr_sdf = x_seed.clone()
     z_curr = sdf_model.encode_sdf(x_curr_sdf)
     trajectory = [x_curr_sdf.clone()]
     delta_predictions = []
+    debug_steps = []
     c_curr = c.clone()
     c_goal = c_next.clone()
     alpha_curr = c_curr[:, 3:4].clone()
 
-    for _ in range(max_steps):
+    for step_idx in range(max_steps):
         c_curr[:, 3:4] = alpha_curr
         c_transition = build_transition_conditions(c_curr, c_goal)
-        delta_z_pred_norm, alpha_next = sampler.sample(model=model, x0_cond=z_curr, c=c_transition, alpha_start=None)
+        delta_z_pred_norm, alpha_next, step_debug = predict_delta_transition_b(
+            unet=model,
+            sampler=sampler,
+            z_curr=z_curr,
+            c_transition=c_transition,
+            alpha_target=c_goal[:, 3:4],
+        )
         delta_z_pred = delta_z_pred_norm * delta_scale
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
@@ -514,6 +526,20 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
         z_next = z_curr + step_scale * delta_z_pred
         x_next_pred, _, _ = sdf_model.decode_z(z_next)
         delta_predictions.append(delta_z_pred.clone())
+        if return_debug:
+            debug_steps.append(
+                {
+                    "step": int(step_idx),
+                    "z_curr_norm": float(torch.norm(z_curr).item()),
+                    "delta_pred_norm": float(torch.norm(delta_z_pred).item()),
+                    "delta_pred_abs_mean": step_debug["delta_pred_abs_mean"],
+                    "delta_pred_abs_max": step_debug["delta_pred_abs_max"],
+                    "alpha_curr": float(alpha_curr.view(-1)[0].item()),
+                    "alpha_next": float(alpha_next.view(-1)[0].item()),
+                    "x_step_norm": float(torch.norm(x_next_pred - x_curr_sdf).item()),
+                    "z_step_norm": float(torch.norm(z_next - z_curr).item()),
+                }
+            )
         x_curr_sdf = x_next_pred
         z_curr = z_next
         alpha_curr = alpha_next.view(-1, 1)
@@ -523,6 +549,8 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
         if step_norm < stop_threshold:
             break
 
+    if return_debug:
+        return x_curr_sdf, alpha_curr, trajectory, delta_predictions, debug_steps
     return x_curr_sdf, alpha_curr, trajectory, delta_predictions
 
 
@@ -752,30 +780,67 @@ def main(prepared):
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
                 delta_z_true_norm = (z_next_analysis - z_curr_analysis) / latent_delta_scale
-                delta_z_sampled_norm, alpha_analysis = sampler.sample(
-                    model=unet,
-                    x0_cond=z_curr_analysis,
-                    c=build_transition_conditions(c_analysis, c_next_analysis),
-                    alpha_start=None,
-                    debug=True,
-                    debug_label="Model B analysis",
-                    debug_steps=[149, 120, 90, 60, 30, 20, 10, 0],
+                delta_z_sampled_norm, alpha_analysis, analysis_debug = predict_delta_transition_b(
+                    unet=unet,
+                    sampler=sampler,
+                    z_curr=z_curr_analysis,
+                    c_transition=build_transition_conditions(c_analysis, c_next_analysis),
+                    alpha_target=c_next_analysis[:, 3:4],
                 )
                 delta_z_sampled = delta_z_sampled_norm * latent_delta_scale
                 z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
                 x_next_sampled, _, _ = sdf_model.decode_z(z_next_sampled)
                 print(
                     "Model B sampling debug: "
+                    f"t={analysis_debug['t_index']}, "
+                    f"zc_det={analysis_debug['z_curr_norm']:.6e}, "
                     f"zc={torch.norm(z_curr_analysis).item():.6e}, "
                     f"zn={torch.norm(z_next_analysis).item():.6e}, "
                     f"dz_true_raw={torch.norm(z_next_analysis - z_curr_analysis).item():.6e}, "
                     f"dz_true_norm={torch.norm(delta_z_true_norm).item():.6e}, "
+                    f"alpha_target={c_next_analysis[:, 3:4].view(-1)[0].item():.6f}, "
+                    f"alpha_target_norm={analysis_debug['alpha_target_norm']:.6e}, "
+                    f"dz_noisy_norm={analysis_debug['delta_noisy_norm']:.6e}, "
+                    f"dz_noise_pred={analysis_debug['delta_noise_pred_norm']:.6e}, "
                     f"dz_sampled_norm={torch.norm(delta_z_sampled_norm).item():.6e}, "
                     f"dz_sampled_raw={torch.norm(delta_z_sampled).item():.6e}, "
+                    f"dz_abs_mean={analysis_debug['delta_pred_abs_mean']:.6e}, "
+                    f"dz_abs_max={analysis_debug['delta_pred_abs_max']:.6e}, "
                     f"true_sdf_step={torch.norm(x_next_analysis - x_curr_analysis).item():.6e}, "
                     f"pred_sdf_step={torch.norm(x_next_sampled - x_curr_analysis).item():.6e}, "
+                    f"alpha_noisy_norm={analysis_debug['alpha_noisy_norm']:.6e}, "
+                    f"alpha_noise_pred={analysis_debug['alpha_noise_pred_norm']:.6e}, "
+                    f"alpha_pred_norm={analysis_debug['alpha_pred_norm']:.6e}, "
+                    f"alpha_pred_mean={analysis_debug['alpha_pred_mean']:.6f}, "
                     f"alpha_sampled={alpha_analysis.view(-1)[0].item():.6f}"
                 )
+                _, _, _, _, rollout_debug = run_iterative_optimization_b(
+                    model=unet,
+                    sampler=sampler,
+                    sdf_model=sdf_model,
+                    x_seed=x_curr_analysis,
+                    c=c_analysis,
+                    c_next=c_next_analysis,
+                    step_scale=STEP_SCALE,
+                    max_steps=min(5, MAX_INFERENCE_STEPS),
+                    stop_threshold=STEP_STOP_THRESHOLD,
+                    step_clip=STEP_CLIP,
+                    delta_scale=latent_delta_scale,
+                    return_debug=True,
+                )
+                for step_info in rollout_debug:
+                    print(
+                        "Model B rollout debug: "
+                        f"step={step_info['step']}, "
+                        f"z_curr={step_info['z_curr_norm']:.6e}, "
+                        f"dz={step_info['delta_pred_norm']:.6e}, "
+                        f"dz_mean={step_info['delta_pred_abs_mean']:.6e}, "
+                        f"dz_max={step_info['delta_pred_abs_max']:.6e}, "
+                        f"z_step={step_info['z_step_norm']:.6e}, "
+                        f"x_step={step_info['x_step_norm']:.6e}, "
+                        f"alpha_curr={step_info['alpha_curr']:.6f}, "
+                        f"alpha_next={step_info['alpha_next']:.6f}"
+                    )
 
         if SAVE_DIFFUSION_PLOTS and len(test_dataset) > 0:
             plot_sdf_autoencoder_reconstructions(

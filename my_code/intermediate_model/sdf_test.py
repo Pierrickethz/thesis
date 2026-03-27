@@ -19,6 +19,25 @@ DEFAULT_PAD_X_FRAC = 0.05
 DEFAULT_PAD_Y_FRAC = 0.10
 
 
+def resolve_airfoil_pickle_path(path: Path) -> Path:
+    path = Path(path).expanduser()
+    if path.exists():
+        return path
+
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent.parent
+    fallback_paths = [
+        repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data" / "train_test_val_airfoils.pkl",
+        repo_root / "data" / "biased_data" / "train_test_val_airfoils.pkl",
+        Path("/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data/train_test_val_airfoils.pkl"),
+        Path("/cluster/home/pdeboer/thesis/data/biased_data/train_test_val_airfoils.pkl"),
+    ]
+    for candidate in fallback_paths:
+        if candidate.exists():
+            return candidate
+    return path
+
+
 def sdf_stats(sdf: np.ndarray) -> dict:
     return {
         "min": float(np.min(sdf)),
@@ -79,6 +98,7 @@ def load_airfoil_from_pickle(airfoil_pkl: Path, split: str, index: int) -> np.nd
     if split not in split_to_idx:
         raise ValueError(f"Unknown split '{split}'. Use train, test, or val.")
 
+    airfoil_pkl = resolve_airfoil_pickle_path(airfoil_pkl)
     data = pd.read_pickle(airfoil_pkl)
     if not isinstance(data, (list, tuple)) or len(data) < 3:
         raise ValueError(f"Expected pickle with 3 splits, got {type(data)}")
@@ -188,7 +208,9 @@ def main() -> None:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent.parent
 
-    default_airfoil_pkl = repo_root / "data" / "biased_data" / "train_test_val_airfoils.pkl"
+    default_airfoil_pkl = resolve_airfoil_pickle_path(
+        repo_root / "data" / "biased_data" / "train_test_val_airfoils.pkl"
+    )
     default_output = repo_root / "outputs" / "sdf_test"
 
     parser = argparse.ArgumentParser(description="Test xy -> sdf -> xy roundtrip for one airfoil.")
@@ -214,6 +236,7 @@ def main() -> None:
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    args.airfoil_pkl = resolve_airfoil_pickle_path(args.airfoil_pkl)
 
     airfoil_xy = load_airfoil_from_pickle(args.airfoil_pkl, args.split, args.index)
     if args.compare_presets:

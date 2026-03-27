@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from pathlib import Path
 from scipy.ndimage import zoom
+from metrics.model_b_metrics import predict_delta_transition_b
 
 try:
     from skimage.measure import find_contours as _skimage_find_contours
@@ -354,6 +355,7 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
                              delta_scale: float = 1.0):
     with torch.no_grad():
         x_curr_latent = sdf_model.encode_sdf(x_curr)
+        alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
 
     valid_steps = []
     step_labels = {}
@@ -364,20 +366,19 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
             valid_steps.append(step_i)
         step_labels[step_i] = requested
 
-    _, _, snapshots = sampler.sample(
-        model=unet,
-        x0_cond=x_curr_latent,
-        c=c_tensor,
-        alpha_start=None,
-        snapshot_steps=valid_steps,
-        return_snapshots=True,
-    )
-
     curr_sdf = x_curr.detach().cpu().numpy()[0, 0]
     next_true_sdf = x_next_true.detach().cpu().numpy()[0, 0]
     columns = [("current", curr_sdf, "sdf")]
     for step in valid_steps:
-        next_latent = x_curr_latent[0:1] + snapshots[step]["x"][0:1] * step_scale * delta_scale
+        delta_z_pred_norm, _, _ = predict_delta_transition_b(
+            unet=unet,
+            sampler=sampler,
+            z_curr=x_curr_latent,
+            c_transition=c_tensor,
+            alpha_target=alpha_target,
+            t_index=step,
+        )
+        next_latent = x_curr_latent[0:1] + delta_z_pred_norm[0:1] * step_scale * delta_scale
         next_state = torch.from_numpy(_decode_latent_batch(sdf_model, next_latent)).to(x_curr.device)
         if step_clip is not None:
             next_state = torch.clamp(next_state, -step_clip, step_clip)
@@ -675,11 +676,13 @@ def plot_step_debug_b(
         z_curr = sdf_model.encode_sdf(curr_tensor)
         z_next = sdf_model.encode_sdf(next_tensor)
         delta_z_true = (z_next - z_curr) / delta_scale
-        delta_z_pred_norm, alpha_next = sampler.sample(
-            model=unet,
-            x0_cond=z_curr,
-            c=c_tensor,
-            alpha_start=None,
+        alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
+        delta_z_pred_norm, alpha_next, _ = predict_delta_transition_b(
+            unet=unet,
+            sampler=sampler,
+            z_curr=z_curr,
+            c_transition=c_tensor,
+            alpha_target=alpha_target,
         )
         delta_z_pred = delta_z_pred_norm * delta_scale
         if step_clip is not None:
