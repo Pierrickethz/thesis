@@ -1122,11 +1122,13 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
 
     x_init = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
+    c_true_tensor = torch.from_numpy(c_true_sample).to(device).float()
     final_pred, alpha_final, trajectory, _ = iterative_optimizer(
         model=unet,
         sampler=sampler,
         x_seed=x_init,
         c=c_tensor,
+        c_next=c_true_tensor,
         step_scale=step_scale,
         max_steps=max_steps,
         stop_threshold=stop_threshold,
@@ -1468,6 +1470,7 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
         sdf_model=sdf_model,
         x_seed=x_init,
         c=c_tensor,
+        c_next=c_tensor,
         step_scale=step_scale,
         max_steps=max_steps,
         stop_threshold=stop_threshold,

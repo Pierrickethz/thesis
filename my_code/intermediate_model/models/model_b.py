@@ -75,6 +75,10 @@ def _pick_debug_sample_index(x_curr, x_next):
     return int(torch.argmax(step_norm).item())
 
 
+def build_transition_conditions(c_current, c_next):
+    return torch.cat([c_current, c_next], dim=1)
+
+
 OPT_DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -290,6 +294,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             x_next = x_next.to(device).float()
             c_next_batch = c_next_batch.to(device).float()
             alpha_next = c_next_batch[:, 3:4]
+            c_transition = build_transition_conditions(c_batch, c_next_batch)
 
             with torch.no_grad():
                 z_curr = sdf_model.encode_sdf(x_curr)
@@ -302,9 +307,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
-            z_next_noise_pred, alpha_noise_pred = unet(
-                delta_noisy_z, alpha_noisy, c_batch, z_curr, t
-            )
+            z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=z_next_noise,
                 x_noise_pred=z_next_noise_pred,
@@ -394,6 +397,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 x_next = x_next.to(device).float()
                 c_next_batch = c_next_batch.to(device).float()
                 alpha_next = c_next_batch[:, 3:4]
+                c_transition = build_transition_conditions(c_batch, c_next_batch)
 
                 z_curr = sdf_model.encode_sdf(x_curr)
                 z_next = sdf_model.encode_sdf(x_next)
@@ -406,7 +410,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_batch, z_curr, t)
+                z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
                     x_noise=z_next_noise,
                     x_noise_pred=z_next_noise_pred,
@@ -488,7 +492,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
 
 @torch.no_grad()
-def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scale,
+def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, step_scale,
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
                                  delta_scale: float = 1.0):
     x_curr_sdf = x_seed.clone()
@@ -496,11 +500,13 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scal
     trajectory = [x_curr_sdf.clone()]
     delta_predictions = []
     c_curr = c.clone()
+    c_goal = c_next.clone()
     alpha_curr = c_curr[:, 3:4].clone()
 
     for _ in range(max_steps):
         c_curr[:, 3:4] = alpha_curr
-        delta_z_pred_norm, alpha_next = sampler.sample(model=model, x0_cond=z_curr, c=c_curr, alpha_start=None)
+        c_transition = build_transition_conditions(c_curr, c_goal)
+        delta_z_pred_norm, alpha_next = sampler.sample(model=model, x0_cond=z_curr, c=c_transition, alpha_start=None)
         delta_z_pred = delta_z_pred_norm * delta_scale
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
@@ -630,7 +636,7 @@ def main(prepared):
 
         unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
             latent_channels=SDF_AE_LATENT_CHANNELS,
-            c_dim=train_trajectory["pair_conditions_np"].shape[1],
+            c_dim=train_trajectory["pair_conditions_np"].shape[1] + train_trajectory["pair_next_conditions_np"].shape[1],
             hid_dim=64,
             time_dim=64,
             cond_dim=32,
@@ -639,7 +645,7 @@ def main(prepared):
         sampler = sampler2D_a.SpatialSampler_AoA_a_new(
             T=T,
             start_x=1e-4,
-            end_x=8e-3,
+            end_x=2e-2,
             start_alpha=1e-5,
             end_alpha=1.5e-3,
             device=device,
@@ -740,14 +746,20 @@ def main(prepared):
                 c_analysis = torch.from_numpy(
                     np.asarray(test_trajectory["case_conditions_np"][analysis_case_idx:analysis_case_idx + 1], dtype=np.float32)
                 ).to(device).float()
+                c_next_analysis = torch.from_numpy(
+                    np.asarray(test_trajectory["case_final_conditions_np"][analysis_case_idx:analysis_case_idx + 1], dtype=np.float32)
+                ).to(device).float()
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
                 delta_z_true_norm = (z_next_analysis - z_curr_analysis) / latent_delta_scale
                 delta_z_sampled_norm, alpha_analysis = sampler.sample(
                     model=unet,
                     x0_cond=z_curr_analysis,
-                    c=c_analysis,
+                    c=build_transition_conditions(c_analysis, c_next_analysis),
                     alpha_start=None,
+                    debug=True,
+                    debug_label="Model B analysis",
+                    debug_steps=[149, 120, 90, 60, 30, 20, 10, 0],
                 )
                 delta_z_sampled = delta_z_sampled_norm * latent_delta_scale
                 z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
@@ -798,10 +810,11 @@ def main(prepared):
             x_curr_example = torch.from_numpy(np.asarray(test_trajectory["case_init_sdf_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             x_next_example = torch.from_numpy(np.asarray(test_trajectory["case_first_next_sdf_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             c_example = torch.from_numpy(np.asarray(test_trajectory["case_conditions_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
+            c_next_example = torch.from_numpy(np.asarray(test_trajectory["case_final_conditions_np"][plot_idx:plot_idx + 1], dtype=np.float32)).to(device).float()
             plot_reverse_diffusion_b(
                 x_curr=x_curr_example,
                 x_next_true=x_next_example,
-                c_tensor=c_example,
+                c_tensor=build_transition_conditions(c_example, c_next_example),
                 sdf_model=sdf_model,
                 sampler=sampler,
                 unet=unet,
@@ -854,7 +867,10 @@ def main(prepared):
                     plot_step_debug_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],
                         next_sdf=test_trajectory["pair_next_sdf_np"],
-                        c_test=test_trajectory["pair_conditions_np"],
+                        c_test=np.concatenate(
+                            [test_trajectory["pair_conditions_np"], test_trajectory["pair_next_conditions_np"]],
+                            axis=1,
+                        ),
                         sdf_model=sdf_model,
                         sampler=sampler,
                         unet=unet,
@@ -871,7 +887,10 @@ def main(prepared):
                     plot_latent_chain_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],
                         next_sdf=test_trajectory["pair_next_sdf_np"],
-                        c_test=test_trajectory["pair_conditions_np"],
+                        c_test=np.concatenate(
+                            [test_trajectory["pair_conditions_np"], test_trajectory["pair_next_conditions_np"]],
+                            axis=1,
+                        ),
                         sdf_model=sdf_model,
                         sampler=sampler,
                         unet=unet,

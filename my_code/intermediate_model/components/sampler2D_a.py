@@ -54,15 +54,38 @@ class SpatialSampler_AoA_a_new:
         return total
 
     @torch.no_grad()
-    def sample(self, model, x0_cond, c, alpha_start=None, snapshot_steps=None, return_snapshots=False):
+    def sample(
+        self,
+        model,
+        x0_cond,
+        c,
+        alpha_start=None,
+        snapshot_steps=None,
+        return_snapshots=False,
+        debug=False,
+        debug_label="",
+        debug_steps=None,
+    ):
         batch_size = x0_cond.shape[0]
         device = x0_cond.device
 
         snapshots = {} if return_snapshots else None
         snapshot_steps = set(snapshot_steps or []) if return_snapshots else set()
+        debug_steps = set(debug_steps or []) if debug else set()
+        if debug and not debug_steps:
+            debug_steps = {self.T - 1, max(0, self.T // 2), max(0, self.T // 5), 0}
 
         x = torch.randn_like(x0_cond)
         alpha = torch.randn(batch_size, 1, device=device) if alpha_start is None else alpha_start.clone()
+
+        if debug:
+            prefix = f"{debug_label} " if debug_label else ""
+            print(
+                f"{prefix}sampler_init "
+                f"x={torch.norm(x).item():.6e} "
+                f"alpha={torch.norm(alpha).item():.6e} "
+                f"x0_cond={torch.norm(x0_cond).item():.6e}"
+            )
 
         if return_snapshots and (self.T - 1) in snapshot_steps:
             snapshots[self.T - 1] = {"x": x.clone(), "alpha": alpha.clone()}
@@ -86,6 +109,16 @@ class SpatialSampler_AoA_a_new:
             alpha = (1.0 / torch.sqrt(alpha_t_a)) * (
                 alpha - (gamma_t_a / torch.sqrt(1.0 - alpha_bar_t_a)) * alpha_noise_pred
             ) + torch.sqrt(gamma_t_a) * z_a
+
+            if debug and i in debug_steps:
+                prefix = f"{debug_label} " if debug_label else ""
+                print(
+                    f"{prefix}sampler_t={i} "
+                    f"x={torch.norm(x).item():.6e} "
+                    f"x_noise_pred={torch.norm(x_noise_pred).item():.6e} "
+                    f"alpha={torch.norm(alpha).item():.6e} "
+                    f"alpha_noise_pred={torch.norm(alpha_noise_pred).item():.6e}"
+                )
 
             if return_snapshots and i in snapshot_steps:
                 snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}

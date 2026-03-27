@@ -5,6 +5,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+
+def build_transition_conditions(c_current, c_next):
+    return torch.cat([c_current, c_next], dim=1)
+
 def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
     alpha_bar_t = schedule_x.get(schedule_x.alpha_bars, t, delta_noisy_z.shape)
     return (delta_noisy_z - torch.sqrt(1.0 - alpha_bar_t) * z_next_noise_pred) / torch.sqrt(alpha_bar_t)
@@ -106,6 +110,7 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
             x_next = x_next.to(device).float()
             c_next_batch = c_next_batch.to(device).float()
             alpha_next = c_next_batch[:, 3:4]
+            c_transition = build_transition_conditions(c_batch, c_next_batch)
 
             z_curr = sdf_model.encode_sdf(x_curr)
             z_next = sdf_model.encode_sdf(x_next)
@@ -117,7 +122,7 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
             alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
-            z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_batch, z_curr, t)
+            z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
             loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=z_next_noise,
                 x_noise_pred=z_next_noise_pred,
@@ -219,6 +224,7 @@ def evaluate_block_a_b(
             single_first_next = x_first_next[local_idx:local_idx + 1]
             single_final = x_final[local_idx:local_idx + 1]
             single_c = c_batch[local_idx:local_idx + 1]
+            single_final_c = torch.from_numpy(np.asarray(final_c_np[start + local_idx:start + local_idx + 1], dtype=np.float32)).to(device)
             rollout_steps = max(1, min(int(inference_steps_batch[local_idx]), max_inference_steps))
 
             final_pred, alpha_final, trajectory, delta_predictions = iterative_optimizer(
@@ -226,6 +232,7 @@ def evaluate_block_a_b(
                 sampler=sampler,
                 x_seed=single_init,
                 c=single_c,
+                c_next=single_final_c,
                 step_scale=step_scale,
                 max_steps=rollout_steps,
                 stop_threshold=step_stop_threshold,
@@ -251,7 +258,7 @@ def evaluate_block_a_b(
             init_sdf_mae_sum += F.l1_loss(single_init, single_final, reduction="sum").item()
             final_sdf_mse_sum += F.mse_loss(final_pred, single_final, reduction="sum").item()
             final_sdf_mae_sum += F.l1_loss(final_pred, single_final, reduction="sum").item()
-            alpha_true = torch.from_numpy(np.asarray(final_c_np[start + local_idx:start + local_idx + 1, 3:4], dtype=np.float32)).to(device)
+            alpha_true = single_final_c[:, 3:4]
             aoa_mae_sum += F.l1_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(1, 1), alpha_true, reduction="sum").item()
             optimizer_steps_total += used_steps
