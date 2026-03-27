@@ -207,6 +207,18 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                           history_path: Path, device: str, T: int, num_epochs: int, lr: float,
                           sdf_model, latent_delta_scale: float, latent_delta_mean: float = 0.0):
     #history
+    if torch.is_tensor(latent_delta_mean):
+        latent_delta_mean_t = latent_delta_mean.to(device=device, dtype=torch.float32)
+    else:
+        latent_delta_mean_t = torch.tensor(latent_delta_mean, device=device, dtype=torch.float32)
+    if torch.is_tensor(latent_delta_scale):
+        latent_delta_scale_t = latent_delta_scale.to(device=device, dtype=torch.float32)
+    else:
+        latent_delta_scale_t = torch.tensor(latent_delta_scale, device=device, dtype=torch.float32)
+    norm_shift_abs_mean = float(latent_delta_mean_t.abs().mean().item())
+    norm_scale_min = float(latent_delta_scale_t.min().item())
+    norm_scale_max = float(latent_delta_scale_t.max().item())
+
     history = {
         "train_total": [],
         "train_x": [],
