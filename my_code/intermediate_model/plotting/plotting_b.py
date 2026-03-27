@@ -282,17 +282,27 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
 def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
                              snapshot_steps=(0, 20, 30, 60, 150), seed: int = 0,
-                             delta_scale: float = 1.0):
+                             delta_scale: float = 1.0, delta_shift: float = 0.0):
     idx = max(0, min(idx, len(next_sdf) - 1))
     curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
     next_sample = np.asarray(next_sdf[idx:idx + 1], dtype=np.float32)
     curr_tensor = torch.from_numpy(curr_sample).to(device).float()
     next_tensor = torch.from_numpy(next_sample).to(device).float()
 
+    if torch.is_tensor(delta_shift):
+        delta_shift_t = delta_shift.to(device=device, dtype=torch.float32)
+    else:
+        delta_shift_t = torch.tensor(delta_shift, device=device, dtype=torch.float32)
+    if torch.is_tensor(delta_scale):
+        delta_scale_t = delta_scale.to(device=device, dtype=torch.float32)
+    else:
+        delta_scale_t = torch.tensor(delta_scale, device=device, dtype=torch.float32)
+
     with torch.no_grad():
         curr_latent = sdf_model.encode_sdf(curr_tensor)
         next_latent = sdf_model.encode_sdf(next_tensor)
-        delta_latent = (next_latent - curr_latent) / delta_scale
+        delta_latent = ((next_latent - curr_latent) - delta_shift_t) / delta_scale_t
+        delta_latent = torch.clamp(delta_latent, -1.0, 1.0)
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
@@ -312,7 +322,7 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_latent.shape)
         noisy_delta = torch.sqrt(alpha_bar_t) * delta_latent + torch.sqrt(1.0 - alpha_bar_t) * eps
-        noisy_next_latent = curr_latent + noisy_delta * delta_scale
+        noisy_next_latent = curr_latent + (noisy_delta * delta_scale_t + delta_shift_t)
         noisy_next_sdf = _decode_latent_batch(sdf_model, noisy_next_latent)[0, 0]
         columns.append((f"fwd delta t={step_labels.get(step, step)}", noisy_next_sdf - curr_sample[0, 0], "delta"))
     columns.append(("next", next_sample[0, 0], "sdf"))
@@ -369,11 +379,20 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
 def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
                              snapshot_steps=(150, 60, 20, 0), step_clip=None,
-                             delta_scale: float = 1.0):
+                             delta_scale: float = 1.0, delta_shift: float = 0.0):
+    if torch.is_tensor(delta_shift):
+        delta_shift_t = delta_shift.to(device=x_curr.device, dtype=torch.float32)
+    else:
+        delta_shift_t = torch.tensor(delta_shift, device=x_curr.device, dtype=torch.float32)
+    if torch.is_tensor(delta_scale):
+        delta_scale_t = delta_scale.to(device=x_curr.device, dtype=torch.float32)
+    else:
+        delta_scale_t = torch.tensor(delta_scale, device=x_curr.device, dtype=torch.float32)
     with torch.no_grad():
         x_curr_latent = sdf_model.encode_sdf(x_curr)
         x_next_latent = sdf_model.encode_sdf(x_next_true)
-        delta_true_norm = (x_next_latent - x_curr_latent) / delta_scale
+        delta_true_norm = ((x_next_latent - x_curr_latent) - delta_shift_t) / delta_scale_t
+        delta_true_norm = torch.clamp(delta_true_norm, -1.0, 1.0)
         alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
 
     valid_steps = []
@@ -397,7 +416,7 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         t = torch.tensor([step], device=x_curr.device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_true_norm.shape)
         noisy_delta_norm = torch.sqrt(alpha_bar_t) * delta_true_norm + torch.sqrt(1.0 - alpha_bar_t) * eps
-        noisy_next_latent = x_curr_latent + noisy_delta_norm * delta_scale
+        noisy_next_latent = x_curr_latent + (noisy_delta_norm * delta_scale_t + delta_shift_t)
         noisy_next_state = torch.from_numpy(_decode_latent_batch(sdf_model, noisy_next_latent)).to(x_curr.device)
         if step_clip is not None:
             noisy_next_state = torch.clamp(noisy_next_state, -step_clip, step_clip)
@@ -417,7 +436,8 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
             alpha_target=alpha_target,
             t_index=step,
         )
-        next_latent = x_curr_latent[0:1] + delta_z_pred_norm[0:1] * step_scale * delta_scale
+        delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
+        next_latent = x_curr_latent[0:1] + step_scale * (delta_z_pred_norm[0:1] * delta_scale_t + delta_shift_t)
         next_state = torch.from_numpy(_decode_latent_batch(sdf_model, next_latent)).to(x_curr.device)
         if step_clip is not None:
             next_state = torch.clamp(next_state, -step_clip, step_clip)
@@ -497,6 +517,7 @@ def plot_latent_chain_b(
     filename: str,
     idx: int = 0,
     delta_scale: float = 1.0,
+    delta_shift: float = 0.0,
     forward_steps=(0, 20, 30, 60, 150),
     reverse_steps=(150, 60, 30, 20, 0),
     seed: int = 0,
@@ -510,10 +531,20 @@ def plot_latent_chain_b(
     next_tensor = torch.from_numpy(next_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
+    if torch.is_tensor(delta_shift):
+        delta_shift_t = delta_shift.to(device=device, dtype=torch.float32)
+    else:
+        delta_shift_t = torch.tensor(delta_shift, device=device, dtype=torch.float32)
+    if torch.is_tensor(delta_scale):
+        delta_scale_t = delta_scale.to(device=device, dtype=torch.float32)
+    else:
+        delta_scale_t = torch.tensor(delta_scale, device=device, dtype=torch.float32)
+
     with torch.no_grad():
         curr_latent = sdf_model.encode_sdf(curr_tensor)
         next_latent = sdf_model.encode_sdf(next_tensor)
-        delta_latent = (next_latent - curr_latent) / delta_scale
+        delta_latent = ((next_latent - curr_latent) - delta_shift_t) / delta_scale_t
+        delta_latent = torch.clamp(delta_latent, -1.0, 1.0)
 
     delta_np = delta_latent[0].detach().cpu().numpy()
     g = torch.Generator(device=device)
@@ -536,7 +567,7 @@ def plot_latent_chain_b(
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_latent.shape)
         noisy_delta = torch.sqrt(alpha_bar_t) * delta_latent + torch.sqrt(1.0 - alpha_bar_t) * eps
         forward_latents.append((f"fwd {forward_labels.get(step, step)}", noisy_delta[0].detach().cpu().numpy()))
-        noisy_next_latent = curr_latent + noisy_delta * delta_scale
+        noisy_next_latent = curr_latent + (noisy_delta * delta_scale_t + delta_shift_t)
         noisy_next_sdf = _decode_latent_batch(sdf_model, noisy_next_latent)[0, 0]
         forward_decoded.append((f"fwd {forward_labels.get(step, step)}", noisy_next_sdf))
 
@@ -557,7 +588,7 @@ def plot_latent_chain_b(
         snapshot_steps=valid_reverse,
         return_snapshots=True,
     )
-    gen_next_latent = curr_latent + gen_delta_latent * delta_scale
+    gen_next_latent = curr_latent + (gen_delta_latent * delta_scale_t + delta_shift_t)
     gen_next_sdf = _decode_latent_batch(sdf_model, gen_next_latent)[0, 0]
 
     chain_titles = []
@@ -571,7 +602,7 @@ def plot_latent_chain_b(
         title = f"rev {reverse_labels.get(step, step)}"
         chain_titles.append(title)
         chain_latents.append(snapshots[step]["x"][0].detach().cpu().numpy())
-        step_next_latent = curr_latent + snapshots[step]["x"] * delta_scale
+        step_next_latent = curr_latent + (snapshots[step]["x"] * delta_scale_t + delta_shift_t)
         chain_sdfs.append(_decode_latent_batch(sdf_model, step_next_latent)[0, 0])
 
     n_latent_rows = int(delta_np.shape[0])
@@ -692,6 +723,7 @@ def plot_step_debug_b(
     step_scale: float = 1.0,
     step_clip=None,
     delta_scale: float = 1.0,
+    delta_shift: float = 0.0,
 ):
     idx = max(0, min(idx, len(next_sdf) - 1))
     curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
@@ -702,10 +734,20 @@ def plot_step_debug_b(
     next_tensor = torch.from_numpy(next_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
+    if torch.is_tensor(delta_shift):
+        delta_shift_t = delta_shift.to(device=device, dtype=torch.float32)
+    else:
+        delta_shift_t = torch.tensor(delta_shift, device=device, dtype=torch.float32)
+    if torch.is_tensor(delta_scale):
+        delta_scale_t = delta_scale.to(device=device, dtype=torch.float32)
+    else:
+        delta_scale_t = torch.tensor(delta_scale, device=device, dtype=torch.float32)
+
     with torch.no_grad():
         z_curr = sdf_model.encode_sdf(curr_tensor)
         z_next = sdf_model.encode_sdf(next_tensor)
-        delta_z_true = (z_next - z_curr) / delta_scale
+        delta_z_true = ((z_next - z_curr) - delta_shift_t) / delta_scale_t
+        delta_z_true = torch.clamp(delta_z_true, -1.0, 1.0)
         alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
         delta_z_pred_norm, alpha_next, _ = predict_delta_transition_b(
             unet=unet,
@@ -714,7 +756,8 @@ def plot_step_debug_b(
             c_transition=c_tensor,
             alpha_target=alpha_target,
         )
-        delta_z_pred = delta_z_pred_norm * delta_scale
+        delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
+        delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
@@ -1110,7 +1153,8 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
                                       sdf_model,
                                       step_scale: float, max_steps: int, stop_threshold: float,
                                       step_clip=None, n_samples: int = 5, seed: int = 42,
-                                      delta_scale: float = 1.0, intermediate_steps=(), selected_indices=None):
+                                      delta_scale: float = 1.0, delta_shift: float = 0.0,
+                                      intermediate_steps=(), selected_indices=None):
     if selected_indices is not None:
         idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
         idx = np.clip(idx, 0, len(init_sdf) - 1)
@@ -1139,6 +1183,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
         stop_threshold=stop_threshold,
         step_clip=step_clip,
         delta_scale=delta_scale,
+        delta_shift=delta_shift,
     )
     final_pred_np = final_pred.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
@@ -1473,7 +1518,7 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
                                step_scale: float, max_steps: int, stop_threshold: float,
                                step_clip=None, n_samples: int = 4, seed: int = 42,
                                step_compression: int = 3,
-                               delta_scale: float = 1.0):
+                               delta_scale: float = 1.0, delta_shift: float = 0.0):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -1494,6 +1539,7 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
         stop_threshold=stop_threshold,
         step_clip=step_clip,
         delta_scale=delta_scale,
+        delta_shift=delta_shift,
     )
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
 

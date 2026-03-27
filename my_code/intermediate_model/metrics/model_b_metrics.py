@@ -150,9 +150,26 @@ def mean_stat(dict_list, key):
     return float(np.mean(vals))
 
 
-def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int, latent_delta_scale: float):
+def test_evaluation_b(
+    unet,
+    sampler,
+    sdf_model,
+    test_loader,
+    device: str,
+    T: int,
+    latent_delta_scale: float,
+    latent_delta_mean: float = 0.0,
+):
     unet.eval()
     sdf_model.eval()
+    if torch.is_tensor(latent_delta_mean):
+        latent_delta_mean_t = latent_delta_mean.to(device=device, dtype=torch.float32)
+    else:
+        latent_delta_mean_t = torch.tensor(latent_delta_mean, device=device, dtype=torch.float32)
+    if torch.is_tensor(latent_delta_scale):
+        latent_delta_scale_t = latent_delta_scale.to(device=device, dtype=torch.float32)
+    else:
+        latent_delta_scale_t = torch.tensor(latent_delta_scale, device=device, dtype=torch.float32)
     test_total = 0.0
     test_x = 0.0
     test_alpha = 0.0
@@ -170,7 +187,8 @@ def test_evaluation_b(unet, sampler, sdf_model, test_loader, device: str, T: int
 
             z_curr = sdf_model.encode_sdf(x_curr)
             z_next = sdf_model.encode_sdf(x_next)
-            delta_z = (z_next - z_curr) / latent_delta_scale
+            delta_z = ((z_next - z_curr) - latent_delta_mean_t) / latent_delta_scale_t
+            delta_z = torch.clamp(delta_z, -1.0, 1.0)
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
@@ -242,6 +260,7 @@ def evaluate_block_a_b(
     step_clip=None,
     batch_size: int = 32,
     delta_scale: float = 1.0,
+    delta_shift: float = 0.0,
 ):
     unet.eval()
 
@@ -294,6 +313,7 @@ def evaluate_block_a_b(
                 stop_threshold=step_stop_threshold,
                 step_clip=step_clip,
                 delta_scale=delta_scale,
+                delta_shift=delta_shift,
             )
 
             if len(trajectory) <= 1:

@@ -115,7 +115,7 @@ NOISE_AUG_FACTOR = 1.0 / 3.0
 STEP_SCALE = 1.0
 STEP_CLIP = None
 MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
-LATENT_DELTA_SCALE_MULTIPLIER = 0.25
+LATENT_DELTA_SCALE_MULTIPLIER = 1.0
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
 
@@ -216,10 +216,10 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
     }
 
 
-def compute_latent_delta_scale(sdf_model, current_sdf_np, next_sdf_np, device: str, batch_size: int = 128):
+def compute_latent_delta_normalization(sdf_model, current_sdf_np, next_sdf_np, device: str, batch_size: int = 128):
     sdf_model.eval()
-    sq_sum = 0.0
-    n_vals = 0
+    delta_sum = None
+    n_items = 0
     with torch.no_grad():
         for start in range(0, len(current_sdf_np), batch_size):
             end = min(start + batch_size, len(current_sdf_np))
@@ -228,9 +228,29 @@ def compute_latent_delta_scale(sdf_model, current_sdf_np, next_sdf_np, device: s
             curr_lat = sdf_model.encode_sdf(curr)
             next_lat = sdf_model.encode_sdf(nxt)
             delta = next_lat - curr_lat
-            sq_sum += float((delta ** 2).sum().item())
-            n_vals += int(delta.numel())
-    return max(1e-6, float(np.sqrt(sq_sum / max(1, n_vals))))
+            batch_sum = delta.sum(dim=0)
+            if delta_sum is None:
+                delta_sum = batch_sum
+            else:
+                delta_sum = delta_sum + batch_sum
+            n_items += int(delta.shape[0])
+    if delta_sum is None:
+        raise RuntimeError("Could not compute latent delta normalization: no training pairs found.")
+    delta_mean = delta_sum / max(1, n_items)
+
+    max_abs = torch.zeros_like(delta_mean)
+    with torch.no_grad():
+        for start in range(0, len(current_sdf_np), batch_size):
+            end = min(start + batch_size, len(current_sdf_np))
+            curr = torch.from_numpy(np.asarray(current_sdf_np[start:end], dtype=np.float32)).to(device)
+            nxt = torch.from_numpy(np.asarray(next_sdf_np[start:end], dtype=np.float32)).to(device)
+            curr_lat = sdf_model.encode_sdf(curr)
+            next_lat = sdf_model.encode_sdf(nxt)
+            delta = next_lat - curr_lat
+            batch_max = (delta - delta_mean.unsqueeze(0)).abs().amax(dim=0)
+            max_abs = torch.maximum(max_abs, batch_max)
+    max_abs = torch.clamp(max_abs, min=1e-6)
+    return delta_mean.detach().cpu(), max_abs.detach().cpu()
 
 
 def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
@@ -240,7 +260,7 @@ def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
 
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                           history_path: Path, device: str, T: int, num_epochs: int, lr: float,
-                          sdf_model, latent_delta_scale: float):
+                          sdf_model, latent_delta_scale: float, latent_delta_mean: float = 0.0):
     #history
     history = {
         "train_total": [],
@@ -304,7 +324,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             with torch.no_grad():
                 z_curr = sdf_model.encode_sdf(x_curr)
                 z_next = sdf_model.encode_sdf(x_next)
-                delta_z = (z_next - z_curr) / latent_delta_scale
+                delta_z_raw = z_next - z_curr
+                delta_z = (delta_z_raw - latent_delta_mean_t) / latent_delta_scale_t
+                delta_z = torch.clamp(delta_z, -1.0, 1.0)
 
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
@@ -329,7 +351,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             )
             loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
             total_loss = total_loss + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_z
-            pred_next_latent = z_curr + delta_z_pred * latent_delta_scale
+            delta_z_pred = torch.clamp(delta_z_pred, -1.0, 1.0)
+            delta_z_pred_raw = delta_z_pred * latent_delta_scale_t + latent_delta_mean_t
+            pred_next_latent = z_curr + delta_z_pred_raw
             pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
             delta_true_norm = torch.norm(delta_z.flatten(1), dim=1)
             delta_pred_norm = torch.norm(delta_z_pred.flatten(1), dim=1)
@@ -358,14 +382,16 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                     f"train_dbg i={sample_idx}"
                     f" zc={torch.norm(z_curr[sample_idx]).item():.3e}"
                     f" zn={torch.norm(z_next[sample_idx]).item():.3e}"
-                    f" dz_raw={torch.norm((z_next[sample_idx] - z_curr[sample_idx])).item():.3e}"
-                    f" scale={latent_delta_scale:.3e}"
+                    f" dz_raw={torch.norm(delta_z_raw[sample_idx]).item():.3e}"
+                    f" shift_abs_mean={norm_shift_abs_mean:.3e}"
+                    f" scale_min={norm_scale_min:.3e}"
+                    f" scale_max={norm_scale_max:.3e}"
                     f" dz_norm={torch.norm(delta_z[sample_idx]).item():.3e}"
                     f" dz_noisy={torch.norm(delta_noisy_z[sample_idx]).item():.3e}"
                     f" noise={torch.norm(z_next_noise[sample_idx]).item():.3e}"
                     f" noise_pred={torch.norm(z_next_noise_pred[sample_idx]).item():.3e}"
                     f" dz_pred={torch.norm(delta_z_pred[sample_idx]).item():.3e}"
-                    f" dz_pred_rescaled={torch.norm(delta_z_pred[sample_idx] * latent_delta_scale).item():.3e}"
+                    f" dz_pred_rescaled={torch.norm(delta_z_pred_raw[sample_idx]).item():.3e}"
                     f" pred_lat_step={torch.norm((pred_next_latent[sample_idx] - z_curr[sample_idx])).item():.3e}"
                     f" true_sdf_step={torch.norm((x_next[sample_idx] - x_curr[sample_idx])).item():.3e}"
                     f" pred_sdf_step={torch.norm((pred_next_sdf[sample_idx] - x_curr[sample_idx])).item():.3e}"
@@ -406,7 +432,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 
                 z_curr = sdf_model.encode_sdf(x_curr)
                 z_next = sdf_model.encode_sdf(x_next)
-                delta_z = (z_next - z_curr) / latent_delta_scale
+                delta_z_raw = z_next - z_curr
+                delta_z = (delta_z_raw - latent_delta_mean_t) / latent_delta_scale_t
+                delta_z = torch.clamp(delta_z, -1.0, 1.0)
 
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
@@ -432,7 +460,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 )
                 loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
                 total_loss = total_loss + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_z
-                pred_next_latent = z_curr + delta_z_pred * latent_delta_scale
+                delta_z_pred = torch.clamp(delta_z_pred, -1.0, 1.0)
+                delta_z_pred_raw = delta_z_pred * latent_delta_scale_t + latent_delta_mean_t
+                pred_next_latent = z_curr + delta_z_pred_raw
                 pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
                 delta_true_norm = torch.norm(delta_z.flatten(1), dim=1)
                 delta_pred_norm = torch.norm(delta_z_pred.flatten(1), dim=1)
@@ -455,14 +485,16 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                         f"val_dbg i={sample_idx}"
                         f" zc={torch.norm(z_curr[sample_idx]).item():.3e}"
                         f" zn={torch.norm(z_next[sample_idx]).item():.3e}"
-                        f" dz_raw={torch.norm((z_next[sample_idx] - z_curr[sample_idx])).item():.3e}"
-                        f" scale={latent_delta_scale:.3e}"
+                        f" dz_raw={torch.norm(delta_z_raw[sample_idx]).item():.3e}"
+                        f" shift_abs_mean={norm_shift_abs_mean:.3e}"
+                        f" scale_min={norm_scale_min:.3e}"
+                        f" scale_max={norm_scale_max:.3e}"
                         f" dz_norm={torch.norm(delta_z[sample_idx]).item():.3e}"
                         f" dz_noisy={torch.norm(delta_noisy_z[sample_idx]).item():.3e}"
                         f" noise={torch.norm(z_next_noise[sample_idx]).item():.3e}"
                         f" noise_pred={torch.norm(z_next_noise_pred[sample_idx]).item():.3e}"
                         f" dz_pred={torch.norm(delta_z_pred[sample_idx]).item():.3e}"
-                        f" dz_pred_rescaled={torch.norm(delta_z_pred[sample_idx] * latent_delta_scale).item():.3e}"
+                        f" dz_pred_rescaled={torch.norm(delta_z_pred_raw[sample_idx]).item():.3e}"
                         f" pred_lat_step={torch.norm((pred_next_latent[sample_idx] - z_curr[sample_idx])).item():.3e}"
                         f" true_sdf_step={torch.norm((x_next[sample_idx] - x_curr[sample_idx])).item():.3e}"
                         f" pred_sdf_step={torch.norm((pred_next_sdf[sample_idx] - x_curr[sample_idx])).item():.3e}"
@@ -499,7 +531,8 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 @torch.no_grad()
 def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, step_scale,
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
-                                 delta_scale: float = 1.0, return_debug: bool = False):
+                                 delta_scale: float = 1.0, delta_shift: float = 0.0,
+                                 return_debug: bool = False):
     x_curr_sdf = x_seed.clone()
     z_curr = sdf_model.encode_sdf(x_curr_sdf)
     trajectory = [x_curr_sdf.clone()]
@@ -508,6 +541,14 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
     c_curr = c.clone()
     c_goal = c_next.clone()
     alpha_curr = c_curr[:, 3:4].clone()
+    if torch.is_tensor(delta_shift):
+        delta_shift_t = delta_shift.to(device=z_curr.device, dtype=torch.float32)
+    else:
+        delta_shift_t = torch.tensor(delta_shift, device=z_curr.device, dtype=torch.float32)
+    if torch.is_tensor(delta_scale):
+        delta_scale_t = delta_scale.to(device=z_curr.device, dtype=torch.float32)
+    else:
+        delta_scale_t = torch.tensor(delta_scale, device=z_curr.device, dtype=torch.float32)
 
     for step_idx in range(max_steps):
         c_curr[:, 3:4] = alpha_curr
@@ -519,7 +560,8 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
             c_transition=c_transition,
             alpha_target=c_goal[:, 3:4],
         )
-        delta_z_pred = delta_z_pred_norm * delta_scale
+        delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
+        delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
@@ -625,7 +667,7 @@ def main(prepared):
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, sdf_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_b.json")
 
-        latent_delta_scale = compute_latent_delta_scale(
+        latent_delta_mean, latent_delta_scale = compute_latent_delta_normalization(
             sdf_model=sdf_model,
             current_sdf_np=train_pair_curr_np,
             next_sdf_np=train_pair_next_np,
@@ -633,8 +675,17 @@ def main(prepared):
             batch_size=SDF_AE_BATCH_SIZE,
         )
         latent_delta_scale *= LATENT_DELTA_SCALE_MULTIPLIER
+        latent_delta_shift_abs_mean = float(latent_delta_mean.abs().mean().item())
+        latent_delta_shift_min = float(latent_delta_mean.min().item())
+        latent_delta_shift_max = float(latent_delta_mean.max().item())
+        latent_delta_scale_min = float(latent_delta_scale.min().item())
+        latent_delta_scale_max = float(latent_delta_scale.max().item())
         print(
-            f"\nModel B latent delta scale: raw train delta RMS scaled to {latent_delta_scale:.6e} "
+            f"\nModel B latent delta normalization: shift_abs_mean={latent_delta_shift_abs_mean:.6e} "
+            f"shift_min={latent_delta_shift_min:.6e} "
+            f"shift_max={latent_delta_shift_max:.6e} "
+            f"scale_min={latent_delta_scale_min:.6e} "
+            f"scale_max={latent_delta_scale_max:.6e} "
             f"(multiplier={LATENT_DELTA_SCALE_MULTIPLIER:.3f})"
         )
 
@@ -692,13 +743,27 @@ def main(prepared):
             lr=LR,
             sdf_model=sdf_model,
             latent_delta_scale=latent_delta_scale,
+            latent_delta_mean=latent_delta_mean,
         )
 
         save_json(history, metrics_dir / "training_history_b.json")
 
-        test_metrics = test_evaluation_b(unet, sampler, sdf_model, test_loader, device, T, latent_delta_scale)
+        test_metrics = test_evaluation_b(
+            unet,
+            sampler,
+            sdf_model,
+            test_loader,
+            device,
+            T,
+            latent_delta_scale,
+            latent_delta_mean=latent_delta_mean,
+        )
         test_metrics["step_scale"] = STEP_SCALE
-        test_metrics["delta_scale"] = latent_delta_scale
+        test_metrics["delta_scale_min"] = latent_delta_scale_min
+        test_metrics["delta_scale_max"] = latent_delta_scale_max
+        test_metrics["delta_shift_abs_mean"] = latent_delta_shift_abs_mean
+        test_metrics["delta_shift_min"] = latent_delta_shift_min
+        test_metrics["delta_shift_max"] = latent_delta_shift_max
         save_json(test_metrics, metrics_dir / "test_noise_metrics_b.json")
         print(
             "Model B test noise metrics: "
@@ -734,6 +799,7 @@ def main(prepared):
             step_clip=STEP_CLIP,
             batch_size=BATCH_SIZE,
             delta_scale=latent_delta_scale,
+            delta_shift=latent_delta_mean,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
@@ -779,7 +845,7 @@ def main(prepared):
                 ).to(device).float()
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
-                delta_z_true_norm = (z_next_analysis - z_curr_analysis) / latent_delta_scale
+                delta_z_true_norm = ((z_next_analysis - z_curr_analysis) - latent_delta_mean) / latent_delta_scale
                 delta_z_sampled_norm, alpha_analysis, analysis_debug = predict_delta_transition_b(
                     unet=unet,
                     sampler=sampler,
@@ -787,7 +853,7 @@ def main(prepared):
                     c_transition=build_transition_conditions(c_analysis, c_next_analysis),
                     alpha_target=c_next_analysis[:, 3:4],
                 )
-                delta_z_sampled = delta_z_sampled_norm * latent_delta_scale
+                delta_z_sampled = delta_z_sampled_norm * latent_delta_scale + latent_delta_mean
                 z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
                 x_next_sampled, _, _ = sdf_model.decode_z(z_next_sampled)
                 print(
@@ -798,6 +864,7 @@ def main(prepared):
                     f"zn={torch.norm(z_next_analysis).item():.6e}, "
                     f"dz_true_raw={torch.norm(z_next_analysis - z_curr_analysis).item():.6e}, "
                     f"dz_true_norm={torch.norm(delta_z_true_norm).item():.6e}, "
+                    f"dz_shift_abs_mean={latent_delta_shift_abs_mean:.6e}, "
                     f"alpha_target={c_next_analysis[:, 3:4].view(-1)[0].item():.6f}, "
                     f"alpha_target_norm={analysis_debug['alpha_target_norm']:.6e}, "
                     f"dz_noisy_norm={analysis_debug['delta_noisy_norm']:.6e}, "
@@ -826,6 +893,7 @@ def main(prepared):
                     stop_threshold=STEP_STOP_THRESHOLD,
                     step_clip=STEP_CLIP,
                     delta_scale=latent_delta_scale,
+                    delta_shift=latent_delta_mean,
                     return_debug=True,
                 )
                 for step_info in rollout_debug:
@@ -866,6 +934,7 @@ def main(prepared):
                 filename="forward_diffusion_sdf_b.png",
                 idx=analysis_pair_idx if analysis_pair_idx is not None else FORWARD_PLOT_IDX,
                 delta_scale=latent_delta_scale,
+                delta_shift=latent_delta_mean,
             )
 
             plot_idx = analysis_case_idx if analysis_case_idx is not None else max(
@@ -890,6 +959,7 @@ def main(prepared):
                 filename="reverse_diffusion_sdf_b.png",
                 step_clip=STEP_CLIP,
                 delta_scale=latent_delta_scale,
+                delta_shift=latent_delta_mean,
             )
 
             plot_true_vs_generated_airfoils_b(
@@ -913,6 +983,7 @@ def main(prepared):
                 n_samples=1 if ANALYSIS_SAMPLE_IDX is not None else 4,
                 seed=SEED,
                 delta_scale=latent_delta_scale,
+                delta_shift=latent_delta_mean,
                 intermediate_steps=(),
                 selected_indices=[analysis_case_idx] if analysis_case_idx is not None else None,
             )
@@ -948,6 +1019,7 @@ def main(prepared):
                         step_scale=STEP_SCALE,
                         step_clip=STEP_CLIP,
                         delta_scale=latent_delta_scale,
+                        delta_shift=latent_delta_mean,
                     )
                     plot_latent_chain_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],
@@ -968,6 +1040,7 @@ def main(prepared):
                         forward_steps=(0, 30, 150),
                         reverse_steps=(150, 30, 0),
                         delta_scale=latent_delta_scale,
+                        delta_shift=latent_delta_mean,
                         seed=SEED,
                     )
 
@@ -1012,7 +1085,11 @@ def main(prepared):
             "n_test_cases_total": int(test_trajectory["num_cases"]),
             "seed": SEED,
             "step_scale": STEP_SCALE,
-            "delta_scale": latent_delta_scale,
+            "delta_scale_min": latent_delta_scale_min,
+            "delta_scale_max": latent_delta_scale_max,
+            "delta_shift_abs_mean": latent_delta_shift_abs_mean,
+            "delta_shift_min": latent_delta_shift_min,
+            "delta_shift_max": latent_delta_shift_max,
             "latent_delta_scale_multiplier": LATENT_DELTA_SCALE_MULTIPLIER,
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
