@@ -259,13 +259,28 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         "train_x": [],
         "train_alpha": [],
         "train_delta_z": [],
+        "train_delta_true_norm": [],
+        "train_delta_pred_norm": [],
+        "train_delta_ratio": [],
+        "train_next_sdf_mse": [],
+        "train_next_sdf_mae": [],
         "val_total": [],
         "val_x": [],
         "val_alpha": [],
         "val_delta_z": [],
+        "val_delta_true_norm": [],
+        "val_delta_pred_norm": [],
+        "val_delta_ratio": [],
+        "val_next_sdf_mse": [],
+        "val_next_sdf_mae": [],
     }
 
     opt = torch.optim.Adam(unet.parameters(), lr=lr)
+    first_train_shape = getattr(train_loader.dataset, "current_sdf_np", None)
+    if first_train_shape is not None and len(first_train_shape) > 0:
+        sdf_numel = int(np.prod(first_train_shape.shape[1:]))
+    else:
+        sdf_numel = int(H * W)
 
 
     for epoch in range(1, num_epochs + 1):
@@ -281,6 +296,11 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         train_x = 0.0
         train_alpha = 0.0
         train_delta_z = 0.0
+        train_delta_true_norm_sum = 0.0
+        train_delta_pred_norm_sum = 0.0
+        train_delta_ratio_sum = 0.0
+        train_next_sdf_mse_sum = 0.0
+        train_next_sdf_mae_sum = 0.0
         n_train = 0
 
         #train loop
@@ -321,6 +341,11 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             )
             loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
             total_loss = total_loss + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_z
+            pred_next_latent = z_curr + delta_z_pred * latent_delta_scale
+            pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
+            delta_true_norm = torch.norm(delta_z.flatten(1), dim=1)
+            delta_pred_norm = torch.norm(delta_z_pred.flatten(1), dim=1)
+            delta_ratio = delta_pred_norm / (delta_true_norm + 1e-8)
 
             #adjust the weights    
             opt.zero_grad()
@@ -332,12 +357,22 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             train_x += loss_x.item() * bs
             train_alpha += loss_alpha.item() * bs
             train_delta_z += loss_delta_z.item() * bs
+            train_delta_true_norm_sum += delta_true_norm.sum().item()
+            train_delta_pred_norm_sum += delta_pred_norm.sum().item()
+            train_delta_ratio_sum += delta_ratio.sum().item()
+            train_next_sdf_mse_sum += F.mse_loss(pred_next_sdf, x_next, reduction="sum").item()
+            train_next_sdf_mae_sum += F.l1_loss(pred_next_sdf, x_next, reduction="sum").item()
             n_train += bs
 
         history["train_total"].append(train_total / max(1, n_train))
         history["train_x"].append(train_x / max(1, n_train))
         history["train_alpha"].append(train_alpha / max(1, n_train))
         history["train_delta_z"].append(train_delta_z / max(1, n_train))
+        history["train_delta_true_norm"].append(train_delta_true_norm_sum / max(1, n_train))
+        history["train_delta_pred_norm"].append(train_delta_pred_norm_sum / max(1, n_train))
+        history["train_delta_ratio"].append(train_delta_ratio_sum / max(1, n_train))
+        history["train_next_sdf_mse"].append(train_next_sdf_mse_sum / max(1, n_train * sdf_numel))
+        history["train_next_sdf_mae"].append(train_next_sdf_mae_sum / max(1, n_train * sdf_numel))
 
         #validation loop
         unet.eval()
@@ -345,6 +380,11 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_x = 0.0
         val_alpha = 0.0
         val_delta_z = 0.0
+        val_delta_true_norm_sum = 0.0
+        val_delta_pred_norm_sum = 0.0
+        val_delta_ratio_sum = 0.0
+        val_next_sdf_mse_sum = 0.0
+        val_next_sdf_mae_sum = 0.0
         n_val = 0
         with torch.no_grad():
             for x_curr, c_batch, x_next, c_next_batch in val_loader:
@@ -383,17 +423,42 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 )
                 loss_delta_z = F.mse_loss(delta_z_pred, delta_z)
                 total_loss = total_loss + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_z
+                pred_next_latent = z_curr + delta_z_pred * latent_delta_scale
+                pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
+                delta_true_norm = torch.norm(delta_z.flatten(1), dim=1)
+                delta_pred_norm = torch.norm(delta_z_pred.flatten(1), dim=1)
+                delta_ratio = delta_pred_norm / (delta_true_norm + 1e-8)
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
                 val_alpha += loss_alpha.item() * bs
                 val_delta_z += loss_delta_z.item() * bs
+                val_delta_true_norm_sum += delta_true_norm.sum().item()
+                val_delta_pred_norm_sum += delta_pred_norm.sum().item()
+                val_delta_ratio_sum += delta_ratio.sum().item()
+                val_next_sdf_mse_sum += F.mse_loss(pred_next_sdf, x_next, reduction="sum").item()
+                val_next_sdf_mae_sum += F.l1_loss(pred_next_sdf, x_next, reduction="sum").item()
                 n_val += bs
 
         history["val_total"].append(val_total / max(1, n_val))
         history["val_x"].append(val_x / max(1, n_val))
         history["val_alpha"].append(val_alpha / max(1, n_val))
         history["val_delta_z"].append(val_delta_z / max(1, n_val))
+        history["val_delta_true_norm"].append(val_delta_true_norm_sum / max(1, n_val))
+        history["val_delta_pred_norm"].append(val_delta_pred_norm_sum / max(1, n_val))
+        history["val_delta_ratio"].append(val_delta_ratio_sum / max(1, n_val))
+        history["val_next_sdf_mse"].append(val_next_sdf_mse_sum / max(1, n_val * sdf_numel))
+        history["val_next_sdf_mae"].append(val_next_sdf_mae_sum / max(1, n_val * sdf_numel))
+
+        print(
+            f" | dz_true {history['train_delta_true_norm'][-1]:.3e}"
+            f" | dz_pred {history['train_delta_pred_norm'][-1]:.3e}"
+            f" | dz_ratio {history['train_delta_ratio'][-1]:.3f}"
+            f" | next_mse {history['train_next_sdf_mse'][-1]:.3e}"
+            f" | val_dz_ratio {history['val_delta_ratio'][-1]:.3f}"
+            f" | val_next_mse {history['val_next_sdf_mse'][-1]:.3e}",
+            end=""
+        )
 
     print()
     return history
