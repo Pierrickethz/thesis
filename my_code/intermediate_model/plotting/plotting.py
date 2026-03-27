@@ -319,7 +319,6 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
                              step_scale: float, plot_dir: Path, filename: str,
                              snapshot_steps=(150, 60, 30, 20, 0), step_clip=None,
                              delta_scale: float = 1.0):
-    alpha_curr = c_tensor[:, 3:4].clone()
     with torch.no_grad():
         x_curr_latent = sdf_model.encode_sdf(x_curr)
 
@@ -336,7 +335,7 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         model=unet,
         x0_cond=x_curr_latent,
         c=c_tensor,
-        alpha_start=alpha_curr,
+        alpha_start=None,
         snapshot_steps=valid_steps,
         return_snapshots=True,
     )
@@ -447,7 +446,7 @@ def plot_latent_chain_b(
         model=unet,
         x0_cond=curr_latent,
         c=c_tensor,
-        alpha_start=c_tensor[:, 3:4],
+        alpha_start=None,
         snapshot_steps=valid_reverse,
         return_snapshots=True,
     )
@@ -581,6 +580,136 @@ def plot_latent_chain_b(
     _plot_xy_panel(ax[sdf_row, final_col], gen_xy, "final", color="#9467bd")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
+def plot_step_debug_b(
+    current_sdf,
+    next_sdf,
+    c_test,
+    sdf_model,
+    sampler,
+    unet,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    idx: int = 0,
+    step_scale: float = 1.0,
+    step_clip=None,
+    delta_scale: float = 1.0,
+):
+    idx = max(0, min(idx, len(next_sdf) - 1))
+    curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
+    next_sample = np.asarray(next_sdf[idx:idx + 1], dtype=np.float32)
+    c_sample = np.asarray(c_test[idx:idx + 1], dtype=np.float32)
+
+    curr_tensor = torch.from_numpy(curr_sample).to(device).float()
+    next_tensor = torch.from_numpy(next_sample).to(device).float()
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+
+    with torch.no_grad():
+        z_curr = sdf_model.encode_sdf(curr_tensor)
+        z_next = sdf_model.encode_sdf(next_tensor)
+        delta_z_true = (z_next - z_curr) / delta_scale
+        delta_z_pred_norm, alpha_next = sampler.sample(
+            model=unet,
+            x0_cond=z_curr,
+            c=c_tensor,
+            alpha_start=None,
+        )
+        delta_z_pred = delta_z_pred_norm * delta_scale
+        if step_clip is not None:
+            delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
+
+        pred_next_latent = z_curr + step_scale * delta_z_pred
+        pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
+
+    curr_sdf_img = curr_sample[0, 0]
+    next_sdf_img = next_sample[0, 0]
+    pred_sdf_img = pred_next_sdf.detach().cpu().numpy()[0, 0]
+    true_delta_sdf = next_sdf_img - curr_sdf_img
+    pred_delta_sdf = pred_sdf_img - curr_sdf_img
+
+    delta_abs = max(
+        1e-6,
+        float(np.max(np.abs(true_delta_sdf))),
+        float(np.max(np.abs(pred_delta_sdf))),
+    )
+
+    columns = [
+        ("current", curr_sdf_img, "plasma", None),
+        ("true next", next_sdf_img, "plasma", None),
+        ("pred next", pred_sdf_img, "plasma", None),
+        ("true delta effect", true_delta_sdf, "coolwarm", delta_abs),
+        ("pred delta effect", pred_delta_sdf, "coolwarm", delta_abs),
+    ]
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(4.2 * len(columns), 4.0), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
+
+    pred_xy = sdf_to_airfoil_points_xy(
+        pred_sdf_img,
+        spec=spec,
+        level=0.0,
+        min_points=10,
+        upsample_factor=8,
+        return_all_contours=False,
+    )
+
+    for col_idx, (title, sdf_img, cmap, delta_vmax) in enumerate(columns):
+        kwargs = {}
+        if delta_vmax is not None:
+            kwargs["vmin"] = -delta_vmax
+            kwargs["vmax"] = delta_vmax
+        im = ax[0, col_idx].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap=cmap,
+            aspect="auto",
+            **kwargs,
+        )
+        ax[0, col_idx].set_title(title)
+        ax[0, col_idx].axis("off")
+        if col_idx == 0:
+            ax[0, col_idx].text(0.02, 0.98, f"idx={idx}", transform=ax[0, col_idx].transAxes, va="top", fontsize=10)
+        if col_idx in (0, 3):
+            plt.colorbar(im, ax=ax[:, col_idx], fraction=0.018, pad=0.01)
+
+        ax[1, col_idx].axis("equal")
+        ax[1, col_idx].axis("off")
+        ax[1, col_idx].set_xlim(*AIRFOIL_XLIM)
+        ax[1, col_idx].set_ylim(*AIRFOIL_YLIM)
+
+        if col_idx == 0:
+            curr_xy = sdf_to_airfoil_points_xy(curr_sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
+            if curr_xy is not None:
+                ax[1, col_idx].plot(curr_xy[0], curr_xy[1], color="black", linewidth=1.8)
+        elif col_idx == 1:
+            next_xy = sdf_to_airfoil_points_xy(next_sdf_img, spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=False)
+            if next_xy is not None:
+                ax[1, col_idx].plot(next_xy[0], next_xy[1], color="black", linewidth=1.8)
+        elif col_idx == 2:
+            if pred_xy is not None:
+                ax[1, col_idx].plot(pred_xy[0], pred_xy[1], color="#9467bd", linewidth=1.8)
+        else:
+            near_xy = _near_zero_points_xy(sdf_img, spec)
+            if near_xy is not None:
+                ax[1, col_idx].scatter(near_xy[0], near_xy[1], s=4, color="#9467bd", alpha=0.45)
+
+    alpha_true = float(c_sample[0, 3])
+    alpha_pred = float(alpha_next.detach().cpu().view(-1)[0].item())
+    delta_true_norm = float(torch.norm(delta_z_true).item())
+    delta_pred_norm = float(torch.norm(delta_z_pred).item())
+    delta_ratio = delta_pred_norm / max(delta_true_norm, 1e-8)
+    fig.suptitle(
+        f"step debug idx={idx} | alpha true={alpha_true:.3f} alpha pred={alpha_pred:.3f} | "
+        f"delta ratio={delta_ratio:.3f}",
+        fontsize=13,
+    )
     plt.savefig(plot_dir / filename, dpi=220)
     plt.close(fig)
 
@@ -1213,9 +1342,16 @@ def plot_true_vs_generated_airfoils_a_new(
     filename: str,
     n_samples: int = 5,
     seed: int = 42,
+    selected_indices=None,
 ):
-    n_samples = max(1, min(n_samples, len(target_sdf_test)))
-    idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
+    if selected_indices is not None:
+        idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
+        idx = np.clip(idx, 0, len(target_sdf_test) - 1)
+        idx = np.unique(idx)
+        n_samples = len(idx)
+    else:
+        n_samples = max(1, min(n_samples, len(target_sdf_test)))
+        idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
 
     init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
     target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)

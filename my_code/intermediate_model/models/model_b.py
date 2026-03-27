@@ -18,6 +18,7 @@ from plotting.plotting import (
     plot_latent_chain_b,
     plot_reverse_diffusion_b,
     plot_sdf_autoencoder_reconstructions,
+    plot_step_debug_b,
     plot_training_curves,
     plot_true_vs_generated_airfoils_b,
 )
@@ -411,7 +412,7 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, step_scal
 
     for _ in range(max_steps):
         c_curr[:, 3:4] = alpha_curr
-        delta_z_pred_norm, alpha_next = sampler.sample(model=model, x0_cond=z_curr, c=c_curr, alpha_start=alpha_curr)
+        delta_z_pred_norm, alpha_next = sampler.sample(model=model, x0_cond=z_curr, c=c_curr, alpha_start=None)
         delta_z_pred = delta_z_pred_norm * delta_scale
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
@@ -720,6 +721,23 @@ def main(prepared):
                         if idx_i not in chain_indices:
                             chain_indices.append(idx_i)
                 for chain_idx in chain_indices:
+                    plot_step_debug_b(
+                        current_sdf=test_trajectory["pair_curr_sdf_np"],
+                        next_sdf=test_trajectory["pair_next_sdf_np"],
+                        c_test=test_trajectory["pair_conditions_np"],
+                        sdf_model=sdf_model,
+                        sampler=sampler,
+                        unet=unet,
+                        spec=spec,
+                        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                        plot_dir=plot_dir,
+                        device=device,
+                        filename=f"step_debug_b_idx{chain_idx:03d}.png",
+                        idx=chain_idx,
+                        step_scale=STEP_SCALE,
+                        step_clip=STEP_CLIP,
+                        delta_scale=latent_delta_scale,
+                    )
                     plot_latent_chain_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],
                         next_sdf=test_trajectory["pair_next_sdf_np"],

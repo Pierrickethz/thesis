@@ -540,6 +540,7 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_airfoils_a_new.png",
                 seed=SEED,
+                selected_indices=[108, 67, 139, 119, 42],
             )
             plot_latent_chain_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
