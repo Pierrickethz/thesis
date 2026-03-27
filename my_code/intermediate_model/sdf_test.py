@@ -87,6 +87,31 @@ def xy_roundtrip_metrics(original_xy: np.ndarray, recon_xy: np.ndarray | None, n
     }
 
 
+def chamfer_distance_xy(original_xy: np.ndarray, recon_xy: np.ndarray | None, n_points: int = 256) -> dict | None:
+    if recon_xy is None:
+        return None
+
+    orig_resampled = resample_curve_xy(original_xy, n_points=n_points)
+    recon_resampled = resample_curve_xy(recon_xy, n_points=n_points)
+    if orig_resampled is None or recon_resampled is None:
+        return None
+
+    orig_pts = orig_resampled.T
+    recon_pts = recon_resampled.T
+    pairwise_sq = np.sum((orig_pts[:, None, :] - recon_pts[None, :, :]) ** 2, axis=2)
+    orig_to_recon_sq = np.min(pairwise_sq, axis=1)
+    recon_to_orig_sq = np.min(pairwise_sq, axis=0)
+    chamfer_sq = 0.5 * (orig_to_recon_sq.mean() + recon_to_orig_sq.mean())
+
+    return {
+        "chamfer_l2_sq": float(chamfer_sq),
+        "chamfer_l2": float(np.sqrt(chamfer_sq)),
+        "orig_to_recon_mean_l2": float(np.mean(np.sqrt(orig_to_recon_sq))),
+        "recon_to_orig_mean_l2": float(np.mean(np.sqrt(recon_to_orig_sq))),
+        "resample_points": int(n_points),
+    }
+
+
 def parse_compare_preset(text: str) -> dict:
     parts = text.split(",")
     if len(parts) != 4:
@@ -311,6 +336,7 @@ def main() -> None:
                 "label": label,
                 "stats": sdf_stats(sdf),
                 "xy_metrics": xy_roundtrip_metrics(airfoil_xy, recon_xy),
+                "chamfer_metrics": chamfer_distance_xy(airfoil_xy, recon_xy),
             })
 
         save_path = args.output_dir / f"sdf_roundtrip_compare_{args.split}_{args.index}.png"
@@ -325,6 +351,7 @@ def main() -> None:
             else:
                 print("Reconstruction shape:", result["recon_xy"].shape)
                 print("XY roundtrip metrics:", result["xy_metrics"])
+                print("Chamfer metrics:", result["chamfer_metrics"])
     else:
         spec = build_sdf_spec_from_airfoil(
             airfoil_xy,
@@ -371,6 +398,7 @@ def main() -> None:
         else:
             print("Reconstruction shape:", recon_xy.shape)
             print("XY roundtrip metrics:", xy_roundtrip_metrics(airfoil_xy, recon_xy))
+            print("Chamfer metrics:", chamfer_distance_xy(airfoil_xy, recon_xy))
 
 
 if __name__ == "__main__":
