@@ -810,9 +810,17 @@ def main(prepared):
                 c_next_analysis = torch.from_numpy(
                     np.asarray(test_trajectory["case_final_conditions_np"][analysis_case_idx:analysis_case_idx + 1], dtype=np.float32)
                 ).to(device).float()
+                if torch.is_tensor(latent_delta_mean):
+                    latent_delta_mean_analysis = latent_delta_mean.to(device=device, dtype=torch.float32)
+                else:
+                    latent_delta_mean_analysis = torch.tensor(latent_delta_mean, device=device, dtype=torch.float32)
+                if torch.is_tensor(latent_delta_scale):
+                    latent_delta_scale_analysis = latent_delta_scale.to(device=device, dtype=torch.float32)
+                else:
+                    latent_delta_scale_analysis = torch.tensor(latent_delta_scale, device=device, dtype=torch.float32)
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
-                delta_z_true_norm = ((z_next_analysis - z_curr_analysis) - latent_delta_mean) / latent_delta_scale
+                delta_z_true_norm = ((z_next_analysis - z_curr_analysis) - latent_delta_mean_analysis) / latent_delta_scale_analysis
                 delta_z_sampled_norm, alpha_analysis, analysis_debug = predict_delta_transition_b(
                     unet=unet,
                     sampler=sampler,
@@ -820,7 +828,7 @@ def main(prepared):
                     c_transition=build_transition_conditions(c_analysis, c_next_analysis),
                     alpha_target=c_next_analysis[:, 3:4],
                 )
-                delta_z_sampled = delta_z_sampled_norm * latent_delta_scale + latent_delta_mean
+                delta_z_sampled = delta_z_sampled_norm * latent_delta_scale_analysis + latent_delta_mean_analysis
                 z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
                 x_next_sampled, _, _ = sdf_model.decode_z(z_next_sampled)
                 print(
