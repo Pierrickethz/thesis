@@ -5,12 +5,10 @@ import json
 import random
 import sys
 from pathlib import Path
-
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
-
 from components import SDF, sampler2D_a, unet2D_a
 from metrics.model_b_metrics import evaluate_block_a_b, save_rows_to_csv, test_evaluation_b
 from plotting.plotting_b import (
@@ -302,9 +300,10 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         train_next_sdf_mse_sum = 0.0
         train_next_sdf_mae_sum = 0.0
         n_train = 0
+        train_debug_line = None
 
         #train loop
-        for x_curr, c_batch, x_next, c_next_batch in train_loader:
+        for batch_idx, (x_curr, c_batch, x_next, c_next_batch) in enumerate(train_loader):
             x_curr = x_curr.to(device).float()
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
@@ -364,6 +363,24 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             train_next_sdf_mae_sum += F.l1_loss(pred_next_sdf, x_next, reduction="sum").item()
             n_train += bs
 
+            if batch_idx == 0:
+                sample_idx = 0
+                train_debug_line = (
+                    f"train_dbg zc={torch.norm(z_curr[sample_idx]).item():.3e}"
+                    f" zn={torch.norm(z_next[sample_idx]).item():.3e}"
+                    f" dz_raw={torch.norm((z_next[sample_idx] - z_curr[sample_idx])).item():.3e}"
+                    f" scale={latent_delta_scale:.3e}"
+                    f" dz_norm={torch.norm(delta_z[sample_idx]).item():.3e}"
+                    f" dz_noisy={torch.norm(delta_noisy_z[sample_idx]).item():.3e}"
+                    f" noise={torch.norm(z_next_noise[sample_idx]).item():.3e}"
+                    f" noise_pred={torch.norm(z_next_noise_pred[sample_idx]).item():.3e}"
+                    f" dz_pred={torch.norm(delta_z_pred[sample_idx]).item():.3e}"
+                    f" dz_pred_rescaled={torch.norm(delta_z_pred[sample_idx] * latent_delta_scale).item():.3e}"
+                    f" pred_lat_step={torch.norm((pred_next_latent[sample_idx] - z_curr[sample_idx])).item():.3e}"
+                    f" true_sdf_step={torch.norm((x_next[sample_idx] - x_curr[sample_idx])).item():.3e}"
+                    f" pred_sdf_step={torch.norm((pred_next_sdf[sample_idx] - x_curr[sample_idx])).item():.3e}"
+                )
+
         history["train_total"].append(train_total / max(1, n_train))
         history["train_x"].append(train_x / max(1, n_train))
         history["train_alpha"].append(train_alpha / max(1, n_train))
@@ -386,8 +403,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_next_sdf_mse_sum = 0.0
         val_next_sdf_mae_sum = 0.0
         n_val = 0
+        val_debug_line = None
         with torch.no_grad():
-            for x_curr, c_batch, x_next, c_next_batch in val_loader:
+            for batch_idx, (x_curr, c_batch, x_next, c_next_batch) in enumerate(val_loader):
 
                 x_curr = x_curr.to(device).float()
                 c_batch = c_batch.to(device).float()
@@ -440,6 +458,24 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 val_next_sdf_mae_sum += F.l1_loss(pred_next_sdf, x_next, reduction="sum").item()
                 n_val += bs
 
+                if batch_idx == 0:
+                    sample_idx = 0
+                    val_debug_line = (
+                        f"val_dbg zc={torch.norm(z_curr[sample_idx]).item():.3e}"
+                        f" zn={torch.norm(z_next[sample_idx]).item():.3e}"
+                        f" dz_raw={torch.norm((z_next[sample_idx] - z_curr[sample_idx])).item():.3e}"
+                        f" scale={latent_delta_scale:.3e}"
+                        f" dz_norm={torch.norm(delta_z[sample_idx]).item():.3e}"
+                        f" dz_noisy={torch.norm(delta_noisy_z[sample_idx]).item():.3e}"
+                        f" noise={torch.norm(z_next_noise[sample_idx]).item():.3e}"
+                        f" noise_pred={torch.norm(z_next_noise_pred[sample_idx]).item():.3e}"
+                        f" dz_pred={torch.norm(delta_z_pred[sample_idx]).item():.3e}"
+                        f" dz_pred_rescaled={torch.norm(delta_z_pred[sample_idx] * latent_delta_scale).item():.3e}"
+                        f" pred_lat_step={torch.norm((pred_next_latent[sample_idx] - z_curr[sample_idx])).item():.3e}"
+                        f" true_sdf_step={torch.norm((x_next[sample_idx] - x_curr[sample_idx])).item():.3e}"
+                        f" pred_sdf_step={torch.norm((pred_next_sdf[sample_idx] - x_curr[sample_idx])).item():.3e}"
+                    )
+
         history["val_total"].append(val_total / max(1, n_val))
         history["val_x"].append(val_x / max(1, n_val))
         history["val_alpha"].append(val_alpha / max(1, n_val))
@@ -459,6 +495,10 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             f" | val_next_mse {history['val_next_sdf_mse'][-1]:.3e}",
             end=""
         )
+        if train_debug_line is not None:
+            print(f" | {train_debug_line}", end="")
+        if val_debug_line is not None:
+            print(f" | {val_debug_line}", end="")
 
     print()
     return history
