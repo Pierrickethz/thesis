@@ -12,8 +12,8 @@ import pandas as pd
 from components import SDF
 
 
-DEFAULT_H = 128
-DEFAULT_W = 128
+DEFAULT_H = 64
+DEFAULT_W = 64
 DEFAULT_CLAMP = 0.05
 DEFAULT_PAD_X_FRAC = 0.05
 DEFAULT_PAD_Y_FRAC = 0.10
