@@ -20,6 +20,10 @@ def reconstruct_clean_alpha(alpha_noisy, alpha_noise_pred, t, schedule_alpha):
     return (alpha_noisy - torch.sqrt(1.0 - alpha_bar_t) * alpha_noise_pred) / torch.sqrt(alpha_bar_t)
 
 
+def normalize_alpha_tensor(alpha_raw, alpha_mean, alpha_scale):
+    return torch.clamp((alpha_raw - alpha_mean) / alpha_scale, -1.0, 1.0)
+
+
 @torch.no_grad()
 def predict_delta_transition_b(
     unet,
@@ -159,6 +163,8 @@ def test_evaluation_b(
     T: int,
     latent_delta_scale: float,
     latent_delta_mean: float = 0.0,
+    alpha_scale: float = 1.0,
+    alpha_mean: float = 0.0,
 ):
     unet.eval()
     sdf_model.eval()
@@ -170,6 +176,14 @@ def test_evaluation_b(
         latent_delta_scale_t = latent_delta_scale.to(device=device, dtype=torch.float32)
     else:
         latent_delta_scale_t = torch.tensor(latent_delta_scale, device=device, dtype=torch.float32)
+    if torch.is_tensor(alpha_mean):
+        alpha_mean_t = alpha_mean.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_mean_t = torch.tensor(alpha_mean, device=device, dtype=torch.float32).view(1, 1)
+    if torch.is_tensor(alpha_scale):
+        alpha_scale_t = alpha_scale.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_scale_t = torch.tensor(alpha_scale, device=device, dtype=torch.float32).view(1, 1)
     test_total = 0.0
     test_x = 0.0
     test_alpha = 0.0
@@ -182,8 +196,12 @@ def test_evaluation_b(
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
             c_next_batch = c_next_batch.to(device).float()
-            alpha_next = c_next_batch[:, 3:4]
-            c_transition = build_transition_conditions(c_batch, c_next_batch)
+            c_batch_norm = c_batch.clone()
+            c_next_batch_norm = c_next_batch.clone()
+            c_batch_norm[:, 3:4] = normalize_alpha_tensor(c_batch_norm[:, 3:4], alpha_mean_t, alpha_scale_t)
+            c_next_batch_norm[:, 3:4] = normalize_alpha_tensor(c_next_batch_norm[:, 3:4], alpha_mean_t, alpha_scale_t)
+            alpha_next = c_next_batch_norm[:, 3:4]
+            c_transition = build_transition_conditions(c_batch_norm, c_next_batch_norm)
 
             z_curr = sdf_model.encode_sdf(x_curr)
             z_next = sdf_model.encode_sdf(x_next)
@@ -261,6 +279,8 @@ def evaluate_block_a_b(
     batch_size: int = 32,
     delta_scale: float = 1.0,
     delta_shift: float = 0.0,
+    alpha_scale: float = 1.0,
+    alpha_shift: float = 0.0,
 ):
     unet.eval()
 
@@ -314,6 +334,8 @@ def evaluate_block_a_b(
                 step_clip=step_clip,
                 delta_scale=delta_scale,
                 delta_shift=delta_shift,
+                alpha_scale=alpha_scale,
+                alpha_shift=alpha_shift,
             )
 
             if len(trajectory) <= 1:

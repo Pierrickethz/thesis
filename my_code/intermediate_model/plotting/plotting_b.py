@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from pathlib import Path
 from scipy.ndimage import zoom
+from components import SDF
 from metrics.model_b_metrics import predict_delta_transition_b
 
 try:
@@ -16,6 +17,23 @@ except Exception:
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 BOUNDARY_EPS = 0.01
+
+
+def _normalize_alpha_tensor(alpha_raw, alpha_shift, alpha_scale):
+    return torch.clamp((alpha_raw - alpha_shift) / alpha_scale, -1.0, 1.0)
+
+
+def _denormalize_alpha_tensor(alpha_norm, alpha_shift, alpha_scale):
+    return alpha_norm * alpha_scale + alpha_shift
+
+
+def _normalize_condition_alpha(c_tensor, alpha_shift, alpha_scale):
+    c_norm = c_tensor.clone()
+    if c_norm.shape[1] >= 4:
+        c_norm[:, 3:4] = _normalize_alpha_tensor(c_norm[:, 3:4], alpha_shift, alpha_scale)
+    if c_norm.shape[1] >= 8:
+        c_norm[:, 7:8] = _normalize_alpha_tensor(c_norm[:, 7:8], alpha_shift, alpha_scale)
+    return c_norm
 
 
 def plot_near_zero_band(ax, sdf_img, spec):
@@ -89,6 +107,21 @@ def _plot_sdf_contours_panel(
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
 
+    pts = SDF.sdf_to_airfoil_points_xy(
+        sdf_img,
+        spec=spec,
+        level=0.0,
+        min_points=10,
+        upsample_factor=8,
+        return_all_contours=False,
+    )
+    if pts is not None:
+        if contour_points_only:
+            ax.scatter(pts[0], pts[1], s=5, color=color, alpha=0.9)
+        else:
+            ax.plot(pts[0], pts[1], color=color, linewidth=1.7, alpha=0.95)
+        return
+
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
@@ -152,31 +185,15 @@ def _plot_sdf_snapshot_row(
     )
     ax_top.set_title(title)
     ax_top.axis("off")
-
-    if show_all_contours:
-        _plot_sdf_contours_panel(
-            ax_bottom,
-            sdf_img,
-            spec,
-            color=color,
-            contour_points_only=contour_points_only,
-            max_contours=max_contours,
-            show_near_zero_xy=show_near_zero_xy,
-        )
-        if overlay_near_zero:
-            plot_near_zero_band(ax_bottom, sdf_img, spec)
-    else:
-        _plot_sdf_contours_panel(
-            ax_bottom,
-            sdf_img,
-            spec,
-            color=color,
-            contour_points_only=False,
-            max_contours=max_contours,
-            show_near_zero_xy=True,
-        )
-        if overlay_near_zero:
-            plot_near_zero_band(ax_bottom, sdf_img, spec)
+    _plot_sdf_contours_panel(
+        ax_bottom,
+        sdf_img,
+        spec,
+        color=color,
+        contour_points_only=False,
+        max_contours=max_contours,
+        show_near_zero_xy=False,
+    )
     return im
 
 
@@ -379,7 +396,8 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
 def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
                              snapshot_steps=(150, 60, 20, 0), step_clip=None,
-                             delta_scale: float = 1.0, delta_shift: float = 0.0):
+                             delta_scale: float = 1.0, delta_shift: float = 0.0,
+                             alpha_scale: float = 1.0, alpha_shift: float = 0.0):
     if torch.is_tensor(delta_shift):
         delta_shift_t = delta_shift.to(device=x_curr.device, dtype=torch.float32)
     else:
@@ -388,12 +406,21 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         delta_scale_t = delta_scale.to(device=x_curr.device, dtype=torch.float32)
     else:
         delta_scale_t = torch.tensor(delta_scale, device=x_curr.device, dtype=torch.float32)
+    if torch.is_tensor(alpha_shift):
+        alpha_shift_t = alpha_shift.to(device=x_curr.device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_shift_t = torch.tensor(alpha_shift, device=x_curr.device, dtype=torch.float32).view(1, 1)
+    if torch.is_tensor(alpha_scale):
+        alpha_scale_t = alpha_scale.to(device=x_curr.device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_scale_t = torch.tensor(alpha_scale, device=x_curr.device, dtype=torch.float32).view(1, 1)
     with torch.no_grad():
+        c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
         x_curr_latent = sdf_model.encode_sdf(x_curr)
         x_next_latent = sdf_model.encode_sdf(x_next_true)
         delta_true_norm = ((x_next_latent - x_curr_latent) - delta_shift_t) / delta_scale_t
         delta_true_norm = torch.clamp(delta_true_norm, -1.0, 1.0)
-        alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
+        alpha_target = c_tensor_norm[:, 7:8] if c_tensor_norm.shape[1] >= 8 else c_tensor_norm[:, 3:4]
 
     valid_steps = []
     step_labels = {}
@@ -432,7 +459,7 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
             unet=unet,
             sampler=sampler,
             z_curr=x_curr_latent,
-            c_transition=c_tensor,
+            c_transition=c_tensor_norm,
             alpha_target=alpha_target,
             t_index=step,
         )
@@ -518,6 +545,8 @@ def plot_latent_chain_b(
     idx: int = 0,
     delta_scale: float = 1.0,
     delta_shift: float = 0.0,
+    alpha_scale: float = 1.0,
+    alpha_shift: float = 0.0,
     forward_steps=(0, 20, 30, 60, 150),
     reverse_steps=(150, 60, 30, 20, 0),
     seed: int = 0,
@@ -539,6 +568,15 @@ def plot_latent_chain_b(
         delta_scale_t = delta_scale.to(device=device, dtype=torch.float32)
     else:
         delta_scale_t = torch.tensor(delta_scale, device=device, dtype=torch.float32)
+    if torch.is_tensor(alpha_shift):
+        alpha_shift_t = alpha_shift.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_shift_t = torch.tensor(alpha_shift, device=device, dtype=torch.float32).view(1, 1)
+    if torch.is_tensor(alpha_scale):
+        alpha_scale_t = alpha_scale.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_scale_t = torch.tensor(alpha_scale, device=device, dtype=torch.float32).view(1, 1)
+    c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
 
     with torch.no_grad():
         curr_latent = sdf_model.encode_sdf(curr_tensor)
@@ -583,7 +621,7 @@ def plot_latent_chain_b(
     gen_delta_latent, _, snapshots = sampler.sample(
         model=unet,
         x0_cond=curr_latent,
-        c=c_tensor,
+        c=c_tensor_norm,
         alpha_start=None,
         snapshot_steps=valid_reverse,
         return_snapshots=True,
@@ -724,6 +762,8 @@ def plot_step_debug_b(
     step_clip=None,
     delta_scale: float = 1.0,
     delta_shift: float = 0.0,
+    alpha_scale: float = 1.0,
+    alpha_shift: float = 0.0,
 ):
     idx = max(0, min(idx, len(next_sdf) - 1))
     curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
@@ -742,22 +782,32 @@ def plot_step_debug_b(
         delta_scale_t = delta_scale.to(device=device, dtype=torch.float32)
     else:
         delta_scale_t = torch.tensor(delta_scale, device=device, dtype=torch.float32)
+    if torch.is_tensor(alpha_shift):
+        alpha_shift_t = alpha_shift.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_shift_t = torch.tensor(alpha_shift, device=device, dtype=torch.float32).view(1, 1)
+    if torch.is_tensor(alpha_scale):
+        alpha_scale_t = alpha_scale.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_scale_t = torch.tensor(alpha_scale, device=device, dtype=torch.float32).view(1, 1)
 
     with torch.no_grad():
+        c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
         z_curr = sdf_model.encode_sdf(curr_tensor)
         z_next = sdf_model.encode_sdf(next_tensor)
         delta_z_true = ((z_next - z_curr) - delta_shift_t) / delta_scale_t
         delta_z_true = torch.clamp(delta_z_true, -1.0, 1.0)
-        alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
-        delta_z_pred_norm, alpha_next, _ = predict_delta_transition_b(
+        alpha_target = c_tensor_norm[:, 7:8] if c_tensor_norm.shape[1] >= 8 else c_tensor_norm[:, 3:4]
+        delta_z_pred_norm, alpha_next_norm, _ = predict_delta_transition_b(
             unet=unet,
             sampler=sampler,
             z_curr=z_curr,
-            c_transition=c_tensor,
+            c_transition=c_tensor_norm,
             alpha_target=alpha_target,
         )
         delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
         delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
+        alpha_next = _denormalize_alpha_tensor(alpha_next_norm.view(-1, 1), alpha_shift_t, alpha_scale_t)
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
@@ -1065,14 +1115,7 @@ def plot_latent_chain_a_new(
         ax[contour_xy_row, col].axis("off")
         ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
         ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
-        contours_xy = _all_contours_xy(sdf_img, spec=spec, min_points=3, upsample_factor=1, max_contours=5)
-        if contours_xy:
-            for contour_xy in contours_xy:
-                ax[contour_xy_row, col].plot(contour_xy[0], contour_xy[1], color="#9467bd", linewidth=1.4, alpha=0.95)
-        else:
-            near_xy = _near_zero_points_xy(sdf_img, spec)
-            if near_xy is not None:
-                ax[contour_xy_row, col].scatter(near_xy[0], near_xy[1], s=4, color="#9467bd", alpha=0.45)
+        _plot_sdf_contours_panel(ax[contour_xy_row, col], sdf_img, spec, color="#9467bd", show_near_zero_xy=False)
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
@@ -1154,6 +1197,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
                                       step_scale: float, max_steps: int, stop_threshold: float,
                                       step_clip=None, n_samples: int = 5, seed: int = 42,
                                       delta_scale: float = 1.0, delta_shift: float = 0.0,
+                                      alpha_scale: float = 1.0, alpha_shift: float = 0.0,
                                       intermediate_steps=(), selected_indices=None):
     if selected_indices is not None:
         idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
@@ -1184,6 +1228,8 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
         step_clip=step_clip,
         delta_scale=delta_scale,
         delta_shift=delta_shift,
+        alpha_scale=alpha_scale,
+        alpha_shift=alpha_shift,
     )
     final_pred_np = final_pred.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
@@ -1518,7 +1564,8 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
                                step_scale: float, max_steps: int, stop_threshold: float,
                                step_clip=None, n_samples: int = 4, seed: int = 42,
                                step_compression: int = 3,
-                               delta_scale: float = 1.0, delta_shift: float = 0.0):
+                               delta_scale: float = 1.0, delta_shift: float = 0.0,
+                               alpha_scale: float = 1.0, alpha_shift: float = 0.0):
     n_samples = max(1, min(n_samples, len(init_sdf)))
     idx = np.random.RandomState(seed).choice(len(init_sdf), size=n_samples, replace=False)
 
@@ -1540,6 +1587,8 @@ def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_air
         step_clip=step_clip,
         delta_scale=delta_scale,
         delta_shift=delta_shift,
+        alpha_scale=alpha_scale,
+        alpha_shift=alpha_shift,
     )
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
 

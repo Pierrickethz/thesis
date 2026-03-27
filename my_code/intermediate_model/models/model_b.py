@@ -198,6 +198,31 @@ def compute_latent_delta_normalization(sdf_model, current_sdf_np, next_sdf_np, d
     return delta_mean.detach().cpu(), max_abs.detach().cpu()
 
 
+def compute_alpha_normalization(current_conditions_np, next_conditions_np):
+    curr_alpha = np.asarray(current_conditions_np, dtype=np.float32)[:, 3:4]
+    next_alpha = np.asarray(next_conditions_np, dtype=np.float32)[:, 3:4]
+    alpha_all = np.concatenate([curr_alpha, next_alpha], axis=0)
+    alpha_mean = torch.from_numpy(alpha_all.mean(axis=0).astype(np.float32))
+    alpha_centered = np.abs(alpha_all - alpha_mean.numpy().reshape(1, -1))
+    alpha_scale = torch.from_numpy(np.maximum(alpha_centered.max(axis=0), 1e-6).astype(np.float32))
+    return alpha_mean, alpha_scale
+
+
+def normalize_alpha_tensor(alpha_raw, alpha_mean, alpha_scale):
+    return torch.clamp((alpha_raw - alpha_mean) / alpha_scale, -1.0, 1.0)
+
+
+def denormalize_alpha_tensor(alpha_norm, alpha_mean, alpha_scale):
+    return alpha_norm * alpha_scale + alpha_mean
+
+
+def normalize_condition_alpha(c_tensor, alpha_mean, alpha_scale):
+    c_norm = c_tensor.clone()
+    if c_norm.shape[1] >= 4:
+        c_norm[:, 3:4] = normalize_alpha_tensor(c_norm[:, 3:4], alpha_mean, alpha_scale)
+    return c_norm
+
+
 def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
     alpha_bar_t = schedule_x.get(schedule_x.alpha_bars, t, delta_noisy_z.shape)
     return (delta_noisy_z - torch.sqrt(1.0 - alpha_bar_t) * z_next_noise_pred) / torch.sqrt(alpha_bar_t)
@@ -205,7 +230,8 @@ def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
 
 def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_path: Path,
                           history_path: Path, device: str, T: int, num_epochs: int, lr: float,
-                          sdf_model, latent_delta_scale: float, latent_delta_mean: float = 0.0):
+                          sdf_model, latent_delta_scale: float, latent_delta_mean: float = 0.0,
+                          alpha_scale: float = 1.0, alpha_mean: float = 0.0):
     #history
     if torch.is_tensor(latent_delta_mean):
         latent_delta_mean_t = latent_delta_mean.to(device=device, dtype=torch.float32)
@@ -215,6 +241,14 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         latent_delta_scale_t = latent_delta_scale.to(device=device, dtype=torch.float32)
     else:
         latent_delta_scale_t = torch.tensor(latent_delta_scale, device=device, dtype=torch.float32)
+    if torch.is_tensor(alpha_mean):
+        alpha_mean_t = alpha_mean.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_mean_t = torch.tensor(alpha_mean, device=device, dtype=torch.float32).view(1, 1)
+    if torch.is_tensor(alpha_scale):
+        alpha_scale_t = alpha_scale.to(device=device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_scale_t = torch.tensor(alpha_scale, device=device, dtype=torch.float32).view(1, 1)
     norm_shift_abs_mean = float(latent_delta_mean_t.abs().mean().item())
     norm_scale_min = float(latent_delta_scale_t.min().item())
     norm_scale_max = float(latent_delta_scale_t.max().item())
@@ -275,8 +309,10 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             c_batch = c_batch.to(device).float()
             x_next = x_next.to(device).float()
             c_next_batch = c_next_batch.to(device).float()
-            alpha_next = c_next_batch[:, 3:4]
-            c_transition = build_transition_conditions(c_batch, c_next_batch)
+            c_batch_norm = normalize_condition_alpha(c_batch, alpha_mean_t, alpha_scale_t)
+            c_next_batch_norm = normalize_condition_alpha(c_next_batch, alpha_mean_t, alpha_scale_t)
+            alpha_next = c_next_batch_norm[:, 3:4]
+            c_transition = build_transition_conditions(c_batch_norm, c_next_batch_norm)
 
             with torch.no_grad():
                 z_curr = sdf_model.encode_sdf(x_curr)
@@ -384,8 +420,10 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 c_batch = c_batch.to(device).float()
                 x_next = x_next.to(device).float()
                 c_next_batch = c_next_batch.to(device).float()
-                alpha_next = c_next_batch[:, 3:4]
-                c_transition = build_transition_conditions(c_batch, c_next_batch)
+                c_batch_norm = normalize_condition_alpha(c_batch, alpha_mean_t, alpha_scale_t)
+                c_next_batch_norm = normalize_condition_alpha(c_next_batch, alpha_mean_t, alpha_scale_t)
+                alpha_next = c_next_batch_norm[:, 3:4]
+                c_transition = build_transition_conditions(c_batch_norm, c_next_batch_norm)
 
                 z_curr = sdf_model.encode_sdf(x_curr)
                 z_next = sdf_model.encode_sdf(x_next)
@@ -489,6 +527,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
 def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, step_scale,
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
                                  delta_scale: float = 1.0, delta_shift: float = 0.0,
+                                 alpha_scale: float = 1.0, alpha_shift: float = 0.0,
                                  return_debug: bool = False):
     x_curr_sdf = x_seed.clone()
     z_curr = sdf_model.encode_sdf(x_curr_sdf)
@@ -506,19 +545,31 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
         delta_scale_t = delta_scale.to(device=z_curr.device, dtype=torch.float32)
     else:
         delta_scale_t = torch.tensor(delta_scale, device=z_curr.device, dtype=torch.float32)
+    if torch.is_tensor(alpha_shift):
+        alpha_shift_t = alpha_shift.to(device=z_curr.device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_shift_t = torch.tensor(alpha_shift, device=z_curr.device, dtype=torch.float32).view(1, 1)
+    if torch.is_tensor(alpha_scale):
+        alpha_scale_t = alpha_scale.to(device=z_curr.device, dtype=torch.float32).view(1, 1)
+    else:
+        alpha_scale_t = torch.tensor(alpha_scale, device=z_curr.device, dtype=torch.float32).view(1, 1)
+    c_curr_norm = normalize_condition_alpha(c_curr, alpha_shift_t, alpha_scale_t)
+    c_goal_norm = normalize_condition_alpha(c_goal, alpha_shift_t, alpha_scale_t)
+    alpha_curr = c_curr_norm[:, 3:4].clone()
 
     for step_idx in range(max_steps):
-        c_curr[:, 3:4] = alpha_curr
-        c_transition = build_transition_conditions(c_curr, c_goal)
-        delta_z_pred_norm, alpha_next, step_debug = predict_delta_transition_b(
+        c_curr_norm[:, 3:4] = alpha_curr
+        c_transition = build_transition_conditions(c_curr_norm, c_goal_norm)
+        delta_z_pred_norm, alpha_next_norm, step_debug = predict_delta_transition_b(
             unet=model,
             sampler=sampler,
             z_curr=z_curr,
             c_transition=c_transition,
-            alpha_target=c_goal[:, 3:4],
+            alpha_target=c_goal_norm[:, 3:4],
         )
         delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
         delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
+        alpha_next = denormalize_alpha_tensor(alpha_next_norm.view(-1, 1), alpha_shift_t, alpha_scale_t)
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
@@ -533,7 +584,7 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
                     "delta_pred_norm": float(torch.norm(delta_z_pred).item()),
                     "delta_pred_abs_mean": step_debug["delta_pred_abs_mean"],
                     "delta_pred_abs_max": step_debug["delta_pred_abs_max"],
-                    "alpha_curr": float(alpha_curr.view(-1)[0].item()),
+                    "alpha_curr": float(denormalize_alpha_tensor(alpha_curr.view(-1, 1), alpha_shift_t, alpha_scale_t).view(-1)[0].item()),
                     "alpha_next": float(alpha_next.view(-1)[0].item()),
                     "x_step_norm": float(torch.norm(x_next_pred - x_curr_sdf).item()),
                     "z_step_norm": float(torch.norm(z_next - z_curr).item()),
@@ -541,7 +592,7 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
             )
         x_curr_sdf = x_next_pred
         z_curr = z_next
-        alpha_curr = alpha_next.view(-1, 1)
+        alpha_curr = alpha_next_norm.view(-1, 1)
         trajectory.append(x_curr_sdf.clone())
 
         step_norm = (step_scale * delta_z_pred).flatten(1).norm(dim=1).mean().item()
@@ -641,6 +692,10 @@ def main(prepared):
             device=device,
             batch_size=SDF_AE_BATCH_SIZE,
         )
+        alpha_mean, alpha_scale = compute_alpha_normalization(
+            current_conditions_np=train_trajectory["pair_conditions_np"][train_idx],
+            next_conditions_np=train_trajectory["pair_next_conditions_np"][train_idx],
+        )
         latent_delta_scale *= LATENT_DELTA_SCALE_MULTIPLIER
         latent_delta_shift_abs_mean = float(latent_delta_mean.abs().mean().item())
         latent_delta_shift_min = float(latent_delta_mean.min().item())
@@ -654,6 +709,12 @@ def main(prepared):
             f"scale_min={latent_delta_scale_min:.6e} "
             f"scale_max={latent_delta_scale_max:.6e} "
             f"(multiplier={LATENT_DELTA_SCALE_MULTIPLIER:.3f})"
+        )
+        alpha_shift_mean = float(alpha_mean.view(-1)[0].item())
+        alpha_scale_value = float(alpha_scale.view(-1)[0].item())
+        print(
+            f"Model B alpha normalization: shift={alpha_shift_mean:.6e} "
+            f"scale={alpha_scale_value:.6e}"
         )
 
         train_dataset = TrajectoryStepDataset(
@@ -711,6 +772,8 @@ def main(prepared):
             sdf_model=sdf_model,
             latent_delta_scale=latent_delta_scale,
             latent_delta_mean=latent_delta_mean,
+            alpha_scale=alpha_scale,
+            alpha_mean=alpha_mean,
         )
 
         save_json(history, metrics_dir / "training_history_b.json")
@@ -724,6 +787,8 @@ def main(prepared):
             T,
             latent_delta_scale,
             latent_delta_mean=latent_delta_mean,
+            alpha_scale=alpha_scale,
+            alpha_mean=alpha_mean,
         )
         test_metrics["step_scale"] = STEP_SCALE
         test_metrics["delta_scale_min"] = latent_delta_scale_min
@@ -767,6 +832,8 @@ def main(prepared):
             batch_size=BATCH_SIZE,
             delta_scale=latent_delta_scale,
             delta_shift=latent_delta_mean,
+            alpha_scale=alpha_scale,
+            alpha_shift=alpha_mean,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
@@ -818,16 +885,27 @@ def main(prepared):
                     latent_delta_scale_analysis = latent_delta_scale.to(device=device, dtype=torch.float32)
                 else:
                     latent_delta_scale_analysis = torch.tensor(latent_delta_scale, device=device, dtype=torch.float32)
+                if torch.is_tensor(alpha_mean):
+                    alpha_mean_analysis = alpha_mean.to(device=device, dtype=torch.float32).view(1, 1)
+                else:
+                    alpha_mean_analysis = torch.tensor(alpha_mean, device=device, dtype=torch.float32).view(1, 1)
+                if torch.is_tensor(alpha_scale):
+                    alpha_scale_analysis = alpha_scale.to(device=device, dtype=torch.float32).view(1, 1)
+                else:
+                    alpha_scale_analysis = torch.tensor(alpha_scale, device=device, dtype=torch.float32).view(1, 1)
+                c_analysis_norm = normalize_condition_alpha(c_analysis, alpha_mean_analysis, alpha_scale_analysis)
+                c_next_analysis_norm = normalize_condition_alpha(c_next_analysis, alpha_mean_analysis, alpha_scale_analysis)
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
                 delta_z_true_norm = ((z_next_analysis - z_curr_analysis) - latent_delta_mean_analysis) / latent_delta_scale_analysis
-                delta_z_sampled_norm, alpha_analysis, analysis_debug = predict_delta_transition_b(
+                delta_z_sampled_norm, alpha_analysis_norm, analysis_debug = predict_delta_transition_b(
                     unet=unet,
                     sampler=sampler,
                     z_curr=z_curr_analysis,
-                    c_transition=build_transition_conditions(c_analysis, c_next_analysis),
-                    alpha_target=c_next_analysis[:, 3:4],
+                    c_transition=build_transition_conditions(c_analysis_norm, c_next_analysis_norm),
+                    alpha_target=c_next_analysis_norm[:, 3:4],
                 )
+                alpha_analysis = denormalize_alpha_tensor(alpha_analysis_norm.view(-1, 1), alpha_mean_analysis, alpha_scale_analysis)
                 delta_z_sampled = delta_z_sampled_norm * latent_delta_scale_analysis + latent_delta_mean_analysis
                 z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
                 x_next_sampled, _, _ = sdf_model.decode_z(z_next_sampled)
@@ -869,6 +947,8 @@ def main(prepared):
                     step_clip=STEP_CLIP,
                     delta_scale=latent_delta_scale,
                     delta_shift=latent_delta_mean,
+                    alpha_scale=alpha_scale,
+                    alpha_shift=alpha_mean,
                     return_debug=True,
                 )
                 for step_info in rollout_debug:
@@ -910,6 +990,8 @@ def main(prepared):
                 idx=analysis_pair_idx if analysis_pair_idx is not None else FORWARD_PLOT_IDX,
                 delta_scale=latent_delta_scale,
                 delta_shift=latent_delta_mean,
+                alpha_scale=alpha_scale,
+                alpha_shift=alpha_mean,
             )
 
             plot_idx = analysis_case_idx if analysis_case_idx is not None else max(
@@ -959,6 +1041,8 @@ def main(prepared):
                 seed=SEED,
                 delta_scale=latent_delta_scale,
                 delta_shift=latent_delta_mean,
+                alpha_scale=alpha_scale,
+                alpha_shift=alpha_mean,
                 intermediate_steps=(),
                 selected_indices=[analysis_case_idx] if analysis_case_idx is not None else None,
             )
@@ -995,6 +1079,8 @@ def main(prepared):
                         step_clip=STEP_CLIP,
                         delta_scale=latent_delta_scale,
                         delta_shift=latent_delta_mean,
+                        alpha_scale=alpha_scale,
+                        alpha_shift=alpha_mean,
                     )
                     plot_latent_chain_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],
@@ -1016,6 +1102,8 @@ def main(prepared):
                         reverse_steps=(150, 30, 0),
                         delta_scale=latent_delta_scale,
                         delta_shift=latent_delta_mean,
+                        alpha_scale=alpha_scale,
+                        alpha_shift=alpha_mean,
                         seed=SEED,
                     )
 
@@ -1065,6 +1153,8 @@ def main(prepared):
             "delta_shift_abs_mean": latent_delta_shift_abs_mean,
             "delta_shift_min": latent_delta_shift_min,
             "delta_shift_max": latent_delta_shift_max,
+            "alpha_shift": alpha_shift_mean,
+            "alpha_scale": alpha_scale_value,
             "latent_delta_scale_multiplier": LATENT_DELTA_SCALE_MULTIPLIER,
             "step_compression": STEP_COMPRESSION,
             "max_inference_steps": MAX_INFERENCE_STEPS,
