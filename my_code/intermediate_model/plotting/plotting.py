@@ -368,10 +368,12 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
 
 def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
-                             snapshot_steps=(150, 60, 30, 20, 0), step_clip=None,
+                             snapshot_steps=(150, 60, 20, 0), step_clip=None,
                              delta_scale: float = 1.0):
     with torch.no_grad():
         x_curr_latent = sdf_model.encode_sdf(x_curr)
+        x_next_latent = sdf_model.encode_sdf(x_next_true)
+        delta_true_norm = (x_next_latent - x_curr_latent) / delta_scale
         alpha_target = c_tensor[:, 7:8] if c_tensor.shape[1] >= 8 else c_tensor[:, 3:4]
 
     valid_steps = []
@@ -385,8 +387,28 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
 
     curr_sdf = x_curr.detach().cpu().numpy()[0, 0]
     next_true_sdf = x_next_true.detach().cpu().numpy()[0, 0]
+
+    g = torch.Generator(device=x_curr.device)
+    g.manual_seed(0)
+    eps = torch.randn(delta_true_norm.shape, generator=g, device=x_curr.device)
+
     columns = [("current", curr_sdf, "sdf")]
     for step in valid_steps:
+        t = torch.tensor([step], device=x_curr.device, dtype=torch.long)
+        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_true_norm.shape)
+        noisy_delta_norm = torch.sqrt(alpha_bar_t) * delta_true_norm + torch.sqrt(1.0 - alpha_bar_t) * eps
+        noisy_next_latent = x_curr_latent + noisy_delta_norm * delta_scale
+        noisy_next_state = torch.from_numpy(_decode_latent_batch(sdf_model, noisy_next_latent)).to(x_curr.device)
+        if step_clip is not None:
+            noisy_next_state = torch.clamp(noisy_next_state, -step_clip, step_clip)
+        columns.append(
+            (
+                f"true noisy t={step_labels.get(step, step)}",
+                noisy_next_state.detach().cpu().numpy()[0, 0] - curr_sdf,
+                "delta",
+            )
+        )
+
         delta_z_pred_norm, _, _ = predict_delta_transition_b(
             unet=unet,
             sampler=sampler,
@@ -399,14 +421,20 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         next_state = torch.from_numpy(_decode_latent_batch(sdf_model, next_latent)).to(x_curr.device)
         if step_clip is not None:
             next_state = torch.clamp(next_state, -step_clip, step_clip)
-        columns.append((f"rev delta t={step_labels.get(step, step)}", next_state.detach().cpu().numpy()[0, 0] - curr_sdf, "delta"))
+        columns.append(
+            (
+                f"pred delta t={step_labels.get(step, step)}",
+                next_state.detach().cpu().numpy()[0, 0] - curr_sdf,
+                "delta",
+            )
+        )
     columns.append(("next", next_true_sdf, "sdf"))
 
     delta_abs = max(
         1e-6,
         max(float(np.max(np.abs(col[1]))) for col in columns if col[2] == "delta"),
     )
-    fig, ax = plt.subplots(2, len(columns), figsize=(4.1 * len(columns), 4.0), constrained_layout=True)
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.0 * len(columns), 4.0), constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
     colorbar_im = None
     for col_idx, (title, sdf_img, mode) in enumerate(columns):
@@ -450,6 +478,7 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
 
     if colorbar_im is not None:
         plt.colorbar(colorbar_im, ax=ax[:, -1], fraction=0.018, pad=0.01)
+    fig.suptitle("B delta time debug", fontsize=13)
     plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)
 
@@ -1036,8 +1065,7 @@ def plot_latent_chain_a_new(
     ax[contour_xy_row, decoded_col].axis("off")
     ax[contour_xy_row, decoded_col].set_xlim(*AIRFOIL_XLIM)
     ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
-    if gen_xy is not None:
-        ax[contour_xy_row, decoded_col].plot(gen_xy[0], gen_xy[1], color="#9467bd", linewidth=1.8)
+    _plot_sdf_contours_panel(ax[contour_xy_row, decoded_col], gen_sdf, spec, color="#9467bd")
 
     final_col = decoded_col + 1
     _plot_sdf_contours_panel(ax[sdf_row, final_col], gen_sdf, spec, color="#9467bd")
