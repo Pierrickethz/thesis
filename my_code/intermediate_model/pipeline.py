@@ -183,6 +183,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
 
     case_start_idx = []
     case_first_next_idx = []
+    case_first_pair_idx = []
     case_final_idx = []
     case_conditions = []
     case_inference_steps = []
@@ -199,6 +200,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
             continue
 
         slices = sorted(slice_to_row.keys())
+        first_pair_idx = len(pair_curr_idx)
         for slice_curr in slices:
             slice_next = slice_curr + step_compression
             if slice_next in slice_to_row:
@@ -227,6 +229,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
 
         case_start_idx.append(start_idx)
         case_first_next_idx.append(first_next_idx)
+        case_first_pair_idx.append(first_pair_idx)
         case_final_idx.append(final_idx)
         case_conditions.append(df_split.loc[start_idx, condition_cols].to_numpy(dtype=np.float32))
         case_inference_steps.append(max(1, int(np.ceil((final_slice - start_slice) / float(step_compression)))))
@@ -248,6 +251,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
         "case_init_sdf_np": np.asarray(sdf_np[case_start_idx], dtype=np.float32),
         "case_first_next_sdf_np": np.asarray(sdf_np[case_first_next_idx], dtype=np.float32),
         "case_final_sdf_np": np.asarray(sdf_np[case_final_idx], dtype=np.float32),
+        "case_first_pair_idx_np": np.asarray(case_first_pair_idx, dtype=np.int64),
         "case_conditions_np": case_conditions_np,
         "case_final_conditions_np": df_split.loc[case_final_idx, condition_cols].to_numpy(dtype=np.float32),
         "case_inference_steps_np": np.asarray(case_inference_steps, dtype=np.int64),

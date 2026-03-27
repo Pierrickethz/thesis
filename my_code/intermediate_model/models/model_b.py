@@ -68,32 +68,6 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
     return path.resolve()
 
 
-def _resolve_analysis_indices(test_trajectory, analysis_idx):
-    if analysis_idx is None or len(test_trajectory["case_init_sdf_np"]) == 0:
-        return None, None, None, None, None
-
-    case_count = len(test_trajectory["case_init_sdf_np"])
-    case_idx = max(0, min(int(analysis_idx), case_count - 1))
-    case_num = int(test_trajectory["case_nums_np"][case_idx])
-
-    pair_case_nums = np.asarray(test_trajectory["pair_case_nums_np"], dtype=np.int64)
-    pair_slice_curr = np.asarray(test_trajectory["pair_slice_curr_np"], dtype=np.int64)
-    pair_slice_next = np.asarray(test_trajectory["pair_slice_next_np"], dtype=np.int64)
-    candidate_pairs = np.where(pair_case_nums == case_num)[0]
-    if candidate_pairs.size == 0:
-        return case_idx, case_num, None, None, None
-
-    order = np.argsort(pair_slice_curr[candidate_pairs], kind="stable")
-    pair_idx = int(candidate_pairs[order[0]])
-    return (
-        case_idx,
-        case_num,
-        pair_idx,
-        int(pair_slice_curr[pair_idx]),
-        int(pair_slice_next[pair_idx]),
-    )
-
-
 OPT_DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -729,10 +703,18 @@ def main(prepared):
             f"delta_norm_ratio_mean={block_a_metrics.get('delta_z_norm_ratio_mean', float('nan')):.3f}"
         )
 
-        analysis_case_idx, analysis_case_num, analysis_pair_idx, analysis_slice_curr, analysis_slice_next = _resolve_analysis_indices(
-            test_trajectory,
-            ANALYSIS_SAMPLE_IDX,
-        )
+        analysis_case_idx = None
+        analysis_case_num = None
+        analysis_pair_idx = None
+        analysis_slice_curr = None
+        analysis_slice_next = None
+        if ANALYSIS_SAMPLE_IDX is not None and len(test_trajectory["case_init_sdf_np"]) > 0:
+            case_count = len(test_trajectory["case_init_sdf_np"])
+            analysis_case_idx = max(0, min(int(ANALYSIS_SAMPLE_IDX), case_count - 1))
+            analysis_case_num = int(test_trajectory["case_nums_np"][analysis_case_idx])
+            analysis_pair_idx = int(test_trajectory["case_first_pair_idx_np"][analysis_case_idx])
+            analysis_slice_curr = int(test_trajectory["pair_slice_curr_np"][analysis_pair_idx])
+            analysis_slice_next = int(test_trajectory["pair_slice_next_np"][analysis_pair_idx])
         if analysis_case_idx is not None:
             print(
                 "Model B analysis sample: "
