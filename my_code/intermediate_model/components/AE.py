@@ -100,8 +100,8 @@ def evaluate_autoencoder(model, sdf_np, device: str, batch_size: int = 128):
 
 
 def load_or_train_autoencoder(
-    sdf_train_np: np.ndarray,
-    sdf_val_np: np.ndarray | None = None,
+    train_sdf_np: np.ndarray,
+    val_sdf_np: np.ndarray | None = None,
     *,
     device: str | None = None,
     checkpoint_tag: str = DEFAULT_CHECKPOINT_TAG,
@@ -145,8 +145,8 @@ def load_or_train_autoencoder(
     print("trains Autoencoder")
     model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=model,
-        sdf_train_np=np.asarray(sdf_train_np, dtype=np.float32),
-        sdf_val_np=None if sdf_val_np is None else np.asarray(sdf_val_np, dtype=np.float32),
+        sdf_train_np=np.asarray(train_sdf_np, dtype=np.float32),
+        sdf_val_np=None if val_sdf_np is None else np.asarray(val_sdf_np, dtype=np.float32),
         epochs=epochs,
         batch_size=batch_size,
         lr=lr,
@@ -198,8 +198,8 @@ def main():
     args = parse_args()
     train_np, val_np = _load_default_training_data(args.data_source)
     model, history, checkpoint_path = load_or_train_autoencoder(
-        sdf_train_np=train_np,
-        sdf_val_np=val_np,
+        train_sdf_np=train_np,
+        val_sdf_np=val_np,
         device=args.device,
         checkpoint_tag=args.checkpoint_tag,
         force_train=args.force_train,
