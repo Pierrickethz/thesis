@@ -1332,10 +1332,10 @@ def plot_forward_diffusion_a_new(
             spec,
             sdf_to_airfoil_points_xy,
             title,
-            show_all_contours=(i > 0),
-            overlay_near_zero=(i > 0),
+            show_all_contours=False,
+            overlay_near_zero=False,
             contour_points_only=False,
-            show_near_zero_xy=(i > 0),
+            show_near_zero_xy=False,
             max_contours=5,
         )
         if i == 0:
@@ -1403,10 +1403,10 @@ def plot_reverse_diffusion_a_new(
             spec,
             sdf_to_airfoil_points_xy,
             title,
-            show_all_contours=(i > 0),
-            overlay_near_zero=(i > 0),
+            show_all_contours=False,
+            overlay_near_zero=False,
             contour_points_only=False,
-            show_near_zero_xy=(i > 0),
+            show_near_zero_xy=False,
             max_contours=5,
         )
         if i == 0:
