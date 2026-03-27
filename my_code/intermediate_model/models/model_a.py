@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF, sampler2D_a, unet2D_a
 from metrics.model_a_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
-from plotting.plotting import (
+from plotting.plotting_a import (
     plot_forward_diffusion_a_new,
     plot_latent_chain_a_new,
     plot_reverse_diffusion_a_new,

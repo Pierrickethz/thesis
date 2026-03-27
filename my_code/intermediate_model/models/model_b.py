@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from components import SDF, sampler2D_a, unet2D_a
 from metrics.model_b_metrics import evaluate_block_a_b, save_rows_to_csv, test_evaluation_b
-from plotting.plotting import (
+from plotting.plotting_b import (
     plot_forward_diffusion_b,
     plot_latent_chain_b,
     plot_reverse_diffusion_b,
