@@ -990,8 +990,6 @@ def main(prepared):
                 idx=analysis_pair_idx if analysis_pair_idx is not None else FORWARD_PLOT_IDX,
                 delta_scale=latent_delta_scale,
                 delta_shift=latent_delta_mean,
-                alpha_scale=alpha_scale,
-                alpha_shift=alpha_mean,
             )
 
             plot_idx = analysis_case_idx if analysis_case_idx is not None else max(
