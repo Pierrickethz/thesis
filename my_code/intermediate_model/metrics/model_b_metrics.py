@@ -33,44 +33,55 @@ def predict_delta_transition_b(
     alpha_target,
     t_index=None,
 ):
-    batch_size = z_curr.shape[0]
-    device = z_curr.device
-    if t_index is None:
-        t_index = sampler.T - 1
-    t_index = int(max(0, min(t_index, sampler.T - 1)))
-    t = torch.full((batch_size,), t_index, device=device, dtype=torch.long)
-
-    # Use a deterministic high-noise anchor instead of starting from random latent noise.
-    delta_noisy_z = torch.zeros_like(z_curr)
-    alpha_noisy = alpha_target.clone()
-    z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
-    delta_z_pred = reconstruct_clean_delta(
-        delta_noisy_z=delta_noisy_z,
-        z_next_noise_pred=z_next_noise_pred,
-        t=t,
-        schedule_x=sampler.schedule_x,
+    delta_z_pred, alpha_next_pred, debug = sample_delta_transition_b(
+        unet=unet,
+        sampler=sampler,
+        z_curr=z_curr,
+        c_transition=c_transition,
+        alpha_start=None,
+        snapshot_steps=None,
+        return_snapshots=False,
     )
-    alpha_next_pred = reconstruct_clean_alpha(
-        alpha_noisy=alpha_noisy,
-        alpha_noise_pred=alpha_noise_pred,
-        t=t,
-        schedule_alpha=sampler.schedule_alpha,
-    ).view(batch_size, 1)
+    debug["requested_t_index"] = None if t_index is None else int(max(0, min(t_index, sampler.T - 1)))
+    debug["alpha_target_norm"] = float(torch.norm(alpha_target).item())
+    return delta_z_pred, alpha_next_pred, debug
+
+
+@torch.no_grad()
+def sample_delta_transition_b(
+    unet,
+    sampler,
+    z_curr,
+    c_transition,
+    alpha_start=None,
+    snapshot_steps=None,
+    return_snapshots=False,
+):
+    batch_size = z_curr.shape[0]
+    delta_z_pred, alpha_next_pred, snapshots = sampler.sample(
+        model=unet,
+        x0_cond=z_curr,
+        c=c_transition,
+        alpha_start=alpha_start,
+        snapshot_steps=snapshot_steps,
+        return_snapshots=True,
+    )
 
     debug = {
-        "t_index": t_index,
+        "t_index": 0,
         "z_curr_norm": float(torch.norm(z_curr).item()),
-        "alpha_target_norm": float(torch.norm(alpha_target).item()),
-        "delta_noisy_norm": float(torch.norm(delta_noisy_z).item()),
-        "delta_noise_pred_norm": float(torch.norm(z_next_noise_pred).item()),
+        "delta_noisy_norm": float(torch.norm(snapshots[max(snapshots.keys())]["x"]).item()) if snapshots else float("nan"),
+        "delta_noise_pred_norm": float("nan"),
         "delta_pred_norm": float(torch.norm(delta_z_pred).item()),
-        "alpha_noisy_norm": float(torch.norm(alpha_noisy).item()),
-        "alpha_noise_pred_norm": float(torch.norm(alpha_noise_pred).item()),
+        "alpha_noisy_norm": float(torch.norm(snapshots[max(snapshots.keys())]["alpha"]).item()) if snapshots else float("nan"),
+        "alpha_noise_pred_norm": float("nan"),
         "alpha_pred_norm": float(torch.norm(alpha_next_pred).item()),
         "delta_pred_abs_mean": float(delta_z_pred.abs().mean().item()),
         "delta_pred_abs_max": float(delta_z_pred.abs().max().item()),
         "alpha_pred_mean": float(alpha_next_pred.mean().item()),
     }
+    if return_snapshots:
+        return delta_z_pred, alpha_next_pred, debug, snapshots
     return delta_z_pred, alpha_next_pred, debug
 
 

@@ -13,6 +13,7 @@ from components import AE, SDF, sampler2D_a, unet2D_a
 from metrics.model_b_metrics import (
     evaluate_block_a_b,
     predict_delta_transition_b,
+    sample_delta_transition_b,
     save_rows_to_csv,
     test_evaluation_b,
 )
@@ -898,12 +899,12 @@ def main(prepared):
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
                 delta_z_true_norm = ((z_next_analysis - z_curr_analysis) - latent_delta_mean_analysis) / latent_delta_scale_analysis
-                delta_z_sampled_norm, alpha_analysis_norm, analysis_debug = predict_delta_transition_b(
+                delta_z_sampled_norm, alpha_analysis_norm, analysis_debug = sample_delta_transition_b(
                     unet=unet,
                     sampler=sampler,
                     z_curr=z_curr_analysis,
                     c_transition=build_transition_conditions(c_analysis_norm, c_next_analysis_norm),
-                    alpha_target=c_next_analysis_norm[:, 3:4],
+                    alpha_start=c_next_analysis_norm[:, 3:4],
                 )
                 alpha_analysis = denormalize_alpha_tensor(alpha_analysis_norm.view(-1, 1), alpha_mean_analysis, alpha_scale_analysis)
                 delta_z_sampled = delta_z_sampled_norm * latent_delta_scale_analysis + latent_delta_mean_analysis

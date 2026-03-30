@@ -6,7 +6,7 @@ import torch
 from pathlib import Path
 from scipy.ndimage import zoom
 from components import SDF
-from metrics.model_b_metrics import predict_delta_transition_b
+from metrics.model_b_metrics import predict_delta_transition_b, sample_delta_transition_b
 
 try:
     from skimage.measure import find_contours as _skimage_find_contours
@@ -455,16 +455,18 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
             )
         )
 
-        delta_z_pred_norm, _, _ = predict_delta_transition_b(
-            unet=unet,
-            sampler=sampler,
-            z_curr=x_curr_latent,
-            c_transition=c_tensor_norm,
-            alpha_target=alpha_target,
-            t_index=step,
-        )
-        delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
-        next_latent = x_curr_latent[0:1] + step_scale * (delta_z_pred_norm[0:1] * delta_scale_t + delta_shift_t)
+    _, _, _, reverse_snapshots = sample_delta_transition_b(
+        unet=unet,
+        sampler=sampler,
+        z_curr=x_curr_latent,
+        c_transition=c_tensor_norm,
+        alpha_start=None,
+        snapshot_steps=valid_steps,
+        return_snapshots=True,
+    )
+
+    for step in valid_steps:
+        next_latent = x_curr_latent[0:1] + step_scale * (reverse_snapshots[step]["x"][0:1] * delta_scale_t + delta_shift_t)
         next_state = torch.from_numpy(_decode_latent_batch(sdf_model, next_latent)).to(x_curr.device)
         if step_clip is not None:
             next_state = torch.clamp(next_state, -step_clip, step_clip)
@@ -798,12 +800,12 @@ def plot_step_debug_b(
         delta_z_true = ((z_next - z_curr) - delta_shift_t) / delta_scale_t
         delta_z_true = torch.clamp(delta_z_true, -1.0, 1.0)
         alpha_target = c_tensor_norm[:, 7:8] if c_tensor_norm.shape[1] >= 8 else c_tensor_norm[:, 3:4]
-        delta_z_pred_norm, alpha_next_norm, _ = predict_delta_transition_b(
+        delta_z_pred_norm, alpha_next_norm, _ = sample_delta_transition_b(
             unet=unet,
             sampler=sampler,
             z_curr=z_curr,
             c_transition=c_tensor_norm,
-            alpha_target=alpha_target,
+            alpha_start=alpha_target,
         )
         delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
         delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
