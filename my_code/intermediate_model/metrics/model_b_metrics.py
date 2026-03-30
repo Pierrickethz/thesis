@@ -58,6 +58,10 @@ def sample_delta_transition_b(
     return_snapshots=False,
 ):
     batch_size = z_curr.shape[0]
+    if alpha_start is None:
+        alpha_target_norm = float("nan")
+    else:
+        alpha_target_norm = float(torch.norm(alpha_start).item())
     delta_z_pred, alpha_next_pred, snapshots = sampler.sample(
         model=unet,
         x0_cond=z_curr,
@@ -70,6 +74,7 @@ def sample_delta_transition_b(
     debug = {
         "t_index": 0,
         "z_curr_norm": float(torch.norm(z_curr).item()),
+        "alpha_target_norm": alpha_target_norm,
         "delta_noisy_norm": float(torch.norm(snapshots[max(snapshots.keys())]["x"]).item()) if snapshots else float("nan"),
         "delta_noise_pred_norm": float("nan"),
         "delta_pred_norm": float(torch.norm(delta_z_pred).item()),

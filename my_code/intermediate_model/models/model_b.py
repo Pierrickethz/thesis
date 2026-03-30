@@ -920,7 +920,7 @@ def main(prepared):
                     f"dz_true_norm={torch.norm(delta_z_true_norm).item():.6e}, "
                     f"dz_shift_abs_mean={latent_delta_shift_abs_mean:.6e}, "
                     f"alpha_target={c_next_analysis[:, 3:4].view(-1)[0].item():.6f}, "
-                    f"alpha_target_norm={analysis_debug['alpha_target_norm']:.6e}, "
+                    f"alpha_target_norm={analysis_debug.get('alpha_target_norm', float('nan')):.6e}, "
                     f"dz_noisy_norm={analysis_debug['delta_noisy_norm']:.6e}, "
                     f"dz_noise_pred={analysis_debug['delta_noise_pred_norm']:.6e}, "
                     f"dz_sampled_norm={torch.norm(delta_z_sampled_norm).item():.6e}, "
