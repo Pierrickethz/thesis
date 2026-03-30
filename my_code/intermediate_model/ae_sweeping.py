@@ -318,7 +318,7 @@ def default_sweep_config(args) -> dict[str, Any]:
             "train_fraction": {"value": float(args.train_fraction)},
             "seed": {"value": int(args.seed)},
             "verbose_every": {"value": int(args.verbose_every)},
-            "epochs": {"values": [80, 120, 160, 220, 300]},
+            "epochs": {"values": [20, 80, 120, 160, 220, 300, 500]},
             "data_h": {"values": [32, 64, 96, 128, 256]},
             "data_w": {"values": [32, 64, 96, 128, 256]},
             "model_h": {"values": [32, 64, 96, 128, 256]},
@@ -376,7 +376,7 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     model_h, model_w = [int(v) for v in rng.choice(compatible_model_choices)]
     lr = float(10 ** rng.uniform(np.log10(5e-5), np.log10(5e-3)))
     batch_size = int(rng.choice([8, 16, 32, 64, 128, 256]))
-    epochs = int(rng.choice([80, 120, 160, 220, 300]))
+    epochs = int(rng.choice([20, 80, 120, 160, 220, 300, 500]))
     clamp = float(rng.choice([0.03, 0.05, 0.1, 0.15, 0.2]))
     pad_x_frac = float(rng.choice([0.02, 0.05, 0.08, 0.12, 0.16]))
     pad_y_frac = float(rng.choice([0.05, 0.1, 0.15, 0.2, 0.25]))
