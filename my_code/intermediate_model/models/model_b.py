@@ -119,6 +119,7 @@ MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
 LATENT_DELTA_SCALE_MULTIPLIER = 1.0
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
+DISABLE_ALPHA_BRANCH = True
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -184,7 +185,7 @@ def compute_latent_delta_normalization(sdf_model, current_sdf_np, next_sdf_np, d
         raise RuntimeError("Could not compute latent delta normalization: no training pairs found.")
     delta_mean = delta_sum / max(1, n_items)
 
-    global_max_abs = 0.0
+    max_abs = None
     with torch.no_grad():
         for start in range(0, len(current_sdf_np), batch_size):
             end = min(start + batch_size, len(current_sdf_np))
@@ -193,11 +194,15 @@ def compute_latent_delta_normalization(sdf_model, current_sdf_np, next_sdf_np, d
             curr_lat = sdf_model.encode_sdf(curr)
             next_lat = sdf_model.encode_sdf(nxt)
             delta = next_lat - curr_lat
-            batch_max = float((delta - delta_mean.unsqueeze(0)).abs().amax().item())
-            global_max_abs = max(global_max_abs, batch_max)
-    global_max_abs = max(global_max_abs, 1e-6)
-    global_max_abs_t = torch.tensor(global_max_abs, dtype=delta_mean.dtype, device=delta_mean.device)
-    return delta_mean.detach().cpu(), global_max_abs_t.detach().cpu()
+            centered = (delta - delta_mean.unsqueeze(0)).abs().amax(dim=0)
+            if max_abs is None:
+                max_abs = centered
+            else:
+                max_abs = torch.maximum(max_abs, centered)
+    if max_abs is None:
+        raise RuntimeError("Could not compute latent delta normalization scale: no training pairs found.")
+    max_abs = torch.clamp(max_abs, min=1e-6)
+    return delta_mean.detach().cpu(), max_abs.detach().cpu()
 
 
 def compute_alpha_normalization(current_conditions_np, next_conditions_np):
@@ -223,6 +228,13 @@ def normalize_condition_alpha(c_tensor, alpha_mean, alpha_scale):
     if c_norm.shape[1] >= 4:
         c_norm[:, 3:4] = normalize_alpha_tensor(c_norm[:, 3:4], alpha_mean, alpha_scale)
     return c_norm
+
+
+def disable_alpha_in_condition(c_tensor):
+    c_out = c_tensor.clone()
+    if c_out.shape[1] >= 4:
+        c_out[:, 3:4] = 0.0
+    return c_out
 
 
 def reconstruct_clean_delta(delta_noisy_z, z_next_noise_pred, t, schedule_x):
@@ -313,7 +325,12 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             c_next_batch = c_next_batch.to(device).float()
             c_batch_norm = normalize_condition_alpha(c_batch, alpha_mean_t, alpha_scale_t)
             c_next_batch_norm = normalize_condition_alpha(c_next_batch, alpha_mean_t, alpha_scale_t)
-            alpha_next = c_next_batch_norm[:, 3:4]
+            if DISABLE_ALPHA_BRANCH:
+                c_batch_norm = disable_alpha_in_condition(c_batch_norm)
+                c_next_batch_norm = disable_alpha_in_condition(c_next_batch_norm)
+                alpha_next = torch.zeros_like(c_next_batch_norm[:, 3:4])
+            else:
+                alpha_next = c_next_batch_norm[:, 3:4]
             c_transition = build_transition_conditions(c_batch_norm, c_next_batch_norm)
 
             with torch.no_grad():
@@ -326,16 +343,20 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
             delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
-            alpha_noisy = alpha_noisy.view(bs, 1)
-            alpha_noise = alpha_noise.view(bs, 1)
+            if DISABLE_ALPHA_BRANCH:
+                alpha_noisy = torch.zeros(bs, 1, device=device, dtype=delta_z.dtype)
+                alpha_noise = torch.zeros_like(alpha_noisy)
+            else:
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+                alpha_noisy = alpha_noisy.view(bs, 1)
+                alpha_noise = alpha_noise.view(bs, 1)
             z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=z_next_noise,
                 x_noise_pred=z_next_noise_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
-                weight_alpha=ALPHA_NEXT_LOSS_WEIGHT,
+                weight_alpha=0.0 if DISABLE_ALPHA_BRANCH else ALPHA_NEXT_LOSS_WEIGHT,
                 return_components=True,
             )
             delta_z_pred = reconstruct_clean_delta(
@@ -424,7 +445,12 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 c_next_batch = c_next_batch.to(device).float()
                 c_batch_norm = normalize_condition_alpha(c_batch, alpha_mean_t, alpha_scale_t)
                 c_next_batch_norm = normalize_condition_alpha(c_next_batch, alpha_mean_t, alpha_scale_t)
-                alpha_next = c_next_batch_norm[:, 3:4]
+                if DISABLE_ALPHA_BRANCH:
+                    c_batch_norm = disable_alpha_in_condition(c_batch_norm)
+                    c_next_batch_norm = disable_alpha_in_condition(c_next_batch_norm)
+                    alpha_next = torch.zeros_like(c_next_batch_norm[:, 3:4])
+                else:
+                    alpha_next = c_next_batch_norm[:, 3:4]
                 c_transition = build_transition_conditions(c_batch_norm, c_next_batch_norm)
 
                 z_curr = sdf_model.encode_sdf(x_curr)
@@ -436,9 +462,13 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 bs = x_curr.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
                 delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
-                alpha_noisy = alpha_noisy.view(bs, 1)
-                alpha_noise = alpha_noise.view(bs, 1)
+                if DISABLE_ALPHA_BRANCH:
+                    alpha_noisy = torch.zeros(bs, 1, device=device, dtype=delta_z.dtype)
+                    alpha_noise = torch.zeros_like(alpha_noisy)
+                else:
+                    alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+                    alpha_noisy = alpha_noisy.view(bs, 1)
+                    alpha_noise = alpha_noise.view(bs, 1)
 
                 z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
                 total_loss, loss_x, loss_alpha = sampler.loss(
@@ -446,7 +476,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                     x_noise_pred=z_next_noise_pred,
                     alpha_noise=alpha_noise,
                     alpha_noise_pred=alpha_noise_pred,
-                    weight_alpha=ALPHA_NEXT_LOSS_WEIGHT,
+                    weight_alpha=0.0 if DISABLE_ALPHA_BRANCH else ALPHA_NEXT_LOSS_WEIGHT,
                     return_components=True,
                 )
                 delta_z_pred = reconstruct_clean_delta(
@@ -530,6 +560,7 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
                                  max_steps=20, stop_threshold=1e-3, step_clip=None,
                                  delta_scale: float = 1.0, delta_shift: float = 0.0,
                                  alpha_scale: float = 1.0, alpha_shift: float = 0.0,
+                                 disable_alpha: bool = False,
                                  return_debug: bool = False):
     x_curr_sdf = x_seed.clone()
     z_curr = sdf_model.encode_sdf(x_curr_sdf)
@@ -557,7 +588,12 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
         alpha_scale_t = torch.tensor(alpha_scale, device=z_curr.device, dtype=torch.float32).view(1, 1)
     c_curr_norm = normalize_condition_alpha(c_curr, alpha_shift_t, alpha_scale_t)
     c_goal_norm = normalize_condition_alpha(c_goal, alpha_shift_t, alpha_scale_t)
-    alpha_curr = c_curr_norm[:, 3:4].clone()
+    if disable_alpha:
+        c_curr_norm = disable_alpha_in_condition(c_curr_norm)
+        c_goal_norm = disable_alpha_in_condition(c_goal_norm)
+        alpha_curr = torch.zeros_like(c_curr_norm[:, 3:4])
+    else:
+        alpha_curr = c_curr_norm[:, 3:4].clone()
 
     for step_idx in range(max_steps):
         c_curr_norm[:, 3:4] = alpha_curr
@@ -568,10 +604,14 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
             z_curr=z_curr,
             c_transition=c_transition,
             alpha_target=c_goal_norm[:, 3:4],
+            disable_alpha=disable_alpha,
         )
         delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
         delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
-        alpha_next = denormalize_alpha_tensor(alpha_next_norm.view(-1, 1), alpha_shift_t, alpha_scale_t)
+        if disable_alpha:
+            alpha_next = torch.zeros_like(alpha_curr)
+        else:
+            alpha_next = denormalize_alpha_tensor(alpha_next_norm.view(-1, 1), alpha_shift_t, alpha_scale_t)
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
@@ -594,7 +634,7 @@ def run_iterative_optimization_b(model, sampler, sdf_model, x_seed, c, c_next, s
             )
         x_curr_sdf = x_next_pred
         z_curr = z_next
-        alpha_curr = alpha_next_norm.view(-1, 1)
+        alpha_curr = torch.zeros_like(alpha_curr) if disable_alpha else alpha_next_norm.view(-1, 1)
         trajectory.append(x_curr_sdf.clone())
 
         step_norm = (step_scale * delta_z_pred).flatten(1).norm(dim=1).mean().item()
@@ -791,6 +831,7 @@ def main(prepared):
             latent_delta_mean=latent_delta_mean,
             alpha_scale=alpha_scale,
             alpha_mean=alpha_mean,
+            disable_alpha=DISABLE_ALPHA_BRANCH,
         )
         test_metrics["step_scale"] = STEP_SCALE
         test_metrics["delta_scale_min"] = latent_delta_scale_min
@@ -836,6 +877,7 @@ def main(prepared):
             delta_shift=latent_delta_mean,
             alpha_scale=alpha_scale,
             alpha_shift=alpha_mean,
+            disable_alpha=DISABLE_ALPHA_BRANCH,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_b.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_b.json")
@@ -897,6 +939,9 @@ def main(prepared):
                     alpha_scale_analysis = torch.tensor(alpha_scale, device=device, dtype=torch.float32).view(1, 1)
                 c_analysis_norm = normalize_condition_alpha(c_analysis, alpha_mean_analysis, alpha_scale_analysis)
                 c_next_analysis_norm = normalize_condition_alpha(c_next_analysis, alpha_mean_analysis, alpha_scale_analysis)
+                if DISABLE_ALPHA_BRANCH:
+                    c_analysis_norm = disable_alpha_in_condition(c_analysis_norm)
+                    c_next_analysis_norm = disable_alpha_in_condition(c_next_analysis_norm)
                 z_curr_analysis = sdf_model.encode_sdf(x_curr_analysis)
                 z_next_analysis = sdf_model.encode_sdf(x_next_analysis)
                 delta_z_true_norm = ((z_next_analysis - z_curr_analysis) - latent_delta_mean_analysis) / latent_delta_scale_analysis
@@ -906,8 +951,12 @@ def main(prepared):
                     z_curr=z_curr_analysis,
                     c_transition=build_transition_conditions(c_analysis_norm, c_next_analysis_norm),
                     alpha_start=c_next_analysis_norm[:, 3:4],
+                    disable_alpha=DISABLE_ALPHA_BRANCH,
                 )
-                alpha_analysis = denormalize_alpha_tensor(alpha_analysis_norm.view(-1, 1), alpha_mean_analysis, alpha_scale_analysis)
+                if DISABLE_ALPHA_BRANCH:
+                    alpha_analysis = torch.zeros_like(c_next_analysis[:, 3:4])
+                else:
+                    alpha_analysis = denormalize_alpha_tensor(alpha_analysis_norm.view(-1, 1), alpha_mean_analysis, alpha_scale_analysis)
                 delta_z_sampled = delta_z_sampled_norm * latent_delta_scale_analysis + latent_delta_mean_analysis
                 z_next_sampled = z_curr_analysis + STEP_SCALE * delta_z_sampled
                 x_next_sampled, _, _ = sdf_model.decode_z(z_next_sampled)
@@ -1017,6 +1066,7 @@ def main(prepared):
                 step_clip=STEP_CLIP,
                 delta_scale=latent_delta_scale,
                 delta_shift=latent_delta_mean,
+                disable_alpha=DISABLE_ALPHA_BRANCH,
             )
 
             plot_true_vs_generated_airfoils_b(
@@ -1043,6 +1093,7 @@ def main(prepared):
                 delta_shift=latent_delta_mean,
                 alpha_scale=alpha_scale,
                 alpha_shift=alpha_mean,
+                disable_alpha=DISABLE_ALPHA_BRANCH,
                 intermediate_steps=(),
                 selected_indices=[analysis_case_idx] if analysis_case_idx is not None else None,
             )
@@ -1081,6 +1132,7 @@ def main(prepared):
                         delta_shift=latent_delta_mean,
                         alpha_scale=alpha_scale,
                         alpha_shift=alpha_mean,
+                        disable_alpha=DISABLE_ALPHA_BRANCH,
                     )
                     plot_latent_chain_b(
                         current_sdf=test_trajectory["pair_curr_sdf_np"],

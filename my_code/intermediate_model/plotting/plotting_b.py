@@ -36,6 +36,15 @@ def _normalize_condition_alpha(c_tensor, alpha_shift, alpha_scale):
     return c_norm
 
 
+def _disable_alpha_in_condition(c_tensor):
+    c_out = c_tensor.clone()
+    if c_out.shape[1] >= 4:
+        c_out[:, 3:4] = 0.0
+    if c_out.shape[1] >= 8:
+        c_out[:, 7:8] = 0.0
+    return c_out
+
+
 def plot_near_zero_band(ax, sdf_img, spec):
     mask = np.abs(sdf_img) <= BOUNDARY_EPS
     if not np.any(mask):
@@ -397,7 +406,8 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
                              step_scale: float, plot_dir: Path, filename: str,
                              snapshot_steps=(150, 60, 20, 0), step_clip=None,
                              delta_scale: float = 1.0, delta_shift: float = 0.0,
-                             alpha_scale: float = 1.0, alpha_shift: float = 0.0):
+                             alpha_scale: float = 1.0, alpha_shift: float = 0.0,
+                             disable_alpha: bool = False):
     if torch.is_tensor(delta_shift):
         delta_shift_t = delta_shift.to(device=x_curr.device, dtype=torch.float32)
     else:
@@ -416,6 +426,8 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         alpha_scale_t = torch.tensor(alpha_scale, device=x_curr.device, dtype=torch.float32).view(1, 1)
     with torch.no_grad():
         c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
+        if disable_alpha:
+            c_tensor_norm = _disable_alpha_in_condition(c_tensor_norm)
         x_curr_latent = sdf_model.encode_sdf(x_curr)
         x_next_latent = sdf_model.encode_sdf(x_next_true)
         delta_true_norm = ((x_next_latent - x_curr_latent) - delta_shift_t) / delta_scale_t
@@ -463,6 +475,7 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         alpha_start=None,
         snapshot_steps=valid_steps,
         return_snapshots=True,
+        disable_alpha=disable_alpha,
     )
 
     for step in valid_steps:
@@ -766,6 +779,7 @@ def plot_step_debug_b(
     delta_shift: float = 0.0,
     alpha_scale: float = 1.0,
     alpha_shift: float = 0.0,
+    disable_alpha: bool = False,
 ):
     idx = max(0, min(idx, len(next_sdf) - 1))
     curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
@@ -795,6 +809,8 @@ def plot_step_debug_b(
 
     with torch.no_grad():
         c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
+        if disable_alpha:
+            c_tensor_norm = _disable_alpha_in_condition(c_tensor_norm)
         z_curr = sdf_model.encode_sdf(curr_tensor)
         z_next = sdf_model.encode_sdf(next_tensor)
         delta_z_true = ((z_next - z_curr) - delta_shift_t) / delta_scale_t
@@ -806,10 +822,14 @@ def plot_step_debug_b(
             z_curr=z_curr,
             c_transition=c_tensor_norm,
             alpha_start=alpha_target,
+            disable_alpha=disable_alpha,
         )
         delta_z_pred_norm = torch.clamp(delta_z_pred_norm, -1.0, 1.0)
         delta_z_pred = delta_z_pred_norm * delta_scale_t + delta_shift_t
-        alpha_next = _denormalize_alpha_tensor(alpha_next_norm.view(-1, 1), alpha_shift_t, alpha_scale_t)
+        if disable_alpha:
+            alpha_next = torch.zeros_like(alpha_next_norm.view(-1, 1))
+        else:
+            alpha_next = _denormalize_alpha_tensor(alpha_next_norm.view(-1, 1), alpha_shift_t, alpha_scale_t)
         if step_clip is not None:
             delta_z_pred = torch.clamp(delta_z_pred, -step_clip, step_clip)
 
@@ -1200,7 +1220,8 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
                                       step_clip=None, n_samples: int = 5, seed: int = 42,
                                       delta_scale: float = 1.0, delta_shift: float = 0.0,
                                       alpha_scale: float = 1.0, alpha_shift: float = 0.0,
-                                      intermediate_steps=(), selected_indices=None):
+                                      intermediate_steps=(), selected_indices=None,
+                                      disable_alpha: bool = False):
     if selected_indices is not None:
         idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
         idx = np.clip(idx, 0, len(init_sdf) - 1)
@@ -1232,6 +1253,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
         delta_shift=delta_shift,
         alpha_scale=alpha_scale,
         alpha_shift=alpha_shift,
+        disable_alpha=disable_alpha,
     )
     final_pred_np = final_pred.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
