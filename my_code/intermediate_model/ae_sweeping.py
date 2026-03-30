@@ -25,9 +25,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Train and sweep the SDF autoencoder with W&B.")
     parser.add_argument(
         "--mode",
-        choices=("train", "create-sweep", "agent", "create-and-agent"),
+        choices=("train", "create-sweep", "agent", "create-and-agent", "random-search"),
         default="train",
-        help="train: one run, create-sweep: create sweep only, agent: attach to existing sweep, create-and-agent: create and start local agent.",
+        help="train: one run, create-sweep: create sweep only, agent: attach to existing sweep, create-and-agent: create and start local agent, random-search: run many W&B trials without the sweep API.",
     )
     parser.add_argument("--project", default="ae-sdf-sweep", help="W&B project name.")
     parser.add_argument("--entity", default=None, help="Optional W&B entity/team.")
@@ -61,6 +61,7 @@ def parse_args():
     parser.add_argument("--sweep-config", default=None, help="Optional JSON file with a custom sweep configuration.")
     parser.add_argument("--sweep-method", choices=("bayes", "random", "grid"), default="bayes")
     parser.add_argument("--run-cap", type=int, default=None, help="Optional max number of runs stored in the sweep config.")
+    parser.add_argument("--group", default="ae_random_search", help="W&B group for random-search runs.")
     return parser.parse_args()
 
 
@@ -261,6 +262,41 @@ def load_sweep_config(args) -> dict[str, Any]:
         return json.load(f)
 
 
+def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
+    rng = np.random.default_rng(args.seed + trial_idx)
+    lr = float(10 ** rng.uniform(np.log10(1e-4), np.log10(3e-3)))
+    batch_size = int(rng.choice([32, 64, 128]))
+    near_zero_threshold = float(rng.choice([0.003, 0.005, 0.01, 0.02]))
+    near_zero_weight = float(rng.choice([0.0, 0.25, 0.5, 1.0, 2.0]))
+    latent_channels = int(rng.choice([4, 8, 16]))
+    grad_clip = float(rng.choice([0.5, 1.0, 2.0]))
+    channels = list(rng.choice(
+        np.asarray(
+            [
+                [16, 32, 64],
+                [24, 48, 96],
+                [32, 64, 128],
+            ],
+            dtype=np.int64,
+        )
+    ))
+    return {
+        "train_fraction": float(args.train_fraction),
+        "epochs": int(args.epochs),
+        "batch_size": batch_size,
+        "lr": lr,
+        "near_zero_threshold": near_zero_threshold,
+        "near_zero_weight": near_zero_weight,
+        "latent_channels": latent_channels,
+        "latent_h": int(args.latent_h),
+        "latent_w": int(args.latent_w),
+        "channels": [int(v) for v in channels],
+        "grad_clip": grad_clip,
+        "verbose_every": int(args.verbose_every),
+        "seed": int(args.seed + trial_idx),
+    }
+
+
 def log_history_to_wandb(history: dict[str, list[float]]) -> None:
     run = wandb.run
     if run is None:
@@ -408,8 +444,8 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     }
 
 
-def sweep_train_entry(args) -> None:
-    with wandb.init(project=args.project, entity=args.entity) as run:
+def sweep_train_entry(args, config_override: dict[str, Any] | None = None, group: str | None = None) -> None:
+    with wandb.init(project=args.project, entity=args.entity, config=config_override, group=group) as run:
         train_one_run(args, use_wandb=True)
 
 
@@ -434,6 +470,22 @@ def run_agent(args, sweep_id: str) -> None:
     )
 
 
+def run_random_search(args) -> None:
+    print(f"Starting random search with {args.count} runs in project '{args.project}'")
+    for trial_idx in range(args.count):
+        config_override = sample_random_search_config(args, trial_idx)
+        print(
+            f"[trial {trial_idx + 1}/{args.count}] "
+            f"lr={config_override['lr']:.3e}, "
+            f"batch_size={config_override['batch_size']}, "
+            f"latent_channels={config_override['latent_channels']}, "
+            f"channels={config_override['channels']}, "
+            f"near_zero_weight={config_override['near_zero_weight']}, "
+            f"near_zero_threshold={config_override['near_zero_threshold']}"
+        )
+        sweep_train_entry(args, config_override=config_override, group=args.group)
+
+
 def main():
     args = parse_args()
 
@@ -454,6 +506,10 @@ def main():
     if args.mode == "create-and-agent":
         sweep_id = create_sweep(args)
         run_agent(args, sweep_id)
+        return
+
+    if args.mode == "random-search":
+        run_random_search(args)
         return
 
     raise ValueError(f"Unsupported mode: {args.mode}")
