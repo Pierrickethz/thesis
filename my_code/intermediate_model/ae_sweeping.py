@@ -12,13 +12,14 @@ import wandb
 
 import pipeline_new_copy as base
 from components import SDF
+from metrics.model_a_metrics import sdf_value_stats
 from models import model_a
 from plotting.plotting import plot_sdf_autoencoder_reconstructions
 
 
 repo_root = Path(__file__).resolve().parent.parent.parent
-_PREPARED_CACHE: dict[str, Any] | None = None
-_DATA_CACHE: dict[str, Any] | None = None
+_PREPARED_CACHE: dict[tuple[int, int, float, float, float], dict[str, Any]] = {}
+_DATA_CACHE: dict[tuple[int, int, float, float, float], dict[str, Any]] = {}
 
 
 def parse_args():
@@ -38,11 +39,18 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=model_a.SDF_AE_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=model_a.SDF_AE_BATCH_SIZE)
     parser.add_argument("--lr", type=float, default=model_a.SDF_AE_LR)
+    parser.add_argument("--data-h", type=int, default=base.H)
+    parser.add_argument("--data-w", type=int, default=base.W)
+    parser.add_argument("--model-h", type=int, default=base.H)
+    parser.add_argument("--model-w", type=int, default=base.W)
+    parser.add_argument("--clamp", type=float, default=base.clamp)
+    parser.add_argument("--pad-x-frac", type=float, default=base.pad_x_frac)
+    parser.add_argument("--pad-y-frac", type=float, default=base.pad_y_frac)
     parser.add_argument("--near-zero-threshold", type=float, default=model_a.SDF_AE_NEAR_ZERO_THRESHOLD)
     parser.add_argument("--near-zero-weight", type=float, default=model_a.SDF_AE_NEAR_ZERO_WEIGHT)
     parser.add_argument("--latent-channels", type=int, default=model_a.SDF_AE_LATENT_CHANNELS)
-    parser.add_argument("--latent-h", type=int, default=model_a.SDF_AE_LATENT_H)
-    parser.add_argument("--latent-w", type=int, default=model_a.SDF_AE_LATENT_W)
+    parser.add_argument("--latent-h", type=int, default=None)
+    parser.add_argument("--latent-w", type=int, default=None)
     parser.add_argument(
         "--channels",
         type=int,
@@ -92,6 +100,15 @@ def subset_sdf(sdf_np, fraction: float, seed: int):
     return np.asarray(sdf_np[idx], dtype=np.float32), idx
 
 
+def resize_sdf_np(sdf_np: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
+    sdf_np = np.asarray(sdf_np, dtype=np.float32)
+    if sdf_np.shape[-2:] == (target_h, target_w):
+        return sdf_np
+    tensor = torch.from_numpy(sdf_np)
+    resized = F.interpolate(tensor, size=(target_h, target_w), mode="bilinear", align_corners=False)
+    return resized.cpu().numpy().astype(np.float32)
+
+
 def evaluate_latent_stats(model, sdf_np, device: str, batch_size: int = 128):
     model.eval()
     latents = []
@@ -112,62 +129,123 @@ def evaluate_latent_stats(model, sdf_np, device: str, batch_size: int = 128):
     }
 
 
-def evaluate_sdf_autoencoder(model, sdf_np, device: str, batch_size: int = 128):
+def evaluate_sdf_autoencoder(
+    model,
+    sdf_np,
+    device: str,
+    batch_size: int = 128,
+    near_zero_sigma: float = 0.01,
+    compare_h: int | None = None,
+    compare_w: int | None = None,
+):
     model.eval()
     mse_sum = 0.0
     mae_sum = 0.0
     valid_sum = 0.0
     n_items = 0
+    weighted_mse_sum = 0.0
+    weighted_mae_sum = 0.0
+    near_zero_mse_sum = 0.0
+    near_zero_mae_sum = 0.0
+    near_zero_count = 0
+    recon_stats = []
 
     with torch.no_grad():
         for start in range(0, len(sdf_np), batch_size):
             end = min(start + batch_size, len(sdf_np))
             batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
-            latent = model.encode_sdf(batch)
+            model_batch = batch
+            if batch.shape[-2:] != (model.H, model.W):
+                model_batch = F.interpolate(batch, size=(model.H, model.W), mode="bilinear", align_corners=False)
+            latent = model.encode_sdf(model_batch)
             recon, _, _ = model.decode_z(latent)
+            compare_batch = batch
+            if compare_h is not None and compare_w is not None and recon.shape[-2:] != (compare_h, compare_w):
+                recon = F.interpolate(recon, size=(compare_h, compare_w), mode="bilinear", align_corners=False)
+            elif recon.shape[-2:] != batch.shape[-2:]:
+                recon = F.interpolate(recon, size=batch.shape[-2:], mode="bilinear", align_corners=False)
             mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
             mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
             _, valid_mask = SDF.sdf_validity_rate(recon)
             valid_sum += float(valid_mask.float().sum().item())
             n_items += int(batch.shape[0])
 
+            # Extra SDF-focused metrics that emphasize the reconstruction close to the zero contour.
+            batch_np = batch.detach().cpu().numpy()
+            recon_np = recon.detach().cpu().numpy()
+            diff_np = recon_np - batch_np
+            abs_true_np = np.abs(batch_np)
+            weights = np.exp(-abs_true_np / max(near_zero_sigma, 1e-8)).astype(np.float32)
+            weights = weights / max(float(weights.mean()), 1e-8)
+            weighted_mse_sum += float(np.sum(weights * (diff_np ** 2)))
+            weighted_mae_sum += float(np.sum(weights * np.abs(diff_np)))
+            near_mask = abs_true_np < near_zero_sigma
+            near_zero_count += int(np.sum(near_mask))
+            if np.any(near_mask):
+                near_zero_mse_sum += float(np.sum(diff_np[near_mask] ** 2))
+                near_zero_mae_sum += float(np.sum(np.abs(diff_np[near_mask])))
+            for item_idx in range(recon_np.shape[0]):
+                recon_stats.append(sdf_value_stats(recon_np[item_idx]))
+
     num_values = n_items * int(np.prod(sdf_np.shape[1:]))
+    recon_frac_neg_mean = float(np.mean([row["frac_neg"] for row in recon_stats])) if recon_stats else float("nan")
+    recon_frac_pos_mean = float(np.mean([row["frac_pos"] for row in recon_stats])) if recon_stats else float("nan")
+    recon_frac_near_zero_mean = (
+        float(np.mean([row["frac_near_zero_1e-2"] for row in recon_stats])) if recon_stats else float("nan")
+    )
     return {
         "recon_mse": float(mse_sum / max(1, num_values)),
         "recon_mae": float(mae_sum / max(1, num_values)),
+        "sdf_mse": float(mse_sum / max(1, num_values)),
+        "sdf_mae": float(mae_sum / max(1, num_values)),
+        "weighted_sdf_mse": float(weighted_mse_sum / max(1, num_values)),
+        "weighted_sdf_mae": float(weighted_mae_sum / max(1, num_values)),
+        "near_zero_sdf_mse": float(near_zero_mse_sum / max(1, near_zero_count)),
+        "near_zero_sdf_mae": float(near_zero_mae_sum / max(1, near_zero_count)),
+        "near_zero_sigma": float(near_zero_sigma),
+        "near_zero_frac": float(near_zero_count / max(1, num_values)),
         "recon_valid_sdf_rate": float(valid_sum / max(1, n_items)),
+        "recon_frac_neg_mean": recon_frac_neg_mean,
+        "recon_frac_pos_mean": recon_frac_pos_mean,
+        "recon_frac_near_zero_1e2_mean": recon_frac_near_zero_mean,
         "n_test": int(n_items),
     }
 
 
-def get_prepared_data():
-    global _PREPARED_CACHE
-    if _PREPARED_CACHE is None:
+def get_prepared_data(h: int, w: int, clamp: float, pad_x_frac: float, pad_y_frac: float):
+    cache_key = (int(h), int(w), float(clamp), float(pad_x_frac), float(pad_y_frac))
+    if cache_key not in _PREPARED_CACHE:
         model_a.set_seed(base.seed)
-        _PREPARED_CACHE = base.prepare_data_a_new()
-    return _PREPARED_CACHE
+        base.H = int(h)
+        base.W = int(w)
+        base.clamp = float(clamp)
+        base.pad_x_frac = float(pad_x_frac)
+        base.pad_y_frac = float(pad_y_frac)
+        _PREPARED_CACHE[cache_key] = base.prepare_data_a_new()
+    return _PREPARED_CACHE[cache_key]
 
 
-def get_dataset_cache():
-    global _DATA_CACHE
-    if _DATA_CACHE is not None:
-        return _DATA_CACHE
+def get_dataset_cache(h: int, w: int, clamp: float, pad_x_frac: float, pad_y_frac: float):
+    cache_key = (int(h), int(w), float(clamp), float(pad_x_frac), float(pad_y_frac))
+    if cache_key in _DATA_CACHE:
+        return _DATA_CACHE[cache_key]
 
-    prepared = get_prepared_data()
-    _DATA_CACHE = {
+    prepared = get_prepared_data(h, w, clamp, pad_x_frac, pad_y_frac)
+    _DATA_CACHE[cache_key] = {
         "prepared": prepared,
         "target_sdf_train_np": np.load(prepared["cache_target_train"], mmap_mode="r"),
         "target_sdf_val_np": np.asarray(np.load(prepared["cache_target_val"], mmap_mode="r"), dtype=np.float32),
         "target_sdf_test_np": np.asarray(np.load(prepared["cache_target_test"], mmap_mode="r"), dtype=np.float32),
     }
-    return _DATA_CACHE
+    return _DATA_CACHE[cache_key]
 
 
 def build_checkpoint_tag(config: dict[str, Any], run_id: str | None, override: str | None = None) -> str:
     if override:
         return override
     base_tag = (
-        f"ae_h{base.H}_w{base.W}_lat{config['latent_h']}x{config['latent_w']}x{config['latent_channels']}"
+        f"ae_data{config['data_h']}x{config['data_w']}_model{config['model_h']}x{config['model_w']}"
+        f"_lat{config['latent_h']}x{config['latent_w']}x{config['latent_channels']}"
         f"_ch{'-'.join(map(str, config['channels']))}_lr{config['lr']:.2e}_bs{config['batch_size']}"
         f"_nz{config['near_zero_weight']:.3f}"
     )
@@ -182,11 +260,18 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
         "epochs": int(args.epochs),
         "batch_size": int(args.batch_size),
         "lr": float(args.lr),
+        "data_h": int(args.data_h),
+        "data_w": int(args.data_w),
+        "model_h": int(args.model_h),
+        "model_w": int(args.model_w),
+        "clamp": float(args.clamp),
+        "pad_x_frac": float(args.pad_x_frac),
+        "pad_y_frac": float(args.pad_y_frac),
         "near_zero_threshold": float(args.near_zero_threshold),
         "near_zero_weight": float(args.near_zero_weight),
         "latent_channels": int(args.latent_channels),
-        "latent_h": int(args.latent_h),
-        "latent_w": int(args.latent_w),
+        "latent_h": None if args.latent_h is None else int(args.latent_h),
+        "latent_w": None if args.latent_w is None else int(args.latent_w),
         "channels": [int(v) for v in args.channels],
         "grad_clip": float(args.grad_clip),
         "verbose_every": int(args.verbose_every),
@@ -201,9 +286,16 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
     config["channels"] = [int(v) for v in config["channels"]]
     config["batch_size"] = int(config["batch_size"])
     config["epochs"] = int(config["epochs"])
+    config["data_h"] = int(config["data_h"])
+    config["data_w"] = int(config["data_w"])
+    config["model_h"] = int(config["model_h"])
+    config["model_w"] = int(config["model_w"])
+    config["clamp"] = float(config["clamp"])
+    config["pad_x_frac"] = float(config["pad_x_frac"])
+    config["pad_y_frac"] = float(config["pad_y_frac"])
     config["latent_channels"] = int(config["latent_channels"])
-    config["latent_h"] = int(config["latent_h"])
-    config["latent_w"] = int(config["latent_w"])
+    config["latent_h"] = int(config["latent_h"]) if config["latent_h"] is not None else config["model_h"] // 4
+    config["latent_w"] = int(config["latent_w"]) if config["latent_w"] is not None else config["model_w"] // 4
     config["seed"] = int(config["seed"])
     config["train_fraction"] = float(config["train_fraction"])
     config["lr"] = float(config["lr"])
@@ -223,25 +315,35 @@ def default_sweep_config(args) -> dict[str, Any]:
             "goal": "minimize",
         },
         "parameters": {
-            "epochs": {"value": int(args.epochs)},
             "train_fraction": {"value": float(args.train_fraction)},
             "seed": {"value": int(args.seed)},
             "verbose_every": {"value": int(args.verbose_every)},
-            "grad_clip": {"values": [0.5, 1.0, 2.0]},
+            "epochs": {"values": [80, 120, 160, 220, 300]},
+            "data_h": {"values": [32, 64, 96, 128, 256]},
+            "data_w": {"values": [32, 64, 96, 128, 256]},
+            "model_h": {"values": [32, 64, 96, 128, 256]},
+            "model_w": {"values": [32, 64, 96, 128, 256]},
+            "clamp": {"values": [0.03, 0.05, 0.1, 0.15, 0.2]},
+            "pad_x_frac": {"values": [0.02, 0.05, 0.08, 0.12, 0.16]},
+            "pad_y_frac": {"values": [0.05, 0.1, 0.15, 0.2, 0.25]},
+            "grad_clip": {"values": [0.25, 0.5, 1.0, 2.0, 5.0]},
             "lr": {
                 "distribution": "log_uniform_values",
-                "min": 1e-4,
-                "max": 3e-3,
+                "min": 5e-5,
+                "max": 5e-3,
             },
-            "batch_size": {"values": [32, 64, 128]},
-            "near_zero_threshold": {"values": [0.003, 0.005, 0.01, 0.02]},
-            "near_zero_weight": {"values": [0.0, 0.25, 0.5, 1.0, 2.0]},
-            "latent_channels": {"values": [4, 8, 16]},
+            "batch_size": {"values": [8, 16, 32, 64, 128, 256]},
+            "near_zero_threshold": {"values": [0.001, 0.003, 0.005, 0.01, 0.02, 0.03]},
+            "near_zero_weight": {"values": [0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]},
+            "latent_channels": {"values": [2, 4, 8, 16, 24, 32]},
             "channels": {
                 "values": [
+                    [8, 16, 32],
                     [16, 32, 64],
                     [24, 48, 96],
                     [32, 64, 128],
+                    [48, 96, 192],
+                    [64, 128, 256],
                 ]
             },
         },
@@ -264,32 +366,54 @@ def load_sweep_config(args) -> dict[str, Any]:
 
 def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     rng = np.random.default_rng(args.seed + trial_idx)
-    lr = float(10 ** rng.uniform(np.log10(1e-4), np.log10(3e-3)))
-    batch_size = int(rng.choice([32, 64, 128]))
-    near_zero_threshold = float(rng.choice([0.003, 0.005, 0.01, 0.02]))
-    near_zero_weight = float(rng.choice([0.0, 0.25, 0.5, 1.0, 2.0]))
-    latent_channels = int(rng.choice([4, 8, 16]))
-    grad_clip = float(rng.choice([0.5, 1.0, 2.0]))
+    data_hw_choices = np.asarray([[32, 32], [64, 64], [96, 96], [128, 128], [256, 256]], dtype=np.int64)
+    model_hw_choices = np.asarray([[32, 32], [64, 64], [96, 96], [128, 128], [256, 256]], dtype=np.int64)
+    data_h, data_w = [int(v) for v in rng.choice(data_hw_choices)]
+    compatible_model_choices = np.asarray(
+        [[h, w] for h, w in model_hw_choices.tolist() if h <= data_h and w <= data_w],
+        dtype=np.int64,
+    )
+    model_h, model_w = [int(v) for v in rng.choice(compatible_model_choices)]
+    lr = float(10 ** rng.uniform(np.log10(5e-5), np.log10(5e-3)))
+    batch_size = int(rng.choice([8, 16, 32, 64, 128, 256]))
+    epochs = int(rng.choice([80, 120, 160, 220, 300]))
+    clamp = float(rng.choice([0.03, 0.05, 0.1, 0.15, 0.2]))
+    pad_x_frac = float(rng.choice([0.02, 0.05, 0.08, 0.12, 0.16]))
+    pad_y_frac = float(rng.choice([0.05, 0.1, 0.15, 0.2, 0.25]))
+    near_zero_threshold = float(rng.choice([0.001, 0.003, 0.005, 0.01, 0.02, 0.03]))
+    near_zero_weight = float(rng.choice([0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]))
+    latent_channels = int(rng.choice([2, 4, 8, 16, 24, 32]))
+    grad_clip = float(rng.choice([0.25, 0.5, 1.0, 2.0, 5.0]))
     channels = list(rng.choice(
         np.asarray(
             [
+                [8, 16, 32],
                 [16, 32, 64],
                 [24, 48, 96],
                 [32, 64, 128],
+                [48, 96, 192],
+                [64, 128, 256],
             ],
             dtype=np.int64,
         )
     ))
     return {
         "train_fraction": float(args.train_fraction),
-        "epochs": int(args.epochs),
+        "epochs": epochs,
         "batch_size": batch_size,
         "lr": lr,
+        "data_h": data_h,
+        "data_w": data_w,
+        "model_h": model_h,
+        "model_w": model_w,
+        "clamp": clamp,
+        "pad_x_frac": pad_x_frac,
+        "pad_y_frac": pad_y_frac,
         "near_zero_threshold": near_zero_threshold,
         "near_zero_weight": near_zero_weight,
         "latent_channels": latent_channels,
-        "latent_h": int(args.latent_h),
-        "latent_w": int(args.latent_w),
+        "latent_h": model_h // 4,
+        "latent_w": model_w // 4,
         "channels": [int(v) for v in channels],
         "grad_clip": grad_clip,
         "verbose_every": int(args.verbose_every),
@@ -311,6 +435,12 @@ def log_history_to_wandb(history: dict[str, list[float]]) -> None:
     run.define_metric("val_near_zero_loss", step_metric="epoch", summary="min")
     run.define_metric("best_val_loss", summary="min")
     run.define_metric("best_val_base_loss", summary="min")
+    run.define_metric("val_recon_mse", summary="min")
+    run.define_metric("val_weighted_sdf_mse", summary="min")
+    run.define_metric("val_near_zero_sdf_mse", summary="min")
+    run.define_metric("test_recon_mse", summary="min")
+    run.define_metric("test_weighted_sdf_mse", summary="min")
+    run.define_metric("test_near_zero_sdf_mse", summary="min")
 
     for idx in range(len(history["train"])):
         payload = {
@@ -331,7 +461,18 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     config = build_run_config(args, wandb.config if use_wandb else None)
     model_a.set_seed(config["seed"])
 
-    dataset_cache = get_dataset_cache()
+    base.H = int(config["data_h"])
+    base.W = int(config["data_w"])
+    base.clamp = float(config["clamp"])
+    base.pad_x_frac = float(config["pad_x_frac"])
+    base.pad_y_frac = float(config["pad_y_frac"])
+    dataset_cache = get_dataset_cache(
+        config["data_h"],
+        config["data_w"],
+        config["clamp"],
+        config["pad_x_frac"],
+        config["pad_y_frac"],
+    )
     prepared = dataset_cache["prepared"]
     train_sdf_np, train_idx = subset_sdf(
         dataset_cache["target_sdf_train_np"],
@@ -341,9 +482,35 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     val_sdf_np = dataset_cache["target_sdf_val_np"]
     test_sdf_np = dataset_cache["target_sdf_test_np"]
 
+    expected_sdf_shape = (1, int(config["data_h"]), int(config["data_w"]))
+    if tuple(train_sdf_np.shape[1:]) != expected_sdf_shape:
+        raise ValueError(
+            f"SDF preprocessing/encoder mismatch for train data: expected {expected_sdf_shape}, got {tuple(train_sdf_np.shape[1:])}"
+        )
+    if tuple(val_sdf_np.shape[1:]) != expected_sdf_shape:
+        raise ValueError(
+            f"SDF preprocessing/encoder mismatch for val data: expected {expected_sdf_shape}, got {tuple(val_sdf_np.shape[1:])}"
+        )
+    if tuple(test_sdf_np.shape[1:]) != expected_sdf_shape:
+        raise ValueError(
+            f"SDF preprocessing/encoder mismatch for test data: expected {expected_sdf_shape}, got {tuple(test_sdf_np.shape[1:])}"
+        )
+    if config["latent_h"] != config["model_h"] // 4 or config["latent_w"] != config["model_w"] // 4:
+        raise ValueError(
+            f"Latent grid mismatch: model HxW={config['model_h']}x{config['model_w']} requires latent {config['model_h']//4}x{config['model_w']//4}, got {config['latent_h']}x{config['latent_w']}"
+        )
+    if config["model_h"] > config["data_h"] or config["model_w"] > config["data_w"]:
+        raise ValueError(
+            f"Model grid must not exceed data grid for this search: data={config['data_h']}x{config['data_w']}, model={config['model_h']}x{config['model_w']}"
+        )
+
+    train_model_sdf_np = resize_sdf_np(train_sdf_np, config["model_h"], config["model_w"])
+    val_model_sdf_np = resize_sdf_np(val_sdf_np, config["model_h"], config["model_w"])
+    test_model_sdf_np = resize_sdf_np(test_sdf_np, config["model_h"], config["model_w"])
+
     ae = SDF.SpatialSDFAutoencoder(
-        H=base.H,
-        W=base.W,
+        H=config["model_h"],
+        W=config["model_w"],
         latent_channels=config["latent_channels"],
         latent_h=config["latent_h"],
         latent_w=config["latent_w"],
@@ -361,8 +528,8 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     ae, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=ae,
-        sdf_train_np=train_sdf_np,
-        sdf_val_np=val_sdf_np,
+        sdf_train_np=train_model_sdf_np,
+        sdf_val_np=val_model_sdf_np,
         epochs=config["epochs"],
         batch_size=config["batch_size"],
         lr=config["lr"],
@@ -373,8 +540,25 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         near_zero_weight=config["near_zero_weight"],
     )
 
-    test_metrics = evaluate_sdf_autoencoder(ae, test_sdf_np, device=device)
-    latent_stats = evaluate_latent_stats(ae, test_sdf_np, device=device)
+    val_metrics = evaluate_sdf_autoencoder(
+        ae,
+        val_sdf_np,
+        device=device,
+        batch_size=config["batch_size"],
+        near_zero_sigma=config["near_zero_threshold"],
+        compare_h=config["data_h"],
+        compare_w=config["data_w"],
+    )
+    test_metrics = evaluate_sdf_autoencoder(
+        ae,
+        test_sdf_np,
+        device=device,
+        batch_size=config["batch_size"],
+        near_zero_sigma=config["near_zero_threshold"],
+        compare_h=config["data_h"],
+        compare_w=config["data_w"],
+    )
+    latent_stats = evaluate_latent_stats(ae, test_model_sdf_np, device=device)
 
     best_val_idx = int(np.nanargmin(np.asarray(history["val"], dtype=np.float64)))
     summary_metrics = {
@@ -384,7 +568,24 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         "best_val_near_zero_loss": float(history["val_near_zero"][best_val_idx]),
         "final_train_loss": float(history["train"][-1]),
         "final_val_loss": float(history["val"][-1]),
-        **test_metrics,
+        "val_recon_mse": float(val_metrics["recon_mse"]),
+        "val_recon_mae": float(val_metrics["recon_mae"]),
+        "val_sdf_mse": float(val_metrics["sdf_mse"]),
+        "val_sdf_mae": float(val_metrics["sdf_mae"]),
+        "val_weighted_sdf_mse": float(val_metrics["weighted_sdf_mse"]),
+        "val_weighted_sdf_mae": float(val_metrics["weighted_sdf_mae"]),
+        "val_near_zero_sdf_mse": float(val_metrics["near_zero_sdf_mse"]),
+        "val_near_zero_sdf_mae": float(val_metrics["near_zero_sdf_mae"]),
+        "val_recon_valid_sdf_rate": float(val_metrics["recon_valid_sdf_rate"]),
+        "test_recon_mse": float(test_metrics["recon_mse"]),
+        "test_recon_mae": float(test_metrics["recon_mae"]),
+        "test_sdf_mse": float(test_metrics["sdf_mse"]),
+        "test_sdf_mae": float(test_metrics["sdf_mae"]),
+        "test_weighted_sdf_mse": float(test_metrics["weighted_sdf_mse"]),
+        "test_weighted_sdf_mae": float(test_metrics["weighted_sdf_mae"]),
+        "test_near_zero_sdf_mse": float(test_metrics["near_zero_sdf_mse"]),
+        "test_near_zero_sdf_mae": float(test_metrics["near_zero_sdf_mae"]),
+        "test_recon_valid_sdf_rate": float(test_metrics["recon_valid_sdf_rate"]),
         **latent_stats,
     }
 
@@ -403,7 +604,7 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     if args.save_plots:
         plot_sdf_autoencoder_reconstructions(
-            sdf_batch=test_sdf_np,
+            sdf_batch=test_model_sdf_np,
             sdf_model=ae,
             spec=prepared["spec"],
             sdf_to_airfoil_points_xy=SDF.sdf_to_airfoil_points_xy,
@@ -415,6 +616,7 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     save_json(full_config, metrics_dir / "ae_sweep_config.json")
     save_json(history, metrics_dir / "ae_sweep_history.json")
+    save_json(val_metrics, metrics_dir / "ae_sweep_val_metrics.json")
     save_json(test_metrics, metrics_dir / "ae_sweep_test_metrics.json")
     save_json(latent_stats, metrics_dir / "ae_sweep_latent_stats.json")
     save_json(summary_metrics, metrics_dir / "ae_sweep_summary.json")
@@ -429,9 +631,11 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     print(f"Run outputs saved to: {output_dir}")
     print(f"Best val loss: {summary_metrics['best_val_loss']:.12f} at epoch {summary_metrics['best_epoch']}")
-    print(f"Test recon_mse: {summary_metrics['recon_mse']:.12f}")
-    print(f"Test recon_mae: {summary_metrics['recon_mae']:.12f}")
-    print(f"Valid SDF rate: {summary_metrics['recon_valid_sdf_rate']:.6f}")
+    print(f"Val recon_mse: {summary_metrics['val_recon_mse']:.12f}")
+    print(f"Val near_zero_sdf_mse: {summary_metrics['val_near_zero_sdf_mse']:.12f}")
+    print(f"Test recon_mse: {summary_metrics['test_recon_mse']:.12f}")
+    print(f"Test near_zero_sdf_mse: {summary_metrics['test_near_zero_sdf_mse']:.12f}")
+    print(f"Test valid SDF rate: {summary_metrics['test_recon_valid_sdf_rate']:.6f}")
     print(f"Latent std: {summary_metrics['latent_std']:.6f}")
 
     return {
@@ -476,6 +680,11 @@ def run_random_search(args) -> None:
         config_override = sample_random_search_config(args, trial_idx)
         print(
             f"[trial {trial_idx + 1}/{args.count}] "
+            f"epochs={config_override['epochs']}, "
+            f"data={config_override['data_h']}x{config_override['data_w']}, "
+            f"model={config_override['model_h']}x{config_override['model_w']}, "
+            f"clamp={config_override['clamp']}, "
+            f"pad=({config_override['pad_x_frac']},{config_override['pad_y_frac']}), "
             f"lr={config_override['lr']:.3e}, "
             f"batch_size={config_override['batch_size']}, "
             f"latent_channels={config_override['latent_channels']}, "
