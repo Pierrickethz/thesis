@@ -24,15 +24,6 @@ def normalize_alpha_tensor(alpha_raw, alpha_mean, alpha_scale):
     return torch.clamp((alpha_raw - alpha_mean) / alpha_scale, -1.0, 1.0)
 
 
-def disable_alpha_in_condition(c_tensor):
-    c_out = c_tensor.clone()
-    if c_out.shape[1] >= 4:
-        c_out[:, 3:4] = 0.0
-    if c_out.shape[1] >= 8:
-        c_out[:, 7:8] = 0.0
-    return c_out
-
-
 @torch.no_grad()
 def predict_delta_transition_b(
     unet,
@@ -70,9 +61,6 @@ def sample_delta_transition_b(
     disable_alpha: bool = False,
 ):
     batch_size = z_curr.shape[0]
-    if disable_alpha:
-        c_transition = disable_alpha_in_condition(c_transition)
-        alpha_start = torch.zeros(batch_size, 1, device=z_curr.device, dtype=z_curr.dtype)
     if alpha_start is None:
         alpha_target_norm = float("nan")
     else:
@@ -82,6 +70,7 @@ def sample_delta_transition_b(
         x0_cond=z_curr,
         c=c_transition,
         alpha_start=alpha_start,
+        alpha_fixed=disable_alpha,
         snapshot_steps=snapshot_steps,
         return_snapshots=True,
     )
@@ -100,11 +89,11 @@ def sample_delta_transition_b(
         "delta_pred_abs_max": float(delta_z_pred.abs().max().item()),
         "alpha_pred_mean": float(alpha_next_pred.mean().item()),
     }
-    if disable_alpha:
-        alpha_next_pred = torch.zeros_like(alpha_next_pred)
-        debug["alpha_noisy_norm"] = 0.0
-        debug["alpha_pred_norm"] = 0.0
-        debug["alpha_pred_mean"] = 0.0
+    if disable_alpha and alpha_start is not None:
+        alpha_next_pred = alpha_start.clone()
+        debug["alpha_noisy_norm"] = float(torch.norm(alpha_start).item())
+        debug["alpha_pred_norm"] = float(torch.norm(alpha_next_pred).item())
+        debug["alpha_pred_mean"] = float(alpha_next_pred.mean().item())
     if return_snapshots:
         return delta_z_pred, alpha_next_pred, debug, snapshots
     return delta_z_pred, alpha_next_pred, debug
@@ -237,12 +226,7 @@ def test_evaluation_b(
             c_next_batch_norm = c_next_batch.clone()
             c_batch_norm[:, 3:4] = normalize_alpha_tensor(c_batch_norm[:, 3:4], alpha_mean_t, alpha_scale_t)
             c_next_batch_norm[:, 3:4] = normalize_alpha_tensor(c_next_batch_norm[:, 3:4], alpha_mean_t, alpha_scale_t)
-            if disable_alpha:
-                c_batch_norm = disable_alpha_in_condition(c_batch_norm)
-                c_next_batch_norm = disable_alpha_in_condition(c_next_batch_norm)
-                alpha_next = torch.zeros_like(c_next_batch_norm[:, 3:4])
-            else:
-                alpha_next = c_next_batch_norm[:, 3:4]
+            alpha_next = c_next_batch_norm[:, 3:4]
             c_transition = build_transition_conditions(c_batch_norm, c_next_batch_norm)
 
             z_curr = sdf_model.encode_sdf(x_curr)
@@ -253,13 +237,9 @@ def test_evaluation_b(
             bs = x_curr.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
             delta_noisy_z, z_next_noise = sampler.schedule_x.forward_diffusion_sample(delta_z, t)
-            if disable_alpha:
-                alpha_noisy = torch.zeros(bs, 1, device=device, dtype=delta_z.dtype)
-                alpha_noise = torch.zeros_like(alpha_noisy)
-            else:
-                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
-                alpha_noisy = alpha_noisy.view(bs, 1)
-                alpha_noise = alpha_noise.view(bs, 1)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_next, t)
+            alpha_noisy = alpha_noisy.view(bs, 1)
+            alpha_noise = alpha_noise.view(bs, 1)
             z_next_noise_pred, alpha_noise_pred = unet(delta_noisy_z, alpha_noisy, c_transition, z_curr, t)
             loss, loss_x, loss_alpha = sampler.loss(
                 x_noise=z_next_noise,
@@ -280,7 +260,7 @@ def test_evaluation_b(
 
             test_total += loss.item() * bs
             test_x += loss_x.item() * bs
-            test_alpha += loss_alpha.item() * bs
+            test_alpha += (0.0 if disable_alpha else loss_alpha.item()) * bs
             test_delta_z += loss_delta_z.item() * bs
             n_test += bs
 

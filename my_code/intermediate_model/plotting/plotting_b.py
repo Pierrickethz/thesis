@@ -36,15 +36,6 @@ def _normalize_condition_alpha(c_tensor, alpha_shift, alpha_scale):
     return c_norm
 
 
-def _disable_alpha_in_condition(c_tensor):
-    c_out = c_tensor.clone()
-    if c_out.shape[1] >= 4:
-        c_out[:, 3:4] = 0.0
-    if c_out.shape[1] >= 8:
-        c_out[:, 7:8] = 0.0
-    return c_out
-
-
 def plot_near_zero_band(ax, sdf_img, spec):
     mask = np.abs(sdf_img) <= BOUNDARY_EPS
     if not np.any(mask):
@@ -426,8 +417,6 @@ def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, 
         alpha_scale_t = torch.tensor(alpha_scale, device=x_curr.device, dtype=torch.float32).view(1, 1)
     with torch.no_grad():
         c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
-        if disable_alpha:
-            c_tensor_norm = _disable_alpha_in_condition(c_tensor_norm)
         x_curr_latent = sdf_model.encode_sdf(x_curr)
         x_next_latent = sdf_model.encode_sdf(x_next_true)
         delta_true_norm = ((x_next_latent - x_curr_latent) - delta_shift_t) / delta_scale_t
@@ -809,8 +798,6 @@ def plot_step_debug_b(
 
     with torch.no_grad():
         c_tensor_norm = _normalize_condition_alpha(c_tensor, alpha_shift_t, alpha_scale_t)
-        if disable_alpha:
-            c_tensor_norm = _disable_alpha_in_condition(c_tensor_norm)
         z_curr = sdf_model.encode_sdf(curr_tensor)
         z_next = sdf_model.encode_sdf(next_tensor)
         delta_z_true = ((z_next - z_curr) - delta_shift_t) / delta_scale_t
