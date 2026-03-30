@@ -184,7 +184,7 @@ def compute_latent_delta_normalization(sdf_model, current_sdf_np, next_sdf_np, d
         raise RuntimeError("Could not compute latent delta normalization: no training pairs found.")
     delta_mean = delta_sum / max(1, n_items)
 
-    max_abs = torch.zeros_like(delta_mean)
+    global_max_abs = 0.0
     with torch.no_grad():
         for start in range(0, len(current_sdf_np), batch_size):
             end = min(start + batch_size, len(current_sdf_np))
@@ -193,10 +193,11 @@ def compute_latent_delta_normalization(sdf_model, current_sdf_np, next_sdf_np, d
             curr_lat = sdf_model.encode_sdf(curr)
             next_lat = sdf_model.encode_sdf(nxt)
             delta = next_lat - curr_lat
-            batch_max = (delta - delta_mean.unsqueeze(0)).abs().amax(dim=0)
-            max_abs = torch.maximum(max_abs, batch_max)
-    max_abs = torch.clamp(max_abs, min=1e-6)
-    return delta_mean.detach().cpu(), max_abs.detach().cpu()
+            batch_max = float((delta - delta_mean.unsqueeze(0)).abs().amax().item())
+            global_max_abs = max(global_max_abs, batch_max)
+    global_max_abs = max(global_max_abs, 1e-6)
+    global_max_abs_t = torch.tensor(global_max_abs, dtype=delta_mean.dtype, device=delta_mean.device)
+    return delta_mean.detach().cpu(), global_max_abs_t.detach().cpu()
 
 
 def compute_alpha_normalization(current_conditions_np, next_conditions_np):
