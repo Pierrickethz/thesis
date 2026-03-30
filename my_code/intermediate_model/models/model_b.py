@@ -119,7 +119,8 @@ MODEL_B_CHECKPOINT_TAG = "delta_latent_spatial16x16x4_t150_e160_v1"
 LATENT_DELTA_SCALE_MULTIPLIER = 1.0
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
-DISABLE_ALPHA_BRANCH = True
+DISABLE_ALPHA_BRANCH = False
+MIN_TRAIN_STEP_NORM = 0.10
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -155,6 +156,38 @@ class TrajectoryStepDataset(Dataset):
         c = torch.from_numpy(self.conditions_np[idx].copy())
         c_next = torch.from_numpy(self.next_conditions_np[idx].copy())
         return x_curr, c, x_next, c_next
+
+
+def filter_small_train_steps(
+    current_sdf_np: np.ndarray,
+    next_sdf_np: np.ndarray,
+    conditions_np: np.ndarray,
+    next_conditions_np: np.ndarray,
+    min_step_norm: float,
+):
+    current_sdf_np = np.asarray(current_sdf_np, dtype=np.float32)
+    next_sdf_np = np.asarray(next_sdf_np, dtype=np.float32)
+    conditions_np = np.asarray(conditions_np, dtype=np.float32)
+    next_conditions_np = np.asarray(next_conditions_np, dtype=np.float32)
+
+    step_norms = np.linalg.norm(
+        (next_sdf_np - current_sdf_np).reshape(current_sdf_np.shape[0], -1),
+        axis=1,
+    )
+    keep_mask = step_norms >= float(min_step_norm)
+    if not np.any(keep_mask):
+        keep_mask = np.ones_like(step_norms, dtype=bool)
+
+    filtered = {
+        "current_sdf_np": current_sdf_np[keep_mask],
+        "next_sdf_np": next_sdf_np[keep_mask],
+        "conditions_np": conditions_np[keep_mask],
+        "next_conditions_np": next_conditions_np[keep_mask],
+        "step_norms_all": step_norms,
+        "step_norms_kept": step_norms[keep_mask],
+        "keep_mask": keep_mask,
+    }
+    return filtered
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -661,6 +694,35 @@ def main(prepared):
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction]
         train_pair_curr_np = train_trajectory["pair_curr_sdf_np"][train_idx]
         train_pair_next_np = train_trajectory["pair_next_sdf_np"][train_idx]
+        train_pair_conditions_np = train_trajectory["pair_conditions_np"][train_idx]
+        train_pair_next_conditions_np = train_trajectory["pair_next_conditions_np"][train_idx]
+
+        filtered_train = filter_small_train_steps(
+            current_sdf_np=train_pair_curr_np,
+            next_sdf_np=train_pair_next_np,
+            conditions_np=train_pair_conditions_np,
+            next_conditions_np=train_pair_next_conditions_np,
+            min_step_norm=MIN_TRAIN_STEP_NORM,
+        )
+        train_pair_curr_np = filtered_train["current_sdf_np"]
+        train_pair_next_np = filtered_train["next_sdf_np"]
+        train_pair_conditions_np = filtered_train["conditions_np"]
+        train_pair_next_conditions_np = filtered_train["next_conditions_np"]
+
+        n_train_pairs_before_filter = int(filtered_train["step_norms_all"].shape[0])
+        n_train_pairs_after_filter = int(filtered_train["step_norms_kept"].shape[0])
+        n_train_pairs_filtered = n_train_pairs_before_filter - n_train_pairs_after_filter
+        train_step_norm_min_all = float(filtered_train["step_norms_all"].min()) if n_train_pairs_before_filter > 0 else float("nan")
+        train_step_norm_mean_all = float(filtered_train["step_norms_all"].mean()) if n_train_pairs_before_filter > 0 else float("nan")
+        train_step_norm_min_kept = float(filtered_train["step_norms_kept"].min()) if n_train_pairs_after_filter > 0 else float("nan")
+        train_step_norm_mean_kept = float(filtered_train["step_norms_kept"].mean()) if n_train_pairs_after_filter > 0 else float("nan")
+        print(
+            f"Model B train step filter: min_step_norm={MIN_TRAIN_STEP_NORM:.3e} "
+            f"kept={n_train_pairs_after_filter}/{n_train_pairs_before_filter} "
+            f"filtered={n_train_pairs_filtered} "
+            f"all_min={train_step_norm_min_all:.3e} all_mean={train_step_norm_mean_all:.3e} "
+            f"kept_min={train_step_norm_min_kept:.3e} kept_mean={train_step_norm_mean_kept:.3e}"
+        )
 
         sdf_model = AE.build_autoencoder(
             H=H,
@@ -705,8 +767,8 @@ def main(prepared):
             batch_size=SDF_AE_BATCH_SIZE,
         )
         alpha_mean, alpha_scale = compute_alpha_normalization(
-            current_conditions_np=train_trajectory["pair_conditions_np"][train_idx],
-            next_conditions_np=train_trajectory["pair_next_conditions_np"][train_idx],
+            current_conditions_np=train_pair_conditions_np,
+            next_conditions_np=train_pair_next_conditions_np,
         )
         latent_delta_scale *= LATENT_DELTA_SCALE_MULTIPLIER
         latent_delta_shift_abs_mean = float(latent_delta_mean.abs().mean().item())
@@ -732,8 +794,8 @@ def main(prepared):
         train_dataset = TrajectoryStepDataset(
             train_pair_curr_np,
             train_pair_next_np,
-            train_trajectory["pair_conditions_np"][train_idx],
-            train_trajectory["pair_next_conditions_np"][train_idx],
+            train_pair_conditions_np,
+            train_pair_next_conditions_np,
         )
         val_dataset = TrajectoryStepDataset(
             val_trajectory["pair_curr_sdf_np"],
@@ -1155,6 +1217,9 @@ def main(prepared):
             "data_dir": str(data_dir),
             "train_fraction": TRAIN_FRACTION,
             "n_train_fraction": n_train_fraction,
+            "n_train_pairs_before_filter": n_train_pairs_before_filter,
+            "n_train_pairs_after_filter": n_train_pairs_after_filter,
+            "n_train_pairs_filtered": n_train_pairs_filtered,
             "cache_train": str(cache_train),
             "cache_val": str(cache_val),
             "cache_test": str(cache_test),
@@ -1165,6 +1230,11 @@ def main(prepared):
             "n_val_pairs_total": int(val_trajectory["num_pairs"]),
             "n_test_pairs_total": int(test_trajectory["num_pairs"]),
             "n_test_cases_total": int(test_trajectory["num_cases"]),
+            "min_train_step_norm": MIN_TRAIN_STEP_NORM,
+            "train_step_norm_min_all": train_step_norm_min_all,
+            "train_step_norm_mean_all": train_step_norm_mean_all,
+            "train_step_norm_min_kept": train_step_norm_min_kept,
+            "train_step_norm_mean_kept": train_step_norm_mean_kept,
             "seed": SEED,
             "step_scale": STEP_SCALE,
             "delta_scale_min": latent_delta_scale_min,
