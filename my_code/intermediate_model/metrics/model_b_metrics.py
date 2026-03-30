@@ -5,6 +5,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+DELTA_RATIO_MIN_TRUE_NORM = 1e-3
+
 
 def build_transition_conditions(c_current, c_next):
     return torch.cat([c_current, c_next], dim=1)
@@ -327,6 +329,7 @@ def evaluate_block_a_b(
     delta_z_true_norm_sum = 0.0
     delta_z_pred_norm_sum = 0.0
     delta_z_norm_ratio_sum = 0.0
+    delta_z_norm_ratio_count = 0
 
     geom_gen_list = []
     geom_true_list = []
@@ -376,7 +379,12 @@ def evaluate_block_a_b(
             true_step = single_first_next - single_init
             delta_z_true_norm = float(torch.norm(true_step).item())
             delta_z_pred_norm = float(torch.norm(pred_step).item())
-            delta_z_norm_ratio = float(delta_z_pred_norm / max(delta_z_true_norm, 1e-8))
+            if delta_z_true_norm > DELTA_RATIO_MIN_TRUE_NORM:
+                delta_z_norm_ratio = float(delta_z_pred_norm / delta_z_true_norm)
+                delta_z_norm_ratio_sum += delta_z_norm_ratio
+                delta_z_norm_ratio_count += 1
+            else:
+                delta_z_norm_ratio = float("nan")
 
             step_mse_sum += F.mse_loss(pred_step, true_step, reduction="sum").item()
             step_mae_sum += F.l1_loss(pred_step, true_step, reduction="sum").item()
@@ -391,7 +399,6 @@ def evaluate_block_a_b(
             optimizer_steps_total += used_steps
             delta_z_true_norm_sum += delta_z_true_norm
             delta_z_pred_norm_sum += delta_z_pred_norm
-            delta_z_norm_ratio_sum += delta_z_norm_ratio
 
             init_target_l1 = F.l1_loss(single_init, single_final, reduction="mean").item()
             gen_target_l1 = F.l1_loss(final_pred, single_final, reduction="mean").item()
@@ -487,7 +494,9 @@ def evaluate_block_a_b(
         "avg_optimizer_steps_used": float(optimizer_steps_total / n_gen),
         "delta_z_true_norm_mean": float(delta_z_true_norm_sum / n_gen),
         "delta_z_pred_norm_mean": float(delta_z_pred_norm_sum / n_gen),
-        "delta_z_norm_ratio_mean": float(delta_z_norm_ratio_sum / n_gen),
+        "delta_z_norm_ratio_mean": float(delta_z_norm_ratio_sum / max(1, delta_z_norm_ratio_count)),
+        "delta_z_norm_ratio_valid_count": int(delta_z_norm_ratio_count),
+        "delta_ratio_min_true_norm": float(DELTA_RATIO_MIN_TRUE_NORM),
         "airfoil_statistics_generated_vs_true": {
             "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
             "max_thickness_true": mean_stat(geom_true_list, "max_thickness"),

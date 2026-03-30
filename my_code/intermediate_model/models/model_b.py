@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import sys
 from pathlib import Path
@@ -120,7 +121,8 @@ LATENT_DELTA_SCALE_MULTIPLIER = 1.0
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
 DISABLE_ALPHA_BRANCH = False
-MIN_TRAIN_STEP_NORM = 0.10
+MIN_TRAIN_STEP_NORM = float(os.environ.get("MODEL_B_MIN_TRAIN_STEP_NORM", "0.10"))
+DELTA_RATIO_MIN_TRUE_NORM = 1e-3
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -338,6 +340,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         train_delta_true_norm_sum = 0.0
         train_delta_pred_norm_sum = 0.0
         train_delta_ratio_sum = 0.0
+        train_delta_ratio_count = 0
         train_next_sdf_mse_sum = 0.0
         train_next_sdf_mae_sum = 0.0
         n_train = 0
@@ -390,7 +393,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
             delta_true_norm = torch.norm(delta_z.flatten(1), dim=1)
             delta_pred_norm = torch.norm(delta_z_pred.flatten(1), dim=1)
-            delta_ratio = delta_pred_norm / (delta_true_norm + 1e-8)
+            delta_ratio_mask = delta_true_norm > DELTA_RATIO_MIN_TRUE_NORM
+            delta_ratio = delta_pred_norm.new_full(delta_pred_norm.shape, float("nan"))
+            delta_ratio[delta_ratio_mask] = delta_pred_norm[delta_ratio_mask] / delta_true_norm[delta_ratio_mask]
 
             #adjust the weights    
             opt.zero_grad()
@@ -404,7 +409,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
             train_delta_z += loss_delta_z.item() * bs
             train_delta_true_norm_sum += delta_true_norm.sum().item()
             train_delta_pred_norm_sum += delta_pred_norm.sum().item()
-            train_delta_ratio_sum += delta_ratio.sum().item()
+            if delta_ratio_mask.any():
+                train_delta_ratio_sum += delta_ratio[delta_ratio_mask].sum().item()
+                train_delta_ratio_count += int(delta_ratio_mask.sum().item())
             train_next_sdf_mse_sum += F.mse_loss(pred_next_sdf, x_next, reduction="sum").item()
             train_next_sdf_mae_sum += F.l1_loss(pred_next_sdf, x_next, reduction="sum").item()
             n_train += bs
@@ -436,7 +443,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         history["train_delta_z"].append(train_delta_z / max(1, n_train))
         history["train_delta_true_norm"].append(train_delta_true_norm_sum / max(1, n_train))
         history["train_delta_pred_norm"].append(train_delta_pred_norm_sum / max(1, n_train))
-        history["train_delta_ratio"].append(train_delta_ratio_sum / max(1, n_train))
+        history["train_delta_ratio"].append(train_delta_ratio_sum / max(1, train_delta_ratio_count))
         history["train_next_sdf_mse"].append(train_next_sdf_mse_sum / max(1, n_train * sdf_numel))
         history["train_next_sdf_mae"].append(train_next_sdf_mae_sum / max(1, n_train * sdf_numel))
 
@@ -449,6 +456,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         val_delta_true_norm_sum = 0.0
         val_delta_pred_norm_sum = 0.0
         val_delta_ratio_sum = 0.0
+        val_delta_ratio_count = 0
         val_next_sdf_mse_sum = 0.0
         val_next_sdf_mae_sum = 0.0
         n_val = 0
@@ -501,7 +509,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 pred_next_sdf, _, _ = sdf_model.decode_z(pred_next_latent)
                 delta_true_norm = torch.norm(delta_z.flatten(1), dim=1)
                 delta_pred_norm = torch.norm(delta_z_pred.flatten(1), dim=1)
-                delta_ratio = delta_pred_norm / (delta_true_norm + 1e-8)
+                delta_ratio_mask = delta_true_norm > DELTA_RATIO_MIN_TRUE_NORM
+                delta_ratio = delta_pred_norm.new_full(delta_pred_norm.shape, float("nan"))
+                delta_ratio[delta_ratio_mask] = delta_pred_norm[delta_ratio_mask] / delta_true_norm[delta_ratio_mask]
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
@@ -509,7 +519,9 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
                 val_delta_z += loss_delta_z.item() * bs
                 val_delta_true_norm_sum += delta_true_norm.sum().item()
                 val_delta_pred_norm_sum += delta_pred_norm.sum().item()
-                val_delta_ratio_sum += delta_ratio.sum().item()
+                if delta_ratio_mask.any():
+                    val_delta_ratio_sum += delta_ratio[delta_ratio_mask].sum().item()
+                    val_delta_ratio_count += int(delta_ratio_mask.sum().item())
                 val_next_sdf_mse_sum += F.mse_loss(pred_next_sdf, x_next, reduction="sum").item()
                 val_next_sdf_mae_sum += F.l1_loss(pred_next_sdf, x_next, reduction="sum").item()
                 n_val += bs
@@ -541,7 +553,7 @@ def train_or_load_model_b(unet, sampler, train_loader, val_loader, checkpoint_pa
         history["val_delta_z"].append(val_delta_z / max(1, n_val))
         history["val_delta_true_norm"].append(val_delta_true_norm_sum / max(1, n_val))
         history["val_delta_pred_norm"].append(val_delta_pred_norm_sum / max(1, n_val))
-        history["val_delta_ratio"].append(val_delta_ratio_sum / max(1, n_val))
+        history["val_delta_ratio"].append(val_delta_ratio_sum / max(1, val_delta_ratio_count))
         history["val_next_sdf_mse"].append(val_next_sdf_mse_sum / max(1, n_val * sdf_numel))
         history["val_next_sdf_mae"].append(val_next_sdf_mae_sum / max(1, n_val * sdf_numel))
 
@@ -1231,6 +1243,7 @@ def main(prepared):
             "n_test_pairs_total": int(test_trajectory["num_pairs"]),
             "n_test_cases_total": int(test_trajectory["num_cases"]),
             "min_train_step_norm": MIN_TRAIN_STEP_NORM,
+            "delta_ratio_min_true_norm": DELTA_RATIO_MIN_TRUE_NORM,
             "train_step_norm_min_all": train_step_norm_min_all,
             "train_step_norm_mean_all": train_step_norm_mean_all,
             "train_step_norm_min_kept": train_step_norm_min_kept,
