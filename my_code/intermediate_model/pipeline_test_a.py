@@ -8,6 +8,15 @@ fractions = [100]
 
 
 def main():
+    # Match the rare-frost-183 configuration end-to-end for Model A.
+    base.batch_size = 128
+    base.epochs_a = 160
+    base.lr = 1.60807995560274e-3
+    base.H = 32
+    base.W = 32
+    base.clamp = 0.10
+    base.pad_x_frac = 0.02
+    base.pad_y_frac = 0.05
     prepared_a = base.prepare_data_a()
 
     for fraction in fractions:
@@ -33,6 +42,15 @@ def main():
         model_a.SAVE_DIFFUSION_PLOTS = True
         model_a.SAVE_AE_CHECKPOINT = False
         model_a.SAVE_DIFFUSION_CHECKPOINT = False
+        model_a.SDF_AE_LATENT_H = 8
+        model_a.SDF_AE_LATENT_W = 8
+        model_a.SDF_AE_LATENT_CHANNELS = 8
+        model_a.SDF_AE_CHANNELS = (64, 128, 256)
+        model_a.SDF_AE_EPOCHS = 160
+        model_a.SDF_AE_BATCH_SIZE = 128
+        model_a.SDF_AE_LR = 1.60807995560274e-3
+        model_a.SDF_AE_NEAR_ZERO_THRESHOLD = 0.001
+        model_a.SDF_AE_NEAR_ZERO_WEIGHT = 8.0
         print(
             f"Model A config: epochs={model_a.EPOCHS}, T={model_a.T}, H={model_a.H}, W={model_a.W}, "
             f"clamp={model_a.CLAMP}, checkpoint_dir={model_a.CHECKPOINT_DIR}, force_train={model_a.FORCE_TRAIN}"
