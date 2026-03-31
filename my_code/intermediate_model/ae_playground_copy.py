@@ -6,9 +6,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 import pipeline_new_copy as base
 from components import SDF
+from metrics.model_a_metrics import sdf_value_stats
 from models import model_a
 from plotting.plotting import plot_sdf_autoencoder_reconstructions
 
@@ -101,6 +103,77 @@ def evaluate_latent_stats(model, sdf_np, device: str, batch_size: int = 128):
         "latent_min": float(latents.min()),
         "latent_max": float(latents.max()),
         "latent_shape": list(latents.shape[1:]),
+    }
+
+
+def evaluate_sdf_autoencoder(
+    model,
+    sdf_np,
+    device: str,
+    batch_size: int = 128,
+    near_zero_sigma: float = 0.01,
+):
+    model.eval()
+    mse_sum = 0.0
+    mae_sum = 0.0
+    valid_sum = 0.0
+    n_items = 0
+    weighted_mse_sum = 0.0
+    weighted_mae_sum = 0.0
+    near_zero_mse_sum = 0.0
+    near_zero_mae_sum = 0.0
+    near_zero_count = 0
+    recon_stats = []
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            recon, _, _ = model(batch)
+            mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
+            mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
+            _, valid_mask = SDF.sdf_validity_rate(recon)
+            valid_sum += float(valid_mask.float().sum().item())
+            n_items += int(batch.shape[0])
+
+            batch_np = batch.detach().cpu().numpy()
+            recon_np = recon.detach().cpu().numpy()
+            diff_np = recon_np - batch_np
+            abs_true_np = np.abs(batch_np)
+            weights = np.exp(-abs_true_np / max(near_zero_sigma, 1e-8)).astype(np.float32)
+            weights = weights / max(float(weights.mean()), 1e-8)
+            weighted_mse_sum += float(np.sum(weights * (diff_np ** 2)))
+            weighted_mae_sum += float(np.sum(weights * np.abs(diff_np)))
+            near_mask = abs_true_np < near_zero_sigma
+            near_zero_count += int(np.sum(near_mask))
+            if np.any(near_mask):
+                near_zero_mse_sum += float(np.sum(diff_np[near_mask] ** 2))
+                near_zero_mae_sum += float(np.sum(np.abs(diff_np[near_mask])))
+            for item_idx in range(recon_np.shape[0]):
+                recon_stats.append(sdf_value_stats(recon_np[item_idx]))
+
+    num_values = n_items * int(np.prod(sdf_np.shape[1:]))
+    recon_frac_neg_mean = float(np.mean([row["frac_neg"] for row in recon_stats])) if recon_stats else float("nan")
+    recon_frac_pos_mean = float(np.mean([row["frac_pos"] for row in recon_stats])) if recon_stats else float("nan")
+    recon_frac_near_zero_mean = (
+        float(np.mean([row["frac_near_zero_1e-2"] for row in recon_stats])) if recon_stats else float("nan")
+    )
+    return {
+        "recon_mse": float(mse_sum / max(1, num_values)),
+        "recon_mae": float(mae_sum / max(1, num_values)),
+        "sdf_mse": float(mse_sum / max(1, num_values)),
+        "sdf_mae": float(mae_sum / max(1, num_values)),
+        "weighted_sdf_mse": float(weighted_mse_sum / max(1, num_values)),
+        "weighted_sdf_mae": float(weighted_mae_sum / max(1, num_values)),
+        "near_zero_sdf_mse": float(near_zero_mse_sum / max(1, near_zero_count)),
+        "near_zero_sdf_mae": float(near_zero_mae_sum / max(1, near_zero_count)),
+        "near_zero_sigma": float(near_zero_sigma),
+        "near_zero_frac": float(near_zero_count / max(1, num_values)),
+        "recon_valid_sdf_rate": float(valid_sum / max(1, n_items)),
+        "recon_frac_neg_mean": recon_frac_neg_mean,
+        "recon_frac_pos_mean": recon_frac_pos_mean,
+        "recon_frac_near_zero_1e2_mean": recon_frac_near_zero_mean,
+        "n_test": int(n_items),
     }
 
 
@@ -197,7 +270,7 @@ def main():
             torch.save(ae.state_dict(), checkpoint_path)
             save_json(history, history_path)
 
-    test_metrics = model_a.evaluate_sdf_autoencoder(ae, test_sdf_np, device=device)
+    test_metrics = evaluate_sdf_autoencoder(ae, test_sdf_np, device=device)
     latent_stats = evaluate_latent_stats(ae, test_sdf_np, device=device)
 
     plot_sdf_autoencoder_reconstructions(
