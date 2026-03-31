@@ -40,6 +40,7 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=model_a.SDF_AE_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=model_a.SDF_AE_BATCH_SIZE)
     parser.add_argument("--lr", type=float, default=model_a.SDF_AE_LR)
+    parser.add_argument("--resolution", type=int, default=base.H, help="Square SDF/AE resolution used by default.")
     parser.add_argument("--data-h", type=int, default=base.H)
     parser.add_argument("--data-w", type=int, default=base.W)
     parser.add_argument("--model-h", type=int, default=base.H)
@@ -71,6 +72,22 @@ def parse_args():
     parser.add_argument("--sweep-method", choices=("bayes", "random", "grid"), default="bayes")
     parser.add_argument("--run-cap", type=int, default=None, help="Optional max number of runs stored in the sweep config.")
     parser.add_argument("--group", default="ae_random_search", help="W&B group for random-search runs.")
+    parser.add_argument(
+        "--objective",
+        choices=("xy_mse", "recon_mse", "near_zero_sdf_mse", "xy_chamfer_l2"),
+        default="xy_mse",
+        help="Primary metric used for sweep selection.",
+    )
+    parser.add_argument(
+        "--allow-mixed-resolution",
+        action="store_true",
+        help="Allow data/model resolutions to differ. By default the AE sweeps one square resolution end-to-end.",
+    )
+    parser.add_argument(
+        "--allow-non-square",
+        action="store_true",
+        help="Allow H and W to differ. By default the AE sweeps square grids only.",
+    )
     return parser.parse_args()
 
 
@@ -349,6 +366,7 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
         "epochs": int(args.epochs),
         "batch_size": int(args.batch_size),
         "lr": float(args.lr),
+        "resolution": int(args.resolution),
         "data_h": int(args.data_h),
         "data_w": int(args.data_w),
         "model_h": int(args.model_h),
@@ -365,6 +383,9 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
         "grad_clip": float(args.grad_clip),
         "verbose_every": int(args.verbose_every),
         "seed": int(args.seed),
+        "objective": str(args.objective),
+        "allow_mixed_resolution": bool(args.allow_mixed_resolution),
+        "allow_non_square": bool(args.allow_non_square),
     }
 
     if wandb_config is not None:
@@ -373,6 +394,7 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
                 config[key] = wandb_config[key]
 
     config["channels"] = [int(v) for v in config["channels"]]
+    config["resolution"] = int(config["resolution"])
     config["batch_size"] = int(config["batch_size"])
     config["epochs"] = int(config["epochs"])
     config["data_h"] = int(config["data_h"])
@@ -392,26 +414,49 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
     config["near_zero_weight"] = float(config["near_zero_weight"])
     config["grad_clip"] = float(config["grad_clip"])
     config["verbose_every"] = int(config["verbose_every"])
+    config["objective"] = str(config["objective"])
+    config["allow_mixed_resolution"] = bool(config["allow_mixed_resolution"])
+    config["allow_non_square"] = bool(config["allow_non_square"])
+
+    if not config["allow_non_square"]:
+        config["data_h"] = config["resolution"]
+        config["data_w"] = config["resolution"]
+        config["model_h"] = config["resolution"]
+        config["model_w"] = config["resolution"]
+    if not config["allow_mixed_resolution"]:
+        config["model_h"] = config["data_h"]
+        config["model_w"] = config["data_w"]
+
     return config
 
 
 def default_sweep_config(args) -> dict[str, Any]:
+    metric_name_map = {
+        "xy_mse": "best_val_xy_mse",
+        "recon_mse": "best_val_recon_mse",
+        "near_zero_sdf_mse": "best_val_near_zero_sdf_mse",
+        "xy_chamfer_l2": "best_val_xy_chamfer_l2",
+    }
     sweep = {
         "name": f"{args.output_name}_{args.sweep_method}",
         "method": args.sweep_method,
         "metric": {
-            "name": "best_val_xy_mse",
+            "name": metric_name_map[args.objective],
             "goal": "minimize",
         },
         "parameters": {
             "train_fraction": {"value": float(args.train_fraction)},
             "seed": {"value": int(args.seed)},
             "verbose_every": {"value": int(args.verbose_every)},
+            "objective": {"value": str(args.objective)},
+            "allow_mixed_resolution": {"value": bool(args.allow_mixed_resolution)},
+            "allow_non_square": {"value": bool(args.allow_non_square)},
             "epochs": {"values": [20, 80, 120, 160, 220, 300, 500]},
-            "data_h": {"values": [32, 64, 96, 128, 256]},
-            "data_w": {"values": [32, 64, 96, 128, 256]},
-            "model_h": {"values": [32, 64, 96, 128, 256]},
-            "model_w": {"values": [32, 64, 96, 128, 256]},
+            "resolution": {"values": [32, 64, 96, 128, 256]},
+            "data_h": {"value": int(args.data_h)},
+            "data_w": {"value": int(args.data_w)},
+            "model_h": {"value": int(args.model_h)},
+            "model_w": {"value": int(args.model_w)},
             "clamp": {"values": [0.03, 0.05, 0.1, 0.15, 0.2]},
             "pad_x_frac": {"values": [0.02, 0.05, 0.08, 0.12, 0.16]},
             "pad_y_frac": {"values": [0.05, 0.1, 0.15, 0.2, 0.25]},
@@ -455,14 +500,11 @@ def load_sweep_config(args) -> dict[str, Any]:
 
 def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     rng = np.random.default_rng(args.seed + trial_idx)
-    data_hw_choices = np.asarray([[32, 32], [64, 64], [96, 96], [128, 128], [256, 256]], dtype=np.int64)
-    model_hw_choices = np.asarray([[32, 32], [64, 64], [96, 96], [128, 128], [256, 256]], dtype=np.int64)
-    data_h, data_w = [int(v) for v in rng.choice(data_hw_choices)]
-    compatible_model_choices = np.asarray(
-        [[h, w] for h, w in model_hw_choices.tolist() if h <= data_h and w <= data_w],
-        dtype=np.int64,
-    )
-    model_h, model_w = [int(v) for v in rng.choice(compatible_model_choices)]
+    resolution = int(rng.choice([32, 64, 96, 128, 256]))
+    data_h = resolution
+    data_w = resolution
+    model_h = resolution
+    model_w = resolution
     lr = float(10 ** rng.uniform(np.log10(5e-5), np.log10(5e-3)))
     batch_size = int(rng.choice([8, 16, 32, 64, 128, 256]))
     epochs = int(rng.choice([20, 80, 120, 160, 220, 300, 500]))
@@ -491,6 +533,7 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
         "epochs": epochs,
         "batch_size": batch_size,
         "lr": lr,
+        "resolution": resolution,
         "data_h": data_h,
         "data_w": data_w,
         "model_h": model_h,
@@ -507,6 +550,9 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
         "grad_clip": grad_clip,
         "verbose_every": int(args.verbose_every),
         "seed": int(args.seed + trial_idx),
+        "objective": str(args.objective),
+        "allow_mixed_resolution": bool(args.allow_mixed_resolution),
+        "allow_non_square": bool(args.allow_non_square),
     }
 
 
@@ -523,6 +569,10 @@ def log_history_to_wandb(history: dict[str, list[float]]) -> None:
     run.define_metric("train_near_zero_loss", step_metric="epoch")
     run.define_metric("val_near_zero_loss", step_metric="epoch", summary="min")
     run.define_metric("best_val_loss", summary="min")
+    run.define_metric("best_val_recon_mse", summary="min")
+    run.define_metric("best_val_near_zero_sdf_mse", summary="min")
+    run.define_metric("best_val_xy_mse", summary="min")
+    run.define_metric("best_val_xy_chamfer_l2", summary="min")
     run.define_metric("best_val_base_loss", summary="min")
     run.define_metric("val_recon_mse", summary="min")
     run.define_metric("val_weighted_sdf_mse", summary="min")
@@ -675,7 +725,10 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     summary_metrics = {
         "best_epoch": best_val_idx + 1,
         "best_val_loss": float(history["val"][best_val_idx]),
+        "best_val_recon_mse": float(val_metrics["recon_mse"]),
+        "best_val_near_zero_sdf_mse": float(val_metrics["near_zero_sdf_mse"]),
         "best_val_xy_mse": float(val_xy_metrics["xy_mse"]),
+        "best_val_xy_chamfer_l2": float(val_xy_metrics["xy_chamfer_l2"]),
         "best_val_base_loss": float(history["val_base"][best_val_idx]),
         "best_val_near_zero_loss": float(history["val_near_zero"][best_val_idx]),
         "final_train_loss": float(history["train"][-1]),
@@ -756,6 +809,7 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         run.config.update({"device": device}, allow_val_change=True)
 
     print(f"Run outputs saved to: {output_dir}")
+    print(f"Objective: {config['objective']}")
     print(f"Best val loss: {summary_metrics['best_val_loss']:.12f} at epoch {summary_metrics['best_epoch']}")
     print(f"Val xy_chamfer_l2_penalized: {summary_metrics['val_xy_chamfer_l2_penalized']:.12f}")
     print(f"Val xy_contour_success_rate: {summary_metrics['val_xy_contour_success_rate']:.6f}")
