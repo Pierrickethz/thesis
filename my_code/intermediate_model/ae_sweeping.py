@@ -400,7 +400,7 @@ def default_sweep_config(args) -> dict[str, Any]:
         "name": f"{args.output_name}_{args.sweep_method}",
         "method": args.sweep_method,
         "metric": {
-            "name": "best_val_xy_chamfer_l2",
+            "name": "best_val_xy_mse",
             "goal": "minimize",
         },
         "parameters": {
@@ -675,7 +675,7 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     summary_metrics = {
         "best_epoch": best_val_idx + 1,
         "best_val_loss": float(history["val"][best_val_idx]),
-        "best_val_xy_chamfer_l2": float(val_xy_metrics["xy_chamfer_l2_penalized"]),
+        "best_val_xy_mse": float(val_xy_metrics["xy_mse"]),
         "best_val_base_loss": float(history["val_base"][best_val_idx]),
         "best_val_near_zero_loss": float(history["val_near_zero"][best_val_idx]),
         "final_train_loss": float(history["train"][-1]),
