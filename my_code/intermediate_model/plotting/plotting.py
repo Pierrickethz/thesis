@@ -101,7 +101,7 @@ def _plot_sdf_contours_panel(
             if contour_points_only:
                 ax.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
             else:
-                ax.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.7, alpha=0.95)
+                ax.plot(contour_xy[0], contour_xy[1], color=color, linewidth=1.0, alpha=0.95)
     if show_near_zero_xy:
         near_xy = _near_zero_points_xy(sdf_img, spec)
         if near_xy is not None:
