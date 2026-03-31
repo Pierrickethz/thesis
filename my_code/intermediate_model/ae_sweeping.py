@@ -15,6 +15,7 @@ from components import SDF
 from metrics.model_a_metrics import sdf_value_stats
 from models import model_a
 from plotting.plotting import plot_sdf_autoencoder_reconstructions
+from sdf_test import chamfer_distance_xy, xy_roundtrip_metrics
 
 
 repo_root = Path(__file__).resolve().parent.parent.parent
@@ -212,6 +213,94 @@ def evaluate_sdf_autoencoder(
     }
 
 
+def evaluate_xy_reconstruction(
+    model,
+    sdf_np,
+    target_airfoils_np,
+    spec,
+    device: str,
+    batch_size: int = 128,
+    compare_h: int | None = None,
+    compare_w: int | None = None,
+    contour_min_points: int = 10,
+    contour_upsample_factor: int = 8,
+    failure_penalty: float = 1.0,
+):
+    model.eval()
+    chamfer_vals = []
+    xy_mse_vals = []
+    xy_rmse_vals = []
+    mean_point_l2_vals = []
+    success_count = 0
+    n_items = 0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            model_batch = batch
+            if batch.shape[-2:] != (model.H, model.W):
+                model_batch = F.interpolate(model_batch, size=(model.H, model.W), mode="bilinear", align_corners=False)
+            latent = model.encode_sdf(model_batch)
+            recon, _, _ = model.decode_z(latent)
+            if compare_h is not None and compare_w is not None and recon.shape[-2:] != (compare_h, compare_w):
+                recon = F.interpolate(recon, size=(compare_h, compare_w), mode="bilinear", align_corners=False)
+            elif recon.shape[-2:] != batch.shape[-2:]:
+                recon = F.interpolate(recon, size=batch.shape[-2:], mode="bilinear", align_corners=False)
+            recon_np = recon.detach().cpu().numpy()
+
+            for local_idx in range(recon_np.shape[0]):
+                global_idx = start + local_idx
+                recon_xy = SDF.sdf_to_airfoil_points_xy(
+                    recon_np[local_idx],
+                    spec=spec,
+                    level=0.0,
+                    min_points=contour_min_points,
+                    upsample_factor=contour_upsample_factor,
+                    return_all_contours=False,
+                )
+                original_xy = np.asarray(target_airfoils_np[global_idx], dtype=np.float32)
+                chamfer_metrics = chamfer_distance_xy(original_xy, recon_xy)
+                xy_metrics = xy_roundtrip_metrics(original_xy, recon_xy)
+                if chamfer_metrics is not None and xy_metrics is not None:
+                    success_count += 1
+                    chamfer_vals.append(float(chamfer_metrics["chamfer_l2"]))
+                    xy_mse_vals.append(float(xy_metrics["xy_mse"]))
+                    xy_rmse_vals.append(float(xy_metrics["xy_rmse"]))
+                    mean_point_l2_vals.append(float(xy_metrics["mean_point_l2"]))
+                n_items += 1
+
+    success_rate = float(success_count / max(1, n_items))
+    mean_chamfer = float(np.mean(chamfer_vals)) if chamfer_vals else float("nan")
+    mean_xy_mse = float(np.mean(xy_mse_vals)) if xy_mse_vals else float("nan")
+    mean_xy_rmse = float(np.mean(xy_rmse_vals)) if xy_rmse_vals else float("nan")
+    mean_point_l2 = float(np.mean(mean_point_l2_vals)) if mean_point_l2_vals else float("nan")
+    failed_count = n_items - success_count
+    penalized_chamfer = (
+        float((np.sum(chamfer_vals) + failed_count * failure_penalty) / max(1, n_items))
+        if n_items > 0
+        else float("nan")
+    )
+    penalized_xy_rmse = (
+        float((np.sum(xy_rmse_vals) + failed_count * failure_penalty) / max(1, n_items))
+        if n_items > 0
+        else float("nan")
+    )
+    return {
+        "xy_chamfer_l2": mean_chamfer,
+        "xy_mse": mean_xy_mse,
+        "xy_rmse": mean_xy_rmse,
+        "xy_mean_point_l2": mean_point_l2,
+        "xy_contour_success_rate": success_rate,
+        "xy_failed_count": int(failed_count),
+        "xy_success_count": int(success_count),
+        "xy_chamfer_l2_penalized": penalized_chamfer,
+        "xy_rmse_penalized": penalized_xy_rmse,
+        "xy_failure_penalty": float(failure_penalty),
+        "n_xy_eval": int(n_items),
+    }
+
+
 def get_prepared_data(h: int, w: int, clamp: float, pad_x_frac: float, pad_y_frac: float):
     cache_key = (int(h), int(w), float(clamp), float(pad_x_frac), float(pad_y_frac))
     if cache_key not in _PREPARED_CACHE:
@@ -311,7 +400,7 @@ def default_sweep_config(args) -> dict[str, Any]:
         "name": f"{args.output_name}_{args.sweep_method}",
         "method": args.sweep_method,
         "metric": {
-            "name": "best_val_loss",
+            "name": "best_val_xy_chamfer_l2",
             "goal": "minimize",
         },
         "parameters": {
@@ -481,6 +570,8 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     )
     val_sdf_np = dataset_cache["target_sdf_val_np"]
     test_sdf_np = dataset_cache["target_sdf_test_np"]
+    val_target_airfoils_np = prepared["target_airfoils_val_np"]
+    test_target_airfoils_np = prepared["target_airfoils_test_np"]
 
     expected_sdf_shape = (1, int(config["data_h"]), int(config["data_w"]))
     if tuple(train_sdf_np.shape[1:]) != expected_sdf_shape:
@@ -558,12 +649,33 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         compare_h=config["data_h"],
         compare_w=config["data_w"],
     )
+    val_xy_metrics = evaluate_xy_reconstruction(
+        ae,
+        val_sdf_np,
+        val_target_airfoils_np,
+        spec=prepared["spec"],
+        device=device,
+        batch_size=config["batch_size"],
+        compare_h=config["data_h"],
+        compare_w=config["data_w"],
+    )
+    test_xy_metrics = evaluate_xy_reconstruction(
+        ae,
+        test_sdf_np,
+        test_target_airfoils_np,
+        spec=prepared["spec"],
+        device=device,
+        batch_size=config["batch_size"],
+        compare_h=config["data_h"],
+        compare_w=config["data_w"],
+    )
     latent_stats = evaluate_latent_stats(ae, test_model_sdf_np, device=device)
 
     best_val_idx = int(np.nanargmin(np.asarray(history["val"], dtype=np.float64)))
     summary_metrics = {
         "best_epoch": best_val_idx + 1,
         "best_val_loss": float(history["val"][best_val_idx]),
+        "best_val_xy_chamfer_l2": float(val_xy_metrics["xy_chamfer_l2_penalized"]),
         "best_val_base_loss": float(history["val_base"][best_val_idx]),
         "best_val_near_zero_loss": float(history["val_near_zero"][best_val_idx]),
         "final_train_loss": float(history["train"][-1]),
@@ -577,6 +689,12 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         "val_near_zero_sdf_mse": float(val_metrics["near_zero_sdf_mse"]),
         "val_near_zero_sdf_mae": float(val_metrics["near_zero_sdf_mae"]),
         "val_recon_valid_sdf_rate": float(val_metrics["recon_valid_sdf_rate"]),
+        "val_xy_chamfer_l2": float(val_xy_metrics["xy_chamfer_l2"]),
+        "val_xy_chamfer_l2_penalized": float(val_xy_metrics["xy_chamfer_l2_penalized"]),
+        "val_xy_mse": float(val_xy_metrics["xy_mse"]),
+        "val_xy_rmse": float(val_xy_metrics["xy_rmse"]),
+        "val_xy_mean_point_l2": float(val_xy_metrics["xy_mean_point_l2"]),
+        "val_xy_contour_success_rate": float(val_xy_metrics["xy_contour_success_rate"]),
         "test_recon_mse": float(test_metrics["recon_mse"]),
         "test_recon_mae": float(test_metrics["recon_mae"]),
         "test_sdf_mse": float(test_metrics["sdf_mse"]),
@@ -586,6 +704,12 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         "test_near_zero_sdf_mse": float(test_metrics["near_zero_sdf_mse"]),
         "test_near_zero_sdf_mae": float(test_metrics["near_zero_sdf_mae"]),
         "test_recon_valid_sdf_rate": float(test_metrics["recon_valid_sdf_rate"]),
+        "test_xy_chamfer_l2": float(test_xy_metrics["xy_chamfer_l2"]),
+        "test_xy_chamfer_l2_penalized": float(test_xy_metrics["xy_chamfer_l2_penalized"]),
+        "test_xy_mse": float(test_xy_metrics["xy_mse"]),
+        "test_xy_rmse": float(test_xy_metrics["xy_rmse"]),
+        "test_xy_mean_point_l2": float(test_xy_metrics["xy_mean_point_l2"]),
+        "test_xy_contour_success_rate": float(test_xy_metrics["xy_contour_success_rate"]),
         **latent_stats,
     }
 
@@ -618,6 +742,8 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     save_json(history, metrics_dir / "ae_sweep_history.json")
     save_json(val_metrics, metrics_dir / "ae_sweep_val_metrics.json")
     save_json(test_metrics, metrics_dir / "ae_sweep_test_metrics.json")
+    save_json(val_xy_metrics, metrics_dir / "ae_sweep_val_xy_metrics.json")
+    save_json(test_xy_metrics, metrics_dir / "ae_sweep_test_xy_metrics.json")
     save_json(latent_stats, metrics_dir / "ae_sweep_latent_stats.json")
     save_json(summary_metrics, metrics_dir / "ae_sweep_summary.json")
 
@@ -631,8 +757,12 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     print(f"Run outputs saved to: {output_dir}")
     print(f"Best val loss: {summary_metrics['best_val_loss']:.12f} at epoch {summary_metrics['best_epoch']}")
+    print(f"Val xy_chamfer_l2_penalized: {summary_metrics['val_xy_chamfer_l2_penalized']:.12f}")
+    print(f"Val xy_contour_success_rate: {summary_metrics['val_xy_contour_success_rate']:.6f}")
     print(f"Val recon_mse: {summary_metrics['val_recon_mse']:.12f}")
     print(f"Val near_zero_sdf_mse: {summary_metrics['val_near_zero_sdf_mse']:.12f}")
+    print(f"Test xy_chamfer_l2_penalized: {summary_metrics['test_xy_chamfer_l2_penalized']:.12f}")
+    print(f"Test xy_contour_success_rate: {summary_metrics['test_xy_contour_success_rate']:.6f}")
     print(f"Test recon_mse: {summary_metrics['test_recon_mse']:.12f}")
     print(f"Test near_zero_sdf_mse: {summary_metrics['test_near_zero_sdf_mse']:.12f}")
     print(f"Test valid SDF rate: {summary_metrics['test_recon_valid_sdf_rate']:.6f}")
