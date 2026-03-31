@@ -129,7 +129,7 @@ def evaluate_sdf_autoencoder(
         for start in range(0, len(sdf_np), batch_size):
             end = min(start + batch_size, len(sdf_np))
             batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
-            recon, _, _ = model(batch)
+            recon = model(batch)[0]
             mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
             mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
             _, valid_mask = SDF.sdf_validity_rate(recon)
