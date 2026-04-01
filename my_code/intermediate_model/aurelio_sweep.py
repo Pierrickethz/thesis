@@ -143,6 +143,21 @@ def stepped_values(min_value: float, max_value: float, step: float = 0.125) -> l
     return values
 
 
+def log_stepped_values(min_value: float, max_value: float, step: float = 0.125) -> list[float]:
+    min_exp = float(np.log10(float(min_value)))
+    max_exp = float(np.log10(float(max_value)))
+    exps = []
+    current = min_exp
+    while current <= max_exp + 1e-9:
+        exps.append(current)
+        current += step
+    if not exps:
+        exps = [min_exp]
+    if abs(exps[-1] - max_exp) > 1e-9:
+        exps.append(max_exp)
+    return [float(10 ** exp) for exp in exps]
+
+
 def subset_indices(n_total: int, fraction: float, seed: int) -> np.ndarray:
     n_keep = max(1, min(n_total, int(round(n_total * fraction / 100.0))))
     return np.random.RandomState(seed).permutation(n_total)[:n_keep]
@@ -471,6 +486,11 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
 
 
 def default_sweep_config(args) -> dict[str, Any]:
+    lr_values = log_stepped_values(1e-5, 1e-2, step=0.125)
+    start_x_values = log_stepped_values(1e-6, 1e-3, step=0.125)
+    end_x_values = log_stepped_values(1e-3, 2e-2, step=0.125)
+    start_alpha_values = log_stepped_values(1e-7, 1e-4, step=0.125)
+    end_alpha_values = log_stepped_values(1e-4, 5e-3, step=0.125)
     metric_name_map = {
         "val_xy_mse": "val_xy_mse",
         "val_xy_chamfer_l2": "val_xy_chamfer_l2",
@@ -488,46 +508,51 @@ def default_sweep_config(args) -> dict[str, Any]:
         "parameters": {
             "train_fraction": {"value": float(args.train_fraction)},
             "seed": {"distribution": "int_uniform", "min": 1, "max": 100000},
-            "epochs": {"distribution": "int_uniform", "min": 40, "max": 300},
-            "batch_size": {"values": [16, 24, 32, 48, 64]},
-            "lr": {"distribution": "log_uniform_values", "min": 5e-5, "max": 5e-3},
-            "T": {"values": [50, 100, 150, 200, 300]},
+            "epochs": {"distribution": "int_uniform", "min": 30, "max": 500},
+            "batch_size": {"values": [8, 16, 24, 32, 48, 64, 96]},
+            "lr": {"values": lr_values},
+            "T": {"distribution": "int_uniform", "min": 1, "max": 1000},
             "clamp": {"value": float(args.clamp)},
             "pad_x_frac": {"value": float(args.pad_x_frac)},
             "pad_y_frac": {"value": float(args.pad_y_frac)},
             "hid_dim": {"value": int(args.hid_dim)},
             "time_dim": {"value": int(args.time_dim)},
             "cond_dim": {"value": int(args.cond_dim)},
-            "start_x": {"values": [1e-5, 5e-5, 1e-4, 5e-4]},
-            "end_x": {"values": [3e-3, 5e-3, 8e-3, 1.2e-2]},
-            "start_alpha": {"values": [1e-6, 1e-5, 5e-5]},
-            "end_alpha": {"values": [5e-4, 1e-3, 1.5e-3, 2e-3]},
-            "weight_alpha": {"values": stepped_values(0.0, 1.0)},
-            "unet_grad_clip": {"values": stepped_values(0.25, 3.0)},
+            "start_x": {"values": start_x_values},
+            "end_x": {"values": end_x_values},
+            "start_alpha": {"values": start_alpha_values},
+            "end_alpha": {"values": end_alpha_values},
+            "weight_alpha": {"values": stepped_values(0.0, 1.0, step=0.125)},
+            "unet_grad_clip": {"values": stepped_values(0.125, 5.0, step=0.125)},
         },
     }
 
 
 def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     rng = np.random.default_rng(args.seed + trial_idx)
+    lr_values = log_stepped_values(1e-5, 1e-2, step=0.125)
+    start_x_values = log_stepped_values(1e-6, 1e-3, step=0.125)
+    end_x_values = log_stepped_values(1e-3, 2e-2, step=0.125)
+    start_alpha_values = log_stepped_values(1e-7, 1e-4, step=0.125)
+    end_alpha_values = log_stepped_values(1e-4, 5e-3, step=0.125)
     return {
         "train_fraction": float(args.train_fraction),
-        "epochs": int(rng.integers(40, 301)),
-        "batch_size": int(rng.choice([16, 24, 32, 48, 64])),
-        "lr": float(10 ** rng.uniform(np.log10(5e-5), np.log10(5e-3))),
-        "T": int(rng.choice([50, 100, 150, 200, 300])),
+        "epochs": int(rng.integers(30, 501)),
+        "batch_size": int(rng.choice([8, 16, 24, 32, 48, 64, 96])),
+        "lr": float(rng.choice(lr_values)),
+        "T": int(rng.integers(1, 1001)),
         "clamp": float(args.clamp),
         "pad_x_frac": float(args.pad_x_frac),
         "pad_y_frac": float(args.pad_y_frac),
         "hid_dim": int(args.hid_dim),
         "time_dim": int(args.time_dim),
         "cond_dim": int(args.cond_dim),
-        "start_x": float(rng.choice([1e-5, 5e-5, 1e-4, 5e-4])),
-        "end_x": float(rng.choice([3e-3, 5e-3, 8e-3, 1.2e-2])),
-        "start_alpha": float(rng.choice([1e-6, 1e-5, 5e-5])),
-        "end_alpha": float(rng.choice([5e-4, 1e-3, 1.5e-3, 2e-3])),
-        "weight_alpha": float(rng.choice(stepped_values(0.0, 1.0))),
-        "unet_grad_clip": float(rng.choice(stepped_values(0.25, 3.0))),
+        "start_x": float(rng.choice(start_x_values)),
+        "end_x": float(rng.choice(end_x_values)),
+        "start_alpha": float(rng.choice(start_alpha_values)),
+        "end_alpha": float(rng.choice(end_alpha_values)),
+        "weight_alpha": float(rng.choice(stepped_values(0.0, 1.0, step=0.125))),
+        "unet_grad_clip": float(rng.choice(stepped_values(0.125, 5.0, step=0.125))),
         "seed": int(rng.integers(1, 100001)),
         "objective": str(args.objective),
     }
