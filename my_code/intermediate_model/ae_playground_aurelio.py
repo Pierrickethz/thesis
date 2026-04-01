@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -44,10 +45,6 @@ AURELIO_CONFIG = {
     "checkpoint_path": "/cluster/home/pdeboer/thesis/checkpoints/ae_sweeping/sdf_ae_ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf.pt",
 }
 
-INNER_NOPATH_DF_PATH = repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data" / "train_test_val_inner_shuffled_nopath.pkl"
-INNER_NOPATH_AIRFOILS_PATH = repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data" / "train_test_val_airfoils_inner_shuffled_nopath.pkl"
-
-
 def parse_args():
     parser = argparse.ArgumentParser(description="Aurelio AE playground aligned 1:1 with ae_sweeping.")
     parser.add_argument("--output-name", default="ae_playground_aurelio")
@@ -69,11 +66,76 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
+def resolve_inner_nopath_paths():
+    data_root = Path(base.data_dir_a)
+    return (
+        data_root / "train_test_val_inner_shuffled_nopath.pkl",
+        data_root / "train_test_val_airfoils_inner_shuffled_nopath.pkl",
+        data_root / "train_test_val_inner_shuffled_nopath_summary.json",
+    )
+
+
+def ensure_inner_nopath_dataset(seed: int):
+    import pandas as pd
+
+    df_path, airfoils_path, summary_path = resolve_inner_nopath_paths()
+    if df_path.exists() and airfoils_path.exists():
+        return df_path, airfoils_path, summary_path
+
+    source_df_path = Path(base.data_dir_a) / "train_test_val.pkl"
+    source_airfoils_path = Path(base.data_dir_a) / "train_test_val_airfoils.pkl"
+
+    df_train, df_test, df_val = pd.read_pickle(source_df_path)
+    a_train, a_test, a_val = pd.read_pickle(source_airfoils_path)
+
+    splits = [
+        ("train", df_train, a_train),
+        ("test", df_test, a_test),
+        ("val", df_val, a_val),
+    ]
+    filtered_dfs = []
+    filtered_airfoils = []
+    summary = {
+        "seed": int(seed),
+        "dropped_columns": ["initial", "final", "slice_num"],
+        "filter": "initial==0 and final==0",
+        "splits": {},
+    }
+
+    for offset, (name, df, airfoils) in enumerate(splits):
+        mask = (df["initial"].to_numpy() == 0) & (df["final"].to_numpy() == 0)
+        inner_df = df.loc[mask].copy()
+        inner_airfoils = airfoils[mask]
+        perm = np.random.default_rng(seed + offset).permutation(len(inner_df))
+        shuffled_df = inner_df.iloc[perm].reset_index(drop=True).copy()
+        shuffled_airfoils = inner_airfoils[perm]
+        shuffled_df = shuffled_df.drop(columns=["initial", "final", "slice_num"])
+
+        filtered_dfs.append(shuffled_df)
+        filtered_airfoils.append(shuffled_airfoils)
+        summary["splits"][name] = {
+            "original_rows": int(len(df)),
+            "filtered_rows": int(len(shuffled_df)),
+            "removed_rows": int(len(df) - len(shuffled_df)),
+            "unique_cases": int(shuffled_df["case_num"].nunique()),
+            "columns": list(shuffled_df.columns),
+        }
+
+    pd.to_pickle(tuple(filtered_dfs), df_path)
+    pd.to_pickle(tuple(filtered_airfoils), airfoils_path)
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    return df_path, airfoils_path, summary_path
+
+
 def load_inner_nopath_airfoils():
     import pandas as pd
 
-    df_train, df_test, df_val = pd.read_pickle(INNER_NOPATH_DF_PATH)
-    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(INNER_NOPATH_AIRFOILS_PATH)
+    df_path, airfoils_path, _ = ensure_inner_nopath_dataset(AURELIO_CONFIG["seed"])
+
+    df_train, df_test, df_val = pd.read_pickle(df_path)
+    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(airfoils_path)
 
     return {
         "train_df": df_train,
@@ -100,8 +162,6 @@ def inner_spec_cache_key(spec) -> str:
         "y_max": float(spec.y_max),
     }
     payload = json.dumps(spec_dict, sort_keys=True).encode("utf-8")
-    import hashlib
-
     return hashlib.md5(payload).hexdigest()[:12]
 
 
@@ -315,8 +375,8 @@ def main():
         "val_full_slice_count": int(len(dataset_cache["val_airfoils_np"])),
         "test_full_slice_count": int(len(dataset_cache["test_airfoils_np"])),
         "output_dir": str(output_dir),
-        "data_df_path": str(INNER_NOPATH_DF_PATH),
-        "data_airfoils_path": str(INNER_NOPATH_AIRFOILS_PATH),
+        "data_df_path": str(resolve_inner_nopath_paths()[0]),
+        "data_airfoils_path": str(resolve_inner_nopath_paths()[1]),
     }
 
     save_json(config_out, metrics_dir / "ae_playground_config.json")
