@@ -29,9 +29,9 @@ fi
 
 python3 "${SCRIPT_DIR}/aurelio_sweep.py" \
   --mode random-search \
-  --count 600 \
+  --count 1000 \
   --objective val_xy_mse \
   --project aurelio-ddm-sweep \
-  --group aurelio_night_600 \
-  --output-name aurelio_sweep_night_600 \
+  --group aurelio_night_1000 \
+  --output-name aurelio_sweep_night_1000 \
   --ae-checkpoint-path "${AE_CHECKPOINT_PATH}"
