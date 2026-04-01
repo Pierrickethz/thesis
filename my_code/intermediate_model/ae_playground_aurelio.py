@@ -236,6 +236,7 @@ def main():
     )
     val_sdf_np = dataset_cache["target_sdf_val_np"]
     test_sdf_np = dataset_cache["target_sdf_test_np"]
+    train_target_airfoils_np = dataset_cache["train_airfoils_np"]
     val_target_airfoils_np = dataset_cache["val_airfoils_np"]
     test_target_airfoils_np = dataset_cache["test_airfoils_np"]
 
@@ -297,6 +298,15 @@ def main():
             torch.save(ae.state_dict(), checkpoint_path)
             save_json(history, history_path)
 
+    train_metrics = sweep.evaluate_sdf_autoencoder(
+        ae,
+        train_sdf_np,
+        device=device,
+        batch_size=config["batch_size"],
+        near_zero_sigma=config["near_zero_threshold"],
+        compare_h=config["data_h"],
+        compare_w=config["data_w"],
+    )
     val_metrics = sweep.evaluate_sdf_autoencoder(
         ae,
         val_sdf_np,
@@ -312,6 +322,16 @@ def main():
         device=device,
         batch_size=config["batch_size"],
         near_zero_sigma=config["near_zero_threshold"],
+        compare_h=config["data_h"],
+        compare_w=config["data_w"],
+    )
+    train_xy_metrics = sweep.evaluate_xy_reconstruction(
+        ae,
+        train_sdf_np,
+        train_target_airfoils_np[train_idx],
+        spec=dataset_cache["spec"],
+        device=device,
+        batch_size=config["batch_size"],
         compare_h=config["data_h"],
         compare_w=config["data_w"],
     )
@@ -349,8 +369,10 @@ def main():
         "best_val_near_zero_loss": float(history["val_near_zero"][best_val_idx]) if best_val_idx >= 0 else float("nan"),
         "final_train_loss": float(history["train"][-1]) if history["train"] else float("nan"),
         "final_val_loss": float(history["val"][-1]) if history["val"] else float("nan"),
+        **{f"train_{k}": float(v) if isinstance(v, (int, float)) else v for k, v in train_metrics.items() if k != "n_test"},
         **{f"val_{k}": float(v) if isinstance(v, (int, float)) else v for k, v in val_metrics.items() if k != "n_test"},
         **{f"test_{k}": float(v) if isinstance(v, (int, float)) else v for k, v in test_metrics.items() if k != "n_test"},
+        **{f"train_{k}": float(v) if isinstance(v, (int, float)) else v for k, v in train_xy_metrics.items()},
         **{f"val_{k}": float(v) if isinstance(v, (int, float)) else v for k, v in val_xy_metrics.items()},
         **{f"test_{k}": float(v) if isinstance(v, (int, float)) else v for k, v in test_xy_metrics.items()},
         **latent_stats,
@@ -382,8 +404,10 @@ def main():
     save_json(config_out, metrics_dir / "ae_playground_config.json")
     save_json(history, metrics_dir / "ae_playground_history.json")
     save_json(summary_metrics, metrics_dir / "ae_playground_summary_metrics.json")
+    save_json(train_metrics, metrics_dir / "ae_playground_train_metrics.json")
     save_json(val_metrics, metrics_dir / "ae_playground_val_metrics.json")
     save_json(test_metrics, metrics_dir / "ae_playground_test_metrics.json")
+    save_json(train_xy_metrics, metrics_dir / "ae_playground_train_xy_metrics.json")
     save_json(val_xy_metrics, metrics_dir / "ae_playground_val_xy_metrics.json")
     save_json(test_xy_metrics, metrics_dir / "ae_playground_test_xy_metrics.json")
     save_json(latent_stats, metrics_dir / "ae_playground_latent_stats.json")
@@ -391,6 +415,9 @@ def main():
     print(f"Run outputs saved to: {output_dir}")
     print(f"Objective: {config['objective']}")
     print(f"Best val loss: {summary_metrics['best_val_loss']:.12f} at epoch {summary_metrics['best_epoch']}")
+    print(f"Train recon_mse: {summary_metrics['train_recon_mse']:.12f}")
+    print(f"Train near_zero_sdf_mse: {summary_metrics['train_near_zero_sdf_mse']:.12f}")
+    print(f"Train xy_chamfer_l2_penalized: {summary_metrics['train_xy_chamfer_l2_penalized']:.12f}")
     print(f"Val xy_chamfer_l2_penalized: {summary_metrics['val_xy_chamfer_l2_penalized']:.12f}")
     print(f"Val xy_contour_success_rate: {summary_metrics['val_xy_contour_success_rate']:.6f}")
     print(f"Val recon_mse: {summary_metrics['val_recon_mse']:.12f}")
