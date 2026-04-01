@@ -14,6 +14,7 @@ import wandb
 
 import pipeline as base
 from components import SDF
+from components import SDF_sweep
 from metrics.model_a_metrics import sdf_value_stats
 from models import model_a
 from plotting.plotting import plot_sdf_autoencoder_reconstructions
@@ -458,8 +459,17 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
         for key in list(config):
             if key in wandb_config:
                 config[key] = wandb_config[key]
+        if all(key in wandb_config for key in ("channel_1", "channel_2", "channel_3")):
+            config["channels"] = [
+                int(wandb_config["channel_1"]),
+                int(wandb_config["channel_2"]),
+                int(wandb_config["channel_3"]),
+            ]
 
     config["channels"] = [int(v) for v in config["channels"]]
+    config["channels"] = sorted(config["channels"])
+    config["channels"][1] = max(config["channels"][1], config["channels"][0] + 1)
+    config["channels"][2] = max(config["channels"][2], config["channels"][1] + 1)
     config["resolution"] = int(config["resolution"])
     config["batch_size"] = int(config["batch_size"])
     config["epochs"] = int(config["epochs"])
@@ -472,7 +482,7 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
     config["pad_y_frac"] = float(config["pad_y_frac"])
     config["latent_channels"] = int(config["latent_channels"])
     config["latent_h"] = int(config["latent_h"]) if config["latent_h"] is not None else config["model_h"] // 4
-    config["latent_w"] = int(config["latent_w"]) if config["latent_w"] is not None else config["model_w"] // 4
+    config["latent_w"] = int(config["latent_w"]) if config["latent_w"] is not None else config["latent_h"]
     config["seed"] = int(config["seed"])
     config["train_fraction"] = float(config["train_fraction"])
     config["lr"] = float(config["lr"])
@@ -512,40 +522,34 @@ def default_sweep_config(args) -> dict[str, Any]:
         },
         "parameters": {
             "train_fraction": {"value": float(args.train_fraction)},
-            "seed": {"value": int(args.seed)},
+            "seed": {"distribution": "int_uniform", "min": 1, "max": 100000},
             "verbose_every": {"value": int(args.verbose_every)},
             "objective": {"value": str(args.objective)},
             "allow_mixed_resolution": {"value": bool(args.allow_mixed_resolution)},
             "allow_non_square": {"value": bool(args.allow_non_square)},
-            "epochs": {"values": [20, 80, 120, 160, 220, 300, 500]},
-            "resolution": {"values": [32, 64, 96, 128, 256]},
-            "data_h": {"value": int(args.data_h)},
-            "data_w": {"value": int(args.data_w)},
-            "model_h": {"value": int(args.model_h)},
-            "model_w": {"value": int(args.model_w)},
-            "clamp": {"values": [0.03, 0.05, 0.1, 0.15, 0.2]},
-            "pad_x_frac": {"values": [0.02, 0.05, 0.08, 0.12, 0.16]},
-            "pad_y_frac": {"values": [0.05, 0.1, 0.15, 0.2, 0.25]},
-            "grad_clip": {"values": [0.25, 0.5, 1.0, 2.0, 5.0]},
+            "epochs": {"distribution": "int_uniform", "min": 20, "max": 500},
+            "resolution": {"value": 64},
+            "data_h": {"value": 64},
+            "data_w": {"value": 64},
+            "model_h": {"value": 64},
+            "model_w": {"value": 64},
+            "clamp": {"distribution": "uniform", "min": 0.03, "max": 0.2},
+            "pad_x_frac": {"distribution": "uniform", "min": 0.02, "max": 0.16},
+            "pad_y_frac": {"distribution": "uniform", "min": 0.05, "max": 0.25},
+            "grad_clip": {"distribution": "uniform", "min": 0.25, "max": 5.0},
             "lr": {
                 "distribution": "log_uniform_values",
                 "min": 5e-5,
                 "max": 5e-3,
             },
-            "batch_size": {"values": [8, 16, 32, 64, 128, 256]},
-            "near_zero_threshold": {"values": [0.001, 0.003, 0.005, 0.01, 0.02, 0.03]},
-            "near_zero_weight": {"values": [0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]},
-            "latent_channels": {"values": [2, 4, 8, 16, 24, 32]},
-            "channels": {
-                "values": [
-                    [8, 16, 32],
-                    [16, 32, 64],
-                    [24, 48, 96],
-                    [32, 64, 128],
-                    [48, 96, 192],
-                    [64, 128, 256],
-                ]
-            },
+            "batch_size": {"distribution": "int_uniform", "min": 8, "max": 256},
+            "near_zero_threshold": {"distribution": "uniform", "min": 0.001, "max": 0.03},
+            "near_zero_weight": {"distribution": "uniform", "min": 0.0, "max": 8.0},
+            "latent_channels": {"distribution": "int_uniform", "min": 2, "max": 32},
+            "latent_h": {"values": [8, 16, 32]},
+            "channel_1": {"distribution": "int_uniform", "min": 8, "max": 64},
+            "channel_2": {"distribution": "int_uniform", "min": 16, "max": 128},
+            "channel_3": {"distribution": "int_uniform", "min": 32, "max": 256},
         },
         "early_terminate": {
             "type": "hyperband",
@@ -566,34 +570,27 @@ def load_sweep_config(args) -> dict[str, Any]:
 
 def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     rng = np.random.default_rng(args.seed + trial_idx)
-    resolution = int(rng.choice([32, 64, 96, 128, 256]))
+    resolution = 64
     data_h = resolution
     data_w = resolution
     model_h = resolution
     model_w = resolution
     lr = float(10 ** rng.uniform(np.log10(5e-5), np.log10(5e-3)))
-    batch_size = int(rng.choice([8, 16, 32, 64, 128, 256]))
-    epochs = int(rng.choice([20, 80, 120, 160, 220, 300, 500]))
-    clamp = float(rng.choice([0.03, 0.05, 0.1, 0.15, 0.2]))
-    pad_x_frac = float(rng.choice([0.02, 0.05, 0.08, 0.12, 0.16]))
-    pad_y_frac = float(rng.choice([0.05, 0.1, 0.15, 0.2, 0.25]))
-    near_zero_threshold = float(rng.choice([0.001, 0.003, 0.005, 0.01, 0.02, 0.03]))
-    near_zero_weight = float(rng.choice([0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]))
-    latent_channels = int(rng.choice([2, 4, 8, 16, 24, 32]))
-    grad_clip = float(rng.choice([0.25, 0.5, 1.0, 2.0, 5.0]))
-    channels = list(rng.choice(
-        np.asarray(
-            [
-                [8, 16, 32],
-                [16, 32, 64],
-                [24, 48, 96],
-                [32, 64, 128],
-                [48, 96, 192],
-                [64, 128, 256],
-            ],
-            dtype=np.int64,
-        )
-    ))
+    batch_size = int(rng.integers(8, 257))
+    epochs = int(rng.integers(20, 501))
+    clamp = float(rng.uniform(0.03, 0.2))
+    pad_x_frac = float(rng.uniform(0.02, 0.16))
+    pad_y_frac = float(rng.uniform(0.05, 0.25))
+    near_zero_threshold = float(rng.uniform(0.001, 0.03))
+    near_zero_weight = float(rng.uniform(0.0, 8.0))
+    latent_channels = int(rng.integers(2, 33))
+    grad_clip = float(rng.uniform(0.25, 5.0))
+    channel_1 = int(rng.integers(8, 65))
+    channel_2 = int(rng.integers(16, 129))
+    channel_3 = int(rng.integers(32, 257))
+    channels = sorted([channel_1, channel_2, channel_3])
+    channels[1] = max(channels[1], channels[0] + 1)
+    channels[2] = max(channels[2], channels[1] + 1)
     return {
         "train_fraction": float(args.train_fraction),
         "epochs": epochs,
@@ -610,12 +607,12 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
         "near_zero_threshold": near_zero_threshold,
         "near_zero_weight": near_zero_weight,
         "latent_channels": latent_channels,
-        "latent_h": model_h // 4,
-        "latent_w": model_w // 4,
+        "latent_h": int(rng.choice([8, 16, 32])),
+        "latent_w": None,
         "channels": [int(v) for v in channels],
         "grad_clip": grad_clip,
         "verbose_every": int(args.verbose_every),
-        "seed": int(args.seed + trial_idx),
+        "seed": int(rng.integers(1, 100001)),
         "objective": str(args.objective),
         "allow_mixed_resolution": bool(args.allow_mixed_resolution),
         "allow_non_square": bool(args.allow_non_square),
@@ -702,20 +699,28 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         raise ValueError(
             f"SDF preprocessing/encoder mismatch for test data: expected {expected_sdf_shape}, got {tuple(test_sdf_np.shape[1:])}"
         )
-    if config["latent_h"] != config["model_h"] // 4 or config["latent_w"] != config["model_w"] // 4:
-        raise ValueError(
-            f"Latent grid mismatch: model HxW={config['model_h']}x{config['model_w']} requires latent {config['model_h']//4}x{config['model_w']//4}, got {config['latent_h']}x{config['latent_w']}"
-        )
     if config["model_h"] > config["data_h"] or config["model_w"] > config["data_w"]:
         raise ValueError(
             f"Model grid must not exceed data grid for this search: data={config['data_h']}x{config['data_w']}, model={config['model_h']}x{config['model_w']}"
+        )
+    if config["model_h"] % config["latent_h"] != 0 or config["model_w"] % config["latent_w"] != 0:
+        raise ValueError(
+            f"Latent grid must divide model grid exactly: model={config['model_h']}x{config['model_w']}, "
+            f"latent={config['latent_h']}x{config['latent_w']}"
+        )
+    scale_h = config["model_h"] // config["latent_h"]
+    scale_w = config["model_w"] // config["latent_w"]
+    if scale_h != scale_w or scale_h not in (2, 4, 8):
+        raise ValueError(
+            f"SDF_sweep supports only isotropic 2x/4x/8x downsampling: model={config['model_h']}x{config['model_w']}, "
+            f"latent={config['latent_h']}x{config['latent_w']}"
         )
 
     train_model_sdf_np = resize_sdf_np(train_sdf_np, config["model_h"], config["model_w"])
     val_model_sdf_np = resize_sdf_np(val_sdf_np, config["model_h"], config["model_w"])
     test_model_sdf_np = resize_sdf_np(test_sdf_np, config["model_h"], config["model_w"])
 
-    ae = SDF.SpatialSDFAutoencoder(
+    ae = SDF_sweep.SpatialSDFAutoencoder(
         H=config["model_h"],
         W=config["model_w"],
         latent_channels=config["latent_channels"],
@@ -733,7 +738,7 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     checkpoint_path = checkpoint_dir / f"sdf_ae_{checkpoint_tag}.pt"
     history_path = checkpoint_dir / f"sdf_ae_history_{checkpoint_tag}.json"
 
-    ae, history, _ = SDF.SpatialSDFAutoencoder.train_model(
+    ae, history, _ = SDF_sweep.SpatialSDFAutoencoder.train_model(
         model=ae,
         sdf_train_np=train_model_sdf_np,
         sdf_val_np=val_model_sdf_np,
