@@ -60,7 +60,6 @@ class SpatialSampler_AoA_a_new:
         x0_cond,
         c,
         alpha_start=None,
-        alpha_fixed=False,
         snapshot_steps=None,
         return_snapshots=False,
         debug=False,
@@ -103,14 +102,13 @@ class SpatialSampler_AoA_a_new:
                 x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
             ) + torch.sqrt(gamma_t_x) * z_x
 
-            if not alpha_fixed:
-                gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
-                alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
-                alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)
-                z_a = torch.randn_like(alpha) if i > 0 else torch.zeros_like(alpha)
-                alpha = (1.0 / torch.sqrt(alpha_t_a)) * (
-                    alpha - (gamma_t_a / torch.sqrt(1.0 - alpha_bar_t_a)) * alpha_noise_pred
-                ) + torch.sqrt(gamma_t_a) * z_a
+            gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
+            alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
+            alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)
+            z_a = torch.randn_like(alpha) if i > 0 else torch.zeros_like(alpha)
+            alpha = (1.0 / torch.sqrt(alpha_t_a)) * (
+                alpha - (gamma_t_a / torch.sqrt(1.0 - alpha_bar_t_a)) * alpha_noise_pred
+            ) + torch.sqrt(gamma_t_a) * z_a
 
             if debug and i in debug_steps:
                 prefix = f"{debug_label} " if debug_label else ""

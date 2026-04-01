@@ -1,6 +1,5 @@
 from __future__ import annotations
 from dataclasses import dataclass
-import math
 from typing import Tuple, Optional
 import numpy as np
 import torch
@@ -519,90 +518,52 @@ class SpatialSDFAutoencoder(nn.Module):
         self.latent_h = int(latent_h)
         self.latent_w = int(latent_w)
 
-        if self.H % self.latent_h != 0 or self.W % self.latent_w != 0:
+        if self.H // 4 != self.latent_h or self.W // 4 != self.latent_w:
             raise ValueError(
-                f"Latent size must divide input size exactly: got H={self.H}, W={self.W}, "
+                f"Expected latent size to match 2x downsampling: got H={self.H}, W={self.W}, "
                 f"latent={self.latent_h}x{self.latent_w}"
             )
 
-        scale_h = self.H // self.latent_h
-        scale_w = self.W // self.latent_w
-        if scale_h != scale_w:
-            raise ValueError(
-                f"Only isotropic downsampling is supported: got H scale={scale_h}, W scale={scale_w}"
-            )
-        if scale_h < 1 or (scale_h & (scale_h - 1)) != 0:
-            raise ValueError(
-                f"Downsampling factor must be a power of two: got H={self.H}, latent_h={self.latent_h}"
-            )
-
-        self.num_downsamples = int(round(math.log2(scale_h))) if scale_h > 0 else 0
-        if self.num_downsamples < 1 or self.num_downsamples > 3:
-            raise ValueError(
-                f"Supported latent scales are 2x, 4x, or 8x downsampling; "
-                f"got H={self.H}, W={self.W}, latent={self.latent_h}x{self.latent_w}"
-            )
-
         c1, c2, c3 = channels
-        channel_list = [c1, c2, c3]
 
-        enc_layers = []
-        in_ch = 1
-        for stage_idx in range(self.num_downsamples):
-            out_ch = channel_list[stage_idx]
-            enc_layers.extend(
-                [
-                    nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GELU(),
-                    nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GELU(),
-                    nn.MaxPool2d(2),
-                ]
-            )
-            in_ch = out_ch
-        enc_layers.extend(
-            [
-                nn.Conv2d(in_ch, in_ch, kernel_size=3, padding=1),
-                nn.GELU(),
-                nn.Conv2d(in_ch, self.latent_channels, kernel_size=1),
-            ]
+        self.enc = nn.Sequential(
+            nn.Conv2d(1, c1, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c1, c1, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(c1, c2, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c2, c2, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(c2, c3, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c3, self.latent_channels, kernel_size=1),
         )
-        self.enc = nn.Sequential(*enc_layers)
 
-        dec_layers = []
-        current_ch = channel_list[self.num_downsamples - 1]
-        dec_layers.extend(
-            [
-                nn.Conv2d(self.latent_channels, current_ch, kernel_size=3, padding=1),
-                nn.GELU(),
-                nn.Conv2d(current_ch, current_ch, kernel_size=3, padding=1),
-                nn.GELU(),
-            ]
+        self.dec = nn.Sequential(
+            nn.Conv2d(self.latent_channels, c3, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c3, c3, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(c3, c2, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c2, c2, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(c2, c1, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c1, c1, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
-        for stage_idx in reversed(range(self.num_downsamples)):
-            out_ch = channel_list[stage_idx - 1] if stage_idx > 0 else c1
-            dec_layers.extend(
-                [
-                    nn.Upsample(scale_factor=2, mode="nearest"),
-                    nn.Conv2d(current_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GELU(),
-                    nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
-                    nn.GELU(),
-                ]
-            )
-            current_ch = out_ch
-        dec_layers.append(nn.Conv2d(current_ch, 1, kernel_size=3, padding=1))
-        self.dec = nn.Sequential(*dec_layers)
 
     def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
         if sdf.ndim != 4 or sdf.shape[1] != 1:
             raise ValueError(f"Expected sdf with shape [B,1,H,W], got {tuple(sdf.shape)}")
-        z = self.enc(sdf)
-        if z.shape[-2:] != (self.latent_h, self.latent_w):
-            raise ValueError(
-                f"Encoder produced latent {tuple(z.shape[-2:])}, expected {(self.latent_h, self.latent_w)}"
-            )
-        return z
+        return self.enc(sdf)
 
     def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
         return self.encode_sdf_full(sdf)
