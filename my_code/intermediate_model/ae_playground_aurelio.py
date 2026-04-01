@@ -44,6 +44,7 @@ AURELIO_CONFIG = {
     "checkpoint_tag": "ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf",
     "checkpoint_path": "/cluster/home/pdeboer/thesis/checkpoints/ae_sweeping/sdf_ae_ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf.pt",
 }
+KEEP_EVERY = 3
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Aurelio AE playground aligned 1:1 with ae_sweeping.")
@@ -69,9 +70,9 @@ def save_json(obj, path: Path) -> None:
 def resolve_inner_nopath_paths():
     data_root = Path(base.data_dir_a)
     return (
-        data_root / "train_test_val_inner_shuffled_nopath.pkl",
-        data_root / "train_test_val_airfoils_inner_shuffled_nopath.pkl",
-        data_root / "train_test_val_inner_shuffled_nopath_summary.json",
+        data_root / f"train_test_val_inner_shuffled_nopath_keep{KEEP_EVERY}.pkl",
+        data_root / f"train_test_val_airfoils_inner_shuffled_nopath_keep{KEEP_EVERY}.pkl",
+        data_root / f"train_test_val_inner_shuffled_nopath_keep{KEEP_EVERY}_summary.json",
     )
 
 
@@ -82,8 +83,8 @@ def ensure_inner_nopath_dataset(seed: int):
     if df_path.exists() and airfoils_path.exists():
         return df_path, airfoils_path, summary_path
 
-    source_df_path = Path(base.data_dir_a) / "train_test_val.pkl"
-    source_airfoils_path = Path(base.data_dir_a) / "train_test_val_airfoils.pkl"
+    source_df_path = Path(base.data_dir_a) / "train_test_val_inner_shuffled_nopath.pkl"
+    source_airfoils_path = Path(base.data_dir_a) / "train_test_val_airfoils_inner_shuffled_nopath.pkl"
 
     df_train, df_test, df_val = pd.read_pickle(source_df_path)
     a_train, a_test, a_val = pd.read_pickle(source_airfoils_path)
@@ -97,28 +98,24 @@ def ensure_inner_nopath_dataset(seed: int):
     filtered_airfoils = []
     summary = {
         "seed": int(seed),
-        "dropped_columns": ["initial", "final", "slice_num"],
-        "filter": "initial==0 and final==0",
+        "source": "train_test_val_inner_shuffled_nopath",
+        "keep_every": int(KEEP_EVERY),
         "splits": {},
     }
 
     for offset, (name, df, airfoils) in enumerate(splits):
-        mask = (df["initial"].to_numpy() == 0) & (df["final"].to_numpy() == 0)
-        inner_df = df.loc[mask].copy()
-        inner_airfoils = airfoils[mask]
-        perm = np.random.default_rng(seed + offset).permutation(len(inner_df))
-        shuffled_df = inner_df.iloc[perm].reset_index(drop=True).copy()
-        shuffled_airfoils = inner_airfoils[perm]
-        shuffled_df = shuffled_df.drop(columns=["initial", "final", "slice_num"])
+        keep_idx = np.arange(0, len(df), KEEP_EVERY, dtype=np.int64)
+        kept_df = df.iloc[keep_idx].reset_index(drop=True).copy()
+        kept_airfoils = airfoils[keep_idx]
 
-        filtered_dfs.append(shuffled_df)
-        filtered_airfoils.append(shuffled_airfoils)
+        filtered_dfs.append(kept_df)
+        filtered_airfoils.append(kept_airfoils)
         summary["splits"][name] = {
             "original_rows": int(len(df)),
-            "filtered_rows": int(len(shuffled_df)),
-            "removed_rows": int(len(df) - len(shuffled_df)),
-            "unique_cases": int(shuffled_df["case_num"].nunique()),
-            "columns": list(shuffled_df.columns),
+            "kept_rows": int(len(kept_df)),
+            "removed_rows": int(len(df) - len(kept_df)),
+            "unique_cases": int(kept_df["case_num"].nunique()),
+            "columns": list(kept_df.columns),
         }
 
     pd.to_pickle(tuple(filtered_dfs), df_path)
