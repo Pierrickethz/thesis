@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn.functional as F
 import wandb
 
-import pipeline_new_copy as base
+import pipeline as base
 from components import SDF
 from metrics.model_a_metrics import sdf_value_stats
 from models import model_a
@@ -125,6 +127,62 @@ def resize_sdf_np(sdf_np: np.ndarray, target_h: int, target_w: int) -> np.ndarra
     tensor = torch.from_numpy(sdf_np)
     resized = F.interpolate(tensor, size=(target_h, target_w), mode="bilinear", align_corners=False)
     return resized.cpu().numpy().astype(np.float32)
+
+
+def load_all_slice_airfoils():
+    df_train, df_test, df_val = pd.read_pickle(base.data_dir_a / "train_test_val.pkl")
+    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(base.data_dir_a / "train_test_val_airfoils.pkl")
+    return {
+        "train_airfoils_np": np.asarray(airfoils_train, dtype=np.float32),
+        "val_airfoils_np": np.asarray(airfoils_val, dtype=np.float32),
+        "test_airfoils_np": np.asarray(airfoils_test, dtype=np.float32),
+        "train_rows": int(len(df_train)),
+        "val_rows": int(len(df_val)),
+        "test_rows": int(len(df_test)),
+    }
+
+
+def full_slice_cache_dir() -> Path:
+    return ensure_dir(repo_root / "my_code" / "cache" / "ae_sweeping_full_slices")
+
+
+def spec_cache_key(spec) -> str:
+    spec_dict = {
+        "H": int(spec.H),
+        "W": int(spec.W),
+        "clamp": float(spec.clamp),
+        "x_min": float(spec.x_min),
+        "x_max": float(spec.x_max),
+        "y_min": float(spec.y_min),
+        "y_max": float(spec.y_max),
+    }
+    payload = json.dumps(spec_dict, sort_keys=True).encode("utf-8")
+    return hashlib.md5(payload).hexdigest()[:12]
+
+
+def load_or_create_full_slice_sdf_cache(split_name: str, airfoils_np: np.ndarray, spec) -> Path:
+    cache_dir = full_slice_cache_dir()
+    cache_name = (
+        f"sdf_all_slices_{split_name}_{int(spec.H)}x{int(spec.W)}_"
+        f"cl{float(spec.clamp)}_{spec_cache_key(spec)}.npy"
+    )
+    cache_path = cache_dir / cache_name
+    if cache_path.exists():
+        return cache_path
+
+    n_samples = int(airfoils_np.shape[0])
+    sdf_np = np.lib.format.open_memmap(
+        cache_path,
+        mode="w+",
+        dtype=np.float32,
+        shape=(n_samples, 1, spec.H, spec.W),
+    )
+    chunk_size = int(base.sdf_cache_chunk_size)
+    for start in range(0, n_samples, chunk_size):
+        end = min(start + chunk_size, n_samples)
+        sdf_np[start:end] = SDF.batch_airfoils_to_sdf(airfoils_np[start:end], spec, verbose=False)
+        sdf_np.flush()
+    return cache_path
 
 
 def evaluate_latent_stats(model, sdf_np, device: str, batch_size: int = 128):
@@ -327,7 +385,7 @@ def get_prepared_data(h: int, w: int, clamp: float, pad_x_frac: float, pad_y_fra
         base.clamp = float(clamp)
         base.pad_x_frac = float(pad_x_frac)
         base.pad_y_frac = float(pad_y_frac)
-        _PREPARED_CACHE[cache_key] = base.prepare_data_a_new()
+        _PREPARED_CACHE[cache_key] = base.prepare_data_a()
     return _PREPARED_CACHE[cache_key]
 
 
@@ -337,11 +395,19 @@ def get_dataset_cache(h: int, w: int, clamp: float, pad_x_frac: float, pad_y_fra
         return _DATA_CACHE[cache_key]
 
     prepared = get_prepared_data(h, w, clamp, pad_x_frac, pad_y_frac)
+    all_slices = load_all_slice_airfoils()
+    spec = prepared["spec"]
+    cache_train = load_or_create_full_slice_sdf_cache("train", all_slices["train_airfoils_np"], spec)
+    cache_val = load_or_create_full_slice_sdf_cache("val", all_slices["val_airfoils_np"], spec)
+    cache_test = load_or_create_full_slice_sdf_cache("test", all_slices["test_airfoils_np"], spec)
     _DATA_CACHE[cache_key] = {
         "prepared": prepared,
-        "target_sdf_train_np": np.load(prepared["cache_target_train"], mmap_mode="r"),
-        "target_sdf_val_np": np.asarray(np.load(prepared["cache_target_val"], mmap_mode="r"), dtype=np.float32),
-        "target_sdf_test_np": np.asarray(np.load(prepared["cache_target_test"], mmap_mode="r"), dtype=np.float32),
+        "train_airfoils_np": all_slices["train_airfoils_np"],
+        "val_airfoils_np": all_slices["val_airfoils_np"],
+        "test_airfoils_np": all_slices["test_airfoils_np"],
+        "target_sdf_train_np": np.load(cache_train, mmap_mode="r"),
+        "target_sdf_val_np": np.asarray(np.load(cache_val, mmap_mode="r"), dtype=np.float32),
+        "target_sdf_test_np": np.asarray(np.load(cache_test, mmap_mode="r"), dtype=np.float32),
     }
     return _DATA_CACHE[cache_key]
 
@@ -620,8 +686,8 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     )
     val_sdf_np = dataset_cache["target_sdf_val_np"]
     test_sdf_np = dataset_cache["target_sdf_test_np"]
-    val_target_airfoils_np = prepared["target_airfoils_val_np"]
-    test_target_airfoils_np = prepared["target_airfoils_test_np"]
+    val_target_airfoils_np = dataset_cache["val_airfoils_np"]
+    test_target_airfoils_np = dataset_cache["test_airfoils_np"]
 
     expected_sdf_shape = (1, int(config["data_h"]), int(config["data_w"]))
     if tuple(train_sdf_np.shape[1:]) != expected_sdf_shape:
@@ -772,6 +838,9 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
         "checkpoint_tag": checkpoint_tag,
         "checkpoint_path": str(checkpoint_path),
         "train_indices_count": int(len(train_idx)),
+        "train_full_slice_count": int(len(dataset_cache["train_airfoils_np"])),
+        "val_full_slice_count": int(len(dataset_cache["val_airfoils_np"])),
+        "test_full_slice_count": int(len(dataset_cache["test_airfoils_np"])),
         "output_dir": str(output_dir),
     }
 
