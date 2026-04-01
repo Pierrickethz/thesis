@@ -107,7 +107,8 @@ def flatten_dict(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 def print_run_config(config: dict[str, Any], ae_checkpoint_path: Path, run_id: str | None) -> None:
     print("=" * 80)
     print(f"Aurelio DDM run config{f' [{run_id}]' if run_id else ''}")
-    print(f"fixed_ae_checkpoint: {ae_checkpoint_path}")
+    print("AE loaded from checkpoint, no AE training:")
+    print(ae_checkpoint_path)
     for key in sorted(config.keys()):
         print(f"{key}: {config[key]}")
     print("=" * 80)
@@ -491,9 +492,12 @@ def default_sweep_config(args) -> dict[str, Any]:
             "batch_size": {"values": [16, 24, 32, 48, 64]},
             "lr": {"distribution": "log_uniform_values", "min": 5e-5, "max": 5e-3},
             "T": {"values": [50, 100, 150, 200, 300]},
-            "hid_dim": {"values": [32, 64, 96, 128]},
-            "time_dim": {"values": [32, 64, 96, 128]},
-            "cond_dim": {"values": [16, 32, 48, 64]},
+            "clamp": {"value": float(args.clamp)},
+            "pad_x_frac": {"value": float(args.pad_x_frac)},
+            "pad_y_frac": {"value": float(args.pad_y_frac)},
+            "hid_dim": {"value": int(args.hid_dim)},
+            "time_dim": {"value": int(args.time_dim)},
+            "cond_dim": {"value": int(args.cond_dim)},
             "start_x": {"values": [1e-5, 5e-5, 1e-4, 5e-4]},
             "end_x": {"values": [3e-3, 5e-3, 8e-3, 1.2e-2]},
             "start_alpha": {"values": [1e-6, 1e-5, 5e-5]},
@@ -515,9 +519,9 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
         "clamp": float(args.clamp),
         "pad_x_frac": float(args.pad_x_frac),
         "pad_y_frac": float(args.pad_y_frac),
-        "hid_dim": int(rng.choice([32, 64, 96, 128])),
-        "time_dim": int(rng.choice([32, 64, 96, 128])),
-        "cond_dim": int(rng.choice([16, 32, 48, 64])),
+        "hid_dim": int(args.hid_dim),
+        "time_dim": int(args.time_dim),
+        "cond_dim": int(args.cond_dim),
         "start_x": float(rng.choice([1e-5, 5e-5, 1e-4, 5e-4])),
         "end_x": float(rng.choice([3e-3, 5e-3, 8e-3, 1.2e-2])),
         "start_alpha": float(rng.choice([1e-6, 1e-5, 5e-5])),
@@ -590,8 +594,10 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     ae_checkpoint_path = resolve_ae_checkpoint(args.ae_checkpoint_path)
     sdf_model = load_fixed_autoencoder(device=device, checkpoint_path=ae_checkpoint_path)
-    print(f"Using fixed Aurelio AE checkpoint: {ae_checkpoint_path}")
+    print("Using fixed Aurelio AE checkpoint (no AE training in this sweep):")
+    print(ae_checkpoint_path)
     print_run_config(config, ae_checkpoint_path, run.id if run else "single_run")
+    print("Starting DDM training...")
 
     unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
         latent_channels=model_aurelio.SDF_AE_LATENT_CHANNELS,
