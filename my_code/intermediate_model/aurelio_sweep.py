@@ -104,6 +104,15 @@ def flatten_dict(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     return flat
 
 
+def print_run_config(config: dict[str, Any], ae_checkpoint_path: Path, run_id: str | None) -> None:
+    print("=" * 80)
+    print(f"Aurelio DDM run config{f' [{run_id}]' if run_id else ''}")
+    print(f"fixed_ae_checkpoint: {ae_checkpoint_path}")
+    for key in sorted(config.keys()):
+        print(f"{key}: {config[key]}")
+    print("=" * 80)
+
+
 def sanitize_tag(value: str) -> str:
     cleaned = []
     for ch in value:
@@ -581,6 +590,8 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
 
     ae_checkpoint_path = resolve_ae_checkpoint(args.ae_checkpoint_path)
     sdf_model = load_fixed_autoencoder(device=device, checkpoint_path=ae_checkpoint_path)
+    print(f"Using fixed Aurelio AE checkpoint: {ae_checkpoint_path}")
+    print_run_config(config, ae_checkpoint_path, run.id if run else "single_run")
 
     unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
         latent_channels=model_aurelio.SDF_AE_LATENT_CHANNELS,
@@ -634,6 +645,7 @@ def train_one_run(args, use_wandb: bool) -> dict[str, Any]:
     best_epoch = int(np.nanargmin(np.asarray(history["val_total"], dtype=np.float64))) + 1
     summary = {
         "best_epoch": best_epoch,
+        "fixed_ae": True,
         "best_val_total_loss": float(np.nanmin(np.asarray(history["val_total"], dtype=np.float64))),
         "ae_checkpoint_path": str(ae_checkpoint_path),
         "checkpoint_tag": checkpoint_tag,
