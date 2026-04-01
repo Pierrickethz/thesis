@@ -8,8 +8,10 @@ import numpy as np
 import torch
 
 import ae_sweeping as sweep
+from components import SDF as SDF_copy
 from components import SDF_aurelio
-from plotting.plotting import plot_sdf_autoencoder_reconstructions
+import pipeline_aurelio as base
+from plotting.plotting_a import plot_sdf_autoencoder_reconstructions
 
 
 repo_root = Path(__file__).resolve().parent.parent.parent
@@ -42,6 +44,9 @@ AURELIO_CONFIG = {
     "checkpoint_path": "/cluster/home/pdeboer/thesis/checkpoints/ae_sweeping/sdf_ae_ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf.pt",
 }
 
+INNER_NOPATH_DF_PATH = repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data" / "train_test_val_inner_shuffled_nopath.pkl"
+INNER_NOPATH_AIRFOILS_PATH = repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data" / "train_test_val_airfoils_inner_shuffled_nopath.pkl"
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Aurelio AE playground aligned 1:1 with ae_sweeping.")
@@ -64,6 +69,94 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
+def load_inner_nopath_airfoils():
+    import pandas as pd
+
+    df_train, df_test, df_val = pd.read_pickle(INNER_NOPATH_DF_PATH)
+    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(INNER_NOPATH_AIRFOILS_PATH)
+
+    return {
+        "train_df": df_train,
+        "test_df": df_test,
+        "val_df": df_val,
+        "train_airfoils_np": np.asarray(airfoils_train, dtype=np.float32),
+        "test_airfoils_np": np.asarray(airfoils_test, dtype=np.float32),
+        "val_airfoils_np": np.asarray(airfoils_val, dtype=np.float32),
+    }
+
+
+def inner_cache_dir() -> Path:
+    return ensure_dir(repo_root / "my_code" / "cache" / "ae_aurelio_inner_shuffled_nopath")
+
+
+def inner_spec_cache_key(spec) -> str:
+    spec_dict = {
+        "H": int(spec.H),
+        "W": int(spec.W),
+        "clamp": float(spec.clamp),
+        "x_min": float(spec.x_min),
+        "x_max": float(spec.x_max),
+        "y_min": float(spec.y_min),
+        "y_max": float(spec.y_max),
+    }
+    payload = json.dumps(spec_dict, sort_keys=True).encode("utf-8")
+    import hashlib
+
+    return hashlib.md5(payload).hexdigest()[:12]
+
+
+def load_or_create_inner_sdf_cache(split_name: str, airfoils_np: np.ndarray, spec) -> Path:
+    cache_path = inner_cache_dir() / (
+        f"sdf_inner_shuffled_nopath_{split_name}_{int(spec.H)}x{int(spec.W)}_"
+        f"cl{float(spec.clamp)}_{inner_spec_cache_key(spec)}.npy"
+    )
+    if cache_path.exists():
+        return cache_path
+
+    n_samples = int(airfoils_np.shape[0])
+    sdf_np = np.lib.format.open_memmap(
+        cache_path,
+        mode="w+",
+        dtype=np.float32,
+        shape=(n_samples, 1, spec.H, spec.W),
+    )
+    chunk_size = int(base.sdf_cache_chunk_size)
+    for start in range(0, n_samples, chunk_size):
+        end = min(start + chunk_size, n_samples)
+        sdf_np[start:end] = SDF_aurelio.batch_airfoils_to_sdf(airfoils_np[start:end], spec, verbose=False)
+        sdf_np.flush()
+    return cache_path
+
+
+def get_inner_dataset_cache(config: dict):
+    base.H = int(config["data_h"])
+    base.W = int(config["data_w"])
+    base.clamp = float(config["clamp"])
+    base.pad_x_frac = float(config["pad_x_frac"])
+    base.pad_y_frac = float(config["pad_y_frac"])
+
+    loaded = load_inner_nopath_airfoils()
+    spec, spec_dict, _ = base.build_sdf_spec(loaded["train_airfoils_np"])
+
+    cache_train = load_or_create_inner_sdf_cache("train", loaded["train_airfoils_np"], spec)
+    cache_val = load_or_create_inner_sdf_cache("val", loaded["val_airfoils_np"], spec)
+    cache_test = load_or_create_inner_sdf_cache("test", loaded["test_airfoils_np"], spec)
+
+    return {
+        "spec": spec,
+        "spec_dict": spec_dict,
+        "train_df": loaded["train_df"],
+        "test_df": loaded["test_df"],
+        "val_df": loaded["val_df"],
+        "train_airfoils_np": loaded["train_airfoils_np"],
+        "val_airfoils_np": loaded["val_airfoils_np"],
+        "test_airfoils_np": loaded["test_airfoils_np"],
+        "target_sdf_train_np": np.load(cache_train, mmap_mode="r"),
+        "target_sdf_val_np": np.asarray(np.load(cache_val, mmap_mode="r"), dtype=np.float32),
+        "target_sdf_test_np": np.asarray(np.load(cache_test, mmap_mode="r"), dtype=np.float32),
+    }
+
+
 def main():
     args = parse_args()
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -74,14 +167,7 @@ def main():
     sweep.base.seed = int(config["seed"])
     sweep.model_a.set_seed(int(config["seed"]))
 
-    dataset_cache = sweep.get_dataset_cache(
-        config["data_h"],
-        config["data_w"],
-        config["clamp"],
-        config["pad_x_frac"],
-        config["pad_y_frac"],
-    )
-    prepared = dataset_cache["prepared"]
+    dataset_cache = get_inner_dataset_cache(config)
 
     train_sdf_np, train_idx = sweep.subset_sdf(
         dataset_cache["target_sdf_train_np"],
@@ -173,7 +259,7 @@ def main():
         ae,
         val_sdf_np,
         val_target_airfoils_np,
-        spec=prepared["spec"],
+        spec=dataset_cache["spec"],
         device=device,
         batch_size=config["batch_size"],
         compare_h=config["data_h"],
@@ -183,7 +269,7 @@ def main():
         ae,
         test_sdf_np,
         test_target_airfoils_np,
-        spec=prepared["spec"],
+        spec=dataset_cache["spec"],
         device=device,
         batch_size=config["batch_size"],
         compare_h=config["data_h"],
@@ -213,8 +299,8 @@ def main():
     plot_sdf_autoencoder_reconstructions(
         sdf_batch=test_sdf_np,
         sdf_model=ae,
-        spec=prepared["spec"],
-        sdf_to_airfoil_points_xy=SDF_aurelio.sdf_to_airfoil_points_xy,
+        spec=dataset_cache["spec"],
+        sdf_to_airfoil_points_xy=SDF_copy.sdf_to_airfoil_points_xy,
         plot_dir=plot_dir,
         device=device,
         filename="sdf_ae_reconstructions_playground.png",
@@ -229,6 +315,8 @@ def main():
         "val_full_slice_count": int(len(dataset_cache["val_airfoils_np"])),
         "test_full_slice_count": int(len(dataset_cache["test_airfoils_np"])),
         "output_dir": str(output_dir),
+        "data_df_path": str(INNER_NOPATH_DF_PATH),
+        "data_airfoils_path": str(INNER_NOPATH_AIRFOILS_PATH),
     }
 
     save_json(config_out, metrics_dir / "ae_playground_config.json")

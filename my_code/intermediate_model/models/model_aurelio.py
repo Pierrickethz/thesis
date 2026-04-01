@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
+from components import SDF as SDF_copy
 from components import SDF_aurelio as SDF
 from components import sampler2D_a, unet2D_a
 from metrics.model_a_metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
@@ -355,7 +356,7 @@ def main(prepared):
     try:
         set_seed(SEED)
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
+        sdf_to_airfoil_points_xy = SDF_copy.sdf_to_airfoil_points_xy
 
         init_airfoils_train_np = prepared["init_airfoils_train_np"]
         target_airfoils_train_np = prepared["target_airfoils_train_np"]
