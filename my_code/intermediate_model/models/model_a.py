@@ -91,16 +91,18 @@ A_NEW_END_X = 8e-3
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
-SDF_AE_LATENT_H = 16
-SDF_AE_LATENT_W = 16
-SDF_AE_LATENT_CHANNELS = 4
-SDF_AE_CHANNELS = (16, 32, 64)
-SDF_AE_EPOCHS = 120
-SDF_AE_BATCH_SIZE = 64
-SDF_AE_LR = 1e-3
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
-SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
-SDF_AE_NEAR_ZERO_WEIGHT = 0.0
+SDF_AE_LATENT_H = 8
+SDF_AE_LATENT_W = 8
+SDF_AE_LATENT_CHANNELS = 14
+SDF_AE_CHANNELS = (15, 117, 241)
+SDF_AE_EPOCHS = 269
+SDF_AE_BATCH_SIZE = 83
+SDF_AE_LR = 1.3927497644459897e-4
+SDF_AE_CHECKPOINT_TAG = "ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf"
+SDF_AE_NEAR_ZERO_THRESHOLD = 0.014203394844385538
+SDF_AE_NEAR_ZERO_WEIGHT = 5.341493053925484
+SDF_AE_GRAD_CLIP = 4.650259781302238
+SDF_AE_VERBOSE_EVERY = 10
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -171,8 +173,8 @@ def train_or_load_sdf_autoencoder(
         batch_size=SDF_AE_BATCH_SIZE,
         lr=SDF_AE_LR,
         device=device,
-        grad_clip=1.0,
-        verbose_every=10,
+        grad_clip=SDF_AE_GRAD_CLIP,
+        verbose_every=SDF_AE_VERBOSE_EVERY,
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
     )

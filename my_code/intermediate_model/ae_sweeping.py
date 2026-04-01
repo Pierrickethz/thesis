@@ -114,6 +114,35 @@ def sanitize_tag(value: str) -> str:
     return "".join(cleaned).strip("_") or "run"
 
 
+def round3(value: float) -> float:
+    return float(round(float(value), 3))
+
+
+def stepped_values(min_value: float, max_value: float, step: float = 0.125) -> list[float]:
+    values = []
+    current = float(min_value)
+    max_value = float(max_value)
+    while current <= max_value + 1e-9:
+        values.append(round3(current))
+        current += step
+    if not values:
+        values = [round3(min_value)]
+    last = round3(max_value)
+    if values[-1] != last:
+        values.append(last)
+    return values
+
+
+def snap_from_min(value: float, min_value: float, max_value: float, step: float = 0.125) -> float:
+    min_value = float(min_value)
+    max_value = float(max_value)
+    if max_value - min_value <= step:
+        return round3(np.clip(value, min_value, max_value))
+    idx = round((float(value) - min_value) / step)
+    snapped = min_value + idx * step
+    return round3(np.clip(snapped, min_value, max_value))
+
+
 def subset_sdf(sdf_np, fraction: float, seed: int):
     n_total = len(sdf_np)
     n_keep = max(1, min(n_total, int(round(n_total * fraction / 100.0))))
@@ -533,10 +562,10 @@ def default_sweep_config(args) -> dict[str, Any]:
             "data_w": {"value": 64},
             "model_h": {"value": 64},
             "model_w": {"value": 64},
-            "clamp": {"distribution": "uniform", "min": 0.03, "max": 0.2},
-            "pad_x_frac": {"distribution": "uniform", "min": 0.02, "max": 0.16},
-            "pad_y_frac": {"distribution": "uniform", "min": 0.05, "max": 0.25},
-            "grad_clip": {"distribution": "uniform", "min": 0.25, "max": 5.0},
+            "clamp": {"values": stepped_values(0.03, 0.2)},
+            "pad_x_frac": {"values": stepped_values(0.02, 0.16)},
+            "pad_y_frac": {"values": stepped_values(0.05, 0.25)},
+            "grad_clip": {"values": stepped_values(0.25, 5.0)},
             "lr": {
                 "distribution": "log_uniform_values",
                 "min": 5e-5,
@@ -544,7 +573,7 @@ def default_sweep_config(args) -> dict[str, Any]:
             },
             "batch_size": {"distribution": "int_uniform", "min": 8, "max": 256},
             "near_zero_threshold": {"distribution": "uniform", "min": 0.001, "max": 0.03},
-            "near_zero_weight": {"distribution": "uniform", "min": 0.0, "max": 8.0},
+            "near_zero_weight": {"values": stepped_values(0.0, 8.0)},
             "latent_channels": {"distribution": "int_uniform", "min": 2, "max": 32},
             "latent_h": {"values": [8, 16, 32]},
             "channel_1": {"distribution": "int_uniform", "min": 8, "max": 64},
@@ -578,13 +607,13 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     lr = float(10 ** rng.uniform(np.log10(5e-5), np.log10(5e-3)))
     batch_size = int(rng.integers(8, 257))
     epochs = int(rng.integers(20, 501))
-    clamp = float(rng.uniform(0.03, 0.2))
-    pad_x_frac = float(rng.uniform(0.02, 0.16))
-    pad_y_frac = float(rng.uniform(0.05, 0.25))
+    clamp = snap_from_min(rng.uniform(0.03, 0.2), 0.03, 0.2)
+    pad_x_frac = snap_from_min(rng.uniform(0.02, 0.16), 0.02, 0.16)
+    pad_y_frac = snap_from_min(rng.uniform(0.05, 0.25), 0.05, 0.25)
     near_zero_threshold = float(rng.uniform(0.001, 0.03))
-    near_zero_weight = float(rng.uniform(0.0, 8.0))
+    near_zero_weight = snap_from_min(rng.uniform(0.0, 8.0), 0.0, 8.0)
     latent_channels = int(rng.integers(2, 33))
-    grad_clip = float(rng.uniform(0.25, 5.0))
+    grad_clip = snap_from_min(rng.uniform(0.25, 5.0), 0.25, 5.0)
     channel_1 = int(rng.integers(8, 65))
     channel_2 = int(rng.integers(16, 129))
     channel_3 = int(rng.integers(32, 257))
