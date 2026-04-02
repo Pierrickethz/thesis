@@ -18,7 +18,7 @@ except Exception:
 
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
-BOUNDARY_EPS = 0.02
+BOUNDARY_EPS = 0.01
 
 warnings.filterwarnings(
     "ignore",
@@ -61,13 +61,10 @@ def _all_contours_xy(
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
-    contour_levels = [level]
-    if np.isclose(level, 0.0):
-        contour_levels.extend([-BOUNDARY_EPS, BOUNDARY_EPS])
 
     if _skimage_find_contours is None:
         contours_xy = []
-        for contour_level in contour_levels:
+        for contour_level in [level]:
             pts = contour_fn(
                 sdf_img,
                 spec=spec,
@@ -80,9 +77,7 @@ def _all_contours_xy(
                 contours_xy.append(pts)
         return contours_xy
 
-    contours = []
-    for contour_level in contour_levels:
-        contours.extend(_skimage_find_contours(sdf_hi, level=contour_level))
+    contours = _skimage_find_contours(sdf_hi, level=level)
     contours = [c for c in contours if len(c) >= min_points]
     if not contours:
         return []
@@ -100,26 +95,6 @@ def _all_contours_xy(
         ys = spec.y_min + (rows / max(1, hh - 1)) * (spec.y_max - spec.y_min)
         contours_xy.append(np.stack([xs, ys], axis=0).astype(np.float32))
     return contours_xy
-
-
-def _select_display_contours(contours_xy, max_contours=5, dominance_ratio=3.0, dominance_share=0.7):
-    if not contours_xy:
-        return []
-
-    lengths = [int(contour.shape[1]) for contour in contours_xy]
-    total_len = max(1, sum(lengths))
-    largest_len = lengths[0]
-    second_len = lengths[1] if len(lengths) > 1 else 0
-
-    largest_dominates = (
-        (second_len == 0)
-        or (largest_len >= dominance_ratio * max(1, second_len))
-        or ((largest_len / total_len) >= dominance_share)
-    )
-    if largest_dominates:
-        return [contours_xy[0]]
-
-    return contours_xy[:max_contours]
 
 
 def _plot_sdf_contours_panel(
@@ -141,14 +116,13 @@ def _plot_sdf_contours_panel(
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
-        min_points=4,
+        min_points=1,
         upsample_factor=8,
         max_contours=max_contours,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
     )
-    display_contours = _select_display_contours(contours_xy, max_contours=max_contours)
-    if display_contours:
-        for contour_xy in display_contours:
+    if contours_xy:
+        for contour_xy in contours_xy:
             if contour_points_only:
                 ax.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
             else:
@@ -157,7 +131,7 @@ def _plot_sdf_contours_panel(
         near_xy = _near_zero_points_xy(sdf_img, spec)
         if near_xy is not None:
             ax.scatter(near_xy[0], near_xy[1], s=4, color=color, alpha=0.35)
-    if not display_contours:
+    if not contours_xy:
         plot_near_zero_band(ax, sdf_img, spec)
 
 
