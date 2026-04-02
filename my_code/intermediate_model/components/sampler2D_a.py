@@ -2,6 +2,21 @@ import torch
 import torch.nn.functional as F
 
 
+def _channel_stat_string(x: torch.Tensor, zero_threshold: float = 1e-3) -> str:
+    if x.ndim < 4:
+        return ""
+    channel_std = x.detach().float().std(dim=(0, 2, 3), unbiased=False).cpu()
+    channel_abs_mean = x.detach().float().abs().mean(dim=(0, 2, 3)).cpu()
+    std_vals = ",".join(f"{v:.3e}" for v in channel_std.tolist())
+    abs_vals = ",".join(f"{v:.3e}" for v in channel_abs_mean.tolist())
+    near_zero = int((channel_std < zero_threshold).sum().item())
+    return (
+        f"ch_std=[{std_vals}] "
+        f"ch_abs_mean=[{abs_vals}] "
+        f"near_zero_std_channels={near_zero}/{channel_std.numel()}"
+    )
+
+
 class SimpleDiffusionScheduleND:
     def __init__(self, T, gamma_start, gamma_end, device="cpu"):
         self.T = T
@@ -112,6 +127,8 @@ class SpatialSampler_AoA_a_new:
 
             if debug and i in debug_steps:
                 prefix = f"{debug_label} " if debug_label else ""
+                x_stats = _channel_stat_string(x)
+                pred_stats = _channel_stat_string(x_noise_pred)
                 print(
                     f"{prefix}sampler_t={i} "
                     f"x={torch.norm(x).item():.6e} "
@@ -119,6 +136,10 @@ class SpatialSampler_AoA_a_new:
                     f"alpha={torch.norm(alpha).item():.6e} "
                     f"alpha_noise_pred={torch.norm(alpha_noise_pred).item():.6e}"
                 )
+                if x_stats:
+                    print(f"{prefix}sampler_t={i} x_stats {x_stats}")
+                if pred_stats:
+                    print(f"{prefix}sampler_t={i} x_noise_pred_stats {pred_stats}")
 
             if return_snapshots and i in snapshot_steps:
                 snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}
