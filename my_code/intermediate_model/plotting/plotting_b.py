@@ -58,19 +58,39 @@ def _near_zero_points_xy(sdf_img, spec, eps=BOUNDARY_EPS):
     return np.stack([xs, ys], axis=0).astype(np.float32)
 
 
-def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1, max_contours=None):
+def _all_contours_xy(
+    sdf_img,
+    spec,
+    level=0.0,
+    min_points=3,
+    upsample_factor=1,
+    max_contours=None,
+    sdf_to_airfoil_points_xy=None,
+):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
+    contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
+    pts = contour_fn(
+        sdf_img,
+        spec=spec,
+        level=level,
+        min_points=min_points,
+        upsample_factor=upsample_factor,
+        return_all_contours=True,
+    )
+    if pts is not None:
+        if isinstance(pts, (list, tuple)):
+            contours_xy = [np.asarray(p, dtype=np.float32) for p in pts if p is not None]
+        else:
+            pts = np.asarray(pts, dtype=np.float32)
+            contours_xy = [pts] if pts.ndim >= 2 and pts.shape[-1] > 0 else []
+        if max_contours is not None:
+            contours_xy = contours_xy[:max_contours]
+        if contours_xy:
+            return contours_xy
+
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     if _skimage_find_contours is None:
-        pts = sdf_to_airfoil_points_xy(
-            sdf_img,
-            spec=spec,
-            level=level,
-            min_points=min_points,
-            upsample_factor=upsample_factor,
-            return_all_contours=True,
-        )
-        return [] if pts is None else [pts]
+        return []
 
     contours = _skimage_find_contours(sdf_hi, level=level)
     contours = [c for c in contours if len(c) >= min_points]
@@ -96,6 +116,7 @@ def _plot_sdf_contours_panel(
     ax,
     sdf_img,
     spec,
+    sdf_to_airfoil_points_xy=None,
     color="#9467bd",
     contour_points_only=False,
     max_contours=5,
@@ -107,7 +128,8 @@ def _plot_sdf_contours_panel(
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
 
-    pts = SDF.sdf_to_airfoil_points_xy(
+    contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
+    pts = contour_fn(
         sdf_img,
         spec=spec,
         level=0.0,
@@ -125,9 +147,10 @@ def _plot_sdf_contours_panel(
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
-        min_points=3,
-        upsample_factor=1,
+        min_points=10,
+        upsample_factor=8,
         max_contours=max_contours,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
     )
     if contours_xy:
         for contour_xy in contours_xy:

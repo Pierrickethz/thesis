@@ -59,23 +59,29 @@ def _all_contours_xy(
     sdf_to_airfoil_points_xy=None,
 ):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
-    sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
+    pts = contour_fn(
+        sdf_img,
+        spec=spec,
+        level=level,
+        min_points=min_points,
+        upsample_factor=upsample_factor,
+        return_all_contours=True,
+    )
+    if pts is not None:
+        if isinstance(pts, (list, tuple)):
+            contours_xy = [np.asarray(p, dtype=np.float32) for p in pts if p is not None]
+        else:
+            pts = np.asarray(pts, dtype=np.float32)
+            contours_xy = [pts] if pts.ndim >= 2 and pts.shape[-1] > 0 else []
+        if max_contours is not None:
+            contours_xy = contours_xy[:max_contours]
+        if contours_xy:
+            return contours_xy
 
+    sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     if _skimage_find_contours is None:
-        contours_xy = []
-        for contour_level in [level]:
-            pts = contour_fn(
-                sdf_img,
-                spec=spec,
-                level=contour_level,
-                min_points=min_points,
-                upsample_factor=upsample_factor,
-                return_all_contours=True,
-            )
-            if pts is not None:
-                contours_xy.append(pts)
-        return contours_xy
+        return []
 
     contours = _skimage_find_contours(sdf_hi, level=level)
     contours = [c for c in contours if len(c) >= min_points]
@@ -116,7 +122,7 @@ def _plot_sdf_contours_panel(
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
-        min_points=1,
+        min_points=10,
         upsample_factor=8,
         max_contours=max_contours,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
