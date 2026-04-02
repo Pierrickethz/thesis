@@ -102,6 +102,26 @@ def _all_contours_xy(
     return contours_xy
 
 
+def _select_display_contours(contours_xy, max_contours=5, dominance_ratio=3.0, dominance_share=0.7):
+    if not contours_xy:
+        return []
+
+    lengths = [int(contour.shape[1]) for contour in contours_xy]
+    total_len = max(1, sum(lengths))
+    largest_len = lengths[0]
+    second_len = lengths[1] if len(lengths) > 1 else 0
+
+    largest_dominates = (
+        (second_len == 0)
+        or (largest_len >= dominance_ratio * max(1, second_len))
+        or ((largest_len / total_len) >= dominance_share)
+    )
+    if largest_dominates:
+        return [contours_xy[0]]
+
+    return contours_xy[:max_contours]
+
+
 def _plot_sdf_contours_panel(
     ax,
     sdf_img,
@@ -126,8 +146,9 @@ def _plot_sdf_contours_panel(
         max_contours=max_contours,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
     )
-    if contours_xy:
-        for contour_xy in contours_xy:
+    display_contours = _select_display_contours(contours_xy, max_contours=max_contours)
+    if display_contours:
+        for contour_xy in display_contours:
             if contour_points_only:
                 ax.scatter(contour_xy[0], contour_xy[1], s=5, color=color, alpha=0.9)
             else:
@@ -136,7 +157,7 @@ def _plot_sdf_contours_panel(
         near_xy = _near_zero_points_xy(sdf_img, spec)
         if near_xy is not None:
             ax.scatter(near_xy[0], near_xy[1], s=4, color=color, alpha=0.35)
-    if not contours_xy:
+    if not display_contours:
         plot_near_zero_band(ax, sdf_img, spec)
 
 
