@@ -520,6 +520,7 @@ def main(prepared):
                 seed=SEED,
                 prefix="target_sdf_test_a_new",
             )
+            print("[plots] starting forward diffusion diagnostics")
             plot_forward_diffusion_a_new(
                 target_sdf_val=target_sdf_val_for_plot,
                 sdf_model=sdf_model,
@@ -531,6 +532,7 @@ def main(prepared):
                 filename="forward_diffusion_sdf_a_new.png",
                 idx=FORWARD_PLOT_IDX,
             )
+            print("[plots] starting true-vs-generated diagnostics")
             plot_true_vs_generated_airfoils_a_new(
                 init_sdf_test=init_sdf_test_for_plot,
                 target_sdf_test=target_sdf_test_for_plot,
@@ -546,6 +548,7 @@ def main(prepared):
                 seed=SEED,
                 selected_indices=[108, 67, 139, 119, 42],
             )
+            print("[plots] starting latent chain diagnostics")
             plot_latent_chain_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
                 init_sdf=init_sdf_test_for_plot,
@@ -561,6 +564,7 @@ def main(prepared):
                 idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
                 seed=SEED,
             )
+            print("[plots] starting reverse diffusion diagnostics")
             plot_reverse_diffusion_a_new(
                 init_sdf_val=init_sdf_val_for_plot,
                 target_sdf_val=target_sdf_val_for_plot,

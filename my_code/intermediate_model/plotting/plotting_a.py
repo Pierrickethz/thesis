@@ -897,6 +897,10 @@ def plot_latent_chain_a_new(
         latent = sdf_model.encode_sdf(sdf_tensor)
 
     latent_np = latent[0].detach().cpu().numpy()
+    print(
+        f"[latent_chain] idx={idx} latent_norm={torch.norm(latent).item():.6e} "
+        f"latent_mean={latent.mean().item():.6e} latent_std={latent.std().item():.6e}"
+    )
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     eps = torch.randn(latent.shape, generator=g, device=device)
@@ -916,6 +920,11 @@ def plot_latent_chain_a_new(
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
+        print(
+            f"[latent_chain][forward] idx={idx} t={step} "
+            f"alpha_bar={alpha_bar_t.view(-1)[0].item():.6e} "
+            f"noisy_norm={torch.norm(noisy_latent).item():.6e}"
+        )
         forward_latents.append((f"fwd {forward_labels.get(step, step)}", noisy_latent[0].detach().cpu().numpy()))
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
         forward_decoded.append((f"fwd {forward_labels.get(step, step)}", noisy_sdf))
@@ -935,8 +944,15 @@ def plot_latent_chain_a_new(
         c=c_tensor,
         snapshot_steps=valid_reverse,
         return_snapshots=True,
+        debug=True,
+        debug_label=f"latent_chain idx={idx}",
+        debug_steps=valid_reverse,
     )
     gen_sdf = _decode_latent_batch(sdf_model, gen_latent)[0, 0]
+    print(
+        f"[latent_chain][final] idx={idx} gen_latent_norm={torch.norm(gen_latent).item():.6e} "
+        f"gen_sdf_min={float(np.min(gen_sdf)):.6e} gen_sdf_max={float(np.max(gen_sdf)):.6e}"
+    )
 
     chain_titles = []
     chain_latents = []
@@ -1285,6 +1301,10 @@ def plot_forward_diffusion_a_new(
 
     with torch.no_grad():
         latent = sdf_model.encode_sdf(sdf_tensor)
+    print(
+        f"[forward_diffusion] idx={idx} latent_norm={torch.norm(latent).item():.6e} "
+        f"latent_mean={latent.mean().item():.6e} latent_std={latent.std().item():.6e}"
+    )
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
@@ -1305,6 +1325,12 @@ def plot_forward_diffusion_a_new(
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
+        print(
+            f"[forward_diffusion] idx={idx} t={step} "
+            f"alpha_bar={alpha_bar_t.view(-1)[0].item():.6e} "
+            f"noisy_norm={torch.norm(noisy_latent).item():.6e} "
+            f"decoded_sdf_min={float(np.min(noisy_sdf)):.6e} decoded_sdf_max={float(np.max(noisy_sdf)):.6e}"
+        )
         columns.append((f"latent t={step_labels.get(step, step)}", noisy_sdf))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
@@ -1354,6 +1380,10 @@ def plot_reverse_diffusion_a_new(
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     with torch.no_grad():
         x0_cond = sdf_model.encode_sdf(x0_sdf)
+    print(
+        f"[reverse_diffusion] idx={idx} cond_norm={torch.norm(x0_cond).item():.6e} "
+        f"target_sdf_min={float(np.min(target_sample[0, 0])):.6e} target_sdf_max={float(np.max(target_sample[0, 0])):.6e}"
+    )
 
     valid_steps = []
     step_labels = {}
@@ -1370,12 +1400,21 @@ def plot_reverse_diffusion_a_new(
         c=c_tensor,
         snapshot_steps=valid_steps,
         return_snapshots=True,
+        debug=True,
+        debug_label=f"reverse_diffusion idx={idx}",
+        debug_steps=valid_steps,
     )
     _ = gen_latent
+    print(f"[reverse_diffusion][final] idx={idx} gen_latent_norm={torch.norm(gen_latent).item():.6e}")
 
     columns = [("clean target", target_sample[0, 0])]
     for step in valid_steps:
         sdf_img = _decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0]
+        print(
+            f"[reverse_diffusion] idx={idx} t={step} "
+            f"snapshot_norm={torch.norm(snapshots[step]['x']).item():.6e} "
+            f"decoded_sdf_min={float(np.min(sdf_img)):.6e} decoded_sdf_max={float(np.max(sdf_img)):.6e}"
+        )
         columns.append((f"latent reverse t={step_labels.get(step, step)}", sdf_img))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))

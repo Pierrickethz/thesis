@@ -16,7 +16,7 @@ from plotting.pipeline_plots import (
 )
 
 
-fractions = [100, 75, 50, 25, 10]
+fractions = [100]
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
