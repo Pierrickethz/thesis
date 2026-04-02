@@ -1298,12 +1298,18 @@ def plot_forward_diffusion_a_new(
     idx = max(0, min(idx, len(target_sdf_val) - 1))
     sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
+    clean_sdf = sdf_sample[0, 0]
 
     with torch.no_grad():
         latent = sdf_model.encode_sdf(sdf_tensor)
     print(
         f"[forward_diffusion] idx={idx} latent_norm={torch.norm(latent).item():.6e} "
         f"latent_mean={latent.mean().item():.6e} latent_std={latent.std().item():.6e}"
+    )
+    print(
+        f"[forward_diffusion] schedule T={sampler.T} "
+        f"gamma_x_start={sampler.schedule_x.gammas[0].item():.6e} "
+        f"gamma_x_end={sampler.schedule_x.gammas[-1].item():.6e}"
     )
 
     g = torch.Generator(device=device)
@@ -1325,10 +1331,16 @@ def plot_forward_diffusion_a_new(
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
+        delta_norm = torch.norm(noisy_latent - latent).item()
+        rel_delta = delta_norm / max(torch.norm(latent).item(), 1e-12)
+        sdf_mse = float(np.mean((noisy_sdf - clean_sdf) ** 2))
+        sdf_mae = float(np.mean(np.abs(noisy_sdf - clean_sdf)))
         print(
             f"[forward_diffusion] idx={idx} t={step} "
             f"alpha_bar={alpha_bar_t.view(-1)[0].item():.6e} "
             f"noisy_norm={torch.norm(noisy_latent).item():.6e} "
+            f"delta_norm={delta_norm:.6e} rel_delta={rel_delta:.6e} "
+            f"sdf_mse_to_clean={sdf_mse:.6e} sdf_mae_to_clean={sdf_mae:.6e} "
             f"decoded_sdf_min={float(np.min(noisy_sdf)):.6e} decoded_sdf_max={float(np.max(noisy_sdf)):.6e}"
         )
         columns.append((f"latent t={step_labels.get(step, step)}", noisy_sdf))
@@ -1375,6 +1387,8 @@ def plot_reverse_diffusion_a_new(
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
     target_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
+    init_sdf_np = init_sample[0, 0]
+    target_sdf_np = target_sample[0, 0]
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
@@ -1383,6 +1397,17 @@ def plot_reverse_diffusion_a_new(
     print(
         f"[reverse_diffusion] idx={idx} cond_norm={torch.norm(x0_cond).item():.6e} "
         f"target_sdf_min={float(np.min(target_sample[0, 0])):.6e} target_sdf_max={float(np.max(target_sample[0, 0])):.6e}"
+    )
+    print(
+        f"[reverse_diffusion] schedule T={sampler.T} "
+        f"gamma_x_start={sampler.schedule_x.gammas[0].item():.6e} "
+        f"gamma_x_end={sampler.schedule_x.gammas[-1].item():.6e} "
+        f"gamma_alpha_start={sampler.schedule_alpha.gammas[0].item():.6e} "
+        f"gamma_alpha_end={sampler.schedule_alpha.gammas[-1].item():.6e}"
+    )
+    print(
+        f"[reverse_diffusion] init_to_target_sdf_mse={float(np.mean((init_sdf_np - target_sdf_np) ** 2)):.6e} "
+        f"init_to_target_sdf_mae={float(np.mean(np.abs(init_sdf_np - target_sdf_np))):.6e}"
     )
 
     valid_steps = []
@@ -1410,9 +1435,17 @@ def plot_reverse_diffusion_a_new(
     columns = [("clean target", target_sample[0, 0])]
     for step in valid_steps:
         sdf_img = _decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0]
+        delta_norm = torch.norm(snapshots[step]["x"] - x0_cond).item()
+        rel_delta = delta_norm / max(torch.norm(x0_cond).item(), 1e-12)
+        sdf_mse_target = float(np.mean((sdf_img - target_sdf_np) ** 2))
+        sdf_mae_target = float(np.mean(np.abs(sdf_img - target_sdf_np)))
+        sdf_mse_init = float(np.mean((sdf_img - init_sdf_np) ** 2))
         print(
             f"[reverse_diffusion] idx={idx} t={step} "
             f"snapshot_norm={torch.norm(snapshots[step]['x']).item():.6e} "
+            f"delta_from_cond={delta_norm:.6e} rel_delta={rel_delta:.6e} "
+            f"sdf_mse_to_target={sdf_mse_target:.6e} sdf_mae_to_target={sdf_mae_target:.6e} "
+            f"sdf_mse_to_init={sdf_mse_init:.6e} "
             f"decoded_sdf_min={float(np.min(sdf_img)):.6e} decoded_sdf_max={float(np.max(sdf_img)):.6e}"
         )
         columns.append((f"latent reverse t={step_labels.get(step, step)}", sdf_img))

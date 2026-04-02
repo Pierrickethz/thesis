@@ -59,7 +59,7 @@ keep_individual_diffusion_plots = False
 init_noise_std_frac_b = 0.15
 
 run_model_a = True
-run_model_b = True
+run_model_b = False
 run_model_c = False #not ready yet
 
 
