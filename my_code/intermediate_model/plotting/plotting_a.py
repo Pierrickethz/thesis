@@ -18,7 +18,7 @@ except Exception:
 
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
-BOUNDARY_EPS = 0.01
+BOUNDARY_EPS = 0.02
 
 warnings.filterwarnings(
     "ignore",
@@ -61,18 +61,28 @@ def _all_contours_xy(
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
-    if _skimage_find_contours is None:
-        pts = contour_fn(
-            sdf_img,
-            spec=spec,
-            level=level,
-            min_points=min_points,
-            upsample_factor=upsample_factor,
-            return_all_contours=True,
-        )
-        return [] if pts is None else [pts]
+    contour_levels = [level]
+    if np.isclose(level, 0.0):
+        contour_levels.extend([-BOUNDARY_EPS, BOUNDARY_EPS])
 
-    contours = _skimage_find_contours(sdf_hi, level=level)
+    if _skimage_find_contours is None:
+        contours_xy = []
+        for contour_level in contour_levels:
+            pts = contour_fn(
+                sdf_img,
+                spec=spec,
+                level=contour_level,
+                min_points=min_points,
+                upsample_factor=upsample_factor,
+                return_all_contours=True,
+            )
+            if pts is not None:
+                contours_xy.append(pts)
+        return contours_xy
+
+    contours = []
+    for contour_level in contour_levels:
+        contours.extend(_skimage_find_contours(sdf_hi, level=contour_level))
     contours = [c for c in contours if len(c) >= min_points]
     if not contours:
         return []
