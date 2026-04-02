@@ -458,17 +458,10 @@ def build_checkpoint_tag(config: dict[str, Any], run_id: str | None, override: s
 
 def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
     config = {
-        "train_fraction": float(args.train_fraction),
         "epochs": int(args.epochs),
         "batch_size": int(args.batch_size),
         "lr": float(args.lr),
         "T": int(args.T),
-        "clamp": float(args.clamp),
-        "pad_x_frac": float(args.pad_x_frac),
-        "pad_y_frac": float(args.pad_y_frac),
-        "hid_dim": int(args.hid_dim),
-        "time_dim": int(args.time_dim),
-        "cond_dim": int(args.cond_dim),
         "start_x": float(args.start_x),
         "end_x": float(args.end_x),
         "start_alpha": float(args.start_alpha),
@@ -482,6 +475,13 @@ def build_run_config(args, wandb_config: Any | None = None) -> dict[str, Any]:
         for key in list(config):
             if key in wandb_config:
                 config[key] = wandb_config[key]
+    config["train_fraction"] = float(args.train_fraction)
+    config["clamp"] = float(args.clamp)
+    config["pad_x_frac"] = float(args.pad_x_frac)
+    config["pad_y_frac"] = float(args.pad_y_frac)
+    config["hid_dim"] = int(args.hid_dim)
+    config["time_dim"] = int(args.time_dim)
+    config["cond_dim"] = int(args.cond_dim)
     return config
 
 
@@ -506,18 +506,11 @@ def default_sweep_config(args) -> dict[str, Any]:
         "method": "bayes",
         "metric": {"name": metric_name_map[args.objective], "goal": "minimize"},
         "parameters": {
-            "train_fraction": {"value": float(args.train_fraction)},
             "seed": {"distribution": "int_uniform", "min": 1, "max": 100000},
             "epochs": {"distribution": "int_uniform", "min": 30, "max": 500},
             "batch_size": {"values": [8, 16, 24, 32, 48, 64, 96]},
             "lr": {"values": lr_values},
             "T": {"distribution": "int_uniform", "min": 1, "max": 1000},
-            "clamp": {"value": float(args.clamp)},
-            "pad_x_frac": {"value": float(args.pad_x_frac)},
-            "pad_y_frac": {"value": float(args.pad_y_frac)},
-            "hid_dim": {"value": int(args.hid_dim)},
-            "time_dim": {"value": int(args.time_dim)},
-            "cond_dim": {"value": int(args.cond_dim)},
             "start_x": {"values": start_x_values},
             "end_x": {"values": end_x_values},
             "start_alpha": {"values": start_alpha_values},
@@ -536,17 +529,10 @@ def sample_random_search_config(args, trial_idx: int) -> dict[str, Any]:
     start_alpha_values = log_stepped_values(1e-7, 1e-4, step=0.125)
     end_alpha_values = log_stepped_values(1e-4, 5e-3, step=0.125)
     return {
-        "train_fraction": float(args.train_fraction),
         "epochs": int(rng.integers(30, 501)),
         "batch_size": int(rng.choice([8, 16, 24, 32, 48, 64, 96])),
         "lr": float(rng.choice(lr_values)),
         "T": int(rng.integers(1, 1001)),
-        "clamp": float(args.clamp),
-        "pad_x_frac": float(args.pad_x_frac),
-        "pad_y_frac": float(args.pad_y_frac),
-        "hid_dim": int(args.hid_dim),
-        "time_dim": int(args.time_dim),
-        "cond_dim": int(args.cond_dim),
         "start_x": float(rng.choice(start_x_values)),
         "end_x": float(rng.choice(end_x_values)),
         "start_alpha": float(rng.choice(start_alpha_values)),

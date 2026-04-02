@@ -27,9 +27,9 @@ AURELIO_CONFIG = {
     "data_w": 64,
     "model_h": 64,
     "model_w": 64,
-    "clamp": 0.04354117523088964,
-    "pad_x_frac": 0.10084155936713508,
-    "pad_y_frac": 0.0672240776363547,
+    "clamp": 0.1,
+    "pad_x_frac": 0.05,
+    "pad_y_frac": 0.10,
     "near_zero_threshold": 0.014203394844385538,
     "near_zero_weight": 5.341493053925484,
     "latent_channels": 14,
@@ -41,8 +41,8 @@ AURELIO_CONFIG = {
     "seed": 47457,
     "objective": "xy_mse",
     "device": "cuda",
-    "checkpoint_tag": "ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf",
-    "checkpoint_path": "/cluster/home/pdeboer/thesis/checkpoints/ae_sweeping/sdf_ae_ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf.pt",
+    "checkpoint_tag": "ae_data64x64_model64x64_copyspec_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_keep3",
+    "checkpoint_path": "/cluster/home/pdeboer/thesis/my_code/checkpoints/sdf_ae_ae_data64x64_model64x64_copyspec_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_keep3.pt",
 }
 KEEP_EVERY = 3
 

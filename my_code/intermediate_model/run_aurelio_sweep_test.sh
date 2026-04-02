@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="/cluster/home/pdeboer/thesis"
 SCRIPT_DIR="${REPO_ROOT}/my_code/intermediate_model"
 AE_CHECKPOINT_DIR="${REPO_ROOT}/my_code/checkpoints"
-AE_CHECKPOINT_PATH="${AE_CHECKPOINT_DIR}/sdf_ae_ae_data64x64_model64x64_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_5sa55gvf.pt"
+AE_CHECKPOINT_PATH="${AE_CHECKPOINT_DIR}/sdf_ae_ae_data64x64_model64x64_copyspec_lat8x8x14_ch15-117-241_lr1_39e-04_bs83_nz5_341_keep3.pt"
 AE_BOOTSTRAP_OUTPUT="ae_playground_aurelio_bootstrap"
 AE_BOOTSTRAP_SUMMARY="${REPO_ROOT}/outputs/${AE_BOOTSTRAP_OUTPUT}/metrics/ae_playground_summary_metrics.json"
 
