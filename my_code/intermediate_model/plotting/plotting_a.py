@@ -111,7 +111,7 @@ def _plot_sdf_contours_panel(
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
-        min_points=10,
+        min_points=4,
         upsample_factor=8,
         max_contours=max_contours,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
