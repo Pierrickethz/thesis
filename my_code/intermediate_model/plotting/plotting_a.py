@@ -1312,9 +1312,9 @@ def plot_forward_diffusion_a_new(
     if snapshot_steps is None:
         snapshot_steps = (
             sampler.T - 1,
-            min(100, sampler.T - 1),
-            min(80, sampler.T - 1),
-            min(30, sampler.T - 1),
+            min(300, sampler.T - 1),
+            min(200, sampler.T - 1),
+            min(50, sampler.T - 1),
             0,
         )
 
@@ -1415,9 +1415,9 @@ def plot_reverse_diffusion_a_new(
     if snapshot_steps is None:
         snapshot_steps = (
             sampler.T - 1,
-            min(100, sampler.T - 1),
-            min(80, sampler.T - 1),
-            min(30, sampler.T - 1),
+            min(300, sampler.T - 1),
+            min(200, sampler.T - 1),
+            min(50, sampler.T - 1),
             0,
         )
 
