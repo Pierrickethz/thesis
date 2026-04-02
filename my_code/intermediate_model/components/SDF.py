@@ -824,7 +824,11 @@ class SpatialSDFAutoencoder(nn.Module):
                     f"near0 {history['val_near_zero'][-1]:.6e}"
                 )
 
-            if early_stopping_patience is not None and stale_epochs >= int(early_stopping_patience):
+            effective_early_stopping_patience = None
+            if early_stopping_patience is not None:
+                effective_early_stopping_patience = max(1, int(early_stopping_patience) * 4)
+
+            if effective_early_stopping_patience is not None and stale_epochs >= effective_early_stopping_patience:
                 print(f"Early stopping at epoch {ep} after {stale_epochs} stale epochs")
                 break
 
