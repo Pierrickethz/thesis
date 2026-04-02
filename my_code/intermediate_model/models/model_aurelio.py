@@ -166,7 +166,16 @@ def train_or_load_sdf_autoencoder(
     save_checkpoint: bool = True,
 ):
     history = {"train": [], "val": []}
+    if checkpoint_path.exists():
+        print(f"Loading Aurelio AE checkpoint: {checkpoint_path}")
+        sdf_model.load_state_dict(torch.load(checkpoint_path, map_location=device))
+        sdf_model.eval()
+        if history_path.exists():
+            with open(history_path, "r", encoding="utf-8") as f:
+                history = json.load(f)
+        return sdf_model, history
 
+    print(f"Training Aurelio AE from scratch: {checkpoint_path}")
     sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=sdf_model,
         sdf_train_np=train_sdf_np,
@@ -180,6 +189,11 @@ def train_or_load_sdf_autoencoder(
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
     )
+    if save_checkpoint:
+        torch.save(sdf_model.state_dict(), checkpoint_path)
+        with open(history_path, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
+        print(f"Saved Aurelio AE checkpoint: {checkpoint_path}")
     return sdf_model, history
 
 

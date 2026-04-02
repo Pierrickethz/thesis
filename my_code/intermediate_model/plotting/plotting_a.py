@@ -1,6 +1,7 @@
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import logging
 import numpy as np
 import torch
 import warnings
@@ -23,6 +24,7 @@ warnings.filterwarnings(
     "ignore",
     message="Ignoring fixed .* limits to fulfill fixed data aspect with adjustable data limits\\.",
 )
+logging.getLogger("matplotlib.axes._base").setLevel(logging.ERROR)
 
 
 def plot_near_zero_band(ax, sdf_img, spec):

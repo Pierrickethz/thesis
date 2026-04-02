@@ -212,7 +212,7 @@ def main():
         model_a.CACHE_DIR = str(base.cache_dir_a)
         model_a.TRAIN_FRACTION = AE_SWEEP_CONFIG["train_fraction"]
         model_a.OUTPUT_DIR = str(base.output_root_a / f"frac{fraction}")
-        model_a.CHECKPOINT_DIR = None
+        model_a.CHECKPOINT_DIR = str(base.checkpoint_root_a)
         model_a.SEED = AE_SWEEP_CONFIG["seed"]
         model_a.BATCH_SIZE = base.batch_size
         model_a.EPOCHS = base.epochs_a

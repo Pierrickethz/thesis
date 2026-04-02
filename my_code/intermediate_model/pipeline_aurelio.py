@@ -35,6 +35,7 @@ data_dir_a = resolve_existing_dir(
 )
 cache_dir_a = repo_root / "my_code" / "cache" / "sdf_aurelio"
 output_root_a = repo_root / "outputs" / "model_aurelio"
+checkpoint_root_a = repo_root / "my_code" / "checkpoints"
 
 data_dir_b = data_dir_a
 cache_dir_b = repo_root / "my_code" / "cache" / "sdf_b"
@@ -366,7 +367,7 @@ def run_model_a_pipeline(prepared_a):
         model_a.CACHE_DIR = str(cache_dir_a)
         model_a.TRAIN_FRACTION = fraction
         model_a.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model_a.CHECKPOINT_DIR = None
+        model_a.CHECKPOINT_DIR = str(checkpoint_root_a)
         model_a.SEED = seed
         model_a.BATCH_SIZE = batch_size
         model_a.EPOCHS = epochs_a
