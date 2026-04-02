@@ -49,11 +49,20 @@ def _near_zero_points_xy(sdf_img, spec, eps=BOUNDARY_EPS):
     return np.stack([xs, ys], axis=0).astype(np.float32)
 
 
-def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1, max_contours=None):
+def _all_contours_xy(
+    sdf_img,
+    spec,
+    level=0.0,
+    min_points=3,
+    upsample_factor=1,
+    max_contours=None,
+    sdf_to_airfoil_points_xy=None,
+):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
+    contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
     if _skimage_find_contours is None:
-        pts = sdf_to_airfoil_points_xy(
+        pts = contour_fn(
             sdf_img,
             spec=spec,
             level=level,
@@ -87,6 +96,7 @@ def _plot_sdf_contours_panel(
     ax,
     sdf_img,
     spec,
+    sdf_to_airfoil_points_xy=None,
     color="#9467bd",
     contour_points_only=False,
     max_contours=5,
@@ -104,6 +114,7 @@ def _plot_sdf_contours_panel(
         min_points=10,
         upsample_factor=8,
         max_contours=max_contours,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
     )
     if contours_xy:
         for contour_xy in contours_xy:
@@ -165,6 +176,7 @@ def _plot_sdf_snapshot_row(
         ax_bottom,
         sdf_img,
         spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         color=color,
         contour_points_only=False,
         max_contours=max_contours,
@@ -634,7 +646,13 @@ def plot_latent_chain_b(
         ax[contour_xy_row, col].axis("off")
         ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
         ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
-        _plot_sdf_contours_panel(ax[contour_xy_row, col], sdf_img, spec, color="#9467bd")
+        _plot_sdf_contours_panel(
+            ax[contour_xy_row, col],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            color="#9467bd",
+        )
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
@@ -1060,10 +1078,22 @@ def plot_latent_chain_a_new(
     ax[contour_xy_row, decoded_col].axis("off")
     ax[contour_xy_row, decoded_col].set_xlim(*AIRFOIL_XLIM)
     ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
-    _plot_sdf_contours_panel(ax[contour_xy_row, decoded_col], gen_sdf, spec, color="#9467bd")
+    _plot_sdf_contours_panel(
+        ax[contour_xy_row, decoded_col],
+        gen_sdf,
+        spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        color="#9467bd",
+    )
 
     final_col = decoded_col + 1
-    _plot_sdf_contours_panel(ax[sdf_row, final_col], gen_sdf, spec, color="#9467bd")
+    _plot_sdf_contours_panel(
+        ax[sdf_row, final_col],
+        gen_sdf,
+        spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        color="#9467bd",
+    )
     ax[sdf_row, final_col].set_title("final")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
