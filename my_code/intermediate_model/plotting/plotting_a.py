@@ -3,6 +3,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import warnings
 from pathlib import Path
 from scipy.ndimage import zoom
 from components import SDF
@@ -17,6 +18,11 @@ except Exception:
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 BOUNDARY_EPS = 0.01
+
+warnings.filterwarnings(
+    "ignore",
+    message="Ignoring fixed .* limits to fulfill fixed data aspect with adjustable data limits\\.",
+)
 
 
 def plot_near_zero_band(ax, sdf_img, spec):
