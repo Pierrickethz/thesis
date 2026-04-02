@@ -286,6 +286,7 @@ def train_or_load_model_latent(
                 x_noise_pred=x_noise_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
+                weight_alpha=A_NEW_WEIGHT_ALPHA,
                 return_components=True,
             )
 
@@ -332,6 +333,7 @@ def train_or_load_model_latent(
                     x_noise_pred=x_noise_pred,
                     alpha_noise=alpha_noise,
                     alpha_noise_pred=alpha_noise_pred,
+                    weight_alpha=A_NEW_WEIGHT_ALPHA,
                     return_components=True,
                 )
 
@@ -622,3 +624,4 @@ def main(prepared):
         sys.stdout = old_stdout
         sys.stderr = old_stderr
         log_file.close()
+A_NEW_WEIGHT_ALPHA = 0.05
