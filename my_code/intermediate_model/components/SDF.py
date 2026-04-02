@@ -92,6 +92,63 @@ def _near_zero_contour_fallback(sdf_hi: np.ndarray, level: float, min_points: in
     return [contour]
 
 
+def _make_activation(name: str):
+    name = str(name).lower()
+    if name == "gelu":
+        return nn.GELU()
+    if name == "silu":
+        return nn.SiLU()
+    if name == "leaky_relu":
+        return nn.LeakyReLU(0.2, inplace=False)
+    raise ValueError(f"Unsupported activation: {name}")
+
+
+def _make_norm(name: str, channels: int):
+    name = str(name).lower()
+    if name == "none":
+        return None
+    if name == "batch":
+        return nn.BatchNorm2d(channels)
+    if name == "group":
+        num_groups = min(8, channels)
+        while channels % num_groups != 0 and num_groups > 1:
+            num_groups -= 1
+        return nn.GroupNorm(num_groups=num_groups, num_channels=channels)
+    raise ValueError(f"Unsupported norm: {name}")
+
+
+def _build_conv_block(
+    in_channels: int,
+    out_channels: int,
+    *,
+    activation: str,
+    norm_type: str,
+    dropout: float = 0.0,
+    kernel_size: int = 3,
+    padding: int = 1,
+):
+    layers = [nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, padding=padding)]
+    norm = _make_norm(norm_type, out_channels)
+    if norm is not None:
+        layers.append(norm)
+    layers.append(_make_activation(activation))
+    if dropout and dropout > 0.0:
+        layers.append(nn.Dropout2d(float(dropout)))
+    return layers
+
+
+def _elementwise_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str) -> torch.Tensor:
+    loss_type = str(loss_type).lower()
+    if loss_type == "mse":
+        return (pred - target) ** 2
+    if loss_type == "l1":
+        return (pred - target).abs()
+    if loss_type == "mse_l1":
+        diff = pred - target
+        return 0.5 * (diff ** 2) + 0.5 * diff.abs()
+    raise ValueError(f"Unsupported loss_type: {loss_type}")
+
+
 @dataclass
 class SDFGridSpec:
     H: int = 32
@@ -510,6 +567,10 @@ class SpatialSDFAutoencoder(nn.Module):
         latent_h: int = 16,
         latent_w: int = 16,
         channels: Tuple[int, int, int] = (16, 32, 64),
+        activation: str = "gelu",
+        norm_type: str = "none",
+        dropout: float = 0.0,
+        upsample_mode: str = "nearest",
     ):
         super().__init__()
         self.H = int(H)
@@ -525,38 +586,35 @@ class SpatialSDFAutoencoder(nn.Module):
             )
 
         c1, c2, c3 = channels
+        self.activation = str(activation)
+        self.norm_type = str(norm_type)
+        self.dropout = float(dropout)
+        self.upsample_mode = str(upsample_mode)
 
         self.enc = nn.Sequential(
-            nn.Conv2d(1, c1, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(c1, c1, kernel_size=3, padding=1),
-            nn.GELU(),
+            *_build_conv_block(1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.MaxPool2d(2),
-            nn.Conv2d(c1, c2, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(c2, c2, kernel_size=3, padding=1),
-            nn.GELU(),
+            *_build_conv_block(c1, c2, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            *_build_conv_block(c2, c2, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.MaxPool2d(2),
-            nn.Conv2d(c2, c3, kernel_size=3, padding=1),
-            nn.GELU(),
+            *_build_conv_block(c2, c3, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c3, self.latent_channels, kernel_size=1),
         )
 
+        upsample_kwargs = {"scale_factor": 2, "mode": self.upsample_mode}
+        if self.upsample_mode in {"bilinear", "bicubic"}:
+            upsample_kwargs["align_corners"] = False
+
         self.dec = nn.Sequential(
-            nn.Conv2d(self.latent_channels, c3, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(c3, c3, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Upsample(scale_factor=2, mode="nearest"),
-            nn.Conv2d(c3, c2, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(c2, c2, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Upsample(scale_factor=2, mode="nearest"),
-            nn.Conv2d(c2, c1, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(c1, c1, kernel_size=3, padding=1),
-            nn.GELU(),
+            *_build_conv_block(self.latent_channels, c3, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            *_build_conv_block(c3, c3, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            nn.Upsample(**upsample_kwargs),
+            *_build_conv_block(c3, c2, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            *_build_conv_block(c2, c2, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            nn.Upsample(**upsample_kwargs),
+            *_build_conv_block(c2, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
+            *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
 
@@ -601,11 +659,14 @@ class SpatialSDFAutoencoder(nn.Module):
         target: torch.Tensor,
         near_zero_threshold: float = 0.015,
         near_zero_weight: float = 0.0,
+        loss_type: str = "mse",
+        near_zero_loss_type: str = "mse",
     ):
-        base_loss = F.mse_loss(recon, target)
+        base_loss = _elementwise_loss(recon, target, loss_type=loss_type).mean()
         near_zero_mask = (target.abs() <= near_zero_threshold).float()
         if near_zero_mask.sum() > 0:
-            near_zero_loss = ((recon - target) ** 2 * near_zero_mask).sum() / near_zero_mask.sum()
+            near_zero_map = _elementwise_loss(recon, target, loss_type=near_zero_loss_type)
+            near_zero_loss = (near_zero_map * near_zero_mask).sum() / near_zero_mask.sum()
         else:
             near_zero_loss = torch.zeros((), device=target.device, dtype=target.dtype)
         total_loss = base_loss + near_zero_weight * near_zero_loss
@@ -624,6 +685,14 @@ class SpatialSDFAutoencoder(nn.Module):
         verbose_every: int = 10,
         near_zero_threshold: float = 0.015,
         near_zero_weight: float = 0.0,
+        weight_decay: float = 0.0,
+        loss_type: str = "mse",
+        near_zero_loss_type: str = "mse",
+        scheduler_type: str = "none",
+        scheduler_patience: int = 10,
+        scheduler_factor: float = 0.5,
+        early_stopping_patience: Optional[int] = None,
+        min_delta: float = 0.0,
     ):
         from torch.utils.data import DataLoader, TensorDataset
 
@@ -637,7 +706,17 @@ class SpatialSDFAutoencoder(nn.Module):
         else:
             val_loader = None
 
-        opt = torch.optim.Adam(model.parameters(), lr=lr)
+        opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = None
+        if str(scheduler_type).lower() == "plateau":
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                opt,
+                mode="min",
+                factor=float(scheduler_factor),
+                patience=int(scheduler_patience),
+            )
+        elif str(scheduler_type).lower() == "cosine":
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
         history = {
             "train": [],
             "val": [],
@@ -645,9 +724,11 @@ class SpatialSDFAutoencoder(nn.Module):
             "train_near_zero": [],
             "val_base": [],
             "val_near_zero": [],
+            "lr": [],
         }
         best_val = float("inf")
         best_state = None
+        stale_epochs = 0
 
         for ep in range(1, epochs + 1):
             model.train()
@@ -664,6 +745,8 @@ class SpatialSDFAutoencoder(nn.Module):
                     xb,
                     near_zero_threshold=near_zero_threshold,
                     near_zero_weight=near_zero_weight,
+                    loss_type=loss_type,
+                    near_zero_loss_type=near_zero_loss_type,
                 )
                 opt.zero_grad()
                 loss.backward()
@@ -680,11 +763,14 @@ class SpatialSDFAutoencoder(nn.Module):
             history["train"].append(tr / max(1, n_train))
             history["train_base"].append(tr_base / max(1, n_train))
             history["train_near_zero"].append(tr_near / max(1, n_train))
+            history["lr"].append(float(opt.param_groups[0]["lr"]))
 
             if val_loader is None:
                 history["val"].append(float("nan"))
                 history["val_base"].append(float("nan"))
                 history["val_near_zero"].append(float("nan"))
+                if scheduler is not None and str(scheduler_type).lower() == "cosine":
+                    scheduler.step()
                 continue
 
             model.eval()
@@ -701,6 +787,8 @@ class SpatialSDFAutoencoder(nn.Module):
                         xb,
                         near_zero_threshold=near_zero_threshold,
                         near_zero_weight=near_zero_weight,
+                        loss_type=loss_type,
+                        near_zero_loss_type=near_zero_loss_type,
                     )
                     bs = int(xb.shape[0])
                     va += float(loss.detach().cpu().item()) * bs
@@ -714,8 +802,20 @@ class SpatialSDFAutoencoder(nn.Module):
             history["val_near_zero"].append(va_near / max(1, n_val))
 
             if val_mean < best_val:
+                if val_mean < (best_val - float(min_delta)):
+                    stale_epochs = 0
+                else:
+                    stale_epochs += 1
                 best_val = val_mean
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            else:
+                stale_epochs += 1
+
+            if scheduler is not None:
+                if str(scheduler_type).lower() == "plateau":
+                    scheduler.step(val_mean)
+                else:
+                    scheduler.step()
 
             if ep == 1 or ep % verbose_every == 0 or ep == epochs:
                 print(
@@ -723,6 +823,10 @@ class SpatialSDFAutoencoder(nn.Module):
                     f"val {history['val'][-1]:.6e} | base {history['val_base'][-1]:.6e} | "
                     f"near0 {history['val_near_zero'][-1]:.6e}"
                 )
+
+            if early_stopping_patience is not None and stale_epochs >= int(early_stopping_patience):
+                print(f"Early stopping at epoch {ep} after {stale_epochs} stale epochs")
+                break
 
         if best_state is not None:
             model.load_state_dict(best_state)

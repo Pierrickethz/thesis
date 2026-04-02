@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import itertools
 import json
+import random
 from copy import deepcopy
 from pathlib import Path
 
@@ -19,20 +21,35 @@ FRACTIONS = [100]
 
 # Edit these lists for your sweep ranges.
 AE_CHANNEL_OPTIONS = [
+    (8, 8, 8),
+    (12, 12, 12),
+    (16, 16, 16),
+    (20, 20, 20),
+    (24, 24, 24),
     (8, 16, 32),
     (12, 24, 48),
     (16, 32, 64),
     (20, 40, 80),
     (24, 48, 96),
+    (16, 24, 32),
+    (16, 32, 48),
+    (24, 32, 48),
+    (24, 40, 64),
+    (32, 48, 64),
 ]
 AE_LR_OPTIONS = [
+    1e-4,
     1.25e-4,
+    2e-4,
     2.5e-4,
     5e-4,
+    7.5e-4,
     1e-3,
+    1.5e-3,
     2e-3,
 ]
 AE_BATCH_SIZE_OPTIONS = [
+    16,
     32,
     48,
     64,
@@ -42,25 +59,38 @@ AE_BATCH_SIZE_OPTIONS = [
     128,
 ]
 AE_NEAR_ZERO_THRESHOLD_OPTIONS = [
+    0.001,
     0.00125,
     0.0025,
+    0.00375,
     0.005,
+    0.00625,
     0.0075,
+    0.00875,
     0.010,
+    0.01125,
     0.0125,
+    0.01375,
     0.015,
+    0.01625,
     0.0175,
+    0.01875,
     0.020,
 ]
 AE_NEAR_ZERO_WEIGHT_OPTIONS = [
     0.0,
+    0.005,
     0.01,
     0.02,
+    0.03,
     0.05,
+    0.075,
     0.1,
+    0.15,
     0.2,
 ]
 AE_EPOCH_OPTIONS = [
+    30,
     60,
     90,
     120,
@@ -86,6 +116,71 @@ AE_GRAD_CLIP_OPTIONS = [
     1.75,
     1.875,
     2.0,
+    2.5,
+    3.0,
+]
+AE_WEIGHT_DECAY_OPTIONS = [
+    0.0,
+    1e-6,
+    1e-5,
+    1e-4,
+    1e-3,
+]
+AE_LOSS_TYPE_OPTIONS = [
+    "mse",
+    "l1",
+    "mse_l1",
+]
+AE_NEAR_ZERO_LOSS_TYPE_OPTIONS = [
+    "mse",
+    "l1",
+    "mse_l1",
+]
+AE_SCHEDULER_TYPE_OPTIONS = [
+    "none",
+    "plateau",
+    "cosine",
+]
+AE_SCHEDULER_PATIENCE_OPTIONS = [
+    5,
+    10,
+    20,
+]
+AE_SCHEDULER_FACTOR_OPTIONS = [
+    0.125,
+    0.25,
+    0.5,
+]
+AE_EARLY_STOPPING_PATIENCE_OPTIONS = [
+    None,
+    10,
+    20,
+    30,
+]
+AE_MIN_DELTA_OPTIONS = [
+    0.0,
+    1e-6,
+    1e-5,
+    1e-4,
+]
+AE_ACTIVATION_OPTIONS = [
+    "gelu",
+    "silu",
+    "leaky_relu",
+]
+AE_NORM_TYPE_OPTIONS = [
+    "none",
+    "batch",
+    "group",
+]
+AE_DROPOUT_OPTIONS = [
+    0.0,
+    0.125,
+    0.25,
+]
+AE_UPSAMPLE_MODE_OPTIONS = [
+    "nearest",
+    "bilinear",
 ]
 
 # Keep the rest of model_a_copy fixed.
@@ -93,6 +188,14 @@ SAVE_DIFFUSION_PLOTS = True
 SAVE_TRAINING_PLOTS = False
 SAVE_AE_CHECKPOINT = False
 SAVE_DIFFUSION_CHECKPOINT = False
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="AE-only sweep for model_a_copy with fixed latent shape.")
+    parser.add_argument("--count", type=int, default=None, help="Optional random subset size from the full config grid.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed used when --count is set.")
+    parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output subfolder name under outputs/model_a_copy/ae_sweeps.")
+    return parser.parse_args()
 
 
 def ensure_dir(path: Path) -> Path:
@@ -123,7 +226,15 @@ def build_run_tag(config: dict) -> str:
         f"nzt{str(config['near_zero_threshold']).replace('.', 'p')}_"
         f"nzw{str(config['near_zero_weight']).replace('.', 'p')}_"
         f"ep{config['epochs']}_"
-        f"gc{str(config['grad_clip']).replace('.', 'p')}"
+        f"gc{str(config['grad_clip']).replace('.', 'p')}_"
+        f"wd{format_float_tag(config['weight_decay'])}_"
+        f"loss{config['loss_type']}_"
+        f"nzloss{config['near_zero_loss_type']}_"
+        f"sch{config['scheduler_type']}_"
+        f"act{config['activation']}_"
+        f"norm{config['norm_type']}_"
+        f"do{str(config['dropout']).replace('.', 'p')}_"
+        f"up{config['upsample_mode']}"
     )
 
 
@@ -137,8 +248,40 @@ def build_sweep_configs() -> list[dict]:
         AE_NEAR_ZERO_WEIGHT_OPTIONS,
         AE_EPOCH_OPTIONS,
         AE_GRAD_CLIP_OPTIONS,
+        AE_WEIGHT_DECAY_OPTIONS,
+        AE_LOSS_TYPE_OPTIONS,
+        AE_NEAR_ZERO_LOSS_TYPE_OPTIONS,
+        AE_SCHEDULER_TYPE_OPTIONS,
+        AE_SCHEDULER_PATIENCE_OPTIONS,
+        AE_SCHEDULER_FACTOR_OPTIONS,
+        AE_EARLY_STOPPING_PATIENCE_OPTIONS,
+        AE_MIN_DELTA_OPTIONS,
+        AE_ACTIVATION_OPTIONS,
+        AE_NORM_TYPE_OPTIONS,
+        AE_DROPOUT_OPTIONS,
+        AE_UPSAMPLE_MODE_OPTIONS,
     ):
-        channels, lr, batch_size, near_zero_threshold, near_zero_weight, epochs, grad_clip = values
+        (
+            channels,
+            lr,
+            batch_size,
+            near_zero_threshold,
+            near_zero_weight,
+            epochs,
+            grad_clip,
+            weight_decay,
+            loss_type,
+            near_zero_loss_type,
+            scheduler_type,
+            scheduler_patience,
+            scheduler_factor,
+            early_stopping_patience,
+            min_delta,
+            activation,
+            norm_type,
+            dropout,
+            upsample_mode,
+        ) = values
         config = {
             "channels": tuple(channels),
             "lr": float(lr),
@@ -147,10 +290,29 @@ def build_sweep_configs() -> list[dict]:
             "near_zero_weight": float(near_zero_weight),
             "epochs": int(epochs),
             "grad_clip": float(grad_clip),
+            "weight_decay": float(weight_decay),
+            "loss_type": str(loss_type),
+            "near_zero_loss_type": str(near_zero_loss_type),
+            "scheduler_type": str(scheduler_type),
+            "scheduler_patience": int(scheduler_patience),
+            "scheduler_factor": float(scheduler_factor),
+            "early_stopping_patience": None if early_stopping_patience is None else int(early_stopping_patience),
+            "min_delta": float(min_delta),
+            "activation": str(activation),
+            "norm_type": str(norm_type),
+            "dropout": float(dropout),
+            "upsample_mode": str(upsample_mode),
         }
         config["run_tag"] = build_run_tag(config)
         configs.append(config)
     return configs
+
+
+def select_configs(configs: list[dict], count: int | None, seed: int) -> list[dict]:
+    if count is None or count >= len(configs):
+        return configs
+    rng = random.Random(seed)
+    return rng.sample(configs, count)
 
 
 def configure_model_for_run(fraction: int, config: dict, run_root: Path) -> None:
@@ -183,6 +345,18 @@ def configure_model_for_run(fraction: int, config: dict, run_root: Path) -> None
     model_a.SDF_AE_NEAR_ZERO_WEIGHT = config["near_zero_weight"]
     model_a.SDF_AE_EPOCHS = config["epochs"]
     model_a.SDF_AE_GRAD_CLIP = config["grad_clip"]
+    model_a.SDF_AE_WEIGHT_DECAY = config["weight_decay"]
+    model_a.SDF_AE_LOSS_TYPE = config["loss_type"]
+    model_a.SDF_AE_NEAR_ZERO_LOSS_TYPE = config["near_zero_loss_type"]
+    model_a.SDF_AE_SCHEDULER_TYPE = config["scheduler_type"]
+    model_a.SDF_AE_SCHEDULER_PATIENCE = config["scheduler_patience"]
+    model_a.SDF_AE_SCHEDULER_FACTOR = config["scheduler_factor"]
+    model_a.SDF_AE_EARLY_STOPPING_PATIENCE = config["early_stopping_patience"]
+    model_a.SDF_AE_MIN_DELTA = config["min_delta"]
+    model_a.SDF_AE_ACTIVATION = config["activation"]
+    model_a.SDF_AE_NORM_TYPE = config["norm_type"]
+    model_a.SDF_AE_DROPOUT = config["dropout"]
+    model_a.SDF_AE_UPSAMPLE_MODE = config["upsample_mode"]
 
     model_a.SDF_AE_CHECKPOINT_TAG = f"64x64_spatial16x16x4_copy_{config['run_tag']}"
     model_a.MODEL_A_NEW_CHECKPOINT_TAG = f"spatial16x16x4_copy_{config['run_tag']}"
@@ -211,11 +385,17 @@ def collect_run_metrics(run_output_dir: Path) -> dict:
 
 
 def main() -> None:
+    args = parse_args()
     prepared = base.prepare_data_a()
-    sweep_root = ensure_dir(repo_root / "outputs" / "model_a_copy" / "ae_sweeps" / SWEEP_NAME)
+    sweep_root = ensure_dir(repo_root / "outputs" / "model_a_copy" / "ae_sweeps" / args.sweep_name)
+    all_configs = build_sweep_configs()
+    configs = select_configs(all_configs, count=args.count, seed=args.seed)
     save_json(
         {
             "fractions": FRACTIONS,
+            "full_grid_count": len(all_configs),
+            "selected_count": len(configs),
+            "selection_seed": args.seed,
             "ae_channels": [list(v) for v in AE_CHANNEL_OPTIONS],
             "ae_lr": AE_LR_OPTIONS,
             "ae_batch_size": AE_BATCH_SIZE_OPTIONS,
@@ -223,13 +403,24 @@ def main() -> None:
             "ae_near_zero_weight": AE_NEAR_ZERO_WEIGHT_OPTIONS,
             "ae_epochs": AE_EPOCH_OPTIONS,
             "ae_grad_clip": AE_GRAD_CLIP_OPTIONS,
+            "ae_weight_decay": AE_WEIGHT_DECAY_OPTIONS,
+            "ae_loss_type": AE_LOSS_TYPE_OPTIONS,
+            "ae_near_zero_loss_type": AE_NEAR_ZERO_LOSS_TYPE_OPTIONS,
+            "ae_scheduler_type": AE_SCHEDULER_TYPE_OPTIONS,
+            "ae_scheduler_patience": AE_SCHEDULER_PATIENCE_OPTIONS,
+            "ae_scheduler_factor": AE_SCHEDULER_FACTOR_OPTIONS,
+            "ae_early_stopping_patience": AE_EARLY_STOPPING_PATIENCE_OPTIONS,
+            "ae_min_delta": AE_MIN_DELTA_OPTIONS,
+            "ae_activation": AE_ACTIVATION_OPTIONS,
+            "ae_norm_type": AE_NORM_TYPE_OPTIONS,
+            "ae_dropout": AE_DROPOUT_OPTIONS,
+            "ae_upsample_mode": AE_UPSAMPLE_MODE_OPTIONS,
             "save_diffusion_plots": SAVE_DIFFUSION_PLOTS,
         },
         sweep_root / "sweep_config.json",
     )
 
     results: list[dict] = []
-    configs = build_sweep_configs()
     print(f"Running {len(configs)} AE sweep configs for model_a_copy")
 
     for run_idx, config in enumerate(configs, start=1):

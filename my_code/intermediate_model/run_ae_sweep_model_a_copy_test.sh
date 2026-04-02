@@ -7,4 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 cd "${REPO_ROOT}"
 
-python3 "${REPO_ROOT}/my_code/intermediate_model/ae_sweep_model_a_copy.py"
+python3 "${REPO_ROOT}/my_code/intermediate_model/ae_sweep_model_a_copy.py" \
+  --count 5 \
+  --seed 42 \
+  --sweep-name "ae_only_model_a_copy_test"

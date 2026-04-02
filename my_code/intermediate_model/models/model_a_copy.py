@@ -99,9 +99,21 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
+SDF_AE_WEIGHT_DECAY = 0.0
 SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
+SDF_AE_LOSS_TYPE = "mse"
+SDF_AE_NEAR_ZERO_LOSS_TYPE = "mse"
+SDF_AE_SCHEDULER_TYPE = "none"
+SDF_AE_SCHEDULER_PATIENCE = 10
+SDF_AE_SCHEDULER_FACTOR = 0.5
+SDF_AE_EARLY_STOPPING_PATIENCE = None
+SDF_AE_MIN_DELTA = 0.0
+SDF_AE_ACTIVATION = "gelu"
+SDF_AE_NORM_TYPE = "none"
+SDF_AE_DROPOUT = 0.0
+SDF_AE_UPSAMPLE_MODE = "nearest"
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -176,6 +188,14 @@ def train_or_load_sdf_autoencoder(
         verbose_every=10,
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
+        weight_decay=SDF_AE_WEIGHT_DECAY,
+        loss_type=SDF_AE_LOSS_TYPE,
+        near_zero_loss_type=SDF_AE_NEAR_ZERO_LOSS_TYPE,
+        scheduler_type=SDF_AE_SCHEDULER_TYPE,
+        scheduler_patience=SDF_AE_SCHEDULER_PATIENCE,
+        scheduler_factor=SDF_AE_SCHEDULER_FACTOR,
+        early_stopping_patience=SDF_AE_EARLY_STOPPING_PATIENCE,
+        min_delta=SDF_AE_MIN_DELTA,
     )
     return sdf_model, history
 
@@ -413,6 +433,10 @@ def main(prepared):
             latent_h=SDF_AE_LATENT_H,
             latent_w=SDF_AE_LATENT_W,
             channels=SDF_AE_CHANNELS,
+            activation=SDF_AE_ACTIVATION,
+            norm_type=SDF_AE_NORM_TYPE,
+            dropout=SDF_AE_DROPOUT,
+            upsample_mode=SDF_AE_UPSAMPLE_MODE,
         ).to(device)
         ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
         ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
