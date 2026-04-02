@@ -875,8 +875,8 @@ def plot_latent_chain_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 20, 30, 60, 150),
-    reverse_steps=(150, 60, 30, 20, 0),
+    forward_steps=(0, 50, 200, 300, 499),
+    reverse_steps=(499, 300, 200, 50, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(init_sdf) - 1))
