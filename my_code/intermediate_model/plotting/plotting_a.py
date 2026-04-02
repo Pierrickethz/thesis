@@ -1,10 +1,8 @@
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import logging
 import numpy as np
 import torch
-import warnings
 from pathlib import Path
 from scipy.ndimage import zoom
 from components import SDF
@@ -19,12 +17,6 @@ except Exception:
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 BOUNDARY_EPS = 0.01
-
-warnings.filterwarnings(
-    "ignore",
-    message="Ignoring fixed .* limits to fulfill fixed data aspect with adjustable data limits\\.",
-)
-logging.getLogger("matplotlib.axes._base").setLevel(logging.ERROR)
 
 
 def plot_near_zero_band(ax, sdf_img, spec):
@@ -49,39 +41,19 @@ def _near_zero_points_xy(sdf_img, spec, eps=BOUNDARY_EPS):
     return np.stack([xs, ys], axis=0).astype(np.float32)
 
 
-def _all_contours_xy(
-    sdf_img,
-    spec,
-    level=0.0,
-    min_points=3,
-    upsample_factor=1,
-    max_contours=None,
-    sdf_to_airfoil_points_xy=None,
-):
+def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1, max_contours=None):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
-    contour_fn = sdf_to_airfoil_points_xy or SDF.sdf_to_airfoil_points_xy
-    pts = contour_fn(
-        sdf_img,
-        spec=spec,
-        level=level,
-        min_points=min_points,
-        upsample_factor=upsample_factor,
-        return_all_contours=True,
-    )
-    if pts is not None:
-        if isinstance(pts, (list, tuple)):
-            contours_xy = [np.asarray(p, dtype=np.float32) for p in pts if p is not None]
-        else:
-            pts = np.asarray(pts, dtype=np.float32)
-            contours_xy = [pts] if pts.ndim >= 2 and pts.shape[-1] > 0 else []
-        if max_contours is not None:
-            contours_xy = contours_xy[:max_contours]
-        if contours_xy:
-            return contours_xy
-
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     if _skimage_find_contours is None:
-        return []
+        pts = sdf_to_airfoil_points_xy(
+            sdf_img,
+            spec=spec,
+            level=level,
+            min_points=min_points,
+            upsample_factor=upsample_factor,
+            return_all_contours=True,
+        )
+        return [] if pts is None else [pts]
 
     contours = _skimage_find_contours(sdf_hi, level=level)
     contours = [c for c in contours if len(c) >= min_points]
@@ -107,7 +79,6 @@ def _plot_sdf_contours_panel(
     ax,
     sdf_img,
     spec,
-    sdf_to_airfoil_points_xy=None,
     color="#9467bd",
     contour_points_only=False,
     max_contours=5,
@@ -119,13 +90,27 @@ def _plot_sdf_contours_panel(
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
 
+    pts = SDF.sdf_to_airfoil_points_xy(
+        sdf_img,
+        spec=spec,
+        level=0.0,
+        min_points=10,
+        upsample_factor=8,
+        return_all_contours=False,
+    )
+    if pts is not None:
+        if contour_points_only:
+            ax.scatter(pts[0], pts[1], s=5, color=color, alpha=0.9)
+        else:
+            ax.plot(pts[0], pts[1], color=color, linewidth=1.7, alpha=0.95)
+        return
+
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
-        min_points=10,
-        upsample_factor=8,
+        min_points=3,
+        upsample_factor=1,
         max_contours=max_contours,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
     )
     if contours_xy:
         for contour_xy in contours_xy:
@@ -187,7 +172,6 @@ def _plot_sdf_snapshot_row(
         ax_bottom,
         sdf_img,
         spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         color=color,
         contour_points_only=False,
         max_contours=max_contours,
@@ -657,16 +641,7 @@ def plot_latent_chain_b(
         ax[contour_xy_row, col].axis("off")
         ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
         ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
-        _plot_sdf_contours_panel(
-            ax[contour_xy_row, col],
-            sdf_img,
-            spec,
-            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            color="#9467bd",
-            contour_points_only=False,
-            max_contours=5,
-            show_near_zero_xy=False,
-        )
+        _plot_sdf_contours_panel(ax[contour_xy_row, col], sdf_img, spec, color="#9467bd")
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
@@ -840,21 +815,9 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
             color = "#9467bd" if any(key in title_l for key in ("generated", "reconstruction", "model_b final", "final reconstruction")) else "black"
             if use_chain_contours:
                 sdf_2d = sdf_img[0] if sdf_img.ndim == 3 else sdf_img
-                _plot_sdf_contours_panel(
-                    ax[row, col],
-                    sdf_2d,
-                    spec,
-                    sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                    color=color,
-                )
+                _plot_sdf_contours_panel(ax[row, col], sdf_2d, spec, color=color)
             else:
-                _plot_sdf_contours_panel(
-                    ax[row, col],
-                    sdf_img[0] if sdf_img.ndim == 3 else sdf_img,
-                    spec,
-                    sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                    color=color,
-                )
+                _plot_sdf_contours_panel(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec, color=color)
 
             if text_overlays is not None and text_overlays[row][col]:
                 ax[row, col].text(0.02, 0.94, text_overlays[row][col], transform=ax[row, col].transAxes, fontsize=10, va="top")
@@ -919,8 +882,8 @@ def plot_latent_chain_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 50, 100, 150, 199),
-    reverse_steps=(199, 150, 100, 50, 0),
+    forward_steps=(0, 20, 30, 60, 150),
+    reverse_steps=(150, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(init_sdf) - 1))
@@ -934,10 +897,6 @@ def plot_latent_chain_a_new(
         latent = sdf_model.encode_sdf(sdf_tensor)
 
     latent_np = latent[0].detach().cpu().numpy()
-    print(
-        f"[latent_chain] idx={idx} latent_norm={torch.norm(latent).item():.6e} "
-        f"latent_mean={latent.mean().item():.6e} latent_std={latent.std().item():.6e}"
-    )
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     eps = torch.randn(latent.shape, generator=g, device=device)
@@ -957,11 +916,6 @@ def plot_latent_chain_a_new(
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
-        print(
-            f"[latent_chain][forward] idx={idx} t={step} "
-            f"alpha_bar={alpha_bar_t.view(-1)[0].item():.6e} "
-            f"noisy_norm={torch.norm(noisy_latent).item():.6e}"
-        )
         forward_latents.append((f"fwd {forward_labels.get(step, step)}", noisy_latent[0].detach().cpu().numpy()))
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
         forward_decoded.append((f"fwd {forward_labels.get(step, step)}", noisy_sdf))
@@ -981,15 +935,8 @@ def plot_latent_chain_a_new(
         c=c_tensor,
         snapshot_steps=valid_reverse,
         return_snapshots=True,
-        debug=True,
-        debug_label=f"latent_chain idx={idx}",
-        debug_steps=valid_reverse,
     )
     gen_sdf = _decode_latent_batch(sdf_model, gen_latent)[0, 0]
-    print(
-        f"[latent_chain][final] idx={idx} gen_latent_norm={torch.norm(gen_latent).item():.6e} "
-        f"gen_sdf_min={float(np.min(gen_sdf)):.6e} gen_sdf_max={float(np.max(gen_sdf)):.6e}"
-    )
 
     chain_titles = []
     chain_latents = []
@@ -1075,16 +1022,7 @@ def plot_latent_chain_a_new(
         ax[contour_xy_row, col].axis("off")
         ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
         ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
-        _plot_sdf_contours_panel(
-            ax[contour_xy_row, col],
-            sdf_img,
-            spec,
-            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            color="#9467bd",
-            contour_points_only=False,
-            max_contours=5,
-            show_near_zero_xy=False,
-        )
+        _plot_sdf_contours_panel(ax[contour_xy_row, col], sdf_img, spec, color="#9467bd")
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
@@ -1113,28 +1051,10 @@ def plot_latent_chain_a_new(
     ax[contour_xy_row, decoded_col].axis("off")
     ax[contour_xy_row, decoded_col].set_xlim(*AIRFOIL_XLIM)
     ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
-    _plot_sdf_contours_panel(
-        ax[contour_xy_row, decoded_col],
-        gen_sdf,
-        spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-        color="#9467bd",
-        contour_points_only=False,
-        max_contours=5,
-        show_near_zero_xy=False,
-    )
+    _plot_sdf_contours_panel(ax[contour_xy_row, decoded_col], gen_sdf, spec, color="#9467bd")
 
     final_col = decoded_col + 1
-    _plot_sdf_contours_panel(
-        ax[sdf_row, final_col],
-        gen_sdf,
-        spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-        color="#9467bd",
-        contour_points_only=False,
-        max_contours=5,
-        show_near_zero_xy=False,
-    )
+    _plot_sdf_contours_panel(ax[sdf_row, final_col], gen_sdf, spec, color="#9467bd")
     ax[sdf_row, final_col].set_title("final")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
@@ -1356,38 +1276,19 @@ def plot_forward_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=None,
+    snapshot_steps=(150, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
     sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
-    clean_sdf = sdf_sample[0, 0]
 
     with torch.no_grad():
         latent = sdf_model.encode_sdf(sdf_tensor)
-    print(
-        f"[forward_diffusion] idx={idx} latent_norm={torch.norm(latent).item():.6e} "
-        f"latent_mean={latent.mean().item():.6e} latent_std={latent.std().item():.6e}"
-    )
-    print(
-        f"[forward_diffusion] schedule T={sampler.T} "
-        f"gamma_x_start={sampler.schedule_x.gammas[0].item():.6e} "
-        f"gamma_x_end={sampler.schedule_x.gammas[-1].item():.6e}"
-    )
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     eps = torch.randn(latent.shape, generator=g, device=device)
-
-    if snapshot_steps is None:
-        snapshot_steps = (
-            sampler.T - 1,
-            min(150, sampler.T - 1),
-            min(100, sampler.T - 1),
-            min(50, sampler.T - 1),
-            0,
-        )
 
     valid_steps = []
     step_labels = {}
@@ -1404,18 +1305,6 @@ def plot_forward_diffusion_a_new(
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
-        delta_norm = torch.norm(noisy_latent - latent).item()
-        rel_delta = delta_norm / max(torch.norm(latent).item(), 1e-12)
-        sdf_mse = float(np.mean((noisy_sdf - clean_sdf) ** 2))
-        sdf_mae = float(np.mean(np.abs(noisy_sdf - clean_sdf)))
-        print(
-            f"[forward_diffusion] idx={idx} t={step} "
-            f"alpha_bar={alpha_bar_t.view(-1)[0].item():.6e} "
-            f"noisy_norm={torch.norm(noisy_latent).item():.6e} "
-            f"delta_norm={delta_norm:.6e} rel_delta={rel_delta:.6e} "
-            f"sdf_mse_to_clean={sdf_mse:.6e} sdf_mae_to_clean={sdf_mae:.6e} "
-            f"decoded_sdf_min={float(np.min(noisy_sdf)):.6e} decoded_sdf_max={float(np.max(noisy_sdf)):.6e}"
-        )
         columns.append((f"latent t={step_labels.get(step, step)}", noisy_sdf))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
@@ -1454,43 +1343,17 @@ def plot_reverse_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=None,
+    snapshot_steps=(150, 60, 30, 20, 0),
 ):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
     target_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     c_sample = np.asarray(c_val[idx:idx + 1], dtype=np.float32)
-    init_sdf_np = init_sample[0, 0]
-    target_sdf_np = target_sample[0, 0]
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     with torch.no_grad():
         x0_cond = sdf_model.encode_sdf(x0_sdf)
-    print(
-        f"[reverse_diffusion] idx={idx} cond_norm={torch.norm(x0_cond).item():.6e} "
-        f"target_sdf_min={float(np.min(target_sample[0, 0])):.6e} target_sdf_max={float(np.max(target_sample[0, 0])):.6e}"
-    )
-    print(
-        f"[reverse_diffusion] schedule T={sampler.T} "
-        f"gamma_x_start={sampler.schedule_x.gammas[0].item():.6e} "
-        f"gamma_x_end={sampler.schedule_x.gammas[-1].item():.6e} "
-        f"gamma_alpha_start={sampler.schedule_alpha.gammas[0].item():.6e} "
-        f"gamma_alpha_end={sampler.schedule_alpha.gammas[-1].item():.6e}"
-    )
-    print(
-        f"[reverse_diffusion] init_to_target_sdf_mse={float(np.mean((init_sdf_np - target_sdf_np) ** 2)):.6e} "
-        f"init_to_target_sdf_mae={float(np.mean(np.abs(init_sdf_np - target_sdf_np))):.6e}"
-    )
-
-    if snapshot_steps is None:
-        snapshot_steps = (
-            sampler.T - 1,
-            min(150, sampler.T - 1),
-            min(100, sampler.T - 1),
-            min(50, sampler.T - 1),
-            0,
-        )
 
     valid_steps = []
     step_labels = {}
@@ -1507,29 +1370,12 @@ def plot_reverse_diffusion_a_new(
         c=c_tensor,
         snapshot_steps=valid_steps,
         return_snapshots=True,
-        debug=True,
-        debug_label=f"reverse_diffusion idx={idx}",
-        debug_steps=valid_steps,
     )
     _ = gen_latent
-    print(f"[reverse_diffusion][final] idx={idx} gen_latent_norm={torch.norm(gen_latent).item():.6e}")
 
     columns = [("clean target", target_sample[0, 0])]
     for step in valid_steps:
         sdf_img = _decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0]
-        delta_norm = torch.norm(snapshots[step]["x"] - x0_cond).item()
-        rel_delta = delta_norm / max(torch.norm(x0_cond).item(), 1e-12)
-        sdf_mse_target = float(np.mean((sdf_img - target_sdf_np) ** 2))
-        sdf_mae_target = float(np.mean(np.abs(sdf_img - target_sdf_np)))
-        sdf_mse_init = float(np.mean((sdf_img - init_sdf_np) ** 2))
-        print(
-            f"[reverse_diffusion] idx={idx} t={step} "
-            f"snapshot_norm={torch.norm(snapshots[step]['x']).item():.6e} "
-            f"delta_from_cond={delta_norm:.6e} rel_delta={rel_delta:.6e} "
-            f"sdf_mse_to_target={sdf_mse_target:.6e} sdf_mae_to_target={sdf_mae_target:.6e} "
-            f"sdf_mse_to_init={sdf_mse_init:.6e} "
-            f"decoded_sdf_min={float(np.min(sdf_img)):.6e} decoded_sdf_max={float(np.max(sdf_img)):.6e}"
-        )
         columns.append((f"latent reverse t={step_labels.get(step, step)}", sdf_img))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
