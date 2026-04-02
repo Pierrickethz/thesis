@@ -92,6 +92,7 @@ A_NEW_START_X = 2e-3
 A_NEW_END_X = 6e-2
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 5e-4
+A_NEW_WEIGHT_ALPHA = 0.0
 
 SDF_AE_LATENT_H = 8
 SDF_AE_LATENT_W = 8
@@ -286,6 +287,7 @@ def train_or_load_model_latent(
                 x_noise_pred=x_noise_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
+                weight_alpha=A_NEW_WEIGHT_ALPHA,
                 return_components=True,
             )
 
@@ -332,6 +334,7 @@ def train_or_load_model_latent(
                     x_noise_pred=x_noise_pred,
                     alpha_noise=alpha_noise,
                     alpha_noise_pred=alpha_noise_pred,
+                    weight_alpha=A_NEW_WEIGHT_ALPHA,
                     return_components=True,
                 )
 
