@@ -19,25 +19,73 @@ FRACTIONS = [100]
 
 # Edit these lists for your sweep ranges.
 AE_CHANNEL_OPTIONS = [
+    (8, 16, 32),
+    (12, 24, 48),
     (16, 32, 64),
+    (20, 40, 80),
+    (24, 48, 96),
 ]
 AE_LR_OPTIONS = [
+    1.25e-4,
+    2.5e-4,
+    5e-4,
     1e-3,
+    2e-3,
 ]
 AE_BATCH_SIZE_OPTIONS = [
+    32,
+    48,
     64,
+    80,
+    96,
+    112,
+    128,
 ]
 AE_NEAR_ZERO_THRESHOLD_OPTIONS = [
+    0.00125,
+    0.0025,
+    0.005,
+    0.0075,
     0.010,
+    0.0125,
+    0.015,
+    0.0175,
+    0.020,
 ]
 AE_NEAR_ZERO_WEIGHT_OPTIONS = [
     0.0,
+    0.01,
+    0.02,
+    0.05,
+    0.1,
+    0.2,
 ]
 AE_EPOCH_OPTIONS = [
+    60,
+    90,
     120,
+    150,
+    180,
+    210,
+    240,
 ]
 AE_GRAD_CLIP_OPTIONS = [
+    0.125,
+    0.25,
+    0.375,
+    0.5,
+    0.625,
+    0.75,
+    0.875,
     1.0,
+    1.125,
+    1.25,
+    1.375,
+    1.5,
+    1.625,
+    1.75,
+    1.875,
+    2.0,
 ]
 
 # Keep the rest of model_a_copy fixed.
