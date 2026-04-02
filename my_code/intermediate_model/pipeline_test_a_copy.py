@@ -15,7 +15,7 @@ def main():
         model_a.DATA_DIR = str(base.data_dir_a)
         model_a.CACHE_DIR = str(base.cache_dir_a)
         model_a.TRAIN_FRACTION = fraction
-        model_a.OUTPUT_DIR = str(base.output_root_a / f"frac{fraction}")
+        model_a.OUTPUT_DIR = str(base.repo_root / "outputs" / "model_a_copy" / f"frac{fraction}")
         model_a.CHECKPOINT_DIR = None
         model_a.SEED = base.seed
         model_a.BATCH_SIZE = base.batch_size
