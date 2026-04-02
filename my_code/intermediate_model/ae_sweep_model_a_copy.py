@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pandas as pd
+import wandb
 
 import pipeline as base
 from models import model_a_copy as model_a
@@ -195,6 +196,10 @@ def parse_args():
     parser.add_argument("--count", type=int, default=None, help="Optional random subset size from the full config grid.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed used when --count is set.")
     parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output subfolder name under outputs/model_a_copy/ae_sweeps.")
+    parser.add_argument("--wandb-project", default="model_a_copy_ae_sweep", help="W&B project name.")
+    parser.add_argument("--wandb-group", default=None, help="Optional W&B group. Defaults to sweep-name.")
+    parser.add_argument("--batch-size-configs", type=int, default=None, help="Optional number of configs per execution batch.")
+    parser.add_argument("--batch-index", type=int, default=0, help="0-based batch index when --batch-size-configs is used.")
     return parser.parse_args()
 
 
@@ -308,11 +313,77 @@ def build_sweep_configs() -> list[dict]:
     return configs
 
 
-def select_configs(configs: list[dict], count: int | None, seed: int) -> list[dict]:
-    if count is None or count >= len(configs):
-        return configs
+def sample_random_config(rng: random.Random) -> dict:
+    config = {
+        "channels": tuple(rng.choice(AE_CHANNEL_OPTIONS)),
+        "lr": float(rng.choice(AE_LR_OPTIONS)),
+        "batch_size": int(rng.choice(AE_BATCH_SIZE_OPTIONS)),
+        "near_zero_threshold": float(rng.choice(AE_NEAR_ZERO_THRESHOLD_OPTIONS)),
+        "near_zero_weight": float(rng.choice(AE_NEAR_ZERO_WEIGHT_OPTIONS)),
+        "epochs": int(rng.choice(AE_EPOCH_OPTIONS)),
+        "grad_clip": float(rng.choice(AE_GRAD_CLIP_OPTIONS)),
+        "weight_decay": float(rng.choice(AE_WEIGHT_DECAY_OPTIONS)),
+        "loss_type": str(rng.choice(AE_LOSS_TYPE_OPTIONS)),
+        "near_zero_loss_type": str(rng.choice(AE_NEAR_ZERO_LOSS_TYPE_OPTIONS)),
+        "scheduler_type": str(rng.choice(AE_SCHEDULER_TYPE_OPTIONS)),
+        "scheduler_patience": int(rng.choice(AE_SCHEDULER_PATIENCE_OPTIONS)),
+        "scheduler_factor": float(rng.choice(AE_SCHEDULER_FACTOR_OPTIONS)),
+        "early_stopping_patience": rng.choice(AE_EARLY_STOPPING_PATIENCE_OPTIONS),
+        "min_delta": float(rng.choice(AE_MIN_DELTA_OPTIONS)),
+        "activation": str(rng.choice(AE_ACTIVATION_OPTIONS)),
+        "norm_type": str(rng.choice(AE_NORM_TYPE_OPTIONS)),
+        "dropout": float(rng.choice(AE_DROPOUT_OPTIONS)),
+        "upsample_mode": str(rng.choice(AE_UPSAMPLE_MODE_OPTIONS)),
+    }
+    if config["early_stopping_patience"] is not None:
+        config["early_stopping_patience"] = int(config["early_stopping_patience"])
+    config["run_tag"] = build_run_tag(config)
+    return config
+
+
+def select_configs(count: int | None, seed: int) -> tuple[list[dict], int | None]:
+    if count is None:
+        configs = build_sweep_configs()
+        return configs, len(configs)
+
     rng = random.Random(seed)
-    return rng.sample(configs, count)
+    configs: list[dict] = []
+    seen_tags: set[str] = set()
+    max_attempts = max(1000, count * 50)
+    attempts = 0
+    while len(configs) < count and attempts < max_attempts:
+        cfg = sample_random_config(rng)
+        attempts += 1
+        if cfg["run_tag"] in seen_tags:
+            continue
+        seen_tags.add(cfg["run_tag"])
+        configs.append(cfg)
+    return configs, None
+
+
+def slice_batch(configs: list[dict], batch_size_configs: int | None, batch_index: int) -> tuple[list[dict], dict]:
+    if batch_size_configs is None:
+        return configs, {
+            "batch_size_configs": None,
+            "batch_index": 0,
+            "batch_count": 1,
+            "batch_start": 0,
+            "batch_end": len(configs),
+        }
+    if batch_size_configs <= 0:
+        raise ValueError("batch_size_configs must be > 0")
+    batch_count = (len(configs) + batch_size_configs - 1) // batch_size_configs
+    if batch_index < 0 or batch_index >= batch_count:
+        raise ValueError(f"batch_index must be in [0, {batch_count - 1}]")
+    start = batch_index * batch_size_configs
+    end = min(len(configs), start + batch_size_configs)
+    return configs[start:end], {
+        "batch_size_configs": batch_size_configs,
+        "batch_index": batch_index,
+        "batch_count": batch_count,
+        "batch_start": start,
+        "batch_end": end,
+    }
 
 
 def configure_model_for_run(fraction: int, config: dict, run_root: Path) -> None:
@@ -388,14 +459,19 @@ def main() -> None:
     args = parse_args()
     prepared = base.prepare_data_a()
     sweep_root = ensure_dir(repo_root / "outputs" / "model_a_copy" / "ae_sweeps" / args.sweep_name)
-    all_configs = build_sweep_configs()
-    configs = select_configs(all_configs, count=args.count, seed=args.seed)
+    selected_configs, full_grid_count = select_configs(count=args.count, seed=args.seed)
+    configs, batch_info = slice_batch(selected_configs, batch_size_configs=args.batch_size_configs, batch_index=args.batch_index)
+    wandb_group = args.wandb_group or args.sweep_name
     save_json(
         {
             "fractions": FRACTIONS,
-            "full_grid_count": len(all_configs),
-            "selected_count": len(configs),
+            "full_grid_count": full_grid_count,
+            "selected_count": len(selected_configs),
+            "batch_selected_count": len(configs),
             "selection_seed": args.seed,
+            "wandb_project": args.wandb_project,
+            "wandb_group": wandb_group,
+            **batch_info,
             "ae_channels": [list(v) for v in AE_CHANNEL_OPTIONS],
             "ae_lr": AE_LR_OPTIONS,
             "ae_batch_size": AE_BATCH_SIZE_OPTIONS,
@@ -434,6 +510,21 @@ def main() -> None:
 
             status = "ok"
             error_message = None
+            metrics = {}
+            wandb_run = wandb.init(
+                project=args.wandb_project,
+                group=wandb_group,
+                name=f"{config['run_tag']}_frac{fraction}",
+                config={
+                    **run_config,
+                    "latent_h": model_a.SDF_AE_LATENT_H,
+                    "latent_w": model_a.SDF_AE_LATENT_W,
+                    "latent_channels": model_a.SDF_AE_LATENT_CHANNELS,
+                    "sweep_name": args.sweep_name,
+                    **batch_info,
+                },
+                reinit=True,
+            )
             try:
                 model_a.main(prepared)
                 run_output_dir = run_root / f"frac{fraction}"
@@ -441,7 +532,7 @@ def main() -> None:
             except Exception as exc:
                 status = "failed"
                 error_message = str(exc)
-                metrics = {}
+                wandb_run.summary["error"] = error_message
 
             result_row = {
                 "status": status,
@@ -450,6 +541,11 @@ def main() -> None:
                 **config,
                 **metrics,
             }
+            wandb.log(result_row)
+            for key, value in result_row.items():
+                if key not in {"error"}:
+                    wandb_run.summary[key] = value
+            wandb_run.finish()
             results.append(result_row)
             pd.DataFrame(results).to_csv(sweep_root / "sweep_results.csv", index=False)
             save_json(results, sweep_root / "sweep_results.json")

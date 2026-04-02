@@ -10,4 +10,8 @@ cd "${REPO_ROOT}"
 python3 "${REPO_ROOT}/my_code/intermediate_model/ae_sweep_model_a_copy.py" \
   --count 5 \
   --seed 42 \
-  --sweep-name "ae_only_model_a_copy_test"
+  --sweep-name "ae_only_model_a_copy_test" \
+  --wandb-project "model_a_copy_ae_sweep" \
+  --wandb-group "model_a_copy_ae_sweep" \
+  --batch-size-configs 5 \
+  --batch-index 0
