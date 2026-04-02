@@ -98,26 +98,11 @@ def _plot_sdf_contours_panel(
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
 
-    pts = SDF.sdf_to_airfoil_points_xy(
-        sdf_img,
-        spec=spec,
-        level=0.0,
-        min_points=10,
-        upsample_factor=8,
-        return_all_contours=False,
-    )
-    if pts is not None:
-        if contour_points_only:
-            ax.scatter(pts[0], pts[1], s=5, color=color, alpha=0.9)
-        else:
-            ax.plot(pts[0], pts[1], color=color, linewidth=1.7, alpha=0.95)
-        return
-
     contours_xy = _all_contours_xy(
         sdf_img,
         spec=spec,
-        min_points=3,
-        upsample_factor=1,
+        min_points=10,
+        upsample_factor=8,
         max_contours=max_contours,
     )
     if contours_xy:
@@ -1300,7 +1285,7 @@ def plot_forward_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(150, 60, 30, 20, 0),
+    snapshot_steps=None,
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
@@ -1323,6 +1308,15 @@ def plot_forward_diffusion_a_new(
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     eps = torch.randn(latent.shape, generator=g, device=device)
+
+    if snapshot_steps is None:
+        snapshot_steps = (
+            sampler.T - 1,
+            min(60, sampler.T - 1),
+            min(30, sampler.T - 1),
+            min(20, sampler.T - 1),
+            0,
+        )
 
     valid_steps = []
     step_labels = {}
@@ -1389,7 +1383,7 @@ def plot_reverse_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(150, 60, 30, 20, 0),
+    snapshot_steps=None,
 ):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
@@ -1417,6 +1411,15 @@ def plot_reverse_diffusion_a_new(
         f"[reverse_diffusion] init_to_target_sdf_mse={float(np.mean((init_sdf_np - target_sdf_np) ** 2)):.6e} "
         f"init_to_target_sdf_mae={float(np.mean(np.abs(init_sdf_np - target_sdf_np))):.6e}"
     )
+
+    if snapshot_steps is None:
+        snapshot_steps = (
+            sampler.T - 1,
+            min(60, sampler.T - 1),
+            min(30, sampler.T - 1),
+            min(20, sampler.T - 1),
+            0,
+        )
 
     valid_steps = []
     step_labels = {}
