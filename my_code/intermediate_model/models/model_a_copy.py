@@ -98,6 +98,7 @@ SDF_AE_CHANNELS = (16, 32, 64)
 SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
+SDF_AE_GRAD_CLIP = 1.0
 SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
@@ -171,7 +172,7 @@ def train_or_load_sdf_autoencoder(
         batch_size=SDF_AE_BATCH_SIZE,
         lr=SDF_AE_LR,
         device=device,
-        grad_clip=1.0,
+        grad_clip=SDF_AE_GRAD_CLIP,
         verbose_every=10,
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
