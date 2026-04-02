@@ -840,9 +840,21 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
             color = "#9467bd" if any(key in title_l for key in ("generated", "reconstruction", "model_b final", "final reconstruction")) else "black"
             if use_chain_contours:
                 sdf_2d = sdf_img[0] if sdf_img.ndim == 3 else sdf_img
-                _plot_sdf_contours_panel(ax[row, col], sdf_2d, spec, color=color)
+                _plot_sdf_contours_panel(
+                    ax[row, col],
+                    sdf_2d,
+                    spec,
+                    sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                    color=color,
+                )
             else:
-                _plot_sdf_contours_panel(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec, color=color)
+                _plot_sdf_contours_panel(
+                    ax[row, col],
+                    sdf_img[0] if sdf_img.ndim == 3 else sdf_img,
+                    spec,
+                    sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                    color=color,
+                )
 
             if text_overlays is not None and text_overlays[row][col]:
                 ax[row, col].text(0.02, 0.94, text_overlays[row][col], transform=ax[row, col].transAxes, fontsize=10, va="top")
