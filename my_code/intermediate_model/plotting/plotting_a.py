@@ -652,6 +652,9 @@ def plot_latent_chain_b(
             spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
             color="#9467bd",
+            contour_points_only=False,
+            max_contours=5,
+            show_near_zero_xy=False,
         )
 
     decoded_col = first_chain_col + n_chain_cols
@@ -1049,7 +1052,16 @@ def plot_latent_chain_a_new(
         ax[contour_xy_row, col].axis("off")
         ax[contour_xy_row, col].set_xlim(*AIRFOIL_XLIM)
         ax[contour_xy_row, col].set_ylim(*AIRFOIL_YLIM)
-        _plot_sdf_contours_panel(ax[contour_xy_row, col], sdf_img, spec, color="#9467bd")
+        _plot_sdf_contours_panel(
+            ax[contour_xy_row, col],
+            sdf_img,
+            spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            color="#9467bd",
+            contour_points_only=False,
+            max_contours=5,
+            show_near_zero_xy=False,
+        )
 
     decoded_col = first_chain_col + n_chain_cols
     for row in range(n_latent_rows):
@@ -1084,6 +1096,9 @@ def plot_latent_chain_a_new(
         spec,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         color="#9467bd",
+        contour_points_only=False,
+        max_contours=5,
+        show_near_zero_xy=False,
     )
 
     final_col = decoded_col + 1
@@ -1093,6 +1108,9 @@ def plot_latent_chain_a_new(
         spec,
         sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
         color="#9467bd",
+        contour_points_only=False,
+        max_contours=5,
+        show_near_zero_xy=False,
     )
     ax[sdf_row, final_col].set_title("final")
 
