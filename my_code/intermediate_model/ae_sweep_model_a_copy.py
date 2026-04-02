@@ -457,10 +457,20 @@ def collect_run_metrics(run_output_dir: Path) -> dict:
 
 def main() -> None:
     args = parse_args()
+    print("[ae_sweep_model_a_copy] starting prepare_data_a()")
     prepared = base.prepare_data_a()
+    print("[ae_sweep_model_a_copy] finished prepare_data_a()")
     sweep_root = ensure_dir(repo_root / "outputs" / "model_a_copy" / "ae_sweeps" / args.sweep_name)
     selected_configs, full_grid_count = select_configs(count=args.count, seed=args.seed)
+    print(f"[ae_sweep_model_a_copy] selected {len(selected_configs)} configs")
     configs, batch_info = slice_batch(selected_configs, batch_size_configs=args.batch_size_configs, batch_index=args.batch_index)
+    print(
+        "[ae_sweep_model_a_copy] batch info: "
+        f"index={batch_info['batch_index']} "
+        f"count={batch_info['batch_count']} "
+        f"start={batch_info['batch_start']} "
+        f"end={batch_info['batch_end']}"
+    )
     wandb_group = args.wandb_group or args.sweep_name
     save_json(
         {
