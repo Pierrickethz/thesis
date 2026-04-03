@@ -144,23 +144,23 @@ def run_with_candidate(module_globals: dict, prepared) -> None:
     for attr in SYNC_ATTRS:
         setattr(base_model, attr, module_globals[attr])
 
-    checkpoint_path, history_path, cached_checkpoint_path, cached_history_path = resolve_candidate_paths(module_globals)
+    source_checkpoint_path, source_history_path, cached_checkpoint_path, cached_history_path = resolve_candidate_paths(module_globals)
     original_loader = base_model.train_or_load_sdf_autoencoder
 
     def _load_or_train_candidate(
         sdf_model,
         train_sdf_np,
         val_sdf_np,
-        checkpoint_path_unused: Path,
-        history_path_unused: Path,
+        checkpoint_path: Path,
+        history_path: Path,
         device: str,
         save_checkpoint: bool = True,
     ):
-        if checkpoint_path is not None and checkpoint_path.exists():
-            print(f"Loading source AE checkpoint: {checkpoint_path}")
-            state_dict = torch.load(checkpoint_path, map_location=device)
+        if source_checkpoint_path is not None and source_checkpoint_path.exists():
+            print(f"Loading source AE checkpoint: {source_checkpoint_path}")
+            state_dict = torch.load(source_checkpoint_path, map_location=device)
             sdf_model.load_state_dict(state_dict)
-            return sdf_model, load_candidate_history(history_path)
+            return sdf_model, load_candidate_history(source_history_path)
 
         if cached_checkpoint_path.exists():
             print(f"AE ist bereits trainiert: {cached_checkpoint_path}")
