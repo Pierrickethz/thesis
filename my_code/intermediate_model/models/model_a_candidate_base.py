@@ -72,7 +72,7 @@ def resolve_candidate_paths(module_globals: dict) -> tuple[Path | None, Path | N
             source_history_path = history_candidate
             break
 
-    cache_root = candidate_roots[0] / "checkpoints" / "model_a_candidates"
+    cache_root = candidate_roots[0] / "my_code" / "checkpoints" / "model_a_candidates"
     cache_root.mkdir(parents=True, exist_ok=True)
     cached_checkpoint_path = cache_root / f"sdf_ae_{module_globals['SDF_AE_CHECKPOINT_TAG']}.pt"
     cached_history_path = cache_root / f"sdf_ae_history_{module_globals['SDF_AE_CHECKPOINT_TAG']}.json"
