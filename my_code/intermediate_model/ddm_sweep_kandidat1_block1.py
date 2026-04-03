@@ -13,24 +13,24 @@ from models import model_a_kandidat1 as model_a
 
 repo_root = Path(__file__).resolve().parent.parent.parent
 
-SWEEP_NAME = "ddm_kandidat1_block1"
+SWEEP_NAME = "ddm_kandidat1_block1_refine"
 FRACTIONS = [100]
 
-LR_MIN = 1.5e-4
-LR_MAX = 5e-4
-EPOCH_MIN = 100
-EPOCH_MAX = 300
-END_X_MIN = 6e-3
-END_X_MAX = 1.0e-2
+LR_MIN = 4.0e-4
+LR_MAX = 5.5e-4
+EPOCH_MIN = 190
+EPOCH_MAX = 240
+END_X_MIN = 7.2e-3
+END_X_MAX = 8.2e-3
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="DDM sweep for Kandidat 1 with fixed AE and Block 1 params.")
+    parser = argparse.ArgumentParser(description="Refinement DDM sweep for Kandidat 1 with fixed AE and Block 1 params.")
     parser.add_argument("--count", type=int, default=None, help="Optional random subset size from the block-1 grid.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed used when --count is set.")
     parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output subfolder name under outputs/kandidat1_pipeline/ddm_sweeps.")
     parser.add_argument("--wandb-project", default="kandidat1_ddm_sweep", help="W&B project name.")
-    parser.add_argument("--wandb-group", default="ddm_kandidat1_block1", help="W&B group name.")
+    parser.add_argument("--wandb-group", default="ddm_kandidat1_block1_refine", help="W&B group name.")
     return parser.parse_args()
 
 
