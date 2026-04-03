@@ -100,7 +100,10 @@ def run_with_candidate(module_globals: dict, prepared) -> None:
         setattr(base_model, attr, module_globals[attr])
 
     original_loader = base_model.train_or_load_sdf_autoencoder
-    base_model.train_or_load_sdf_autoencoder = build_candidate_loader(checkpoint_path, history_path)
+    if checkpoint_path.exists():
+        base_model.train_or_load_sdf_autoencoder = build_candidate_loader(checkpoint_path, history_path)
+    else:
+        print(f"Candidate AE checkpoint not found, training candidate AE from config instead: {checkpoint_path}")
     try:
         base_model.main(prepared)
     finally:
