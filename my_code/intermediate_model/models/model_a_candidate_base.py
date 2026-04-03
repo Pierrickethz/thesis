@@ -92,18 +92,54 @@ def run_with_candidate(module_globals: dict, prepared) -> None:
             history_path = history_candidate
             break
 
-    if checkpoint_path is None:
-        checkpoint_path = candidate_roots[0] / "outputs" / "model_a_copy" / "ae_sweeps" / module_globals["AE_SOURCE_SWEEP_NAME"] / module_globals["AE_SOURCE_RUN_TAG"] / "checkpoints" / f"sdf_ae_{module_globals['AE_SOURCE_CHECKPOINT_TAG']}.pt"
-        history_path = candidate_roots[0] / "outputs" / "model_a_copy" / "ae_sweeps" / module_globals["AE_SOURCE_SWEEP_NAME"] / module_globals["AE_SOURCE_RUN_TAG"] / "metrics" / "ae_sweep_history.json"
+    cache_root = candidate_roots[0] / "checkpoints" / "model_a_candidates"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cached_checkpoint_path = cache_root / f"sdf_ae_{module_globals['SDF_AE_CHECKPOINT_TAG']}.pt"
+    cached_history_path = cache_root / f"sdf_ae_history_{module_globals['SDF_AE_CHECKPOINT_TAG']}.json"
 
     for attr in SYNC_ATTRS:
         setattr(base_model, attr, module_globals[attr])
 
     original_loader = base_model.train_or_load_sdf_autoencoder
-    if checkpoint_path.exists():
-        base_model.train_or_load_sdf_autoencoder = build_candidate_loader(checkpoint_path, history_path)
-    else:
-        print(f"Candidate AE checkpoint not found, training candidate AE from config instead: {checkpoint_path}")
+
+    def _load_or_train_candidate(
+        sdf_model,
+        train_sdf_np,
+        val_sdf_np,
+        checkpoint_path_unused: Path,
+        history_path_unused: Path,
+        device: str,
+        save_checkpoint: bool = True,
+    ):
+        if checkpoint_path is not None and checkpoint_path.exists():
+            print(f"Loading source AE checkpoint: {checkpoint_path}")
+            state_dict = torch.load(checkpoint_path, map_location=device)
+            sdf_model.load_state_dict(state_dict)
+            return sdf_model, load_candidate_history(history_path)
+
+        if cached_checkpoint_path.exists():
+            print(f"AE ist bereits trainiert: {cached_checkpoint_path}")
+            state_dict = torch.load(cached_checkpoint_path, map_location=device)
+            sdf_model.load_state_dict(state_dict)
+            return sdf_model, load_candidate_history(cached_history_path)
+
+        print(f"Training candidate AE: {cached_checkpoint_path}")
+        sdf_model, ae_history = original_loader(
+            sdf_model=sdf_model,
+            train_sdf_np=train_sdf_np,
+            val_sdf_np=val_sdf_np,
+            checkpoint_path=cached_checkpoint_path,
+            history_path=cached_history_path,
+            device=device,
+            save_checkpoint=True,
+        )
+        torch.save(sdf_model.state_dict(), cached_checkpoint_path)
+        with open(cached_history_path, "w", encoding="utf-8") as f:
+            json.dump(ae_history, f, indent=2)
+        print(f"Saved trained candidate AE: {cached_checkpoint_path}")
+        return sdf_model, ae_history
+
+    base_model.train_or_load_sdf_autoencoder = _load_or_train_candidate
     try:
         base_model.main(prepared)
     finally:
