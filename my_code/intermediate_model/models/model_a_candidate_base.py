@@ -55,6 +55,30 @@ def load_candidate_history(history_path: Path) -> dict:
         return json.load(f)
 
 
+def resolve_candidate_paths(module_globals: dict) -> tuple[Path | None, Path | None, Path, Path]:
+    thesis_root = Path(__file__).resolve().parents[3]
+    candidate_roots = [
+        Path("/cluster/home/pdeboer/thesis"),
+        thesis_root,
+    ]
+
+    source_checkpoint_path = None
+    source_history_path = None
+    for root in candidate_roots:
+        checkpoint_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / module_globals["AE_SOURCE_SWEEP_NAME"] / module_globals["AE_SOURCE_RUN_TAG"] / "checkpoints" / f"sdf_ae_{module_globals['AE_SOURCE_CHECKPOINT_TAG']}.pt"
+        history_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / module_globals["AE_SOURCE_SWEEP_NAME"] / module_globals["AE_SOURCE_RUN_TAG"] / "metrics" / "ae_sweep_history.json"
+        if checkpoint_candidate.exists():
+            source_checkpoint_path = checkpoint_candidate
+            source_history_path = history_candidate
+            break
+
+    cache_root = candidate_roots[0] / "checkpoints" / "model_a_candidates"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cached_checkpoint_path = cache_root / f"sdf_ae_{module_globals['SDF_AE_CHECKPOINT_TAG']}.pt"
+    cached_history_path = cache_root / f"sdf_ae_history_{module_globals['SDF_AE_CHECKPOINT_TAG']}.json"
+    return source_checkpoint_path, source_history_path, cached_checkpoint_path, cached_history_path
+
+
 def build_candidate_loader(candidate_checkpoint_path: Path, candidate_history_path: Path):
     def _load_pretrained_candidate(
         sdf_model,
@@ -75,31 +99,52 @@ def build_candidate_loader(candidate_checkpoint_path: Path, candidate_history_pa
     return _load_pretrained_candidate
 
 
-def run_with_candidate(module_globals: dict, prepared) -> None:
-    thesis_root = Path(__file__).resolve().parents[3]
-    candidate_roots = [
-        Path("/cluster/home/pdeboer/thesis"),
-        thesis_root,
-    ]
-
-    checkpoint_path = None
-    history_path = None
-    for root in candidate_roots:
-        checkpoint_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / module_globals["AE_SOURCE_SWEEP_NAME"] / module_globals["AE_SOURCE_RUN_TAG"] / "checkpoints" / f"sdf_ae_{module_globals['AE_SOURCE_CHECKPOINT_TAG']}.pt"
-        history_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / module_globals["AE_SOURCE_SWEEP_NAME"] / module_globals["AE_SOURCE_RUN_TAG"] / "metrics" / "ae_sweep_history.json"
-        if checkpoint_candidate.exists():
-            checkpoint_path = checkpoint_candidate
-            history_path = history_candidate
-            break
-
-    cache_root = candidate_roots[0] / "checkpoints" / "model_a_candidates"
-    cache_root.mkdir(parents=True, exist_ok=True)
-    cached_checkpoint_path = cache_root / f"sdf_ae_{module_globals['SDF_AE_CHECKPOINT_TAG']}.pt"
-    cached_history_path = cache_root / f"sdf_ae_history_{module_globals['SDF_AE_CHECKPOINT_TAG']}.json"
-
+def prime_candidate_ae(module_globals: dict, prepared) -> Path:
     for attr in SYNC_ATTRS:
         setattr(base_model, attr, module_globals[attr])
 
+    checkpoint_path, history_path, cached_checkpoint_path, cached_history_path = resolve_candidate_paths(module_globals)
+    if checkpoint_path is not None and checkpoint_path.exists():
+        print(f"Loading source AE checkpoint: {checkpoint_path}")
+        return checkpoint_path
+
+    if cached_checkpoint_path.exists():
+        print(f"AE ist bereits trainiert: {cached_checkpoint_path}")
+        return cached_checkpoint_path
+
+    print(f"Training candidate AE: {cached_checkpoint_path}")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    sdf_model = base_model.SDF.SpatialSDFAutoencoder(
+        H=module_globals["H"],
+        W=module_globals["W"],
+        latent_channels=module_globals["SDF_AE_LATENT_CHANNELS"],
+        latent_h=module_globals["SDF_AE_LATENT_H"],
+        latent_w=module_globals["SDF_AE_LATENT_W"],
+        channels=module_globals["SDF_AE_CHANNELS"],
+    ).to(device)
+    target_sdf_train_np = base_model.np.load(prepared["cache_target_train"], mmap_mode="r")
+    target_sdf_val_np = base_model.np.load(prepared["cache_target_val"], mmap_mode="r")
+    sdf_model, ae_history = base_model.train_or_load_sdf_autoencoder(
+        sdf_model=sdf_model,
+        train_sdf_np=target_sdf_train_np,
+        val_sdf_np=target_sdf_val_np,
+        checkpoint_path=cached_checkpoint_path,
+        history_path=cached_history_path,
+        device=device,
+        save_checkpoint=True,
+    )
+    torch.save(sdf_model.state_dict(), cached_checkpoint_path)
+    with open(cached_history_path, "w", encoding="utf-8") as f:
+        json.dump(ae_history, f, indent=2)
+    print(f"Saved trained candidate AE: {cached_checkpoint_path}")
+    return cached_checkpoint_path
+
+
+def run_with_candidate(module_globals: dict, prepared) -> None:
+    for attr in SYNC_ATTRS:
+        setattr(base_model, attr, module_globals[attr])
+
+    checkpoint_path, history_path, cached_checkpoint_path, cached_history_path = resolve_candidate_paths(module_globals)
     original_loader = base_model.train_or_load_sdf_autoencoder
 
     def _load_or_train_candidate(

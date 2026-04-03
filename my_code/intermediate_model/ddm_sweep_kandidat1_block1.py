@@ -155,6 +155,9 @@ def main() -> None:
     print("[ddm_sweep_kandidat1_block1] starting prepare_data_a()", flush=True)
     prepared_a = base.prepare_data_a()
     print("[ddm_sweep_kandidat1_block1] finished prepare_data_a()", flush=True)
+    print("[ddm_sweep_kandidat1_block1] preparing shared Kandidat-1 AE", flush=True)
+    ae_path = model_a.prime_ae(prepared_a)
+    print(f"[ddm_sweep_kandidat1_block1] shared AE ready: {ae_path}", flush=True)
 
     sweep_root = ensure_dir(repo_root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / args.sweep_name)
     configs, full_grid_count = select_configs(args.count, args.seed)
@@ -183,16 +186,28 @@ def main() -> None:
             run_root = ensure_dir(sweep_root / config["run_tag"])
             configure_model_for_run(fraction=fraction, config=config, run_root=run_root)
             save_json({**config, "fraction": fraction}, run_root / "ddm_run_config.json")
+            run_output_dir = run_root / f"frac{fraction}"
+            print(f"[ddm_sweep_kandidat1_block1] starting DDM run in {run_output_dir}", flush=True)
+            print(f"[ddm_sweep_kandidat1_block1] run log: {run_output_dir / 'run.log'}", flush=True)
 
             status = "ok"
             error_message = None
             metrics = {}
             try:
                 model_a.main(prepared_a)
-                metrics = collect_run_metrics(run_root / f"frac{fraction}")
+                metrics = collect_run_metrics(run_output_dir)
+                print(
+                    f"[ddm_sweep_kandidat1_block1] finished run {config['run_tag']} "
+                    f"sdf_mse={metrics.get('sdf_mse')} latent_mse={metrics.get('latent_mse')}",
+                    flush=True,
+                )
             except Exception as exc:
                 status = "failed"
                 error_message = str(exc)
+                print(
+                    f"[ddm_sweep_kandidat1_block1] run failed {config['run_tag']}: {error_message}",
+                    flush=True,
+                )
 
             row = {
                 "status": status,

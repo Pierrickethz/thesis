@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from . import model_a as base_model
-from .model_a_candidate_base import run_with_candidate
+from .model_a_candidate_base import prime_candidate_ae, run_with_candidate
 
 
 DATA_DIR = base_model.DATA_DIR
@@ -53,3 +53,7 @@ set_seed = base_model.set_seed
 
 def main(prepared) -> None:
     run_with_candidate(globals(), prepared)
+
+
+def prime_ae(prepared):
+    return prime_candidate_ae(globals(), prepared)
