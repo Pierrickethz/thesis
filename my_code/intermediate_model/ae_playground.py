@@ -7,10 +7,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-import pipeline_new_copy as base
+import pipeline as base
 from components import SDF
 from models import model_a
-from plotting.plotting import plot_sdf_autoencoder_reconstructions
+from plotting.plotting_a import plot_sdf_autoencoder_reconstructions
 
 
 repo_root = Path(__file__).resolve().parent.parent.parent
@@ -18,7 +18,7 @@ repo_root = Path(__file__).resolve().parent.parent.parent
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Playground for SDF -> latent -> SDF only.")
-    parser.add_argument("--output-name", default="ae_playground_copy", help="Output folder name under outputs/.")
+    parser.add_argument("--output-name", default="ae_playground", help="Output folder name under outputs/.")
     parser.add_argument("--train-fraction", type=float, default=100.0)
     parser.add_argument("--epochs", type=int, default=model_a.SDF_AE_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=model_a.SDF_AE_BATCH_SIZE)
@@ -86,7 +86,7 @@ def main():
     args = parse_args()
 
     model_a.set_seed(args.seed)
-    prepared = base.prepare_data_a_new()
+    prepared = base.prepare_data_a()
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     output_dir = ensure_dir(repo_root / "outputs" / args.output_name)
@@ -94,10 +94,7 @@ def main():
     metrics_dir = ensure_dir(output_dir / "metrics")
     checkpoint_dir = ensure_dir(repo_root / "checkpoints" / args.output_name)
 
-    checkpoint_tag = args.checkpoint_tag or (
-        f"ae_only_h{base.H}_w{base.W}_lat{args.latent_h}x{args.latent_w}x{args.latent_channels}"
-        f"_ch{'-'.join(map(str, args.channels))}_lr{args.lr:.0e}"
-    )
+    checkpoint_tag = args.checkpoint_tag or model_a.SDF_AE_CHECKPOINT_TAG
     checkpoint_path = checkpoint_dir / f"sdf_ae_{checkpoint_tag}.pt"
     history_path = checkpoint_dir / f"sdf_ae_history_{checkpoint_tag}.json"
 
