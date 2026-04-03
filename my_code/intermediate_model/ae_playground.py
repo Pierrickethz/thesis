@@ -9,6 +9,7 @@ import torch
 
 import pipeline as base
 from components import SDF
+from ae_sweeping import evaluate_sdf_autoencoder, evaluate_xy_reconstruction
 from models import model_a
 from plotting.plotting_a import plot_sdf_autoencoder_reconstructions
 
@@ -101,6 +102,8 @@ def main():
     target_sdf_train_np = np.load(prepared["cache_target_train"], mmap_mode="r")
     target_sdf_val_np = np.load(prepared["cache_target_val"], mmap_mode="r")
     target_sdf_test_np = np.load(prepared["cache_target_test"], mmap_mode="r")
+    target_airfoils_val_np = prepared["target_airfoils_val_np"]
+    target_airfoils_test_np = prepared["target_airfoils_test_np"]
 
     train_sdf_np, train_idx = subset_sdf(target_sdf_train_np, args.train_fraction, args.seed)
     val_sdf_np = np.asarray(target_sdf_val_np, dtype=np.float32)
@@ -140,8 +143,109 @@ def main():
             torch.save(ae.state_dict(), checkpoint_path)
             save_json(history, history_path)
 
-    test_metrics = model_a.evaluate_sdf_autoencoder(ae, test_sdf_np, device=device)
+    val_metrics = evaluate_sdf_autoencoder(
+        ae,
+        val_sdf_np,
+        device=device,
+        batch_size=args.batch_size,
+        near_zero_sigma=args.near_zero_threshold,
+        compare_h=base.H,
+        compare_w=base.W,
+    )
+    test_metrics = evaluate_sdf_autoencoder(
+        ae,
+        test_sdf_np,
+        device=device,
+        batch_size=args.batch_size,
+        near_zero_sigma=args.near_zero_threshold,
+        compare_h=base.H,
+        compare_w=base.W,
+    )
+    val_xy_metrics = evaluate_xy_reconstruction(
+        ae,
+        val_sdf_np,
+        target_airfoils_val_np,
+        spec=prepared["spec"],
+        device=device,
+        batch_size=args.batch_size,
+        compare_h=base.H,
+        compare_w=base.W,
+    )
+    test_xy_metrics = evaluate_xy_reconstruction(
+        ae,
+        test_sdf_np,
+        target_airfoils_test_np,
+        spec=prepared["spec"],
+        device=device,
+        batch_size=args.batch_size,
+        compare_h=base.H,
+        compare_w=base.W,
+    )
     latent_stats = evaluate_latent_stats(ae, test_sdf_np, device=device)
+
+    best_epoch = None
+    best_val_loss = float("nan")
+    best_val_base_loss = float("nan")
+    best_val_near_zero_loss = float("nan")
+    final_train_loss = float("nan")
+    final_val_loss = float("nan")
+    if history.get("val"):
+        val_hist = np.asarray(history["val"], dtype=np.float64)
+        if val_hist.size > 0 and np.any(np.isfinite(val_hist)):
+            best_val_idx = int(np.nanargmin(val_hist))
+            best_epoch = best_val_idx + 1
+            best_val_loss = float(history["val"][best_val_idx])
+            if history.get("val_base"):
+                best_val_base_loss = float(history["val_base"][best_val_idx])
+            if history.get("val_near_zero"):
+                best_val_near_zero_loss = float(history["val_near_zero"][best_val_idx])
+            if history.get("train"):
+                final_train_loss = float(history["train"][-1])
+            final_val_loss = float(history["val"][-1])
+
+    summary_metrics = {
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "best_val_recon_mse": float(val_metrics["recon_mse"]),
+        "best_val_near_zero_sdf_mse": float(val_metrics["near_zero_sdf_mse"]),
+        "best_val_xy_mse": float(val_xy_metrics["xy_mse"]),
+        "best_val_xy_chamfer_l2": float(val_xy_metrics["xy_chamfer_l2"]),
+        "best_val_base_loss": best_val_base_loss,
+        "best_val_near_zero_loss": best_val_near_zero_loss,
+        "final_train_loss": final_train_loss,
+        "final_val_loss": final_val_loss,
+        "val_recon_mse": float(val_metrics["recon_mse"]),
+        "val_recon_mae": float(val_metrics["recon_mae"]),
+        "val_sdf_mse": float(val_metrics["sdf_mse"]),
+        "val_sdf_mae": float(val_metrics["sdf_mae"]),
+        "val_weighted_sdf_mse": float(val_metrics["weighted_sdf_mse"]),
+        "val_weighted_sdf_mae": float(val_metrics["weighted_sdf_mae"]),
+        "val_near_zero_sdf_mse": float(val_metrics["near_zero_sdf_mse"]),
+        "val_near_zero_sdf_mae": float(val_metrics["near_zero_sdf_mae"]),
+        "val_recon_valid_sdf_rate": float(val_metrics["recon_valid_sdf_rate"]),
+        "val_xy_chamfer_l2": float(val_xy_metrics["xy_chamfer_l2"]),
+        "val_xy_chamfer_l2_penalized": float(val_xy_metrics["xy_chamfer_l2_penalized"]),
+        "val_xy_mse": float(val_xy_metrics["xy_mse"]),
+        "val_xy_rmse": float(val_xy_metrics["xy_rmse"]),
+        "val_xy_mean_point_l2": float(val_xy_metrics["xy_mean_point_l2"]),
+        "val_xy_contour_success_rate": float(val_xy_metrics["xy_contour_success_rate"]),
+        "test_recon_mse": float(test_metrics["recon_mse"]),
+        "test_recon_mae": float(test_metrics["recon_mae"]),
+        "test_sdf_mse": float(test_metrics["sdf_mse"]),
+        "test_sdf_mae": float(test_metrics["sdf_mae"]),
+        "test_weighted_sdf_mse": float(test_metrics["weighted_sdf_mse"]),
+        "test_weighted_sdf_mae": float(test_metrics["weighted_sdf_mae"]),
+        "test_near_zero_sdf_mse": float(test_metrics["near_zero_sdf_mse"]),
+        "test_near_zero_sdf_mae": float(test_metrics["near_zero_sdf_mae"]),
+        "test_recon_valid_sdf_rate": float(test_metrics["recon_valid_sdf_rate"]),
+        "test_xy_chamfer_l2": float(test_xy_metrics["xy_chamfer_l2"]),
+        "test_xy_chamfer_l2_penalized": float(test_xy_metrics["xy_chamfer_l2_penalized"]),
+        "test_xy_mse": float(test_xy_metrics["xy_mse"]),
+        "test_xy_rmse": float(test_xy_metrics["xy_rmse"]),
+        "test_xy_mean_point_l2": float(test_xy_metrics["xy_mean_point_l2"]),
+        "test_xy_contour_success_rate": float(test_xy_metrics["xy_contour_success_rate"]),
+        **latent_stats,
+    }
 
     plot_sdf_autoencoder_reconstructions(
         sdf_batch=test_sdf_np,
@@ -174,15 +278,23 @@ def main():
 
     save_json(config, metrics_dir / "ae_playground_config.json")
     save_json(history, metrics_dir / "ae_playground_history.json")
+    save_json(val_metrics, metrics_dir / "ae_playground_val_metrics.json")
     save_json(test_metrics, metrics_dir / "ae_playground_test_metrics.json")
+    save_json(val_xy_metrics, metrics_dir / "ae_playground_val_xy_metrics.json")
+    save_json(test_xy_metrics, metrics_dir / "ae_playground_test_xy_metrics.json")
     save_json(latent_stats, metrics_dir / "ae_playground_latent_stats.json")
+    save_json(summary_metrics, metrics_dir / "ae_playground_summary_metrics.json")
 
     print(f"AE playground outputs saved to: {plot_dir}")
     print(f"AE playground metrics saved to: {metrics_dir}")
-    print(f"AE recon_mse: {test_metrics['recon_mse']:.12f}")
-    print(f"AE recon_mae: {test_metrics['recon_mae']:.12f}")
-    print(f"AE valid_sdf_rate: {test_metrics['recon_valid_sdf_rate']:.6f}")
-    print(f"Latent std: {latent_stats['latent_std']:.6f}")
+    print(f"Val xy_chamfer_l2_penalized: {summary_metrics['val_xy_chamfer_l2_penalized']:.12f}")
+    print(f"Val recon_mse: {summary_metrics['val_recon_mse']:.12f}")
+    print(f"Val near_zero_sdf_mse: {summary_metrics['val_near_zero_sdf_mse']:.12f}")
+    print(f"Test xy_chamfer_l2_penalized: {summary_metrics['test_xy_chamfer_l2_penalized']:.12f}")
+    print(f"Test recon_mse: {summary_metrics['test_recon_mse']:.12f}")
+    print(f"Test near_zero_sdf_mse: {summary_metrics['test_near_zero_sdf_mse']:.12f}")
+    print(f"Test valid SDF rate: {summary_metrics['test_recon_valid_sdf_rate']:.6f}")
+    print(f"Latent std: {summary_metrics['latent_std']:.6f}")
 
 
 if __name__ == "__main__":
