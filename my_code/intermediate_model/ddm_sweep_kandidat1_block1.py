@@ -7,6 +7,7 @@ import random
 from pathlib import Path
 
 import pipeline as base
+import wandb
 from models import model_a_kandidat1 as model_a
 
 
@@ -28,6 +29,8 @@ def parse_args():
     parser.add_argument("--count", type=int, default=None, help="Optional random subset size from the block-1 grid.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed used when --count is set.")
     parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output subfolder name under outputs/kandidat1_pipeline/ddm_sweeps.")
+    parser.add_argument("--wandb-project", default="kandidat1_ddm_sweep", help="W&B project name.")
+    parser.add_argument("--wandb-group", default="ddm_kandidat1_block1", help="W&B group name.")
     return parser.parse_args()
 
 
@@ -193,6 +196,22 @@ def main() -> None:
             status = "ok"
             error_message = None
             metrics = {}
+            wandb_run = wandb.init(
+                project=args.wandb_project,
+                group=args.wandb_group,
+                name=f"{config['run_tag']}_frac{fraction}",
+                config={
+                    **config,
+                    "fraction": fraction,
+                    "ae_checkpoint_tag": model_a.SDF_AE_CHECKPOINT_TAG,
+                    "ae_source_run_tag": model_a.AE_SOURCE_RUN_TAG,
+                    "model_checkpoint_tag": model_a.MODEL_A_NEW_CHECKPOINT_TAG,
+                    "t": model_a.T,
+                    "seed": args.seed,
+                    "sweep_name": args.sweep_name,
+                },
+                reinit=True,
+            )
             try:
                 model_a.main(prepared_a)
                 metrics = collect_run_metrics(run_output_dir)
@@ -216,6 +235,14 @@ def main() -> None:
                 **config,
                 **metrics,
             }
+            wandb.log(row)
+            for key, value in row.items():
+                if key != "error":
+                    wandb_run.summary[key] = value
+            if error_message:
+                wandb_run.summary["error"] = error_message
+            wandb_run.summary["run_output_dir"] = str(run_output_dir)
+            wandb_run.finish()
             results.append(row)
             write_csv(results, sweep_root / "sweep_results.csv")
             save_json(results, sweep_root / "sweep_results.json")
