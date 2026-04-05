@@ -5,9 +5,9 @@ import numpy as np
 import torch
 from pathlib import Path
 from scipy.ndimage import zoom
-if __package__:
+try:
     from ..components import SDF
-else:
+except Exception:
     import sys
 
     _THIS_DIR = Path(__file__).resolve().parent
