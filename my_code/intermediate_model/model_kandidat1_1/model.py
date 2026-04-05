@@ -103,11 +103,11 @@ CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
 FORWARD_PLOT_IDX = 222
-FORCE_TRAIN = True
+FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
-SAVE_AE_CHECKPOINT = True
-SAVE_DIFFUSION_CHECKPOINT = True
+SAVE_AE_CHECKPOINT = False
+SAVE_DIFFUSION_CHECKPOINT = False
 MODEL_A_NEW_CHECKPOINT_TAG = "spatial16x16x4_AE_kandidat1_lr4e-4_ep258_endx0p00843"
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 8.43e-3
@@ -187,6 +187,41 @@ def resolve_source_ddm_paths(repo_root: Path) -> tuple[Path | None, Path | None]
     return None, None
 
 
+def describe_expected_source_paths(repo_root: Path) -> dict[str, list[str]]:
+    candidate_roots = [
+        Path("/cluster/home/pdeboer/thesis"),
+        repo_root,
+    ]
+    ae_paths = []
+    ddm_paths = []
+    for root in candidate_roots:
+        ae_paths.append(
+            str(
+                root
+                / "outputs"
+                / "model_a_copy"
+                / "ae_sweeps"
+                / AE_SOURCE_SWEEP_NAME
+                / AE_SOURCE_RUN_TAG
+                / "checkpoints"
+                / f"sdf_ae_{AE_SOURCE_CHECKPOINT_TAG}.pt"
+            )
+        )
+        ddm_paths.append(
+            str(
+                root
+                / "outputs"
+                / "kandidat1_pipeline"
+                / "ddm_sweeps"
+                / DDM_SOURCE_SWEEP_NAME
+                / DDM_SOURCE_RUN_TAG
+                / "checkpoints"
+                / f"model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"
+            )
+        )
+    return {"ae": ae_paths, "ddm": ddm_paths}
+
+
 class AirfoilPairConditionSDFDataset(Dataset):
     def __init__(
         self,
@@ -239,41 +274,12 @@ def train_or_load_sdf_autoencoder(
         sdf_model.load_state_dict(state_dict)
         history = load_json(source_history_path) if source_history_path is not None else {"train": [], "val": []}
         return sdf_model, history
-
-    if checkpoint_path.exists():
-        print(f"Loading local AE checkpoint: {checkpoint_path}")
-        state_dict = torch.load(checkpoint_path, map_location=device)
-        sdf_model.load_state_dict(state_dict)
-        history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
-        return sdf_model, history
-
-    history = {"train": [], "val": []}
-
-    sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
-        model=sdf_model,
-        sdf_train_np=train_sdf_np,
-        sdf_val_np=val_sdf_np,
-        epochs=SDF_AE_EPOCHS,
-        batch_size=SDF_AE_BATCH_SIZE,
-        lr=SDF_AE_LR,
-        device=device,
-        grad_clip=SDF_AE_GRAD_CLIP,
-        verbose_every=10,
-        near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
-        near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
-        weight_decay=SDF_AE_WEIGHT_DECAY,
-        loss_type=SDF_AE_LOSS_TYPE,
-        near_zero_loss_type=SDF_AE_NEAR_ZERO_LOSS_TYPE,
-        scheduler_type=SDF_AE_SCHEDULER_TYPE,
-        scheduler_patience=SDF_AE_SCHEDULER_PATIENCE,
-        scheduler_factor=SDF_AE_SCHEDULER_FACTOR,
-        early_stopping_patience=SDF_AE_EARLY_STOPPING_PATIENCE,
-        min_delta=SDF_AE_MIN_DELTA,
+    expected_paths = describe_expected_source_paths(Path(__file__).resolve().parents[3])
+    raise FileNotFoundError(
+        "Isolated Kandidat-1 pipeline is configured to load only the original AE checkpoint.\n"
+        "No local fallback or retraining is allowed.\n"
+        f"Expected one of these AE checkpoints:\n- " + "\n- ".join(expected_paths["ae"])
     )
-    if save_checkpoint:
-        torch.save(sdf_model.state_dict(), checkpoint_path)
-        save_json(history, history_path)
-    return sdf_model, history
 
 
 def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 128):
@@ -331,134 +337,12 @@ def train_or_load_model_latent(
             "val_latent": [],
             "val_alpha": [],
         }
-
-    if checkpoint_path.exists() and not FORCE_TRAIN:
-        print(f"Loading local DDM checkpoint: {checkpoint_path}")
-        state_dict = torch.load(checkpoint_path, map_location=device)
-        unet.load_state_dict(state_dict)
-        if history_path.exists():
-            return load_json(history_path)
-        return {
-            "train_total": [],
-            "train_latent": [],
-            "train_alpha": [],
-            "val_total": [],
-            "val_latent": [],
-            "val_alpha": [],
-        }
-
-    history = {
-        "train_total": [],
-        "train_latent": [],
-        "train_alpha": [],
-        "val_total": [],
-        "val_latent": [],
-        "val_alpha": [],
-    }
-
-    opt = torch.optim.Adam(unet.parameters(), lr=lr)
-
-    for epoch in range(1, num_epochs + 1):
-        if epoch == 1:
-            print(epoch, end="")
-        else:
-            print(f",{epoch}", end="")
-        sys.stdout.flush()
-        unet.train()
-
-        train_total = 0.0
-        train_x = 0.0
-        train_alpha = 0.0
-        n_train = 0
-
-        for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
-            c_batch = c_batch.to(device).float()
-            init_sdf_batch = init_sdf_batch.to(device).float()
-            target_sdf_batch = target_sdf_batch.to(device).float()
-            with torch.no_grad():
-                x0_cond = sdf_model.encode_sdf(init_sdf_batch)
-                x_0 = sdf_model.encode_sdf(target_sdf_batch)
-            alpha_0 = c_batch[:, 3:4]
-
-            bs = c_batch.shape[0]
-            t = torch.randint(0, T, (bs,), device=device).long()
-
-            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
-            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
-            alpha_noisy = alpha_noisy.view(bs, 1)
-            alpha_noise = alpha_noise.view(bs, 1)
-
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-            total_loss, loss_x, loss_alpha = sampler.loss(
-                x_noise=x_noise,
-                x_noise_pred=x_noise_pred,
-                alpha_noise=alpha_noise,
-                alpha_noise_pred=alpha_noise_pred,
-                return_components=True,
-            )
-
-            opt.zero_grad()
-            total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
-            opt.step()
-
-            train_total += total_loss.item() * bs
-            train_x += loss_x.item() * bs
-            train_alpha += loss_alpha.item() * bs
-            n_train += bs
-
-        history["train_total"].append(train_total / n_train)
-        history["train_latent"].append(train_x / n_train)
-        history["train_alpha"].append(train_alpha / n_train)
-
-        unet.eval()
-        val_total = 0.0
-        val_x = 0.0
-        val_alpha = 0.0
-        n_val = 0
-
-        with torch.no_grad():
-            for _, _, c_batch, init_sdf_batch, target_sdf_batch in val_loader:
-                c_batch = c_batch.to(device).float()
-                init_sdf_batch = init_sdf_batch.to(device).float()
-                target_sdf_batch = target_sdf_batch.to(device).float()
-                x0_cond = sdf_model.encode_sdf(init_sdf_batch)
-                x_0 = sdf_model.encode_sdf(target_sdf_batch)
-                alpha_0 = c_batch[:, 3:4]
-
-                bs = c_batch.shape[0]
-                t = torch.randint(0, T, (bs,), device=device).long()
-
-                x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
-                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
-                alpha_noisy = alpha_noisy.view(bs, 1)
-                alpha_noise = alpha_noise.view(bs, 1)
-
-                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-                total_loss, loss_x, loss_alpha = sampler.loss(
-                    x_noise=x_noise,
-                    x_noise_pred=x_noise_pred,
-                    alpha_noise=alpha_noise,
-                    alpha_noise_pred=alpha_noise_pred,
-                    return_components=True,
-                )
-
-                val_total += total_loss.item() * bs
-                val_x += loss_x.item() * bs
-                val_alpha += loss_alpha.item() * bs
-                n_val += bs
-
-        history["val_total"].append(val_total / n_val)
-        history["val_latent"].append(val_x / n_val)
-        history["val_alpha"].append(val_alpha / n_val)
-
-    print()
-
-    if save_checkpoint:
-        torch.save(unet.state_dict(), checkpoint_path)
-        save_json(history, history_path)
-
-    return history
+    expected_paths = describe_expected_source_paths(Path(__file__).resolve().parents[3])
+    raise FileNotFoundError(
+        "Isolated Kandidat-1 pipeline is configured to load only the original DDM checkpoint.\n"
+        "No local fallback or retraining is allowed.\n"
+        f"Expected one of these DDM checkpoints:\n- " + "\n- ".join(expected_paths["ddm"])
+    )
 
 
 def main(prepared):
