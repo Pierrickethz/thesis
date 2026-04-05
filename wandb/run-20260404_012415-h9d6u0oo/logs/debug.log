@@ -1,0 +1,21 @@
+2026-04-04 01:24:15,355 INFO    MainThread:1388756 [wandb_init.py:setup_run_log_directory():717] Logging user logs to /cluster/home/pdeboer/thesis/wandb/run-20260404_012415-h9d6u0oo/logs/debug.log
+2026-04-04 01:24:15,355 INFO    MainThread:1388756 [wandb_init.py:setup_run_log_directory():718] Logging internal logs to /cluster/home/pdeboer/thesis/wandb/run-20260404_012415-h9d6u0oo/logs/debug-internal.log
+2026-04-04 01:24:15,355 INFO    MainThread:1388756 [wandb_init.py:init():844] calling init triggers
+2026-04-04 01:24:15,355 INFO    MainThread:1388756 [wandb_init.py:init():849] wandb.init called with sweep_config: {}
+config: {'lr': 0.00043262, 'epochs': 124, 'end_x': 0.00676, 'run_tag': 'lr4e-4_ep124_endx0p00676', 'fraction': 100, 'ae_checkpoint_tag': 'AE_kandidat1', 'ae_source_run_tag': 'ch24-40-64_lr2e-3_bs16_nzt0p02_nzw0p005_ep90_gc0p5_wd1e-6_lossl1_nzlossmse_schcosine_actleaky_relu_normnone_do0p0_upbilinear', 'model_checkpoint_tag': 'spatial16x16x4_AE_kandidat1_lr4e-4_ep124_endx0p00676', 't': 150, 'seed': 42, 'sweep_name': 'ddm_kandidat1_block1_refine', '_wandb': {}}
+2026-04-04 01:24:15,356 INFO    MainThread:1388756 [wandb_init.py:init():892] starting backend
+2026-04-04 01:24:15,356 INFO    MainThread:1388756 [wandb_init.py:init():895] sending inform_init request
+2026-04-04 01:24:15,357 INFO    MainThread:1388756 [wandb_init.py:init():903] backend started and connected
+2026-04-04 01:24:15,358 INFO    MainThread:1388756 [wandb_init.py:init():973] updated telemetry
+2026-04-04 01:24:15,369 INFO    MainThread:1388756 [wandb_init.py:init():997] communicating run to backend with 90.0 second timeout
+2026-04-04 01:24:16,167 INFO    MainThread:1388756 [wandb_init.py:init():1042] starting run threads in backend
+2026-04-04 01:24:16,356 INFO    MainThread:1388756 [wandb_run.py:_console_start():2524] atexit reg
+2026-04-04 01:24:16,356 INFO    MainThread:1388756 [wandb_run.py:_redirect():2373] redirect: wrap_raw
+2026-04-04 01:24:16,356 INFO    MainThread:1388756 [wandb_run.py:_redirect():2442] Wrapping output streams.
+2026-04-04 01:24:16,356 INFO    MainThread:1388756 [wandb_run.py:_redirect():2465] Redirects installed.
+2026-04-04 01:24:16,358 INFO    MainThread:1388756 [wandb_init.py:init():1082] run started, returning control to user process
+2026-04-04 01:25:07,397 INFO    MainThread:1388756 [wandb_run.py:_finish():2291] finishing run pdeboer-eth-z-rich/kandidat1_ddm_sweep/h9d6u0oo
+2026-04-04 01:25:07,398 INFO    MainThread:1388756 [wandb_run.py:_atexit_cleanup():2490] got exitcode: 0
+2026-04-04 01:25:07,398 INFO    MainThread:1388756 [wandb_run.py:_restore():2472] restore
+2026-04-04 01:25:07,399 INFO    MainThread:1388756 [wandb_run.py:_restore():2478] restore done
+2026-04-04 01:25:08,422 INFO    MainThread:1388756 [wandb_run.py:_footer_sync_info():3868] logging synced files

@@ -1,0 +1,39 @@
+2026-04-03 18:01:36,272 INFO    MainThread:1279187 [wandb_setup.py:_flush():81] Current SDK version is 0.25.1
+2026-04-03 18:01:36,272 INFO    MainThread:1279187 [wandb_setup.py:_flush():81] Configure stats pid to 1279187
+2026-04-03 18:01:36,272 INFO    MainThread:1279187 [wandb_setup.py:_flush():81] Loading settings from environment variables
+2026-04-03 18:01:36,273 INFO    MainThread:1279187 [wandb_init.py:setup_run_log_directory():717] Logging user logs to /cluster/home/pdeboer/thesis/wandb/run-20260403_180136-wsug4gth/logs/debug.log
+2026-04-03 18:01:36,273 INFO    MainThread:1279187 [wandb_init.py:setup_run_log_directory():718] Logging internal logs to /cluster/home/pdeboer/thesis/wandb/run-20260403_180136-wsug4gth/logs/debug-internal.log
+2026-04-03 18:01:36,273 INFO    MainThread:1279187 [wandb_init.py:init():844] calling init triggers
+2026-04-03 18:01:36,273 INFO    MainThread:1279187 [wandb_init.py:init():849] wandb.init called with sweep_config: {}
+config: {'lr': 0.0003738, 'epochs': 170, 'end_x': 0.0061, 'run_tag': 'lr4e-4_ep170_endx0p0061', 'fraction': 100, 'ae_checkpoint_tag': 'AE_kandidat1', 'ae_source_run_tag': 'ch24-40-64_lr2e-3_bs16_nzt0p02_nzw0p005_ep90_gc0p5_wd1e-6_lossl1_nzlossmse_schcosine_actleaky_relu_normnone_do0p0_upbilinear', 'model_checkpoint_tag': 'spatial16x16x4_AE_kandidat1_lr4e-4_ep170_endx0p0061', 't': 150, 'seed': 42, 'sweep_name': 'ddm_kandidat1_block1_500', '_wandb': {}}
+2026-04-03 18:01:36,274 INFO    MainThread:1279187 [wandb_init.py:init():892] starting backend
+2026-04-03 18:01:36,576 INFO    MainThread:1279187 [wandb_init.py:init():895] sending inform_init request
+2026-04-03 18:01:36,585 INFO    MainThread:1279187 [wandb_init.py:init():903] backend started and connected
+2026-04-03 18:01:36,610 INFO    MainThread:1279187 [wandb_init.py:init():973] updated telemetry
+2026-04-03 18:01:36,613 WARNING MainThread:1279187 [wandb_init.py:init():1587] [no run ID] interrupted
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/wandb/sdk/wandb_init.py", line 1578, in init
+    run = wi.init(run_settings, run_config, run_printer)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/wandb/sdk/wandb_init.py", line 986, in init
+    run._populate_git_info()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/wandb/sdk/wandb_run.py", line 1704, in _populate_git_info
+    self._settings.git_commit = repo.last_commit
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/wandb/sdk/lib/gitlib.py", line 123, in last_commit
+    if not self.repo.head or not self.repo.head.is_valid():
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/git/refs/symbolic.py", line 523, in is_valid
+    self.object  # noqa: B018
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/git/refs/symbolic.py", line 403, in object
+    return self._get_object()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/git/refs/symbolic.py", line 289, in _get_object
+    return Object.new_from_sha(self.repo, hex_to_bin(self.dereference_recursive(self.repo, self.path)))
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/git/refs/symbolic.py", line 169, in dereference_recursive
+    hexsha, ref_path = cls._get_ref_info(repo, ref_path)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/git/refs/symbolic.py", line 279, in _get_ref_info
+    return cls._get_ref_info_helper(repo, ref_path)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/git/refs/symbolic.py", line 239, in _get_ref_info_helper
+    with open(os.path.join(repodir, ref_path), "rt", encoding="UTF-8") as fp:  # type: ignore[arg-type]
+  File "/cluster/software/stacks/2024-06/spack/opt/spack/linux-ubuntu22.04-x86_64_v3/gcc-12.2.0/python-3.10.13-f2dq73rq2g6nuqmlbmfpcrfs6fe72i6f/lib/python3.10/codecs.py", line 309, in __init__
+    def __init__(self, errors='strict'):
+KeyboardInterrupt
+2026-04-03 18:01:36,627 INFO    wandb-AsyncioManager-main:1279187 [service_client.py:_forward_responses():134] Reached EOF.
+2026-04-03 18:01:36,627 INFO    wandb-AsyncioManager-main:1279187 [mailbox.py:close():155] Closing mailbox, abandoning 0 handles.

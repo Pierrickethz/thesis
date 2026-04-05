@@ -1,0 +1,165 @@
+_wandb:
+    value:
+        cli_version: 0.25.1
+        e:
+            8dxmqyob5bbb8rji68h0mggoh1zzllj5:
+                args:
+                    - --count
+                    - "1000"
+                    - --seed
+                    - "42"
+                    - --sweep-name
+                    - ae_only_model_a_copy_overnight_1000
+                codePath: my_code/intermediate_model/ae_sweep_model_a_copy.py
+                codePathLocal: my_code/intermediate_model/ae_sweep_model_a_copy.py
+                cpu_count: 128
+                cpu_count_logical: 128
+                cudaVersion: "13.0"
+                disk:
+                    /:
+                        total: "10737418240"
+                        used: "8081682432"
+                email: pdeboer@ethz.ch
+                executable: /cluster/home/pdeboer/myenv/bin/python3
+                git:
+                    commit: a6a68e7217503047efd5a4c49e51441a92acd1dd
+                    remote: https://github.com/Pierrickethz/thesis.git
+                gpu: NVIDIA GeForce RTX 4090
+                gpu_count: 1
+                gpu_nvidia:
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-110259e1-c850-8cea-a65c-4594b8cc657c
+                host: eu-g6-029
+                memory:
+                    total: "403001565184"
+                os: Linux-5.15.0-171-generic-x86_64-with-glibc2.35
+                program: /cluster/home/pdeboer/thesis/my_code/intermediate_model/ae_sweep_model_a_copy.py
+                python: CPython 3.10.13
+                root: /cluster/home/pdeboer/thesis
+                slurm:
+                    cluster_name: euler-24-production
+                    conf: /cluster/slurm/adm/etc/slurm.conf
+                    cpus_on_node: "4"
+                    cpus_per_task: "4"
+                    export_env: ALL,OMP_NUM_THREADS=4
+                    get_user_env: "1"
+                    gpus: nvidia_geforce_rtx_4090:1
+                    gpus_on_node: "1"
+                    gtids: "0"
+                    job_account: gpuhe/es_fuge
+                    job_cpus_per_node: "4"
+                    job_end_time: "1775197906"
+                    job_gid: "465711"
+                    job_gpus: "2"
+                    job_id: "62149507"
+                    job_name: euler-tunnel
+                    job_nodelist: eu-g6-029
+                    job_num_nodes: "1"
+                    job_partition: gpuhe.24h
+                    job_qos: es_fuge/gpuhe/24
+                    job_start_time: "1775140306"
+                    job_uid: "562386"
+                    job_user: pdeboer
+                    jobid: "62149507"
+                    localid: "0"
+                    mem_per_cpu: "8192"
+                    nnodes: "1"
+                    nodeid: "0"
+                    nodelist: eu-g6-029
+                    oom_kill_step: "0"
+                    prio_process: "0"
+                    procid: "0"
+                    script_context: prolog_task
+                    submit_dir: /cluster/home/pdeboer
+                    submit_host: eu-login-33
+                    task_pid: "835742"
+                    tasks_per_node: "1"
+                    topology_addr: .euler_rtx4090_lca_ib.eu-g6-029
+                    topology_addr_pattern: switch.switch.node
+                    tres_per_task: cpu=4
+                startedAt: "2026-04-03T01:43:51.435851Z"
+                writerId: 8dxmqyob5bbb8rji68h0mggoh1zzllj5
+        m: []
+        python_version: 3.10.13
+        t:
+            "1":
+                - 1
+            "2":
+                - 1
+            "3":
+                - 2
+                - 13
+                - 16
+                - 62
+            "4": 3.10.13
+            "5": 0.25.1
+            "10":
+                - 20
+            "12": 0.25.1
+            "13": linux-x86_64
+activation:
+    value: gelu
+batch_count:
+    value: 1
+batch_end:
+    value: 1000
+batch_index:
+    value: 0
+batch_size:
+    value: 32
+batch_size_configs:
+    value: null
+batch_start:
+    value: 0
+channels:
+    value:
+        - 12
+        - 24
+        - 48
+dropout:
+    value: 0
+early_stopping_patience:
+    value: 20
+epochs:
+    value: 240
+fraction:
+    value: 100
+grad_clip:
+    value: 2
+latent_channels:
+    value: 4
+latent_h:
+    value: 16
+latent_w:
+    value: 16
+loss_type:
+    value: mse
+lr:
+    value: 0.0001
+min_delta:
+    value: 0.0001
+near_zero_loss_type:
+    value: l1
+near_zero_threshold:
+    value: 0.00625
+near_zero_weight:
+    value: 0.01
+norm_type:
+    value: batch
+run_tag:
+    value: ch12-24-48_lr1e-4_bs32_nzt0p00625_nzw0p01_ep240_gc2p0_wd1e-4_lossmse_nzlossl1_schcosine_actgelu_normbatch_do0p0_upnearest
+scheduler_factor:
+    value: 0.125
+scheduler_patience:
+    value: 5
+scheduler_type:
+    value: cosine
+sweep_name:
+    value: ae_only_model_a_copy_overnight_1000
+upsample_mode:
+    value: nearest
+weight_decay:
+    value: 0.0001

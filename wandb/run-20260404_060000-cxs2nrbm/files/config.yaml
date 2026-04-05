@@ -1,0 +1,124 @@
+_wandb:
+    value:
+        cli_version: 0.25.1
+        e:
+            wmvxc10439mnquq8t1hqn2xiojimt91t:
+                args:
+                    - --count
+                    - "500"
+                    - --seed
+                    - "42"
+                    - --sweep-name
+                    - ddm_kandidat1_block1_refine
+                codePath: my_code/intermediate_model/ddm_sweep_kandidat1_block1.py
+                codePathLocal: my_code/intermediate_model/ddm_sweep_kandidat1_block1.py
+                cpu_count: 128
+                cpu_count_logical: 128
+                cudaVersion: "13.0"
+                disk:
+                    /:
+                        total: "10737418240"
+                        used: "8081620992"
+                email: pdeboer@ethz.ch
+                executable: /cluster/home/pdeboer/myenv/bin/python3
+                git:
+                    commit: 2e8cc2aee31b7c7e1e971606b4e47129f3005e4f
+                    remote: https://github.com/Pierrickethz/thesis.git
+                gpu: NVIDIA GeForce RTX 4090
+                gpu_count: 1
+                gpu_nvidia:
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-c2695612-5220-8893-236f-5b22c71d4a4a
+                host: eu-g6-029
+                memory:
+                    total: "403001565184"
+                os: Linux-5.15.0-171-generic-x86_64-with-glibc2.35
+                program: /cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py
+                python: CPython 3.10.13
+                root: /cluster/home/pdeboer/thesis
+                slurm:
+                    cluster_name: euler-24-production
+                    conf: /cluster/slurm/adm/etc/slurm.conf
+                    cpus_on_node: "4"
+                    cpus_per_task: "4"
+                    export_env: ALL,OMP_NUM_THREADS=4
+                    get_user_env: "1"
+                    gpus: nvidia_geforce_rtx_4090:1
+                    gpus_on_node: "1"
+                    gtids: "0"
+                    job_account: gpuhe/es_fuge
+                    job_cpus_per_node: "4"
+                    job_end_time: "1775304816"
+                    job_gid: "465711"
+                    job_gpus: "4"
+                    job_id: "62280052"
+                    job_name: euler-tunnel
+                    job_nodelist: eu-g6-029
+                    job_num_nodes: "1"
+                    job_partition: gpuhe.24h
+                    job_qos: es_fuge/gpuhe/24
+                    job_start_time: "1775247216"
+                    job_uid: "562386"
+                    job_user: pdeboer
+                    jobid: "62280052"
+                    localid: "0"
+                    mem_per_cpu: "8192"
+                    nnodes: "1"
+                    nodeid: "0"
+                    nodelist: eu-g6-029
+                    oom_kill_step: "0"
+                    prio_process: "0"
+                    procid: "0"
+                    script_context: prolog_task
+                    submit_dir: /cluster/home/pdeboer
+                    submit_host: eu-login-11
+                    task_pid: "1354291"
+                    tasks_per_node: "1"
+                    topology_addr: .euler_rtx4090_lca_ib.eu-g6-029
+                    topology_addr_pattern: switch.switch.node
+                    tres_per_task: cpu=4
+                startedAt: "2026-04-04T04:00:00.228619Z"
+                writerId: wmvxc10439mnquq8t1hqn2xiojimt91t
+        m: []
+        python_version: 3.10.13
+        t:
+            "1":
+                - 1
+            "2":
+                - 1
+            "3":
+                - 2
+                - 13
+                - 16
+                - 62
+            "4": 3.10.13
+            "5": 0.25.1
+            "10":
+                - 20
+            "12": 0.25.1
+            "13": linux-x86_64
+ae_checkpoint_tag:
+    value: AE_kandidat1
+ae_source_run_tag:
+    value: ch24-40-64_lr2e-3_bs16_nzt0p02_nzw0p005_ep90_gc0p5_wd1e-6_lossl1_nzlossmse_schcosine_actleaky_relu_normnone_do0p0_upbilinear
+end_x:
+    value: 0.0085
+epochs:
+    value: 294
+fraction:
+    value: 100
+lr:
+    value: 0.00041476
+model_checkpoint_tag:
+    value: spatial16x16x4_AE_kandidat1_lr4e-4_ep294_endx0p0085
+run_tag:
+    value: lr4e-4_ep294_endx0p0085
+seed:
+    value: 42
+sweep_name:
+    value: ddm_kandidat1_block1_refine
+t:
+    value: 150

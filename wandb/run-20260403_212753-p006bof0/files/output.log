@@ -1,0 +1,42 @@
+AE ist bereits trainiert: /cluster/home/pdeboer/thesis/my_code/checkpoints/model_a_candidates/sdf_ae_AE_kandidat1.pt
+1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 261, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 216, in main
+    model_a.main(prepared_a)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_kandidat1.py", line 68, in main
+    run_with_candidate(globals(), prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_candidate_base.py", line 189, in run_with_candidate
+    base_model.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 457, in main
+    history = train_or_load_model_latent(
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 275, in train_or_load_model_latent
+    total_loss.backward()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/_tensor.py", line 630, in backward
+    torch.autograd.backward(
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/autograd/__init__.py", line 364, in backward
+    _engine_run_backward(
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/autograd/graph.py", line 865, in _engine_run_backward
+    return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 261, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 216, in main
+    model_a.main(prepared_a)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_kandidat1.py", line 68, in main
+    run_with_candidate(globals(), prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_candidate_base.py", line 189, in run_with_candidate
+    base_model.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 457, in main
+    history = train_or_load_model_latent(
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 275, in train_or_load_model_latent
+    total_loss.backward()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/_tensor.py", line 630, in backward
+    torch.autograd.backward(
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/autograd/__init__.py", line 364, in backward
+    _engine_run_backward(
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/autograd/graph.py", line 865, in _engine_run_backward
+    return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+KeyboardInterrupt

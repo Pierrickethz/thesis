@@ -1,0 +1,164 @@
+_wandb:
+    value:
+        cli_version: 0.25.1
+        e:
+            6cu1q6h72snbvd69g3ntwedalfxs402n:
+                args:
+                    - --count
+                    - "200"
+                    - --seed
+                    - "42"
+                    - --device
+                    - cpu
+                    - --sweep-name
+                    - ddm_model_a_alpha_focus_200
+                    - --wandb-project
+                    - model_a_ddm_alpha_focus
+                    - --wandb-group
+                    - model_a_ddm_alpha_focus_200
+                codePath: my_code/intermediate_model/ddm_sweep_model_a_alpha_focus.py
+                codePathLocal: my_code/intermediate_model/ddm_sweep_model_a_alpha_focus.py
+                cpu_count: 128
+                cpu_count_logical: 128
+                cudaVersion: "13.0"
+                disk:
+                    /:
+                        total: "10737418240"
+                        used: "8081358848"
+                email: pdeboer@ethz.ch
+                executable: /cluster/home/pdeboer/myenv/bin/python3
+                git:
+                    commit: e60db696865df49777443c4605ee3ae588297937
+                    remote: https://github.com/Pierrickethz/thesis.git
+                gpu: NVIDIA GeForce RTX 4090
+                gpu_count: 1
+                gpu_nvidia:
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-fa9b1647-4e3a-2d17-0824-78ddda8cb0a2
+                host: eu-g6-026
+                memory:
+                    total: "403001593856"
+                os: Linux-5.15.0-171-generic-x86_64-with-glibc2.35
+                program: /cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_model_a_alpha_focus.py
+                python: CPython 3.10.13
+                root: /cluster/home/pdeboer/thesis
+                slurm:
+                    cluster_name: euler-24-production
+                    conf: /cluster/slurm/adm/etc/slurm.conf
+                    cpus_on_node: "4"
+                    cpus_per_task: "4"
+                    export_env: ALL,OMP_NUM_THREADS=4
+                    get_user_env: "1"
+                    gpus: nvidia_geforce_rtx_4090:1
+                    gpus_on_node: "1"
+                    gtids: "0"
+                    job_account: gpuhe/es_fuge
+                    job_cpus_per_node: "4"
+                    job_end_time: "1775431382"
+                    job_gid: "465711"
+                    job_gpus: "7"
+                    job_id: "62419876"
+                    job_name: euler-tunnel
+                    job_nodelist: eu-g6-026
+                    job_num_nodes: "1"
+                    job_partition: gpuhe.24h
+                    job_qos: es_fuge/gpuhe/24
+                    job_start_time: "1775373782"
+                    job_uid: "562386"
+                    job_user: pdeboer
+                    jobid: "62419876"
+                    localid: "0"
+                    mem_per_cpu: "8192"
+                    nnodes: "1"
+                    nodeid: "0"
+                    nodelist: eu-g6-026
+                    oom_kill_step: "0"
+                    prio_process: "0"
+                    procid: "0"
+                    script_context: prolog_task
+                    submit_dir: /cluster/home/pdeboer
+                    submit_host: eu-login-37
+                    task_pid: "3304803"
+                    tasks_per_node: "1"
+                    topology_addr: .euler_rtx4090_lca_ib.eu-g6-026
+                    topology_addr_pattern: switch.switch.node
+                    tres_per_task: cpu=4
+                startedAt: "2026-04-05T13:10:19.264573Z"
+                writerId: 6cu1q6h72snbvd69g3ntwedalfxs402n
+        m: []
+        python_version: 3.10.13
+        t:
+            "1":
+                - 1
+            "2":
+                - 1
+            "3":
+                - 2
+                - 13
+                - 16
+                - 62
+            "4": 3.10.13
+            "5": 0.25.1
+            "10":
+                - 20
+            "12": 0.25.1
+            "13": linux-x86_64
+T:
+    value: 175
+ae_checkpoint_path:
+    value: /cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_focus_200/shared_ae/sdf_ae_64x64_spatial16x16x4_v1_basemse_copy.pt
+alpha_loss_type:
+    value: mse
+alpha_loss_weight:
+    value: 0.5
+alpha_penalty_weight:
+    value: 0.0001
+aoa_bias:
+    value: -1.9483206272125244
+aoa_corr:
+    value: 0.17750390556465798
+aoa_mae:
+    value: 2.010728931427002
+aoa_rmse:
+    value: 2.467125974823482
+conditioning_mode:
+    value: zero_alpha_in_c
+contour_extraction_success_rate:
+    value: 1
+ddm_checkpoint_path:
+    value: /cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_focus_200/zero_alpha_in_c_mse_aw0p5_ap0p0001_T175_endx0p007_lr0p00045_ep200_r0/checkpoints/model_a_unet_zero_alpha_in_c_mse_aw0p5_ap0p0001_T175_endx0p007_lr0p00045_ep200_r0.pt
+ddm_test_alpha_loss:
+    value: 1.0387689317975726
+ddm_test_latent_loss:
+    value: 0.00718776455947331
+ddm_test_total_loss:
+    value: 0.2668799894196647
+device:
+    value: cpu
+end_x:
+    value: 0.007
+epochs:
+    value: 200
+fraction:
+    value: 100
+latent_mse:
+    value: 0.0031818169036081857
+lr:
+    value: 0.00045
+n_train_fraction:
+    value: 748
+repeat_index:
+    value: 0
+run_output_dir:
+    value: /cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_focus_200/zero_alpha_in_c_mse_aw0p5_ap0p0001_T175_endx0p007_lr0p00045_ep200_r0/frac100
+run_tag:
+    value: zero_alpha_in_c_mse_aw0p5_ap0p0001_T175_endx0p007_lr0p00045_ep200_r0
+sdf_mae:
+    value: 0.005056228462074484
+sdf_mse:
+    value: 7.240802931067135e-05
+status:
+    value: ok

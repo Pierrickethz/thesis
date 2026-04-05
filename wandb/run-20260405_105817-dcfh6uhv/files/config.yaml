@@ -1,0 +1,96 @@
+_wandb:
+    value:
+        cli_version: 0.25.1
+        e:
+            5obv7p98byv8te17t1wtenks8lc0amvy:
+                args:
+                    - --count
+                    - "5"
+                    - --seed
+                    - "42"
+                    - --sweep-name
+                    - ddm_model_a_alpha_study_test
+                    - --wandb-project
+                    - model_a_ddm_alpha_study
+                    - --wandb-group
+                    - model_a_ddm_alpha_study_test
+                codePath: my_code/intermediate_model/ddm_sweep_model_a_alpha_study.py
+                codePathLocal: my_code/intermediate_model/ddm_sweep_model_a_alpha_study.py
+                email: pdeboer@ethz.ch
+                executable: /cluster/home/pdeboer/myenv/bin/python3
+                git:
+                    commit: 037f6f51345025526ba865e2693d4e383100d6ce
+                    remote: https://github.com/Pierrickethz/thesis.git
+                host: eu-g6-026
+                os: Linux-5.15.0-171-generic-x86_64-with-glibc2.35
+                program: /cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_model_a_alpha_study.py
+                python: CPython 3.10.13
+                root: /cluster/home/pdeboer/thesis
+                startedAt: "2026-04-05T08:58:17.458147Z"
+                writerId: 5obv7p98byv8te17t1wtenks8lc0amvy
+        m: []
+        python_version: 3.10.13
+        t:
+            "1":
+                - 1
+            "2":
+                - 1
+            "3":
+                - 2
+                - 13
+                - 16
+                - 62
+            "4": 3.10.13
+            "5": 0.25.1
+            "10":
+                - 20
+            "12": 0.25.1
+            "13": linux-x86_64
+T:
+    value: 100
+ae_checkpoint_path:
+    value: /cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_study_test/shared_ae/sdf_ae_64x64_spatial16x16x4_v1_basemse_copy.pt
+alpha_loss_weight:
+    value: 0
+alpha_penalty_weight:
+    value: 0
+aoa_bias:
+    value: -283.9099426269531
+aoa_corr:
+    value: 0.024772316596214945
+aoa_mae:
+    value: 283.9099365234375
+aoa_rmse:
+    value: 317.57253108541994
+conditioning_mode:
+    value: no_alpha_input
+contour_extraction_success_rate:
+    value: 1
+ddm_test_alpha_loss:
+    value: 334239.95
+ddm_test_latent_loss:
+    value: 1.005346361228398
+ddm_test_total_loss:
+    value: 83560.99263392857
+end_x:
+    value: 0.0085
+epochs:
+    value: 160
+fraction:
+    value: 100
+latent_mse:
+    value: 2.130495589120047
+lr:
+    value: 0.0003
+n_train_fraction:
+    value: 748
+run_output_dir:
+    value: /cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_study_test/no_alpha_input_aw0p0_ap0p0_T100_endx0p0085_lr3e-4_ep160/frac100
+run_tag:
+    value: no_alpha_input_aw0p0_ap0p0_T100_endx0p0085_lr3e-4_ep160
+sdf_mae:
+    value: 0.05513933428696224
+sdf_mse:
+    value: 0.005098852701485157
+status:
+    value: ok

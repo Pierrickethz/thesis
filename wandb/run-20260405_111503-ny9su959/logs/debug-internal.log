@@ -1,0 +1,19 @@
+{"time":"2026-04-05T11:15:03.560892217+02:00","level":"INFO","msg":"wandb-core"}
+{"time":"2026-04-05T11:15:03.561317087+02:00","level":"INFO","msg":"stream: starting","core version":"0.25.1"}
+{"time":"2026-04-05T11:15:03.852644004+02:00","level":"INFO","msg":"stream: created new stream","id":"ny9su959"}
+{"time":"2026-04-05T11:15:03.852705014+02:00","level":"INFO","msg":"handler: started"}
+{"time":"2026-04-05T11:15:03.853713594+02:00","level":"INFO","msg":"stream: started"}
+{"time":"2026-04-05T11:15:03.853729694+02:00","level":"INFO","msg":"writer: started","stream_id":"ny9su959"}
+{"time":"2026-04-05T11:15:03.853758064+02:00","level":"INFO","msg":"sender: started"}
+{"time":"2026-04-05T11:15:04.463876593+02:00","level":"INFO","msg":"flowcontrol: backed up, offloading to disk","recordNumber":36}
+{"time":"2026-04-05T11:15:04.621500917+02:00","level":"INFO","msg":"filestream: sending request","total_files":1}
+{"time":"2026-04-05T11:15:04.622017087+02:00","level":"INFO","msg":"flowcontrol: unblocked","totalOffloaded":2}
+{"time":"2026-04-05T11:15:04.946765798+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-05T11:15:05.333041637+02:00","level":"INFO","msg":"fileTransfer: Close: file transfer manager closed"}
+{"time":"2026-04-05T11:15:05.333245487+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"history_offset":0,"history_lines":1,"uploaded_len":4,"complete":true,"exit_code":0}
+{"time":"2026-04-05T11:15:05.579066947+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-05T11:15:05.580666246+02:00","level":"INFO","msg":"handler: operation stats","stats":{}}
+{"time":"2026-04-05T11:15:05.585632744+02:00","level":"INFO","msg":"stream: closing"}
+{"time":"2026-04-05T11:15:05.585655944+02:00","level":"INFO","msg":"handler: closed"}
+{"time":"2026-04-05T11:15:05.585712464+02:00","level":"INFO","msg":"sender: closed"}
+{"time":"2026-04-05T11:15:05.585723454+02:00","level":"INFO","msg":"stream: closed"}

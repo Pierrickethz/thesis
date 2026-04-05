@@ -1,0 +1,62 @@
+AE ist bereits trainiert: /cluster/home/pdeboer/thesis/my_code/checkpoints/model_a_candidates/sdf_ae_AE_kandidat1.pt
+1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 261, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 216, in main
+    model_a.main(prepared_a)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_kandidat1.py", line 68, in main
+    run_with_candidate(globals(), prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_candidate_base.py", line 189, in run_with_candidate
+    base_model.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 457, in main
+    history = train_or_load_model_latent(
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 248, in train_or_load_model_latent
+    for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 741, in __next__
+    data = self._next_data()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 801, in _next_data
+    data = self._dataset_fetcher.fetch(index)  # may raise StopIteration
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/fetch.py", line 57, in fetch
+    return self.collate_fn(data)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 401, in default_collate
+    return collate(batch, collate_fn_map=default_collate_fn_map)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 214, in collate
+    return [
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 215, in <listcomp>
+    collate(samples, collate_fn_map=collate_fn_map)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 155, in collate
+    return collate_fn_map[elem_type](batch, collate_fn_map=collate_fn_map)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 275, in collate_tensor_fn
+    return torch.stack(batch, 0, out=out)
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 261, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 216, in main
+    model_a.main(prepared_a)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_kandidat1.py", line 68, in main
+    run_with_candidate(globals(), prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_candidate_base.py", line 189, in run_with_candidate
+    base_model.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 457, in main
+    history = train_or_load_model_latent(
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 248, in train_or_load_model_latent
+    for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 741, in __next__
+    data = self._next_data()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/dataloader.py", line 801, in _next_data
+    data = self._dataset_fetcher.fetch(index)  # may raise StopIteration
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/fetch.py", line 57, in fetch
+    return self.collate_fn(data)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 401, in default_collate
+    return collate(batch, collate_fn_map=default_collate_fn_map)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 214, in collate
+    return [
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 215, in <listcomp>
+    collate(samples, collate_fn_map=collate_fn_map)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 155, in collate
+    return collate_fn_map[elem_type](batch, collate_fn_map=collate_fn_map)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/utils/data/_utils/collate.py", line 275, in collate_tensor_fn
+    return torch.stack(batch, 0, out=out)
+KeyboardInterrupt

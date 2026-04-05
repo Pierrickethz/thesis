@@ -1,0 +1,30 @@
+{"time":"2026-04-03T01:26:18.661216135+02:00","level":"INFO","msg":"wandb-core"}
+{"time":"2026-04-03T01:26:18.661831706+02:00","level":"INFO","msg":"stream: starting","core version":"0.25.1"}
+{"time":"2026-04-03T01:26:18.955054764+02:00","level":"INFO","msg":"stream: created new stream","id":"n6h821zv"}
+{"time":"2026-04-03T01:26:18.955127345+02:00","level":"INFO","msg":"handler: started"}
+{"time":"2026-04-03T01:26:18.956171746+02:00","level":"INFO","msg":"stream: started"}
+{"time":"2026-04-03T01:26:18.956198256+02:00","level":"INFO","msg":"writer: started","stream_id":"n6h821zv"}
+{"time":"2026-04-03T01:26:18.956222466+02:00","level":"INFO","msg":"sender: started"}
+{"time":"2026-04-03T01:26:19.637036791+02:00","level":"INFO","msg":"filestream: sending request","total_files":1,"console_offset":0,"console_lines":1}
+{"time":"2026-04-03T01:26:19.863054995+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:26:34.6372222+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":0,"events_lines":2,"console_offset":1,"console_lines":10,"uploaded_len":2}
+{"time":"2026-04-03T01:26:34.859973049+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:26:49.6377951+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":2,"events_lines":2,"console_offset":11,"console_lines":10}
+{"time":"2026-04-03T01:26:49.912478429+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:27:04.637660596+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":4,"events_lines":2,"console_offset":21,"console_lines":5}
+{"time":"2026-04-03T01:27:04.876121609+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:27:19.637593621+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":6,"events_lines":2,"console_offset":25,"console_lines":1}
+{"time":"2026-04-03T01:27:19.858321506+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:27:34.637199114+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":8,"events_lines":2,"console_offset":25,"console_lines":1}
+{"time":"2026-04-03T01:27:57.221943384+02:00","level":"INFO","msg":"fileTransfer: Close: file transfer manager closed"}
+{"time":"2026-04-03T01:28:34.758025232+02:00","level":"INFO","msg":"api: retrying HTTP error","status":502,"url":"https://api.wandb.ai/files/pdeboer-eth-z-rich/model_a_copy_ae_sweep/n6h821zv/file_stream","body":"\n<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>502 Server Error</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Server Error</h1>\n<h2>The server encountered a temporary error and could not complete your request.<p>Please try again in 30 seconds.</h2>\n<h2></h2>\n</body></html>\n"}
+{"time":"2026-04-03T01:28:37.324326874+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:28:37.324490534+02:00","level":"INFO","msg":"filestream: sending request","total_files":0}
+{"time":"2026-04-03T01:28:37.53262273+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:28:37.532919+02:00","level":"INFO","msg":"filestream: sending request","total_files":4,"history_offset":0,"history_lines":1,"events_offset":10,"events_lines":2,"console_offset":25,"console_lines":137,"uploaded_len":3,"complete":true,"exit_code":0}
+{"time":"2026-04-03T01:28:37.767962357+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T01:28:37.76954551+02:00","level":"INFO","msg":"handler: operation stats","stats":{}}
+{"time":"2026-04-03T01:28:37.774460958+02:00","level":"INFO","msg":"stream: closing"}
+{"time":"2026-04-03T01:28:37.774486628+02:00","level":"INFO","msg":"handler: closed"}
+{"time":"2026-04-03T01:28:37.775167629+02:00","level":"INFO","msg":"sender: closed"}
+{"time":"2026-04-03T01:28:37.775199009+02:00","level":"INFO","msg":"stream: closed"}

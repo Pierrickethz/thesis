@@ -1,0 +1,21 @@
+2026-04-03 07:26:58,720 INFO    MainThread:857260 [wandb_init.py:setup_run_log_directory():717] Logging user logs to /cluster/home/pdeboer/thesis/wandb/run-20260403_072658-zoo9lmwq/logs/debug.log
+2026-04-03 07:26:58,720 INFO    MainThread:857260 [wandb_init.py:setup_run_log_directory():718] Logging internal logs to /cluster/home/pdeboer/thesis/wandb/run-20260403_072658-zoo9lmwq/logs/debug-internal.log
+2026-04-03 07:26:58,720 INFO    MainThread:857260 [wandb_init.py:init():844] calling init triggers
+2026-04-03 07:26:58,720 INFO    MainThread:857260 [wandb_init.py:init():849] wandb.init called with sweep_config: {}
+config: {'channels': (24, 40, 64), 'lr': 0.002, 'batch_size': 96, 'near_zero_threshold': 0.0125, 'near_zero_weight': 0.01, 'epochs': 210, 'grad_clip': 1.0, 'weight_decay': 0.001, 'loss_type': 'l1', 'near_zero_loss_type': 'mse', 'scheduler_type': 'cosine', 'scheduler_patience': 20, 'scheduler_factor': 0.25, 'early_stopping_patience': None, 'min_delta': 0.0001, 'activation': 'gelu', 'norm_type': 'group', 'dropout': 0.125, 'upsample_mode': 'nearest', 'run_tag': 'ch24-40-64_lr2e-3_bs96_nzt0p0125_nzw0p01_ep210_gc1p0_wd1e-3_lossl1_nzlossmse_schcosine_actgelu_normgroup_do0p125_upnearest', 'fraction': 100, 'latent_h': 16, 'latent_w': 16, 'latent_channels': 4, 'sweep_name': 'ae_only_model_a_copy_overnight_1000', 'batch_size_configs': None, 'batch_index': 0, 'batch_count': 1, 'batch_start': 0, 'batch_end': 1000, '_wandb': {}}
+2026-04-03 07:26:58,720 INFO    MainThread:857260 [wandb_init.py:init():892] starting backend
+2026-04-03 07:26:58,720 INFO    MainThread:857260 [wandb_init.py:init():895] sending inform_init request
+2026-04-03 07:26:58,722 INFO    MainThread:857260 [wandb_init.py:init():903] backend started and connected
+2026-04-03 07:26:58,723 INFO    MainThread:857260 [wandb_init.py:init():973] updated telemetry
+2026-04-03 07:26:58,735 INFO    MainThread:857260 [wandb_init.py:init():997] communicating run to backend with 90.0 second timeout
+2026-04-03 07:26:59,392 INFO    MainThread:857260 [wandb_init.py:init():1042] starting run threads in backend
+2026-04-03 07:26:59,570 INFO    MainThread:857260 [wandb_run.py:_console_start():2524] atexit reg
+2026-04-03 07:26:59,571 INFO    MainThread:857260 [wandb_run.py:_redirect():2373] redirect: wrap_raw
+2026-04-03 07:26:59,571 INFO    MainThread:857260 [wandb_run.py:_redirect():2442] Wrapping output streams.
+2026-04-03 07:26:59,571 INFO    MainThread:857260 [wandb_run.py:_redirect():2465] Redirects installed.
+2026-04-03 07:26:59,572 INFO    MainThread:857260 [wandb_init.py:init():1082] run started, returning control to user process
+2026-04-03 07:28:21,391 INFO    MainThread:857260 [wandb_run.py:_finish():2291] finishing run pdeboer-eth-z-rich/model_a_copy_ae_sweep/zoo9lmwq
+2026-04-03 07:28:21,392 INFO    MainThread:857260 [wandb_run.py:_atexit_cleanup():2490] got exitcode: 0
+2026-04-03 07:28:21,392 INFO    MainThread:857260 [wandb_run.py:_restore():2472] restore
+2026-04-03 07:28:21,393 INFO    MainThread:857260 [wandb_run.py:_restore():2478] restore done
+2026-04-03 07:28:22,737 INFO    MainThread:857260 [wandb_run.py:_footer_sync_info():3868] logging synced files

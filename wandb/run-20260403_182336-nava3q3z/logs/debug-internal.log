@@ -1,0 +1,27 @@
+{"time":"2026-04-03T18:23:36.31531786+02:00","level":"INFO","msg":"wandb-core"}
+{"time":"2026-04-03T18:23:36.315994211+02:00","level":"INFO","msg":"stream: starting","core version":"0.25.1"}
+{"time":"2026-04-03T18:23:36.613421948+02:00","level":"INFO","msg":"stream: created new stream","id":"nava3q3z"}
+{"time":"2026-04-03T18:23:36.613512858+02:00","level":"INFO","msg":"handler: started"}
+{"time":"2026-04-03T18:23:36.61463135+02:00","level":"INFO","msg":"stream: started"}
+{"time":"2026-04-03T18:23:36.61466958+02:00","level":"INFO","msg":"writer: started","stream_id":"nava3q3z"}
+{"time":"2026-04-03T18:23:36.61469502+02:00","level":"INFO","msg":"sender: started"}
+{"time":"2026-04-03T18:23:37.232178591+02:00","level":"INFO","msg":"filestream: sending request","total_files":1,"console_offset":0,"console_lines":1}
+{"time":"2026-04-03T18:23:37.456895909+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:23:52.233085633+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":0,"events_lines":2,"console_offset":1,"console_lines":1,"uploaded_len":2}
+{"time":"2026-04-03T18:23:52.520928648+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:24:07.232888531+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":2,"events_lines":2,"console_offset":1,"console_lines":1}
+{"time":"2026-04-03T18:24:07.516430711+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:24:22.232524884+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":4,"events_lines":2,"console_offset":1,"console_lines":1}
+{"time":"2026-04-03T18:24:22.468498506+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:24:37.232775375+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":6,"events_lines":2,"console_offset":1,"console_lines":1}
+{"time":"2026-04-03T18:24:37.456385601+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:24:52.232555192+02:00","level":"INFO","msg":"filestream: sending request","total_files":2,"events_offset":8,"events_lines":2,"console_offset":1,"console_lines":88}
+{"time":"2026-04-03T18:24:52.461778945+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:24:55.777631013+02:00","level":"INFO","msg":"fileTransfer: Close: file transfer manager closed"}
+{"time":"2026-04-03T18:24:55.777988403+02:00","level":"INFO","msg":"filestream: sending request","total_files":3,"history_offset":0,"history_lines":1,"console_offset":89,"console_lines":50,"uploaded_len":3,"complete":true,"exit_code":0}
+{"time":"2026-04-03T18:24:56.037598215+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
+{"time":"2026-04-03T18:24:56.039112277+02:00","level":"INFO","msg":"handler: operation stats","stats":{}}
+{"time":"2026-04-03T18:24:56.043818963+02:00","level":"INFO","msg":"stream: closing"}
+{"time":"2026-04-03T18:24:56.043834743+02:00","level":"INFO","msg":"handler: closed"}
+{"time":"2026-04-03T18:24:56.044266923+02:00","level":"INFO","msg":"sender: closed"}
+{"time":"2026-04-03T18:24:56.044277103+02:00","level":"INFO","msg":"stream: closed"}

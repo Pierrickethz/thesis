@@ -1,0 +1,36 @@
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ae_sweep_model_a_copy.py", line 573, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ae_sweep_model_a_copy.py", line 539, in main
+    model_a.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_copy.py", line 440, in main
+    ).to(device)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1381, in to
+    return self._apply(convert)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 933, in _apply
+    module._apply(fn)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 933, in _apply
+    module._apply(fn)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 964, in _apply
+    param_applied = fn(param)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1367, in convert
+    return t.to(
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ae_sweep_model_a_copy.py", line 573, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ae_sweep_model_a_copy.py", line 539, in main
+    model_a.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_copy.py", line 440, in main
+    ).to(device)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1381, in to
+    return self._apply(convert)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 933, in _apply
+    module._apply(fn)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 933, in _apply
+    module._apply(fn)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 964, in _apply
+    param_applied = fn(param)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1367, in convert
+    return t.to(
+KeyboardInterrupt

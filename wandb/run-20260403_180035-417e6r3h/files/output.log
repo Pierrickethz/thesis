@@ -1,0 +1,46 @@
+AE ist bereits trainiert: /cluster/home/pdeboer/thesis/my_code/checkpoints/model_a_candidates/sdf_ae_AE_kandidat1.pt
+1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 261, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 216, in main
+    model_a.main(prepared_a)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_kandidat1.py", line 68, in main
+    run_with_candidate(globals(), prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_candidate_base.py", line 189, in run_with_candidate
+    base_model.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 457, in main
+    history = train_or_load_model_latent(
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 277, in train_or_load_model_latent
+    opt.step()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/optimizer.py", line 526, in wrapper
+    out = func(*args, **kwargs)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/optimizer.py", line 81, in _use_grad
+    ret = func(*args, **kwargs)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/adam.py", line 238, in step
+    has_complex = self._init_group(
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/adam.py", line 192, in _init_group
+    exp_avg_sqs.append(state["exp_avg_sq"])
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 261, in <module>
+    main()
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/ddm_sweep_kandidat1_block1.py", line 216, in main
+    model_a.main(prepared_a)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_kandidat1.py", line 68, in main
+    run_with_candidate(globals(), prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a_candidate_base.py", line 189, in run_with_candidate
+    base_model.main(prepared)
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 457, in main
+    history = train_or_load_model_latent(
+  File "/cluster/home/pdeboer/thesis/my_code/intermediate_model/models/model_a.py", line 277, in train_or_load_model_latent
+    opt.step()
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/optimizer.py", line 526, in wrapper
+    out = func(*args, **kwargs)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/optimizer.py", line 81, in _use_grad
+    ret = func(*args, **kwargs)
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/adam.py", line 238, in step
+    has_complex = self._init_group(
+  File "/cluster/home/pdeboer/myenv/lib/python3.10/site-packages/torch/optim/adam.py", line 192, in _init_group
+    exp_avg_sqs.append(state["exp_avg_sq"])
+KeyboardInterrupt

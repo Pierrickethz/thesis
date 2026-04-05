@@ -1,0 +1,9 @@
+Epoch    1 | train 2.626800e-03 | val 2.197755e-03 | base 2.104464e-03 | near0 3.109707e-03
+Epoch   10 | train 1.699761e-03 | val 1.418120e-03 | base 1.375351e-03 | near0 1.425638e-03
+Epoch   20 | train 6.923383e-04 | val 2.577291e-04 | base 2.511376e-04 | near0 2.197156e-04
+Epoch   30 | train 4.559518e-04 | val 1.698077e-04 | base 1.674256e-04 | near0 7.940311e-05
+Epoch   40 | train 3.909114e-04 | val 1.279339e-04 | base 1.260235e-04 | near0 6.367865e-05
+Epoch   50 | train 3.747454e-04 | val 1.444210e-04 | base 1.410039e-04 | near0 1.139061e-04
+Epoch   60 | train 3.218627e-04 | val 1.026924e-04 | base 1.011636e-04 | near0 5.095844e-05
+Epoch   70 | train 2.958655e-04 | val 6.816383e-05 | base 6.739220e-05 | near0 2.572103e-05
+Epoch   80 | train 2.810410e-04 | val 5.615052e-05 | base 5.552070e-05 | near0 2.099383e-05

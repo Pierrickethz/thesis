@@ -1,0 +1,21 @@
+2026-04-05 14:43:25,776 INFO    MainThread:3384262 [wandb_init.py:setup_run_log_directory():717] Logging user logs to /cluster/home/pdeboer/thesis/wandb/run-20260405_144325-56y7ppvy/logs/debug.log
+2026-04-05 14:43:25,776 INFO    MainThread:3384262 [wandb_init.py:setup_run_log_directory():718] Logging internal logs to /cluster/home/pdeboer/thesis/wandb/run-20260405_144325-56y7ppvy/logs/debug-internal.log
+2026-04-05 14:43:25,777 INFO    MainThread:3384262 [wandb_init.py:init():844] calling init triggers
+2026-04-05 14:43:25,777 INFO    MainThread:3384262 [wandb_init.py:init():849] wandb.init called with sweep_config: {}
+config: {'status': 'ok', 'fraction': 100, 'n_train_fraction': 748, 'device': 'cpu', 'ae_checkpoint_path': '/cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_focus_200/shared_ae/sdf_ae_64x64_spatial16x16x4_v1_basemse_copy.pt', 'ddm_checkpoint_path': '/cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_focus_200/zero_alpha_in_c_mse_aw0p5_ap1e-05_T175_endx0p0065_lr0p00035_ep200_r2/checkpoints/model_a_unet_zero_alpha_in_c_mse_aw0p5_ap1e-05_T175_endx0p0065_lr0p00035_ep200_r2.pt', 'conditioning_mode': 'zero_alpha_in_c', 'alpha_loss_type': 'mse', 'alpha_loss_weight': 0.5, 'alpha_penalty_weight': 1e-05, 'T': 175, 'end_x': 0.0065, 'lr': 0.00035, 'epochs': 200, 'repeat_index': 2, 'run_tag': 'zero_alpha_in_c_mse_aw0p5_ap1e-05_T175_endx0p0065_lr0p00035_ep200_r2', 'latent_mse': 0.005961191481245415, 'sdf_mse': 0.00010369543701277248, 'sdf_mae': 0.0060488069696085795, 'aoa_mae': 2.066503129686628, 'aoa_rmse': 2.563830837551728, 'aoa_bias': -1.9363774061203003, 'aoa_corr': -0.1173384110261393, 'contour_extraction_success_rate': 1.0, 'ddm_test_total_loss': 0.22226426899433135, 'ddm_test_latent_loss': 0.0068719199858605865, 'ddm_test_alpha_loss': 0.8615693994930812, 'run_output_dir': '/cluster/home/pdeboer/thesis/outputs/model_a/ddm_sweeps/ddm_model_a_alpha_focus_200/zero_alpha_in_c_mse_aw0p5_ap1e-05_T175_endx0p0065_lr0p00035_ep200_r2/frac100', '_wandb': {}}
+2026-04-05 14:43:25,777 INFO    MainThread:3384262 [wandb_init.py:init():892] starting backend
+2026-04-05 14:43:25,777 INFO    MainThread:3384262 [wandb_init.py:init():895] sending inform_init request
+2026-04-05 14:43:25,779 INFO    MainThread:3384262 [wandb_init.py:init():903] backend started and connected
+2026-04-05 14:43:25,780 INFO    MainThread:3384262 [wandb_init.py:init():973] updated telemetry
+2026-04-05 14:43:25,792 INFO    MainThread:3384262 [wandb_init.py:init():997] communicating run to backend with 90.0 second timeout
+2026-04-05 14:43:26,457 INFO    MainThread:3384262 [wandb_init.py:init():1042] starting run threads in backend
+2026-04-05 14:43:26,631 INFO    MainThread:3384262 [wandb_run.py:_console_start():2524] atexit reg
+2026-04-05 14:43:26,631 INFO    MainThread:3384262 [wandb_run.py:_redirect():2373] redirect: wrap_raw
+2026-04-05 14:43:26,632 INFO    MainThread:3384262 [wandb_run.py:_redirect():2442] Wrapping output streams.
+2026-04-05 14:43:26,632 INFO    MainThread:3384262 [wandb_run.py:_redirect():2465] Redirects installed.
+2026-04-05 14:43:26,633 INFO    MainThread:3384262 [wandb_init.py:init():1082] run started, returning control to user process
+2026-04-05 14:43:26,641 INFO    MainThread:3384262 [wandb_run.py:_finish():2291] finishing run pdeboer-eth-z-rich/model_a_ddm_alpha_focus/56y7ppvy
+2026-04-05 14:43:26,641 INFO    MainThread:3384262 [wandb_run.py:_atexit_cleanup():2490] got exitcode: 0
+2026-04-05 14:43:26,641 INFO    MainThread:3384262 [wandb_run.py:_restore():2472] restore
+2026-04-05 14:43:26,642 INFO    MainThread:3384262 [wandb_run.py:_restore():2478] restore done
+2026-04-05 14:43:28,050 INFO    MainThread:3384262 [wandb_run.py:_footer_sync_info():3868] logging synced files
