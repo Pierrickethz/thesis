@@ -11,8 +11,17 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from .components import SDF, sampler2D_a, unet2D_a
-from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+if __package__:
+    from .components import SDF, sampler2D_a, unet2D_a
+    from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+else:
+    import sys
+
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from components import SDF, sampler2D_a, unet2D_a
+    from metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
 
 
 class Tee:

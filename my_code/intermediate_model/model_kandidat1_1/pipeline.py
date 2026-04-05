@@ -5,7 +5,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .components import SDF
+if __package__:
+    from .components import SDF
+    from . import model
+else:
+    import sys
+
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from components import SDF
+    import model
 
 
 fractions = [100]
@@ -248,6 +258,7 @@ def ensure_dir(path: Path) -> Path:
 
 
 def prepare_data_a():
+    model.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_a / "train_test_val_airfoils.pkl")
 
@@ -299,3 +310,34 @@ def prepare_data_a():
             "test": test_pairs["num_pairs"],
         },
     }
+
+
+def main():
+    prepared_a = prepare_data_a()
+
+    for fraction in fractions:
+        print(f"\nRunning isolated Kandidat 1 fraction {fraction}%")
+        model.DATA_DIR = str(data_dir_a)
+        model.CACHE_DIR = str(cache_dir_a)
+        model.TRAIN_FRACTION = fraction
+        model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
+        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "model_kandidat1_1")
+        model.SEED = seed
+        model.BATCH_SIZE = batch_size
+        model.H = H
+        model.W = W
+        model.T = t_a
+        model.CLAMP = clamp
+        model.PAD_X_FRAC = pad_x_frac
+        model.PAD_Y_FRAC = pad_y_frac
+        model.FORCE_TRAIN = True
+        model.SAVE_TRAINING_PLOTS = False
+        model.SAVE_DIFFUSION_PLOTS = False
+        model.SAVE_AE_CHECKPOINT = True
+        model.SAVE_DIFFUSION_CHECKPOINT = True
+        model.main(prepared_a)
+        print(f"Isolated Kandidat 1 output: {Path(model.OUTPUT_DIR)}")
+
+
+if __name__ == "__main__":
+    main()
