@@ -1,6 +1,15 @@
 from pathlib import Path
 
-from my_code.intermediate_model.model_kandidat1_1 import model, pipeline
+if __package__:
+    from . import model, pipeline
+else:
+    import sys
+
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    import model
+    import pipeline
 
 
 fractions = [100]
