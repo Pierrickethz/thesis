@@ -41,10 +41,10 @@ output_root_a = repo_root / "outputs" / "model_kandidat1_1"
 force_train = True
 
 batch_size = 32
-epochs = 160
-epochs_a = 160
+epochs = 200
+epochs_a = 200
 t_a = 150
-lr = 3e-4
+lr = 4e-4
 H = 64
 W = 64
 T = 150
@@ -332,7 +332,7 @@ def main():
         model.PAD_Y_FRAC = pad_y_frac
         model.FORCE_TRAIN = True
         model.SAVE_TRAINING_PLOTS = False
-        model.SAVE_DIFFUSION_PLOTS = False
+        model.SAVE_DIFFUSION_PLOTS = True
         model.SAVE_AE_CHECKPOINT = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
         model.main(prepared_a)

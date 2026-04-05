@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
@@ -94,8 +95,8 @@ CACHE_DIR = None
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-EPOCHS = 258
-LR = 4.1756e-4
+EPOCHS = 200
+LR = 4e-4
 H = 64
 W = 64
 T = 150
@@ -106,37 +107,41 @@ FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = True
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
-SAVE_AE_CHECKPOINT = False
-SAVE_DIFFUSION_CHECKPOINT = False
-MODEL_A_NEW_CHECKPOINT_TAG = "spatial16x16x4_AE_kandidat1_lr4e-4_ep258_endx0p00843"
+SAVE_AE_CHECKPOINT = True
+SAVE_DIFFUSION_CHECKPOINT = True
+MODEL_A_NEW_CHECKPOINT_TAG = "model_kandidat1_1_no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0065_lr4e-4_ep200"
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 8.43e-3
+A_NEW_END_X = 6.5e-3
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
+
+CONDITIONING_MODE = "no_alpha_anywhere"
+ALPHA_LOSS_WEIGHT = 0.5
+ALPHA_PENALTY_WEIGHT = 0.0
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
 SDF_AE_LATENT_CHANNELS = 4
-SDF_AE_CHANNELS = (24, 40, 64)
-SDF_AE_EPOCHS = 90
-SDF_AE_BATCH_SIZE = 16
-SDF_AE_LR = 2e-3
-SDF_AE_GRAD_CLIP = 0.5
-SDF_AE_WEIGHT_DECAY = 1e-6
-SDF_AE_CHECKPOINT_TAG = "AE_kandidat1"
-SDF_AE_NEAR_ZERO_THRESHOLD = 0.020
-SDF_AE_NEAR_ZERO_WEIGHT = 0.005
-SDF_AE_LOSS_TYPE = "l1"
+SDF_AE_CHANNELS = (16, 32, 64)
+SDF_AE_EPOCHS = 120
+SDF_AE_BATCH_SIZE = 64
+SDF_AE_LR = 1e-3
+SDF_AE_GRAD_CLIP = 1.0
+SDF_AE_WEIGHT_DECAY = 0.0
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
+SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
+SDF_AE_NEAR_ZERO_WEIGHT = 0.0
+SDF_AE_LOSS_TYPE = "mse"
 SDF_AE_NEAR_ZERO_LOSS_TYPE = "mse"
-SDF_AE_SCHEDULER_TYPE = "cosine"
+SDF_AE_SCHEDULER_TYPE = None
 SDF_AE_SCHEDULER_PATIENCE = 10
 SDF_AE_SCHEDULER_FACTOR = 0.5
 SDF_AE_EARLY_STOPPING_PATIENCE = None
 SDF_AE_MIN_DELTA = 0.0
-SDF_AE_ACTIVATION = "leaky_relu"
+SDF_AE_ACTIVATION = "relu"
 SDF_AE_NORM_TYPE = "none"
 SDF_AE_DROPOUT = 0.0
-SDF_AE_UPSAMPLE_MODE = "bilinear"
+SDF_AE_UPSAMPLE_MODE = "deconv"
 
 AE_SOURCE_SWEEP_NAME = "ae_only_model_a_copy_overnight_1000"
 AE_SOURCE_RUN_TAG = "ch24-40-64_lr2e-3_bs16_nzt0p02_nzw0p005_ep90_gc0p5_wd1e-6_lossl1_nzlossmse_schcosine_actleaky_relu_normnone_do0p0_upbilinear"
@@ -276,6 +281,30 @@ class AirfoilPairConditionSDFDataset(Dataset):
         return x_init, x_target, c, init_sdf, target_sdf
 
 
+class ConditioningModeWrapper(nn.Module):
+    def __init__(self, base_unet: nn.Module, conditioning_mode: str):
+        super().__init__()
+        self.base_unet = base_unet
+        self.conditioning_mode = conditioning_mode
+
+    def _transform(self, alpha, c):
+        alpha_in = alpha
+        c_in = c
+
+        if self.conditioning_mode in {"zero_alpha_in_c", "no_alpha_anywhere"} and c.shape[1] >= 4:
+            c_in = c.clone()
+            c_in[:, 3] = 0.0
+
+        if self.conditioning_mode in {"no_alpha_input", "no_alpha_anywhere"}:
+            alpha_in = torch.zeros_like(alpha)
+
+        return alpha_in, c_in
+
+    def forward(self, x, alpha, c, x0, t):
+        alpha_in, c_in = self._transform(alpha, c)
+        return self.base_unet(x, alpha_in, c_in, x0, t)
+
+
 def train_or_load_sdf_autoencoder(
     sdf_model,
     train_sdf_np,
@@ -398,13 +427,10 @@ def train_or_load_model_latent(
             alpha_noise = alpha_noise.view(bs, 1)
 
             x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-            total_loss, loss_x, loss_alpha = sampler.loss(
-                x_noise=x_noise,
-                x_noise_pred=x_noise_pred,
-                alpha_noise=alpha_noise,
-                alpha_noise_pred=alpha_noise_pred,
-                return_components=True,
-            )
+            loss_x = F.mse_loss(x_noise_pred, x_noise)
+            loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+            alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+            total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
 
             opt.zero_grad()
             total_loss.backward()
@@ -444,13 +470,10 @@ def train_or_load_model_latent(
                 alpha_noise = alpha_noise.view(bs, 1)
 
                 x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-                total_loss, loss_x, loss_alpha = sampler.loss(
-                    x_noise=x_noise,
-                    x_noise_pred=x_noise_pred,
-                    alpha_noise=alpha_noise,
-                    alpha_noise_pred=alpha_noise_pred,
-                    return_components=True,
-                )
+                loss_x = F.mse_loss(x_noise_pred, x_noise)
+                loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+                alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+                total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
@@ -550,10 +573,6 @@ def main(prepared):
             latent_h=SDF_AE_LATENT_H,
             latent_w=SDF_AE_LATENT_W,
             channels=SDF_AE_CHANNELS,
-            activation=SDF_AE_ACTIVATION,
-            norm_type=SDF_AE_NORM_TYPE,
-            dropout=SDF_AE_DROPOUT,
-            upsample_mode=SDF_AE_UPSAMPLE_MODE,
         ).to(device)
         ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
         ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
@@ -576,13 +595,14 @@ def main(prepared):
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
 
-        unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
+        base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
             latent_channels=SDF_AE_LATENT_CHANNELS,
             c_dim=4,
             hid_dim=64,
             time_dim=64,
             cond_dim=32,
         ).to(device)
+        unet = ConditioningModeWrapper(base_unet, conditioning_mode=CONDITIONING_MODE).to(device)
 
         sampler = sampler2D_a.SpatialSampler_AoA_a_new(
             T=T,
@@ -735,6 +755,9 @@ def main(prepared):
                 "end_x": A_NEW_END_X,
                 "start_alpha": A_NEW_START_ALPHA,
                 "end_alpha": A_NEW_END_ALPHA,
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
             },
             output_dir / "run_metadata.json",
         )
