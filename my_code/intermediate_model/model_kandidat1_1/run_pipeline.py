@@ -22,6 +22,7 @@ def main():
         print(f"\nRunning isolated Kandidat 1 fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.CACHE_DIR = str(pipeline.cache_dir_a)
+        model.DEVICE = "cpu"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
         model.CHECKPOINT_DIR = str(Path(pipeline.repo_root) / "my_code" / "checkpoints" / "model_kandidat1_1")

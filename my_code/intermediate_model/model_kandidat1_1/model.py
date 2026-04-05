@@ -125,6 +125,7 @@ DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
 CACHE_DIR = None
+DEVICE = "auto"
 
 TRAIN_FRACTION = 100.0
 SEED = 42
@@ -493,7 +494,14 @@ def main(prepared):
 
     try:
         set_seed(SEED)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if DEVICE == "cpu":
+            device = "cpu"
+        elif DEVICE == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("Requested cuda for model_kandidat1_1, but CUDA is not available.")
+            device = "cuda"
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
 
         init_airfoils_train_np = prepared["init_airfoils_train_np"]
