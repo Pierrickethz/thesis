@@ -35,7 +35,7 @@ def main():
         model.PAD_Y_FRAC = pipeline.pad_y_frac
         model.FORCE_TRAIN = True
         model.SAVE_TRAINING_PLOTS = False
-        model.SAVE_DIFFUSION_PLOTS = False
+        model.SAVE_DIFFUSION_PLOTS = True
         model.SAVE_AE_CHECKPOINT = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
         model.main(prepared_a)
