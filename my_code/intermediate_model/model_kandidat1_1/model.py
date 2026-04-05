@@ -25,8 +25,6 @@ if __package__:
         plot_true_vs_generated_airfoils_a_new,
     )
 else:
-    import sys
-
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
@@ -109,15 +107,16 @@ SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
 SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
-MODEL_A_NEW_CHECKPOINT_TAG = "model_kandidat1_1_no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0065_lr4e-4_ep200"
-A_NEW_START_X = 1e-4
-A_NEW_END_X = 6.5e-3
-A_NEW_START_ALPHA = 1e-5
-A_NEW_END_ALPHA = 1.5e-3
 
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0065_lr4e-4_ep200"
+MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
+A_NEW_START_X = 1e-4
+A_NEW_END_X = 6.5e-3
+A_NEW_START_ALPHA = 1e-5
+A_NEW_END_ALPHA = 1.5e-3
 
 SDF_AE_LATENT_H = 16
 SDF_AE_LATENT_W = 16
@@ -127,24 +126,12 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_WEIGHT_DECAY = 0.0
 SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
-SDF_AE_LOSS_TYPE = "mse"
-SDF_AE_NEAR_ZERO_LOSS_TYPE = "mse"
-SDF_AE_SCHEDULER_TYPE = None
-SDF_AE_SCHEDULER_PATIENCE = 10
-SDF_AE_SCHEDULER_FACTOR = 0.5
-SDF_AE_EARLY_STOPPING_PATIENCE = None
-SDF_AE_MIN_DELTA = 0.0
-SDF_AE_ACTIVATION = "relu"
-SDF_AE_NORM_TYPE = "none"
-SDF_AE_DROPOUT = 0.0
-SDF_AE_UPSAMPLE_MODE = "deconv"
 
 SOURCE_SWEEP_NAME = "ddm_model_a_alpha_study_200"
-SOURCE_SWEEP_RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0065_lr4e-4_ep200"
+
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
     if data_dir_arg is not None:
@@ -160,10 +147,7 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
 
 
 def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
-    candidate_roots = [
-        Path("/cluster/home/pdeboer/thesis"),
-        repo_root,
-    ]
+    candidate_roots = [Path("/cluster/home/pdeboer/thesis"), repo_root]
     for root in candidate_roots:
         candidate = (
             root
@@ -177,29 +161,6 @@ def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
         if candidate.exists():
             return candidate
     return None
-
-
-def resolve_source_ddm_path(repo_root: Path) -> tuple[Path | None, Path | None]:
-    candidate_roots = [
-        Path("/cluster/home/pdeboer/thesis"),
-        repo_root,
-    ]
-    for root in candidate_roots:
-        run_root = root / "outputs" / "model_a" / "ddm_sweeps" / SOURCE_SWEEP_NAME / SOURCE_SWEEP_RUN_TAG / "frac100"
-        checkpoint_candidate = (
-            root
-            / "outputs"
-            / "model_a"
-            / "ddm_sweeps"
-            / SOURCE_SWEEP_NAME
-            / SOURCE_SWEEP_RUN_TAG
-            / "checkpoints"
-            / f"model_a_unet_{SOURCE_SWEEP_RUN_TAG}.pt"
-        )
-        history_candidate = run_root / "metrics" / "training_history_a_new.json"
-        if checkpoint_candidate.exists():
-            return checkpoint_candidate, history_candidate if history_candidate.exists() else None
-    return None, None
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -290,7 +251,6 @@ def train_or_load_sdf_autoencoder(
         return sdf_model, history
 
     history = {"train": [], "val": []}
-
     sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=sdf_model,
         sdf_train_np=train_sdf_np,
@@ -338,52 +298,7 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
     }
 
 
-def train_or_load_model_latent(
-    unet,
-    sampler,
-    sdf_model,
-    train_loader,
-    val_loader,
-    checkpoint_path: Path,
-    history_path: Path,
-    device: str,
-    T: int,
-    num_epochs: int,
-    lr: float,
-    save_checkpoint: bool = True,
-):
-    source_checkpoint, source_history = resolve_source_ddm_path(Path(__file__).resolve().parents[3])
-    if source_checkpoint is not None:
-        print(f"Loading winning DDM checkpoint from sweep: {source_checkpoint}")
-        state_dict = torch.load(source_checkpoint, map_location=device)
-        unet.load_state_dict(state_dict)
-        history = load_json(source_history) if source_history and source_history.exists() else {
-            "train_total": [],
-            "train_latent": [],
-            "train_alpha": [],
-            "val_total": [],
-            "val_latent": [],
-            "val_alpha": [],
-        }
-        if save_checkpoint and not checkpoint_path.exists():
-            torch.save(unet.state_dict(), checkpoint_path)
-            save_json(history, history_path)
-        return history
-
-    if checkpoint_path.exists():
-        print(f"Loading local DDM checkpoint: {checkpoint_path}")
-        state_dict = torch.load(checkpoint_path, map_location=device)
-        unet.load_state_dict(state_dict)
-        history = load_json(history_path) if history_path.exists() else {
-            "train_total": [],
-            "train_latent": [],
-            "train_alpha": [],
-            "val_total": [],
-            "val_latent": [],
-            "val_alpha": [],
-        }
-        return history
-
+def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
         "train_latent": [],
@@ -392,16 +307,15 @@ def train_or_load_model_latent(
         "val_latent": [],
         "val_alpha": [],
     }
+    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
 
-    opt = torch.optim.Adam(unet.parameters(), lr=lr)
-
-    for epoch in range(1, num_epochs + 1):
+    for epoch in range(1, EPOCHS + 1):
         if epoch == 1:
             print(epoch, end="")
         else:
             print(f",{epoch}", end="")
         sys.stdout.flush()
-        unet.train()
+        wrapper_unet.train()
 
         train_total = 0.0
         train_x = 0.0
@@ -419,13 +333,12 @@ def train_or_load_model_latent(
 
             bs = c_batch.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
-
             x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
             alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             loss_x = F.mse_loss(x_noise_pred, x_noise)
             loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
@@ -433,7 +346,7 @@ def train_or_load_model_latent(
 
             opt.zero_grad()
             total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(wrapper_unet.parameters(), 1.0)
             opt.step()
 
             train_total += total_loss.item() * bs
@@ -445,7 +358,7 @@ def train_or_load_model_latent(
         history["train_latent"].append(train_x / n_train)
         history["train_alpha"].append(train_alpha / n_train)
 
-        unet.eval()
+        wrapper_unet.eval()
         val_total = 0.0
         val_x = 0.0
         val_alpha = 0.0
@@ -462,13 +375,12 @@ def train_or_load_model_latent(
 
                 bs = c_batch.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
-
                 x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
                 alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 loss_x = F.mse_loss(x_noise_pred, x_noise)
                 loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
@@ -484,11 +396,6 @@ def train_or_load_model_latent(
         history["val_alpha"].append(val_alpha / n_val)
 
     print()
-
-    if save_checkpoint:
-        torch.save(unet.state_dict(), checkpoint_path)
-        save_json(history, history_path)
-
     return history
 
 
@@ -534,6 +441,7 @@ def main(prepared):
         pair_counts = prepared.get("pair_counts", {})
 
         save_json(spec_dict, metrics_dir / "sdf_spec_a_new.json")
+
         train_dataset = AirfoilPairConditionSDFDataset(
             init_airfoils_train_np,
             target_airfoils_train_np,
@@ -561,6 +469,7 @@ def main(prepared):
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
         train_subset = Subset(train_dataset, train_idx)
+
         train_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, drop_last=len(train_subset) >= BATCH_SIZE)
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
@@ -602,7 +511,7 @@ def main(prepared):
             time_dim=64,
             cond_dim=32,
         ).to(device)
-        unet = ConditioningModeWrapper(base_unet, conditioning_mode=CONDITIONING_MODE).to(device)
+        unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
 
         sampler = sampler2D_a.SpatialSampler_AoA_a_new(
             T=T,
@@ -616,35 +525,12 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
-        history = train_or_load_model_latent(
-            unet=unet,
-            sampler=sampler,
-            sdf_model=sdf_model,
-            train_loader=train_loader,
-            val_loader=val_loader,
-            checkpoint_path=checkpoint_path,
-            history_path=history_path,
-            device=device,
-            T=T,
-            num_epochs=EPOCHS,
-            lr=LR,
-            save_checkpoint=SAVE_DIFFUSION_CHECKPOINT,
-        )
+        history = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
+        if SAVE_DIFFUSION_CHECKPOINT:
+            torch.save(unet.state_dict(), checkpoint_path)
+            save_json(history, history_path)
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
-        save_json(
-            {
-                "conditioning_mode": CONDITIONING_MODE,
-                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
-                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
-                "T": T,
-                "end_x": A_NEW_END_X,
-                "lr": LR,
-                "epochs": EPOCHS,
-                "run_tag": MODEL_A_NEW_CHECKPOINT_TAG,
-            },
-            output_dir / "ddm_run_config.json",
-        )
 
         test_metrics = test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
@@ -773,6 +659,19 @@ def main(prepared):
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
             },
             output_dir / "run_metadata.json",
+        )
+        save_json(
+            {
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "T": T,
+                "end_x": A_NEW_END_X,
+                "lr": LR,
+                "epochs": EPOCHS,
+                "run_tag": RUN_TAG,
+            },
+            output_dir / "ddm_run_config.json",
         )
     finally:
         sys.stdout = old_stdout
