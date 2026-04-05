@@ -179,6 +179,29 @@ def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
     return None
 
 
+def resolve_source_ddm_path(repo_root: Path) -> tuple[Path | None, Path | None]:
+    candidate_roots = [
+        Path("/cluster/home/pdeboer/thesis"),
+        repo_root,
+    ]
+    for root in candidate_roots:
+        run_root = root / "outputs" / "model_a" / "ddm_sweeps" / SOURCE_SWEEP_NAME / SOURCE_SWEEP_RUN_TAG / "frac100"
+        checkpoint_candidate = (
+            root
+            / "outputs"
+            / "model_a"
+            / "ddm_sweeps"
+            / SOURCE_SWEEP_NAME
+            / SOURCE_SWEEP_RUN_TAG
+            / "checkpoints"
+            / f"model_a_unet_{SOURCE_SWEEP_RUN_TAG}.pt"
+        )
+        history_candidate = run_root / "metrics" / "training_history_a_new.json"
+        if checkpoint_candidate.exists():
+            return checkpoint_candidate, history_candidate if history_candidate.exists() else None
+    return None, None
+
+
 class AirfoilPairConditionSDFDataset(Dataset):
     def __init__(
         self,
@@ -329,6 +352,38 @@ def train_or_load_model_latent(
     lr: float,
     save_checkpoint: bool = True,
 ):
+    source_checkpoint, source_history = resolve_source_ddm_path(Path(__file__).resolve().parents[3])
+    if source_checkpoint is not None:
+        print(f"Loading winning DDM checkpoint from sweep: {source_checkpoint}")
+        state_dict = torch.load(source_checkpoint, map_location=device)
+        unet.load_state_dict(state_dict)
+        history = load_json(source_history) if source_history and source_history.exists() else {
+            "train_total": [],
+            "train_latent": [],
+            "train_alpha": [],
+            "val_total": [],
+            "val_latent": [],
+            "val_alpha": [],
+        }
+        if save_checkpoint and not checkpoint_path.exists():
+            torch.save(unet.state_dict(), checkpoint_path)
+            save_json(history, history_path)
+        return history
+
+    if checkpoint_path.exists():
+        print(f"Loading local DDM checkpoint: {checkpoint_path}")
+        state_dict = torch.load(checkpoint_path, map_location=device)
+        unet.load_state_dict(state_dict)
+        history = load_json(history_path) if history_path.exists() else {
+            "train_total": [],
+            "train_latent": [],
+            "train_alpha": [],
+            "val_total": [],
+            "val_latent": [],
+            "val_alpha": [],
+        }
+        return history
+
     history = {
         "train_total": [],
         "train_latent": [],
