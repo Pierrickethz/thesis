@@ -143,6 +143,9 @@ SDF_AE_NORM_TYPE = "none"
 SDF_AE_DROPOUT = 0.0
 SDF_AE_UPSAMPLE_MODE = "deconv"
 
+SOURCE_SWEEP_NAME = "ddm_model_a_alpha_study_200"
+SOURCE_SWEEP_RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0065_lr4e-4_ep200"
+
 def resolve_data_dir(repo_root: Path, data_dir_arg):
     if data_dir_arg is not None:
         return resolve_path_arg(data_dir_arg, repo_root)
@@ -154,6 +157,26 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
     if not path.is_absolute():
         path = base_dir / path
     return path.resolve()
+
+
+def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
+    candidate_roots = [
+        Path("/cluster/home/pdeboer/thesis"),
+        repo_root,
+    ]
+    for root in candidate_roots:
+        candidate = (
+            root
+            / "outputs"
+            / "model_a"
+            / "ddm_sweeps"
+            / SOURCE_SWEEP_NAME
+            / "shared_ae"
+            / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+        )
+        if candidate.exists():
+            return candidate
+    return None
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -225,6 +248,24 @@ def train_or_load_sdf_autoencoder(
     device: str,
     save_checkpoint: bool = True,
 ):
+    source_checkpoint = resolve_source_shared_ae_path(Path(__file__).resolve().parents[3])
+    if source_checkpoint is not None:
+        print(f"Loading shared AE from sweep: {source_checkpoint}")
+        state_dict = torch.load(source_checkpoint, map_location=device)
+        sdf_model.load_state_dict(state_dict)
+        history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
+        if save_checkpoint and not checkpoint_path.exists():
+            torch.save(sdf_model.state_dict(), checkpoint_path)
+            save_json(history, history_path)
+        return sdf_model, history
+
+    if checkpoint_path.exists():
+        print(f"Loading local AE checkpoint: {checkpoint_path}")
+        state_dict = torch.load(checkpoint_path, map_location=device)
+        sdf_model.load_state_dict(state_dict)
+        history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
+        return sdf_model, history
+
     history = {"train": [], "val": []}
 
     sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
