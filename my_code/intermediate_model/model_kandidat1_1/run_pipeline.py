@@ -33,11 +33,11 @@ def main():
         model.CLAMP = pipeline.clamp
         model.PAD_X_FRAC = pipeline.pad_x_frac
         model.PAD_Y_FRAC = pipeline.pad_y_frac
-        model.FORCE_TRAIN = True
+        model.FORCE_TRAIN = pipeline.force_train
         model.SAVE_TRAINING_PLOTS = False
         model.SAVE_DIFFUSION_PLOTS = True
-        model.SAVE_AE_CHECKPOINT = True
-        model.SAVE_DIFFUSION_CHECKPOINT = True
+        model.SAVE_AE_CHECKPOINT = False
+        model.SAVE_DIFFUSION_CHECKPOINT = False
         model.main(prepared_a)
         print(f"Isolated Kandidat 1 output: {Path(model.OUTPUT_DIR)}")
 
