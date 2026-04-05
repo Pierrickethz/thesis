@@ -81,6 +81,11 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
+def load_json(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -133,6 +138,14 @@ SDF_AE_NORM_TYPE = "none"
 SDF_AE_DROPOUT = 0.0
 SDF_AE_UPSAMPLE_MODE = "bilinear"
 
+AE_SOURCE_SWEEP_NAME = "ae_only_model_a_copy_overnight_1000"
+AE_SOURCE_RUN_TAG = "ch24-40-64_lr2e-3_bs16_nzt0p02_nzw0p005_ep90_gc0p5_wd1e-6_lossl1_nzlossmse_schcosine_actleaky_relu_normnone_do0p0_upbilinear"
+AE_SOURCE_CHECKPOINT_TAG = f"64x64_spatial16x16x4_copy_{AE_SOURCE_RUN_TAG}"
+
+DDM_SOURCE_SWEEP_NAME = "ddm_kandidat1_block1_refine"
+DDM_SOURCE_RUN_TAG = "lr4e-4_ep258_endx0p00843"
+DDM_SOURCE_CHECKPOINT_TAG = "spatial16x16x4_AE_kandidat1_lr4e-4_ep258_endx0p00843"
+
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
     if data_dir_arg is not None:
@@ -145,6 +158,33 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
     if not path.is_absolute():
         path = base_dir / path
     return path.resolve()
+
+
+def resolve_source_ae_paths(repo_root: Path) -> tuple[Path | None, Path | None]:
+    candidate_roots = [
+        Path("/cluster/home/pdeboer/thesis"),
+        repo_root,
+    ]
+    for root in candidate_roots:
+        checkpoint_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / AE_SOURCE_SWEEP_NAME / AE_SOURCE_RUN_TAG / "checkpoints" / f"sdf_ae_{AE_SOURCE_CHECKPOINT_TAG}.pt"
+        history_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / AE_SOURCE_SWEEP_NAME / AE_SOURCE_RUN_TAG / "metrics" / "ae_sweep_history.json"
+        if checkpoint_candidate.exists():
+            return checkpoint_candidate, history_candidate if history_candidate.exists() else None
+    return None, None
+
+
+def resolve_source_ddm_paths(repo_root: Path) -> tuple[Path | None, Path | None]:
+    candidate_roots = [
+        Path("/cluster/home/pdeboer/thesis"),
+        repo_root,
+    ]
+    for root in candidate_roots:
+        run_root = root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / DDM_SOURCE_SWEEP_NAME / DDM_SOURCE_RUN_TAG
+        checkpoint_candidate = run_root / "checkpoints" / f"model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"
+        history_candidate = run_root / "frac100" / "metrics" / "training_history_a_new.json"
+        if checkpoint_candidate.exists():
+            return checkpoint_candidate, history_candidate if history_candidate.exists() else None
+    return None, None
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -192,6 +232,21 @@ def train_or_load_sdf_autoencoder(
     device: str,
     save_checkpoint: bool = True,
 ):
+    source_checkpoint_path, source_history_path = resolve_source_ae_paths(Path(__file__).resolve().parents[3])
+    if source_checkpoint_path is not None and source_checkpoint_path.exists():
+        print(f"Loading source AE checkpoint: {source_checkpoint_path}")
+        state_dict = torch.load(source_checkpoint_path, map_location=device)
+        sdf_model.load_state_dict(state_dict)
+        history = load_json(source_history_path) if source_history_path is not None else {"train": [], "val": []}
+        return sdf_model, history
+
+    if checkpoint_path.exists():
+        print(f"Loading local AE checkpoint: {checkpoint_path}")
+        state_dict = torch.load(checkpoint_path, map_location=device)
+        sdf_model.load_state_dict(state_dict)
+        history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
+        return sdf_model, history
+
     history = {"train": [], "val": []}
 
     sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
@@ -215,6 +270,9 @@ def train_or_load_sdf_autoencoder(
         early_stopping_patience=SDF_AE_EARLY_STOPPING_PATIENCE,
         min_delta=SDF_AE_MIN_DELTA,
     )
+    if save_checkpoint:
+        torch.save(sdf_model.state_dict(), checkpoint_path)
+        save_json(history, history_path)
     return sdf_model, history
 
 
@@ -260,6 +318,35 @@ def train_or_load_model_latent(
     lr: float,
     save_checkpoint: bool = True,
 ):
+    source_checkpoint_path, source_history_path = resolve_source_ddm_paths(Path(__file__).resolve().parents[3])
+    if source_checkpoint_path is not None and source_checkpoint_path.exists():
+        print(f"Loading source DDM checkpoint: {source_checkpoint_path}")
+        state_dict = torch.load(source_checkpoint_path, map_location=device)
+        unet.load_state_dict(state_dict)
+        return load_json(source_history_path) if source_history_path is not None else {
+            "train_total": [],
+            "train_latent": [],
+            "train_alpha": [],
+            "val_total": [],
+            "val_latent": [],
+            "val_alpha": [],
+        }
+
+    if checkpoint_path.exists() and not FORCE_TRAIN:
+        print(f"Loading local DDM checkpoint: {checkpoint_path}")
+        state_dict = torch.load(checkpoint_path, map_location=device)
+        unet.load_state_dict(state_dict)
+        if history_path.exists():
+            return load_json(history_path)
+        return {
+            "train_total": [],
+            "train_latent": [],
+            "train_alpha": [],
+            "val_total": [],
+            "val_latent": [],
+            "val_alpha": [],
+        }
+
     history = {
         "train_total": [],
         "train_latent": [],
@@ -367,6 +454,10 @@ def train_or_load_model_latent(
 
     print()
 
+    if save_checkpoint:
+        torch.save(unet.state_dict(), checkpoint_path)
+        save_json(history, history_path)
+
     return history
 
 
@@ -450,6 +541,10 @@ def main(prepared):
             latent_h=SDF_AE_LATENT_H,
             latent_w=SDF_AE_LATENT_W,
             channels=SDF_AE_CHANNELS,
+            activation=SDF_AE_ACTIVATION,
+            norm_type=SDF_AE_NORM_TYPE,
+            dropout=SDF_AE_DROPOUT,
+            upsample_mode=SDF_AE_UPSAMPLE_MODE,
         ).to(device)
         ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
         ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
