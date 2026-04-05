@@ -201,6 +201,42 @@ def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
     return None
 
 
+def resolve_source_ddm_checkpoint_path(repo_root: Path) -> Path | None:
+    candidate_roots = [Path("/cluster/home/pdeboer/thesis"), repo_root]
+    for root in candidate_roots:
+        candidate = (
+            root
+            / "outputs"
+            / "model_a"
+            / "ddm_sweeps"
+            / SOURCE_SWEEP_NAME
+            / RUN_TAG
+            / "checkpoints"
+            / f"model_a_unet_{RUN_TAG}.pt"
+        )
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def resolve_source_ddm_history_path(repo_root: Path) -> Path | None:
+    candidate_roots = [Path("/cluster/home/pdeboer/thesis"), repo_root]
+    for root in candidate_roots:
+        candidate = (
+            root
+            / "outputs"
+            / "model_a"
+            / "ddm_sweeps"
+            / SOURCE_SWEEP_NAME
+            / RUN_TAG
+            / "checkpoints"
+            / f"model_a_unet_history_{RUN_TAG}.json"
+        )
+        if candidate.exists():
+            return candidate
+    return None
+
+
 class AirfoilPairConditionSDFDataset(Dataset):
     def __init__(
         self,
@@ -616,34 +652,53 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
-        history, optimizer = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
-        if SAVE_DIFFUSION_CHECKPOINT:
-            torch.save(unet.state_dict(), checkpoint_path)
-            save_json(history, history_path)
-            save_torch_payload(
-                {
-                    "epoch": EPOCHS,
-                    "model_state_dict": unet.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "config": {
-                        "conditioning_mode": CONDITIONING_MODE,
-                        "alpha_loss_type": ALPHA_LOSS_TYPE,
-                        "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
-                        "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
-                        "T": T,
-                        "end_x": A_NEW_END_X,
-                        "lr": LR,
-                        "epochs": EPOCHS,
-                        "repeat_index": 1,
-                        "run_tag": RUN_TAG,
-                        "fraction": TRAIN_FRACTION,
-                        "device": device,
+        source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root)
+        source_ddm_history = resolve_source_ddm_history_path(repo_root)
+        if source_ddm_checkpoint is not None:
+            print(f"Loading sweep DDM checkpoint: {source_ddm_checkpoint}")
+            state_dict = torch.load(source_ddm_checkpoint, map_location=device)
+            unet.load_state_dict(state_dict)
+            history = load_json(source_ddm_history) if source_ddm_history is not None else {
+                "train_total": [],
+                "train_latent": [],
+                "train_alpha": [],
+                "val_total": [],
+                "val_latent": [],
+                "val_alpha": [],
+            }
+            optimizer = None
+            if SAVE_DIFFUSION_CHECKPOINT and not checkpoint_path.exists():
+                torch.save(unet.state_dict(), checkpoint_path)
+                save_json(history, history_path)
+        else:
+            history, optimizer = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
+            if SAVE_DIFFUSION_CHECKPOINT:
+                torch.save(unet.state_dict(), checkpoint_path)
+                save_json(history, history_path)
+                save_torch_payload(
+                    {
+                        "epoch": EPOCHS,
+                        "model_state_dict": unet.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "config": {
+                            "conditioning_mode": CONDITIONING_MODE,
+                            "alpha_loss_type": ALPHA_LOSS_TYPE,
+                            "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                            "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                            "T": T,
+                            "end_x": A_NEW_END_X,
+                            "lr": LR,
+                            "epochs": EPOCHS,
+                            "repeat_index": 1,
+                            "run_tag": RUN_TAG,
+                            "fraction": TRAIN_FRACTION,
+                            "device": device,
+                        },
+                        "history": history,
+                        "rng_state": collect_rng_state(device),
                     },
-                    "history": history,
-                    "rng_state": collect_rng_state(device),
-                },
-                checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
-            )
+                    checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
+                )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
 
