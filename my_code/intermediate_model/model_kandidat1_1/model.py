@@ -166,12 +166,6 @@ def resolve_source_ae_paths(repo_root: Path) -> tuple[Path | None, Path | None]:
         repo_root,
     ]
     for root in candidate_roots:
-        checkpoints_root = root / "my_code" / "checkpoints"
-        if checkpoints_root.exists():
-            direct_candidates = sorted(checkpoints_root.rglob(f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"))
-            if direct_candidates:
-                return direct_candidates[0], None
-
         preferred_run_root = root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / DDM_SOURCE_SWEEP_NAME / DDM_SOURCE_RUN_TAG
         preferred_checkpoint = preferred_run_root / "checkpoints" / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
         preferred_history = preferred_run_root / "frac100" / "metrics" / "sdf_ae_history_a_new.json"
@@ -191,12 +185,6 @@ def resolve_source_ddm_paths(repo_root: Path) -> tuple[Path | None, Path | None]
         repo_root,
     ]
     for root in candidate_roots:
-        checkpoints_root = root / "my_code" / "checkpoints"
-        if checkpoints_root.exists():
-            direct_candidates = sorted(checkpoints_root.rglob(f"model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"))
-            if direct_candidates:
-                return direct_candidates[0], None
-
         run_root = root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / DDM_SOURCE_SWEEP_NAME / DDM_SOURCE_RUN_TAG
         checkpoint_candidate = run_root / "checkpoints" / f"model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"
         history_candidate = run_root / "frac100" / "metrics" / "training_history_a_new.json"
@@ -213,7 +201,6 @@ def describe_expected_source_paths(repo_root: Path) -> dict[str, list[str]]:
     ae_paths = []
     ddm_paths = []
     for root in candidate_roots:
-        ae_paths.append(str(root / "my_code" / "checkpoints" / f"**/sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"))
         ae_paths.append(
             str(
                 root
@@ -238,7 +225,6 @@ def describe_expected_source_paths(repo_root: Path) -> dict[str, list[str]]:
                 / f"sdf_ae_{AE_SOURCE_CHECKPOINT_TAG}.pt"
             )
         )
-        ddm_paths.append(str(root / "my_code" / "checkpoints" / f"**/model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"))
         ddm_paths.append(
             str(
                 root
