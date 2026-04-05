@@ -14,6 +14,15 @@ from torch.utils.data import DataLoader, Dataset, Subset
 if __package__:
     from .components import SDF, sampler2D_a, unet2D_a
     from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from .plotting.plotting_a import (
+        plot_forward_diffusion_a_new,
+        plot_latent_chain_a_new,
+        plot_reverse_diffusion_a_new,
+        plot_sdf_autoencoder_reconstructions,
+        plot_sdf_test_samples,
+        plot_training_curves,
+        plot_true_vs_generated_airfoils_a_new,
+    )
 else:
     import sys
 
@@ -22,6 +31,15 @@ else:
         sys.path.insert(0, str(_THIS_DIR))
     from components import SDF, sampler2D_a, unet2D_a
     from metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from plotting.plotting_a import (
+        plot_forward_diffusion_a_new,
+        plot_latent_chain_a_new,
+        plot_reverse_diffusion_a_new,
+        plot_sdf_autoencoder_reconstructions,
+        plot_sdf_test_samples,
+        plot_training_curves,
+        plot_true_vs_generated_airfoils_a_new,
+    )
 
 
 class Tee:
@@ -82,7 +100,7 @@ PAD_Y_FRAC = 0.10
 FORWARD_PLOT_IDX = 222
 FORCE_TRAIN = True
 SAVE_TRAINING_PLOTS = False
-SAVE_DIFFUSION_PLOTS = False
+SAVE_DIFFUSION_PLOTS = True
 SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
 MODEL_A_NEW_CHECKPOINT_TAG = "spatial16x16x4_AE_kandidat1_lr4e-4_ep258_endx0p00843"
@@ -494,6 +512,10 @@ def main(prepared):
         test_metrics = test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
 
+        if SAVE_TRAINING_PLOTS:
+            history_for_plot = {"train_total": history["train_total"], "val_total": history["val_total"]}
+            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_a_new.png")
+
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
             unet=unet,
             sampler=sampler,
@@ -506,6 +528,87 @@ def main(prepared):
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+
+        if SAVE_DIFFUSION_PLOTS:
+            init_sdf_val_for_plot = np.load(cache_init_val, mmap_mode="r")
+            target_sdf_val_for_plot = np.load(cache_target_val, mmap_mode="r")
+            init_sdf_test_for_plot = np.load(cache_init_test, mmap_mode="r")
+            target_sdf_test_for_plot = np.load(cache_target_test, mmap_mode="r")
+
+            plot_sdf_autoencoder_reconstructions(
+                sdf_batch=target_sdf_test_for_plot,
+                sdf_model=sdf_model,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="sdf_ae_reconstructions_a_new.png",
+                seed=SEED,
+            )
+            plot_sdf_test_samples(
+                sdf_batch=target_sdf_test_for_plot,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=sdf_test_plot_dir,
+                n_samples=5,
+                seed=SEED,
+                prefix="target_sdf_test_a_new",
+            )
+            plot_forward_diffusion_a_new(
+                target_sdf_val=target_sdf_val_for_plot,
+                sdf_model=sdf_model,
+                sampler=sampler,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="forward_diffusion_sdf_a_new.png",
+                idx=FORWARD_PLOT_IDX,
+            )
+            plot_true_vs_generated_airfoils_a_new(
+                init_sdf_test=init_sdf_test_for_plot,
+                target_sdf_test=target_sdf_test_for_plot,
+                c_test=c_test_np,
+                sdf_model=sdf_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="true_vs_generated_airfoils_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 139, 119, 42],
+            )
+            plot_latent_chain_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                init_sdf=init_sdf_test_for_plot,
+                c_test=c_test_np,
+                sdf_model=sdf_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="latent_chain_a_new.png",
+                idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
+                seed=SEED,
+            )
+            plot_reverse_diffusion_a_new(
+                init_sdf_val=init_sdf_val_for_plot,
+                target_sdf_val=target_sdf_val_for_plot,
+                c_val=c_val_np,
+                sdf_model=sdf_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=plot_dir,
+                device=device,
+                filename="reverse_diffusion_sdf_a_new.png",
+                idx=FORWARD_PLOT_IDX,
+            )
 
         save_json(
             {
