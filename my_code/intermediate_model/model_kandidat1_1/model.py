@@ -166,6 +166,12 @@ def resolve_source_ae_paths(repo_root: Path) -> tuple[Path | None, Path | None]:
         repo_root,
     ]
     for root in candidate_roots:
+        preferred_run_root = root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / DDM_SOURCE_SWEEP_NAME / DDM_SOURCE_RUN_TAG
+        preferred_checkpoint = preferred_run_root / "checkpoints" / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+        preferred_history = preferred_run_root / "frac100" / "metrics" / "sdf_ae_history_a_new.json"
+        if preferred_checkpoint.exists():
+            return preferred_checkpoint, preferred_history if preferred_history.exists() else None
+
         checkpoint_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / AE_SOURCE_SWEEP_NAME / AE_SOURCE_RUN_TAG / "checkpoints" / f"sdf_ae_{AE_SOURCE_CHECKPOINT_TAG}.pt"
         history_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / AE_SOURCE_SWEEP_NAME / AE_SOURCE_RUN_TAG / "metrics" / "ae_sweep_history.json"
         if checkpoint_candidate.exists():
@@ -195,6 +201,18 @@ def describe_expected_source_paths(repo_root: Path) -> dict[str, list[str]]:
     ae_paths = []
     ddm_paths = []
     for root in candidate_roots:
+        ae_paths.append(
+            str(
+                root
+                / "outputs"
+                / "kandidat1_pipeline"
+                / "ddm_sweeps"
+                / DDM_SOURCE_SWEEP_NAME
+                / DDM_SOURCE_RUN_TAG
+                / "checkpoints"
+                / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+            )
+        )
         ae_paths.append(
             str(
                 root
