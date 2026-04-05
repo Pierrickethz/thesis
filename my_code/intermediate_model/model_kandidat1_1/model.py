@@ -143,15 +143,6 @@ SDF_AE_NORM_TYPE = "none"
 SDF_AE_DROPOUT = 0.0
 SDF_AE_UPSAMPLE_MODE = "deconv"
 
-AE_SOURCE_SWEEP_NAME = "ae_only_model_a_copy_overnight_1000"
-AE_SOURCE_RUN_TAG = "ch24-40-64_lr2e-3_bs16_nzt0p02_nzw0p005_ep90_gc0p5_wd1e-6_lossl1_nzlossmse_schcosine_actleaky_relu_normnone_do0p0_upbilinear"
-AE_SOURCE_CHECKPOINT_TAG = f"64x64_spatial16x16x4_copy_{AE_SOURCE_RUN_TAG}"
-
-DDM_SOURCE_SWEEP_NAME = "ddm_kandidat1_block1_refine"
-DDM_SOURCE_RUN_TAG = "lr4e-4_ep258_endx0p00843"
-DDM_SOURCE_CHECKPOINT_TAG = "spatial16x16x4_AE_kandidat1_lr4e-4_ep258_endx0p00843"
-
-
 def resolve_data_dir(repo_root: Path, data_dir_arg):
     if data_dir_arg is not None:
         return resolve_path_arg(data_dir_arg, repo_root)
@@ -163,86 +154,6 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
     if not path.is_absolute():
         path = base_dir / path
     return path.resolve()
-
-
-def resolve_source_ae_paths(repo_root: Path) -> tuple[Path | None, Path | None]:
-    candidate_roots = [
-        Path("/cluster/home/pdeboer/thesis"),
-        repo_root,
-    ]
-    for root in candidate_roots:
-        preferred_run_root = root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / DDM_SOURCE_SWEEP_NAME / DDM_SOURCE_RUN_TAG
-        preferred_checkpoint = preferred_run_root / "checkpoints" / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
-        preferred_history = preferred_run_root / "frac100" / "metrics" / "sdf_ae_history_a_new.json"
-        if preferred_checkpoint.exists():
-            return preferred_checkpoint, preferred_history if preferred_history.exists() else None
-
-        checkpoint_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / AE_SOURCE_SWEEP_NAME / AE_SOURCE_RUN_TAG / "checkpoints" / f"sdf_ae_{AE_SOURCE_CHECKPOINT_TAG}.pt"
-        history_candidate = root / "outputs" / "model_a_copy" / "ae_sweeps" / AE_SOURCE_SWEEP_NAME / AE_SOURCE_RUN_TAG / "metrics" / "ae_sweep_history.json"
-        if checkpoint_candidate.exists():
-            return checkpoint_candidate, history_candidate if history_candidate.exists() else None
-    return None, None
-
-
-def resolve_source_ddm_paths(repo_root: Path) -> tuple[Path | None, Path | None]:
-    candidate_roots = [
-        Path("/cluster/home/pdeboer/thesis"),
-        repo_root,
-    ]
-    for root in candidate_roots:
-        run_root = root / "outputs" / "kandidat1_pipeline" / "ddm_sweeps" / DDM_SOURCE_SWEEP_NAME / DDM_SOURCE_RUN_TAG
-        checkpoint_candidate = run_root / "checkpoints" / f"model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"
-        history_candidate = run_root / "frac100" / "metrics" / "training_history_a_new.json"
-        if checkpoint_candidate.exists():
-            return checkpoint_candidate, history_candidate if history_candidate.exists() else None
-    return None, None
-
-
-def describe_expected_source_paths(repo_root: Path) -> dict[str, list[str]]:
-    candidate_roots = [
-        Path("/cluster/home/pdeboer/thesis"),
-        repo_root,
-    ]
-    ae_paths = []
-    ddm_paths = []
-    for root in candidate_roots:
-        ae_paths.append(
-            str(
-                root
-                / "outputs"
-                / "kandidat1_pipeline"
-                / "ddm_sweeps"
-                / DDM_SOURCE_SWEEP_NAME
-                / DDM_SOURCE_RUN_TAG
-                / "checkpoints"
-                / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
-            )
-        )
-        ae_paths.append(
-            str(
-                root
-                / "outputs"
-                / "model_a_copy"
-                / "ae_sweeps"
-                / AE_SOURCE_SWEEP_NAME
-                / AE_SOURCE_RUN_TAG
-                / "checkpoints"
-                / f"sdf_ae_{AE_SOURCE_CHECKPOINT_TAG}.pt"
-            )
-        )
-        ddm_paths.append(
-            str(
-                root
-                / "outputs"
-                / "kandidat1_pipeline"
-                / "ddm_sweeps"
-                / DDM_SOURCE_SWEEP_NAME
-                / DDM_SOURCE_RUN_TAG
-                / "checkpoints"
-                / f"model_a_unet_{DDM_SOURCE_CHECKPOINT_TAG}.pt"
-            )
-        )
-    return {"ae": ae_paths, "ddm": ddm_paths}
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -328,14 +239,6 @@ def train_or_load_sdf_autoencoder(
         verbose_every=10,
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
-        weight_decay=SDF_AE_WEIGHT_DECAY,
-        loss_type=SDF_AE_LOSS_TYPE,
-        near_zero_loss_type=SDF_AE_NEAR_ZERO_LOSS_TYPE,
-        scheduler_type=SDF_AE_SCHEDULER_TYPE,
-        scheduler_patience=SDF_AE_SCHEDULER_PATIENCE,
-        scheduler_factor=SDF_AE_SCHEDULER_FACTOR,
-        early_stopping_patience=SDF_AE_EARLY_STOPPING_PATIENCE,
-        min_delta=SDF_AE_MIN_DELTA,
     )
     if save_checkpoint:
         torch.save(sdf_model.state_dict(), checkpoint_path)
@@ -574,8 +477,9 @@ def main(prepared):
             latent_w=SDF_AE_LATENT_W,
             channels=SDF_AE_CHANNELS,
         ).to(device)
-        ae_checkpoint_path = checkpoint_dir / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
-        ae_history_path = checkpoint_dir / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
+        ae_root = ensure_dir(checkpoint_dir / "shared_ae")
+        ae_checkpoint_path = ae_root / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+        ae_history_path = ae_root / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
 
         target_sdf_train_np = np.load(cache_target_train, mmap_mode="r")
         target_sdf_val_np = np.load(cache_target_val, mmap_mode="r")
@@ -632,6 +536,19 @@ def main(prepared):
         )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
+        save_json(
+            {
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "T": T,
+                "end_x": A_NEW_END_X,
+                "lr": LR,
+                "epochs": EPOCHS,
+                "run_tag": MODEL_A_NEW_CHECKPOINT_TAG,
+            },
+            output_dir / "ddm_run_config.json",
+        )
 
         test_metrics = test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
