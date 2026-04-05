@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import platform
 import random
+import socket
 import sys
 from pathlib import Path
 
@@ -85,6 +87,40 @@ def load_json(path: Path) -> dict:
         return json.load(f)
 
 
+def save_torch_payload(obj, path: Path) -> None:
+    torch.save(obj, path)
+
+
+def collect_rng_state(device: str) -> dict:
+    state = {
+        "python_random_state": random.getstate(),
+        "numpy_random_state": np.random.get_state(),
+        "torch_rng_state": torch.get_rng_state(),
+    }
+    if device == "cuda" and torch.cuda.is_available():
+        state["torch_cuda_rng_state_all"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def build_repro_metadata(device: str) -> dict:
+    meta = {
+        "torch_version": torch.__version__,
+        "numpy_version": np.__version__,
+        "pandas_version": pd.__version__,
+        "device": device,
+        "seed": SEED,
+        "python_version": sys.version,
+        "python_executable": sys.executable,
+        "torch_module_path": str(Path(torch.__file__).resolve()),
+        "platform": platform.platform(),
+        "hostname": socket.gethostname(),
+    }
+    if device == "cuda" and torch.cuda.is_available():
+        meta["cuda_device_name"] = torch.cuda.get_device_name(0)
+        meta["cuda_version"] = torch.version.cuda
+    return meta
+
+
 DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
@@ -93,8 +129,8 @@ CACHE_DIR = None
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-EPOCHS = 200
-LR = 4e-4
+EPOCHS = 180
+LR = 4.5e-4
 H = 64
 W = 64
 T = 150
@@ -110,11 +146,12 @@ SAVE_DIFFUSION_CHECKPOINT = True
 
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
-ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0065_lr4e-4_ep200"
+ALPHA_LOSS_TYPE = "mse"
+ALPHA_PENALTY_WEIGHT = 1e-5
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p00045_ep180_r1"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 6.5e-3
+A_NEW_END_X = 7.5e-3
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
@@ -130,7 +167,7 @@ SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
-SOURCE_SWEEP_NAME = "ddm_model_a_alpha_study_200"
+SOURCE_SWEEP_NAME = "ddm_model_a_alpha_focus_200"
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -298,6 +335,12 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
     }
 
 
+def compute_alpha_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str) -> torch.Tensor:
+    if loss_type == "huber":
+        return F.huber_loss(pred, target, delta=0.25)
+    return F.mse_loss(pred, target)
+
+
 def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
@@ -308,6 +351,10 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_alpha": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
+    checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
+    latest_resume_path = checkpoint_root / "resume_checkpoint_latest.pt"
+    best_resume_path = checkpoint_root / "resume_checkpoint_best_val.pt"
+    best_val_total = float("inf")
 
     for epoch in range(1, EPOCHS + 1):
         if epoch == 1:
@@ -340,7 +387,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
 
             x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             loss_x = F.mse_loss(x_noise_pred, x_noise)
-            loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+            loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
 
@@ -382,7 +429,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
 
                 x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 loss_x = F.mse_loss(x_noise_pred, x_noise)
-                loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+                loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
 
@@ -395,8 +442,36 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
 
+        resume_payload = {
+            "epoch": epoch,
+            "model_state_dict": wrapper_unet.state_dict(),
+            "optimizer_state_dict": opt.state_dict(),
+            "config": {
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_type": ALPHA_LOSS_TYPE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "T": T,
+                "end_x": A_NEW_END_X,
+                "lr": LR,
+                "epochs": EPOCHS,
+                "repeat_index": 1,
+                "run_tag": RUN_TAG,
+                "fraction": TRAIN_FRACTION,
+                "device": device,
+            },
+            "history": history,
+            "rng_state": collect_rng_state(device),
+        }
+        save_torch_payload(resume_payload, latest_resume_path)
+
+        current_val_total = history["val_total"][-1]
+        if current_val_total < best_val_total:
+            best_val_total = current_val_total
+            save_torch_payload(resume_payload, best_resume_path)
+
     print()
-    return history
+    return history, opt
 
 
 def main(prepared):
@@ -470,7 +545,15 @@ def main(prepared):
         train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
         train_subset = Subset(train_dataset, train_idx)
 
-        train_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, drop_last=len(train_subset) >= BATCH_SIZE)
+        loader_generator = torch.Generator()
+        loader_generator.manual_seed(SEED)
+        train_loader = DataLoader(
+            train_subset,
+            batch_size=BATCH_SIZE,
+            shuffle=True,
+            drop_last=len(train_subset) >= BATCH_SIZE,
+            generator=loader_generator,
+        )
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
@@ -525,10 +608,34 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
-        history = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
+        history, optimizer = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
         if SAVE_DIFFUSION_CHECKPOINT:
             torch.save(unet.state_dict(), checkpoint_path)
             save_json(history, history_path)
+            save_torch_payload(
+                {
+                    "epoch": EPOCHS,
+                    "model_state_dict": unet.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "config": {
+                        "conditioning_mode": CONDITIONING_MODE,
+                        "alpha_loss_type": ALPHA_LOSS_TYPE,
+                        "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                        "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                        "T": T,
+                        "end_x": A_NEW_END_X,
+                        "lr": LR,
+                        "epochs": EPOCHS,
+                        "repeat_index": 1,
+                        "run_tag": RUN_TAG,
+                        "fraction": TRAIN_FRACTION,
+                        "device": device,
+                    },
+                    "history": history,
+                    "rng_state": collect_rng_state(device),
+                },
+                checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
+            )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
 
@@ -551,6 +658,8 @@ def main(prepared):
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+        save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
+        save_torch_payload(collect_rng_state(device), output_dir / "rng_state_final.pt")
 
         if SAVE_DIFFUSION_PLOTS:
             init_sdf_val_for_plot = np.load(cache_init_val, mmap_mode="r")
@@ -655,6 +764,7 @@ def main(prepared):
                 "start_alpha": A_NEW_START_ALPHA,
                 "end_alpha": A_NEW_END_ALPHA,
                 "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
             },
@@ -663,6 +773,7 @@ def main(prepared):
         save_json(
             {
                 "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
                 "T": T,
