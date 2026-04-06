@@ -23,15 +23,17 @@ BEST_CONFIG = {
     "alpha_penalty_weight": 1e-5,
     "T": 150,
     "end_x": 0.0075,
-    "lr": 4.5e-4,
-    "epochs": 180,
-    "repeat_index": 1,
+    "lr": 5e-4,
+    "epochs": 200,
+    "repeat_index": 0,
 }
-SOURCE_SWEEP_NAME = "ddm_model_a_alpha_focus_200"
+SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
 
-HID_DIM_OPTIONS = [48, 64, 80, 96]
-TIME_DIM_OPTIONS = [32, 64, 96]
-COND_DIM_OPTIONS = [24, 32, 48, 64]
+# Center around the current model_a setup, but extend toward the
+# supervisor baseline regime (larger hid_dim, smaller cond_dim).
+HID_DIM_OPTIONS = [48, 64, 80, 96, 128]
+TIME_DIM_OPTIONS = [48, 64, 80]
+COND_DIM_OPTIONS = [16, 24, 32, 40]
 REPEAT_OPTIONS = [0, 1]
 
 
@@ -91,7 +93,7 @@ def score_config(config: dict) -> tuple[float, ...]:
         abs(config["hid_dim"] - 64),
         abs(config["time_dim"] - 64),
         abs(config["cond_dim"] - 32),
-        abs(config["repeat_index"] - 1),
+        abs(config["repeat_index"] - 0),
         config["run_tag"],
     )
 
