@@ -149,7 +149,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r1_hid64_td64_cd16"
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 7.5e-3
@@ -168,7 +168,7 @@ SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
-SOURCE_SWEEP_NAME = "ddm_model_a_refine_unet_night"
+SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -636,7 +636,7 @@ def main(prepared):
             c_dim=4,
             hid_dim=64,
             time_dim=64,
-            cond_dim=16,
+            cond_dim=32,
         ).to(device)
         unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
 
