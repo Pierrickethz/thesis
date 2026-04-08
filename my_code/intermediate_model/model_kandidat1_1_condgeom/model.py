@@ -409,7 +409,23 @@ def sdf_geometry_surrogate_features(
     n_cols = thickness_profile.shape[1]
     n_le = max(1, int(round(float(n_cols) * float(leading_edge_frac))))
     le_thickness = thickness_profile[:, :n_le].mean(dim=1)
-    return torch.stack([area, mean_thickness, soft_max_thickness, le_thickness], dim=1)
+    front_end = max(1, int(round(0.30 * n_cols)))
+    mid_end = max(front_end + 1, int(round(0.70 * n_cols)))
+    front_thickness = thickness_profile[:, :front_end].mean(dim=1)
+    mid_thickness = thickness_profile[:, front_end:mid_end].mean(dim=1)
+    rear_thickness = thickness_profile[:, mid_end:].mean(dim=1)
+    return torch.stack(
+        [
+            area,
+            mean_thickness,
+            soft_max_thickness,
+            le_thickness,
+            front_thickness,
+            mid_thickness,
+            rear_thickness,
+        ],
+        dim=1,
+    )
 
 
 def compute_geometry_surrogate_loss(
