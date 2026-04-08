@@ -25,7 +25,7 @@ def main():
         model.DEVICE = "cpu"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
-        model.CHECKPOINT_DIR = str(Path(pipeline.repo_root) / "my_code" / "checkpoints" / "model_kandidat1_1_regionaware")
+        model.CHECKPOINT_DIR = str(Path(pipeline.repo_root) / "my_code" / "checkpoints" / "model_kandidat1_1_regionaware_coordonly")
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
         model.H = pipeline.H

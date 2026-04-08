@@ -113,11 +113,8 @@ class SpatialLatentUNetAoAInit_a_new(nn.Module):
         self.pool2 = nn.AvgPool2d(2)
 
         self.mid = ConditionalResBlock2D(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim)
-        self.mid_attention = CBAMLite2D(hid_dim * 2)
         self.dec2 = ConditionalResBlock2D(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
-        self.dec2_attention = CBAMLite2D(hid_dim)
         self.dec1 = ConditionalResBlock2D(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
-        self.dec1_attention = CBAMLite2D(hid_dim)
 
         self.latent_head = nn.Sequential(
             nn.Conv2d(hid_dim, hid_dim, kernel_size=3, padding=1),
@@ -170,17 +167,14 @@ class SpatialLatentUNetAoAInit_a_new(nn.Module):
         h3 = self.pool2(s2)
 
         h3 = self.mid(h3, emb, cond_vec)
-        h3 = self.mid_attention(h3)
 
         h3 = F.interpolate(h3, size=s2.shape[-2:], mode="nearest")
         h3 = torch.cat([h3, s2], dim=1)
         h3 = self.dec2(h3, emb, cond_vec)
-        h3 = self.dec2_attention(h3)
 
         h3 = F.interpolate(h3, size=s1.shape[-2:], mode="nearest")
         h3 = torch.cat([h3, s1], dim=1)
         h3 = self.dec1(h3, emb, cond_vec)
-        h3 = self.dec1_attention(h3)
 
         latent_noise_pred = self.latent_head(h3)
         alpha_noise_pred = self.alpha_head(h3)

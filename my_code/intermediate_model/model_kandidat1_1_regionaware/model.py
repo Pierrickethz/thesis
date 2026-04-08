@@ -149,7 +149,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_regionaware_coord_cbam"
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_regionaware_coordonly"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 7.5e-3
@@ -516,9 +516,9 @@ def main(prepared):
     script_path = Path(__file__).resolve()
     repo_root = script_path.parents[3]
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
-    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_kandidat1_1_regionaware")
-    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "model_kandidat1_1_regionaware")
-    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "model_kandidat1_1_regionaware")
+    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_kandidat1_1_regionaware_coordonly")
+    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "model_kandidat1_1_regionaware_coordonly")
+    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "model_kandidat1_1_regionaware_coordonly")
     plot_dir = ensure_dir(output_dir / "plots")
     sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
@@ -656,7 +656,7 @@ def main(prepared):
         print(
             "[REGIONAWARE-DDM] config "
             f"run_tag={RUN_TAG} use_source_ddm={USE_SOURCE_DDM_CHECKPOINT} "
-            f"architecture=coordconv_cbam_lite T={T} end_x={A_NEW_END_X} lr={LR} epochs={EPOCHS}",
+            f"architecture=coordconv_only T={T} end_x={A_NEW_END_X} lr={LR} epochs={EPOCHS}",
             flush=True,
         )
         source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
