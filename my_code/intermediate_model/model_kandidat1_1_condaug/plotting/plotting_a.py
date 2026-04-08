@@ -856,7 +856,65 @@ def _plot_xy_panel(ax, airfoil_xy, title, color="black"):
     pts = np.asarray(airfoil_xy, dtype=np.float32)
     if pts.ndim == 3:
         pts = pts[0]
-    ax.plot(pts[0], pts[1], color=color, linewidth=2.0)
+    if pts.ndim != 2:
+        ax.text(0.5, 0.5, f"bad shape {pts.shape}", transform=ax.transAxes, ha="center", va="center")
+        return
+    if pts.shape[0] != 2 and pts.shape[1] == 2:
+        pts = pts.T
+    if pts.shape[0] != 2 or pts.shape[1] < 2:
+        ax.text(0.5, 0.5, f"bad shape {pts.shape}", transform=ax.transAxes, ha="center", va="center")
+        return
+
+    split = _split_xy_upper_lower_for_plot(pts)
+    if split is None:
+        ax.plot(pts[0], pts[1], color=color, linewidth=2.0)
+        return
+
+    x, y_upper, y_lower = split
+    ax.plot(x, y_upper, color=color, linewidth=2.0)
+    ax.plot(x, y_lower, color=color, linewidth=2.0)
+
+
+def _split_xy_upper_lower_for_plot(points_xy, tol=1e-3):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[0] != 2 or pts.shape[1] < 4:
+        return None
+
+    x = pts[0]
+    y = pts[1]
+    finite = np.isfinite(x) & np.isfinite(y)
+    x = x[finite]
+    y = y[finite]
+    if x.size < 4:
+        return None
+
+    order = np.argsort(x)
+    x = x[order]
+    y = y[order]
+
+    x_unique = []
+    y_upper = []
+    y_lower = []
+    i = 0
+    n = len(x)
+    while i < n:
+        j = i + 1
+        while j < n and abs(float(x[j] - x[i])) < tol:
+            j += 1
+        xs = x[i:j]
+        ys = y[i:j]
+        x_unique.append(float(xs.mean()))
+        y_upper.append(float(ys.max()))
+        y_lower.append(float(ys.min()))
+        i = j
+
+    if len(x_unique) < 4:
+        return None
+    return (
+        np.asarray(x_unique, dtype=np.float32),
+        np.asarray(y_upper, dtype=np.float32),
+        np.asarray(y_lower, dtype=np.float32),
+    )
 
 
 def _plot_text_panel(ax, title, text=""):
