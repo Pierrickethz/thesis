@@ -35,8 +35,8 @@ data_dir_a = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
     repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
 )
-cache_dir_a = repo_root / "my_code" / "cache" / "model_kandidat1_1"
-output_root_a = repo_root / "outputs" / "model_kandidat1_1"
+cache_dir_a = repo_root / "my_code" / "cache" / "model_kandidat1_1_vae"
+output_root_a = repo_root / "outputs" / "model_kandidat1_1_vae"
 
 force_train = True
 
@@ -316,12 +316,12 @@ def main():
     prepared_a = prepare_data_a()
 
     for fraction in fractions:
-        print(f"\nRunning isolated Kandidat 1 fraction {fraction}%")
+        print(f"\nRunning isolated Kandidat 1 VAE fraction {fraction}%")
         model.DATA_DIR = str(data_dir_a)
         model.CACHE_DIR = str(cache_dir_a)
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "model_kandidat1_1")
+        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "model_kandidat1_1_vae")
         model.SEED = seed
         model.BATCH_SIZE = batch_size
         model.H = H
@@ -336,7 +336,7 @@ def main():
         model.SAVE_AE_CHECKPOINT = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
         model.main(prepared_a)
-        print(f"Isolated Kandidat 1 output: {Path(model.OUTPUT_DIR)}")
+        print(f"Isolated Kandidat 1 VAE output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":

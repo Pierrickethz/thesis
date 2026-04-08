@@ -515,9 +515,9 @@ def main(prepared):
     script_path = Path(__file__).resolve()
     repo_root = script_path.parents[3]
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
-    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_kandidat1_1")
-    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "model_kandidat1_1")
-    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "model_kandidat1_1")
+    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_kandidat1_1_vae")
+    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "model_kandidat1_1_vae")
+    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "model_kandidat1_1_vae")
     plot_dir = ensure_dir(output_dir / "plots")
     sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
