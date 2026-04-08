@@ -160,7 +160,9 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
 
     init_idx = pair_rows["_row_idx_init"].to_numpy(dtype=np.int64)
     final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
-    conditions_df = df_split.loc[final_idx].copy()
+    # CondAug uses only quantities available at the initial design state plus
+    # explicit target/design-request columns carried on that initial row.
+    conditions_df = df_split.loc[init_idx].copy()
     conditions_df["delta_area"] = conditions_df["area_target"] - conditions_df["area_initial"]
 
     return {

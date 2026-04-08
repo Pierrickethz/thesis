@@ -1430,6 +1430,8 @@ def plot_true_vs_generated_airfoils_a_new(
     n_samples: int = 5,
     seed: int = 42,
     selected_indices=None,
+    init_airfoils_xy=None,
+    target_airfoils_xy=None,
 ):
     if selected_indices is not None:
         idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
@@ -1443,6 +1445,8 @@ def plot_true_vs_generated_airfoils_a_new(
     init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
     target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
+    init_xy_sample = np.asarray(init_airfoils_xy[idx], dtype=np.float32) if init_airfoils_xy is not None else None
+    target_xy_sample = np.asarray(target_airfoils_xy[idx], dtype=np.float32) if target_airfoils_xy is not None else None
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
@@ -1462,17 +1466,43 @@ def plot_true_vs_generated_airfoils_a_new(
             f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
         ])
 
-    _plot_airfoil_columns(
-        columns=[init_sample, target_sample, gen_sdf_np],
-        titles=["initial", "target final", "generated final"],
-        plot_dir=plot_dir,
-        filename=filename,
-        spec=spec,
-        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-        indices=idx,
-        text_overlays=text_overlays,
-        use_chain_contours=True,
-    )
+    fig, ax = plt.subplots(n_samples, 3, figsize=(6.4 * 3, 4.1 * n_samples))
+    if n_samples == 1:
+        ax = np.asarray([ax])
+
+    for row in range(n_samples):
+        if init_xy_sample is not None:
+            _plot_xy_panel(ax[row, 0], init_xy_sample[row], "initial", color="black")
+        else:
+            ax[row, 0].axis("equal")
+            ax[row, 0].axis("off")
+            ax[row, 0].set_xlim(*AIRFOIL_XLIM)
+            ax[row, 0].set_ylim(*AIRFOIL_YLIM)
+            ax[row, 0].set_title("initial")
+            _plot_sdf_contours_panel(ax[row, 0], init_sample[row, 0], spec, color="black")
+
+        if target_xy_sample is not None:
+            _plot_xy_panel(ax[row, 1], target_xy_sample[row], "target final", color="black")
+        else:
+            ax[row, 1].axis("equal")
+            ax[row, 1].axis("off")
+            ax[row, 1].set_xlim(*AIRFOIL_XLIM)
+            ax[row, 1].set_ylim(*AIRFOIL_YLIM)
+            ax[row, 1].set_title("target final")
+            _plot_sdf_contours_panel(ax[row, 1], target_sample[row, 0], spec, color="black")
+
+        ax[row, 2].axis("equal")
+        ax[row, 2].axis("off")
+        ax[row, 2].set_xlim(*AIRFOIL_XLIM)
+        ax[row, 2].set_ylim(*AIRFOIL_YLIM)
+        ax[row, 2].set_title("generated final")
+        _plot_sdf_contours_panel(ax[row, 2], gen_sdf_np[row, 0], spec, color="#9467bd")
+        ax[row, 2].text(0.02, 0.94, text_overlays[row][2], transform=ax[row, 2].transAxes, fontsize=10, va="top")
+        ax[row, 0].text(0.02, 0.82, f"i={idx[row]}", transform=ax[row, 0].transAxes, fontsize=10, va="top")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=240)
+    plt.close(fig)
 
 
 def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,

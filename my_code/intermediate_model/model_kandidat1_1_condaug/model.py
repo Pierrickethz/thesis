@@ -771,6 +771,8 @@ def main(prepared):
                 init_sdf_test=init_sdf_test_for_plot,
                 target_sdf_test=target_sdf_test_for_plot,
                 c_test=c_test_np,
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
                 sdf_model=sdf_model,
                 sampler=sampler,
                 unet=unet,
