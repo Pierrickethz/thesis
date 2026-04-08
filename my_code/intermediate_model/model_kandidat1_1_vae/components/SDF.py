@@ -853,6 +853,8 @@ class VariationalSpatialSDFAutoencoder(SpatialSDFAutoencoder):
         self.logvar_max = float(logvar_max)
         self.mu_head = nn.Conv2d(self.latent_channels, self.latent_channels, kernel_size=1)
         self.logvar_head = nn.Conv2d(self.latent_channels, self.latent_channels, kernel_size=1)
+        self.register_buffer("latent_shift", torch.zeros(1, self.latent_channels, 1, 1))
+        self.register_buffer("latent_scale", torch.ones(1, self.latent_channels, 1, 1))
 
     def encode_sdf_distribution(self, sdf: torch.Tensor):
         base_z = super().encode_sdf_full(sdf)
@@ -862,10 +864,27 @@ class VariationalSpatialSDFAutoencoder(SpatialSDFAutoencoder):
 
     def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
         mu, _ = self.encode_sdf_distribution(sdf)
-        return mu
+        return self.normalize_latent(mu)
 
     def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
         return self.encode_sdf_full(sdf)
+
+    def normalize_latent(self, z: torch.Tensor) -> torch.Tensor:
+        return (z - self.latent_shift.to(device=z.device, dtype=z.dtype)) / self.latent_scale.to(device=z.device, dtype=z.dtype)
+
+    def denormalize_latent(self, z: torch.Tensor) -> torch.Tensor:
+        return z * self.latent_scale.to(device=z.device, dtype=z.dtype) + self.latent_shift.to(device=z.device, dtype=z.dtype)
+
+    def set_latent_normalization(self, mean: torch.Tensor, std: torch.Tensor, eps: float = 1e-6):
+        mean = mean.detach().to(device=self.latent_shift.device, dtype=self.latent_shift.dtype)
+        std = std.detach().to(device=self.latent_scale.device, dtype=self.latent_scale.dtype).clamp_min(float(eps))
+        self.latent_shift.copy_(mean.view_as(self.latent_shift))
+        self.latent_scale.copy_(std.view_as(self.latent_scale))
+
+    def decode_z(self, z: torch.Tensor, normalized: bool = True, **kwargs):
+        if normalized:
+            z = self.denormalize_latent(z)
+        return super().decode_z(z, **kwargs)
 
     @staticmethod
     def reparameterize(mu: torch.Tensor, logvar: torch.Tensor, sample: bool = True) -> torch.Tensor:
@@ -882,7 +901,7 @@ class VariationalSpatialSDFAutoencoder(SpatialSDFAutoencoder):
     def forward(self, sdf: torch.Tensor):
         mu, logvar = self.encode_sdf_distribution(sdf)
         z = self.reparameterize(mu, logvar, sample=self.training)
-        recon, pv, intvls = self.decode_z(z)
+        recon, pv, intvls = super().decode_z(z)
         cp = torch.empty((sdf.shape[0], 0), device=sdf.device, dtype=sdf.dtype)
         w = torch.empty((sdf.shape[0], 0), device=sdf.device, dtype=sdf.dtype)
         return recon, pv, intvls, cp, w, mu, logvar

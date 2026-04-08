@@ -149,7 +149,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_vae_beta1e-05"
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_vae_beta1e-05_norm"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 7.5e-3
@@ -166,7 +166,7 @@ SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
 USE_VARIATIONAL_AE = True
 SDF_VAE_BETA = 1e-5
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_vae_beta1e-05"
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_vae_beta1e-05_norm"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
@@ -316,6 +316,15 @@ def train_or_load_sdf_autoencoder(
     device: str,
     save_checkpoint: bool = True,
 ):
+    print(
+        "[VAE-AE] setup "
+        f"class={sdf_model.__class__.__name__} "
+        f"checkpoint={checkpoint_path} "
+        f"history={history_path} "
+        f"use_source_shared_ae={USE_SOURCE_SHARED_AE} "
+        f"save_checkpoint={save_checkpoint}",
+        flush=True,
+    )
     source_checkpoint = resolve_source_shared_ae_path(Path(__file__).resolve().parents[3]) if USE_SOURCE_SHARED_AE else None
     if source_checkpoint is not None:
         print(f"Loading shared AE from sweep: {source_checkpoint}")
@@ -328,12 +337,21 @@ def train_or_load_sdf_autoencoder(
         return sdf_model, history
 
     if checkpoint_path.exists():
-        print(f"Loading local AE checkpoint: {checkpoint_path}")
+        print(f"[VAE-AE] Loading local AE/VAE checkpoint: {checkpoint_path}", flush=True)
         state_dict = torch.load(checkpoint_path, map_location=device)
         sdf_model.load_state_dict(state_dict)
         history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
+        debug_latent_normalization(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="loaded-train")
+        debug_latent_normalization(sdf_model, val_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="loaded-val")
         return sdf_model, history
 
+    print(
+        "[VAE-AE] Training new AE/VAE "
+        f"epochs={SDF_AE_EPOCHS} batch_size={SDF_AE_BATCH_SIZE} lr={SDF_AE_LR} "
+        f"beta={SDF_VAE_BETA if USE_VARIATIONAL_AE else 'n/a'} "
+        f"train_shape={tuple(train_sdf_np.shape)} val_shape={tuple(val_sdf_np.shape)}",
+        flush=True,
+    )
     history = {"train": [], "val": []}
     sdf_model, history, _ = sdf_model.__class__.train_model(
         model=sdf_model,
@@ -348,10 +366,98 @@ def train_or_load_sdf_autoencoder(
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
     )
+    debug_latent_normalization(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="pre-norm-train")
+    debug_latent_normalization(sdf_model, val_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="pre-norm-val")
+    fit_latent_normalization_if_available(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE)
+    debug_latent_normalization(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="post-norm-train")
+    debug_latent_normalization(sdf_model, val_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="post-norm-val")
     if save_checkpoint:
+        print(f"[VAE-AE] Saving AE/VAE checkpoint: {checkpoint_path}", flush=True)
         torch.save(sdf_model.state_dict(), checkpoint_path)
         save_json(history, history_path)
     return sdf_model, history
+
+
+def debug_latent_normalization(sdf_model, sdf_np, device: str, batch_size: int = 128, label: str = "latent"):
+    if not hasattr(sdf_model, "encode_sdf_distribution"):
+        return None
+
+    sdf_model.eval()
+    raw_sum = raw_sum2 = norm_sum = norm_sum2 = None
+    raw_min = raw_max = norm_min = norm_max = None
+    count = 0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            raw, _ = sdf_model.encode_sdf_distribution(batch)
+            norm = sdf_model.encode_sdf(batch)
+            raw_sum = raw.sum() if raw_sum is None else raw_sum + raw.sum()
+            raw_sum2 = (raw ** 2).sum() if raw_sum2 is None else raw_sum2 + (raw ** 2).sum()
+            norm_sum = norm.sum() if norm_sum is None else norm_sum + norm.sum()
+            norm_sum2 = (norm ** 2).sum() if norm_sum2 is None else norm_sum2 + (norm ** 2).sum()
+            raw_min = raw.min() if raw_min is None else torch.minimum(raw_min, raw.min())
+            raw_max = raw.max() if raw_max is None else torch.maximum(raw_max, raw.max())
+            norm_min = norm.min() if norm_min is None else torch.minimum(norm_min, norm.min())
+            norm_max = norm.max() if norm_max is None else torch.maximum(norm_max, norm.max())
+            count += int(raw.numel())
+
+    raw_mean = raw_sum / max(1, count)
+    raw_std = torch.sqrt((raw_sum2 / max(1, count) - raw_mean ** 2).clamp_min(0.0))
+    norm_mean = norm_sum / max(1, count)
+    norm_std = torch.sqrt((norm_sum2 / max(1, count) - norm_mean ** 2).clamp_min(0.0))
+    print(
+        f"[VAE-AE] {label} raw_mu mean={float(raw_mean):.6e} std={float(raw_std):.6e} "
+        f"min={float(raw_min):.6e} max={float(raw_max):.6e} | "
+        f"encoded mean={float(norm_mean):.6e} std={float(norm_std):.6e} "
+        f"min={float(norm_min):.6e} max={float(norm_max):.6e}",
+        flush=True,
+    )
+    return {
+        "raw_mean": float(raw_mean),
+        "raw_std": float(raw_std),
+        "norm_mean": float(norm_mean),
+        "norm_std": float(norm_std),
+    }
+
+
+def fit_latent_normalization_if_available(sdf_model, sdf_np, device: str, batch_size: int = 128):
+    if not hasattr(sdf_model, "encode_sdf_distribution") or not hasattr(sdf_model, "set_latent_normalization"):
+        return None
+
+    sdf_model.eval()
+    sum_z = None
+    sum_z2 = None
+    count = 0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            mu, _ = sdf_model.encode_sdf_distribution(batch)
+            reduce_dims = (0, 2, 3)
+            batch_sum = mu.sum(dim=reduce_dims, keepdim=True)
+            batch_sum2 = (mu ** 2).sum(dim=reduce_dims, keepdim=True)
+            batch_count = int(mu.shape[0] * mu.shape[2] * mu.shape[3])
+            sum_z = batch_sum if sum_z is None else sum_z + batch_sum
+            sum_z2 = batch_sum2 if sum_z2 is None else sum_z2 + batch_sum2
+            count += batch_count
+
+    mean = sum_z / max(1, count)
+    var = (sum_z2 / max(1, count)) - mean ** 2
+    std = torch.sqrt(var.clamp_min(1e-12))
+    sdf_model.set_latent_normalization(mean, std)
+    stats = {
+        "latent_norm_mean": [float(v) for v in mean.view(-1).detach().cpu().tolist()],
+        "latent_norm_std": [float(v) for v in std.view(-1).detach().cpu().tolist()],
+    }
+    print(
+        "Fitted VAE latent normalization: "
+        f"mean={stats['latent_norm_mean']} std={stats['latent_norm_std']}",
+        flush=True,
+    )
+    return stats
 
 
 def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 128):
@@ -634,6 +740,13 @@ def main(prepared):
         ae_root = ensure_dir(checkpoint_dir / "shared_ae")
         ae_checkpoint_path = ae_root / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
         ae_history_path = ae_root / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
+        print(
+            "[VAE-PIPELINE] AE config "
+            f"class={sdf_model_cls.__name__} use_variational={USE_VARIATIONAL_AE} beta={SDF_VAE_BETA} "
+            f"tag={SDF_AE_CHECKPOINT_TAG} latent=({SDF_AE_LATENT_CHANNELS},{SDF_AE_LATENT_H},{SDF_AE_LATENT_W}) "
+            f"checkpoint={ae_checkpoint_path}",
+            flush=True,
+        )
 
         target_sdf_train_np = np.load(cache_target_train, mmap_mode="r")
         target_sdf_val_np = np.load(cache_target_val, mmap_mode="r")
@@ -652,6 +765,7 @@ def main(prepared):
 
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
+        print(f"[VAE-PIPELINE] AE test metrics: {json.dumps(ae_test_metrics, indent=2)}", flush=True)
 
         base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
             latent_channels=SDF_AE_LATENT_CHANNELS,
@@ -673,6 +787,13 @@ def main(prepared):
 
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
+        print(
+            "[VAE-DDM] config "
+            f"run_tag={RUN_TAG} use_source_ddm={USE_SOURCE_DDM_CHECKPOINT} "
+            f"T={T} end_x={A_NEW_END_X} lr={LR} epochs={EPOCHS} "
+            f"conditioning={CONDITIONING_MODE} checkpoint={checkpoint_path}",
+            flush=True,
+        )
 
         source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
         source_ddm_history = resolve_source_ddm_history_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
@@ -693,8 +814,10 @@ def main(prepared):
                 torch.save(unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
         else:
+            print("[VAE-DDM] Training new DDM on VAE-normalized latents", flush=True)
             history, optimizer = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
             if SAVE_DIFFUSION_CHECKPOINT:
+                print(f"[VAE-DDM] Saving DDM checkpoint: {checkpoint_path}", flush=True)
                 torch.save(unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
                 save_torch_payload(
@@ -726,6 +849,7 @@ def main(prepared):
 
         test_metrics = test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
+        print(f"[VAE-DDM] test noise metrics: {json.dumps(test_metrics, indent=2)}", flush=True)
 
         if SAVE_TRAINING_PLOTS:
             history_for_plot = {"train_total": history["train_total"], "val_total": history["val_total"]}
@@ -743,6 +867,9 @@ def main(prepared):
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+        print(f"[VAE-DDM] generation metrics: {json.dumps(block_a_metrics, indent=2)}", flush=True)
+        print(f"[VAE-PIPELINE] metrics_dir={metrics_dir}", flush=True)
+        print(f"[VAE-PIPELINE] output_dir={output_dir}", flush=True)
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_torch_payload(collect_rng_state(device), output_dir / "rng_state_final.pt")
 
