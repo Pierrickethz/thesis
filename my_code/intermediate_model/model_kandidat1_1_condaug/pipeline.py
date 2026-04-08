@@ -35,7 +35,9 @@ data_dir_a = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
     repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
 )
-cache_dir_a = repo_root / "my_code" / "cache" / "model_kandidat1_1_condaug"
+# Reuse the champion SDF caches so CondAug differs only in the condition
+# vector and DDM training, not in any cached SDF representation.
+cache_dir_a = repo_root / "my_code" / "cache" / "model_kandidat1_1"
 output_root_a = repo_root / "outputs" / "model_kandidat1_1_condaug"
 
 force_train = True
