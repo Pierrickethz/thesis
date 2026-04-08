@@ -838,12 +838,268 @@ class SpatialSDFAutoencoder(nn.Module):
         return model, history, {}
 
 
+class VariationalSpatialSDFAutoencoder(SpatialSDFAutoencoder):
+    """
+    Spatial beta-VAE variant with the same public encode/decode interface.
+
+    During VAE training, forward() samples from q(z|sdf). For downstream DDM
+    usage, encode_sdf() returns the deterministic posterior mean.
+    """
+
+    def __init__(self, *args, beta: float = 1e-5, logvar_min: float = -8.0, logvar_max: float = 4.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.beta = float(beta)
+        self.logvar_min = float(logvar_min)
+        self.logvar_max = float(logvar_max)
+        self.mu_head = nn.Conv2d(self.latent_channels, self.latent_channels, kernel_size=1)
+        self.logvar_head = nn.Conv2d(self.latent_channels, self.latent_channels, kernel_size=1)
+
+    def encode_sdf_distribution(self, sdf: torch.Tensor):
+        base_z = super().encode_sdf_full(sdf)
+        mu = self.mu_head(base_z)
+        logvar = self.logvar_head(base_z).clamp(min=self.logvar_min, max=self.logvar_max)
+        return mu, logvar
+
+    def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
+        mu, _ = self.encode_sdf_distribution(sdf)
+        return mu
+
+    def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
+        return self.encode_sdf_full(sdf)
+
+    @staticmethod
+    def reparameterize(mu: torch.Tensor, logvar: torch.Tensor, sample: bool = True) -> torch.Tensor:
+        if not sample:
+            return mu
+        std = torch.exp(0.5 * logvar)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    @staticmethod
+    def kl_loss(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+        return -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
+
+    def forward(self, sdf: torch.Tensor):
+        mu, logvar = self.encode_sdf_distribution(sdf)
+        z = self.reparameterize(mu, logvar, sample=self.training)
+        recon, pv, intvls = self.decode_z(z)
+        cp = torch.empty((sdf.shape[0], 0), device=sdf.device, dtype=sdf.dtype)
+        w = torch.empty((sdf.shape[0], 0), device=sdf.device, dtype=sdf.dtype)
+        return recon, pv, intvls, cp, w, mu, logvar
+
+    def loss_components(
+        self,
+        recon: torch.Tensor,
+        target: torch.Tensor,
+        mu: torch.Tensor,
+        logvar: torch.Tensor,
+        near_zero_threshold: float = 0.015,
+        near_zero_weight: float = 0.0,
+        loss_type: str = "mse",
+        near_zero_loss_type: str = "mse",
+    ):
+        recon_loss, base_loss, near_zero_loss = self.reconstruction_loss(
+            recon,
+            target,
+            near_zero_threshold=near_zero_threshold,
+            near_zero_weight=near_zero_weight,
+            loss_type=loss_type,
+            near_zero_loss_type=near_zero_loss_type,
+        )
+        kl = self.kl_loss(mu, logvar)
+        total = recon_loss + self.beta * kl
+        return total, recon_loss, base_loss, near_zero_loss, kl
+
+    @staticmethod
+    def train_model(
+        model: "VariationalSpatialSDFAutoencoder",
+        sdf_train_np: np.ndarray,
+        sdf_val_np: Optional[np.ndarray] = None,
+        epochs: int = 80,
+        batch_size: int = 64,
+        lr: float = 1e-3,
+        device: str = "cpu",
+        grad_clip: float = 1.0,
+        verbose_every: int = 10,
+        near_zero_threshold: float = 0.015,
+        near_zero_weight: float = 0.0,
+        weight_decay: float = 0.0,
+        loss_type: str = "mse",
+        near_zero_loss_type: str = "mse",
+        scheduler_type: str = "none",
+        scheduler_patience: int = 10,
+        scheduler_factor: float = 0.5,
+        early_stopping_patience: Optional[int] = None,
+        min_delta: float = 0.0,
+    ):
+        from torch.utils.data import DataLoader, TensorDataset
+
+        model = model.to(device)
+        x_train = torch.from_numpy(np.asarray(sdf_train_np)).float()
+        train_loader = DataLoader(TensorDataset(x_train), batch_size=batch_size, shuffle=True, drop_last=False)
+
+        if sdf_val_np is not None:
+            x_val = torch.from_numpy(np.asarray(sdf_val_np)).float()
+            val_loader = DataLoader(TensorDataset(x_val), batch_size=batch_size, shuffle=False, drop_last=False)
+        else:
+            val_loader = None
+
+        opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = None
+        if str(scheduler_type).lower() == "plateau":
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                opt,
+                mode="min",
+                factor=float(scheduler_factor),
+                patience=int(scheduler_patience),
+            )
+        elif str(scheduler_type).lower() == "cosine":
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+        history = {
+            "train": [],
+            "val": [],
+            "train_recon": [],
+            "train_base": [],
+            "train_near_zero": [],
+            "train_kl": [],
+            "val_recon": [],
+            "val_base": [],
+            "val_near_zero": [],
+            "val_kl": [],
+            "beta": [],
+            "lr": [],
+        }
+        best_val = float("inf")
+        best_state = None
+        stale_epochs = 0
+
+        for ep in range(1, epochs + 1):
+            model.train()
+            tr = tr_recon = tr_base = tr_near = tr_kl = 0.0
+            n_train = 0
+
+            for (xb,) in train_loader:
+                xb = xb.to(device)
+                recon, _, _, _, _, mu, logvar = model(xb)
+                loss, recon_loss, base_loss, near_zero_loss, kl = model.loss_components(
+                    recon,
+                    xb,
+                    mu,
+                    logvar,
+                    near_zero_threshold=near_zero_threshold,
+                    near_zero_weight=near_zero_weight,
+                    loss_type=loss_type,
+                    near_zero_loss_type=near_zero_loss_type,
+                )
+                opt.zero_grad()
+                loss.backward()
+                if grad_clip is not None:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                opt.step()
+
+                bs = int(xb.shape[0])
+                tr += float(loss.detach().cpu().item()) * bs
+                tr_recon += float(recon_loss.detach().cpu().item()) * bs
+                tr_base += float(base_loss.detach().cpu().item()) * bs
+                tr_near += float(near_zero_loss.detach().cpu().item()) * bs
+                tr_kl += float(kl.detach().cpu().item()) * bs
+                n_train += bs
+
+            history["train"].append(tr / max(1, n_train))
+            history["train_recon"].append(tr_recon / max(1, n_train))
+            history["train_base"].append(tr_base / max(1, n_train))
+            history["train_near_zero"].append(tr_near / max(1, n_train))
+            history["train_kl"].append(tr_kl / max(1, n_train))
+            history["beta"].append(float(model.beta))
+            history["lr"].append(float(opt.param_groups[0]["lr"]))
+
+            if val_loader is None:
+                history["val"].append(float("nan"))
+                history["val_recon"].append(float("nan"))
+                history["val_base"].append(float("nan"))
+                history["val_near_zero"].append(float("nan"))
+                history["val_kl"].append(float("nan"))
+                if scheduler is not None and str(scheduler_type).lower() == "cosine":
+                    scheduler.step()
+                continue
+
+            model.eval()
+            va = va_recon = va_base = va_near = va_kl = 0.0
+            n_val = 0
+            with torch.no_grad():
+                for (xb,) in val_loader:
+                    xb = xb.to(device)
+                    recon, _, _, _, _, mu, logvar = model(xb)
+                    loss, recon_loss, base_loss, near_zero_loss, kl = model.loss_components(
+                        recon,
+                        xb,
+                        mu,
+                        logvar,
+                        near_zero_threshold=near_zero_threshold,
+                        near_zero_weight=near_zero_weight,
+                        loss_type=loss_type,
+                        near_zero_loss_type=near_zero_loss_type,
+                    )
+                    bs = int(xb.shape[0])
+                    va += float(loss.detach().cpu().item()) * bs
+                    va_recon += float(recon_loss.detach().cpu().item()) * bs
+                    va_base += float(base_loss.detach().cpu().item()) * bs
+                    va_near += float(near_zero_loss.detach().cpu().item()) * bs
+                    va_kl += float(kl.detach().cpu().item()) * bs
+                    n_val += bs
+
+            val_mean = va / max(1, n_val)
+            history["val"].append(val_mean)
+            history["val_recon"].append(va_recon / max(1, n_val))
+            history["val_base"].append(va_base / max(1, n_val))
+            history["val_near_zero"].append(va_near / max(1, n_val))
+            history["val_kl"].append(va_kl / max(1, n_val))
+
+            if val_mean < best_val:
+                if val_mean < (best_val - float(min_delta)):
+                    stale_epochs = 0
+                else:
+                    stale_epochs += 1
+                best_val = val_mean
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            else:
+                stale_epochs += 1
+
+            if scheduler is not None:
+                if str(scheduler_type).lower() == "plateau":
+                    scheduler.step(val_mean)
+                else:
+                    scheduler.step()
+
+            if ep == 1 or ep % verbose_every == 0 or ep == epochs:
+                print(
+                    f"Epoch {ep:4d} | train {history['train'][-1]:.6e} | "
+                    f"val {history['val'][-1]:.6e} | recon {history['val_recon'][-1]:.6e} | "
+                    f"kl {history['val_kl'][-1]:.6e} | beta {model.beta:.1e}"
+                )
+
+            effective_early_stopping_patience = None
+            if early_stopping_patience is not None:
+                effective_early_stopping_patience = max(1, int(early_stopping_patience) * 4)
+
+            if effective_early_stopping_patience is not None and stale_epochs >= effective_early_stopping_patience:
+                print(f"Early stopping at epoch {ep} after {stale_epochs} stale epochs")
+                break
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
+
+        return model, history, {}
+
+
 __all__ = [
     "SDFGridSpec",
     "airfoil_to_sdf",
     "batch_airfoils_to_sdf",
     "SDFAutoencoder",
     "SpatialSDFAutoencoder",
+    "VariationalSpatialSDFAutoencoder",
     "sdf_to_airfoil_points_xy",
     "sdf_validity_rate",
 ]

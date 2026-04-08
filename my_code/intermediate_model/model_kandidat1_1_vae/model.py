@@ -149,7 +149,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0"
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_vae_beta1e-05"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 7.5e-3
@@ -164,11 +164,15 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
+USE_VARIATIONAL_AE = True
+SDF_VAE_BETA = 1e-5
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_vae_beta1e-05"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
-SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
+SOURCE_SWEEP_NAME = None
+USE_SOURCE_SHARED_AE = False
+USE_SOURCE_DDM_CHECKPOINT = False
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -185,6 +189,8 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
 
 
 def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
+    if SOURCE_SWEEP_NAME is None:
+        return None
     candidate_roots = [Path("/cluster/home/pdeboer/thesis"), repo_root]
     for root in candidate_roots:
         candidate = (
@@ -202,6 +208,8 @@ def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
 
 
 def resolve_source_ddm_checkpoint_path(repo_root: Path) -> Path | None:
+    if SOURCE_SWEEP_NAME is None:
+        return None
     candidate_roots = [Path("/cluster/home/pdeboer/thesis"), repo_root]
     for root in candidate_roots:
         candidate = (
@@ -220,6 +228,8 @@ def resolve_source_ddm_checkpoint_path(repo_root: Path) -> Path | None:
 
 
 def resolve_source_ddm_history_path(repo_root: Path) -> Path | None:
+    if SOURCE_SWEEP_NAME is None:
+        return None
     candidate_roots = [Path("/cluster/home/pdeboer/thesis"), repo_root]
     for root in candidate_roots:
         candidate = (
@@ -306,7 +316,7 @@ def train_or_load_sdf_autoencoder(
     device: str,
     save_checkpoint: bool = True,
 ):
-    source_checkpoint = resolve_source_shared_ae_path(Path(__file__).resolve().parents[3])
+    source_checkpoint = resolve_source_shared_ae_path(Path(__file__).resolve().parents[3]) if USE_SOURCE_SHARED_AE else None
     if source_checkpoint is not None:
         print(f"Loading shared AE from sweep: {source_checkpoint}")
         state_dict = torch.load(source_checkpoint, map_location=device)
@@ -325,7 +335,7 @@ def train_or_load_sdf_autoencoder(
         return sdf_model, history
 
     history = {"train": [], "val": []}
-    sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
+    sdf_model, history, _ = sdf_model.__class__.train_model(
         model=sdf_model,
         sdf_train_np=train_sdf_np,
         sdf_val_np=val_sdf_np,
@@ -350,6 +360,9 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
     mae_sum = 0.0
     n_items = 0
     valid_sum = 0.0
+    latent_mean_sum = 0.0
+    latent_std_sum = 0.0
+    latent_batches = 0
 
     with torch.no_grad():
         for start in range(0, len(sdf_np), batch_size):
@@ -361,6 +374,9 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
             mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
             _, valid_mask = SDF.sdf_validity_rate(recon)
             valid_sum += float(valid_mask.float().sum().item())
+            latent_mean_sum += float(latent.mean().detach().cpu().item())
+            latent_std_sum += float(latent.std(unbiased=False).detach().cpu().item())
+            latent_batches += 1
             n_items += int(batch.shape[0])
 
     num_values = n_items * int(np.prod(sdf_np.shape[1:]))
@@ -368,6 +384,8 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
         "recon_mse": float(mse_sum / num_values),
         "recon_mae": float(mae_sum / num_values),
         "recon_valid_sdf_rate": float(valid_sum / n_items),
+        "latent_mean": float(latent_mean_sum / max(1, latent_batches)),
+        "latent_std": float(latent_std_sum / max(1, latent_batches)),
         "n_test": int(n_items),
     }
 
@@ -601,14 +619,18 @@ def main(prepared):
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        sdf_model = SDF.SpatialSDFAutoencoder(
-            H=H,
-            W=W,
-            latent_channels=SDF_AE_LATENT_CHANNELS,
-            latent_h=SDF_AE_LATENT_H,
-            latent_w=SDF_AE_LATENT_W,
-            channels=SDF_AE_CHANNELS,
-        ).to(device)
+        sdf_model_cls = SDF.VariationalSpatialSDFAutoencoder if USE_VARIATIONAL_AE else SDF.SpatialSDFAutoencoder
+        sdf_model_kwargs = {
+            "H": H,
+            "W": W,
+            "latent_channels": SDF_AE_LATENT_CHANNELS,
+            "latent_h": SDF_AE_LATENT_H,
+            "latent_w": SDF_AE_LATENT_W,
+            "channels": SDF_AE_CHANNELS,
+        }
+        if USE_VARIATIONAL_AE:
+            sdf_model_kwargs["beta"] = SDF_VAE_BETA
+        sdf_model = sdf_model_cls(**sdf_model_kwargs).to(device)
         ae_root = ensure_dir(checkpoint_dir / "shared_ae")
         ae_checkpoint_path = ae_root / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
         ae_history_path = ae_root / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
@@ -652,8 +674,8 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
-        source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root)
-        source_ddm_history = resolve_source_ddm_history_path(repo_root)
+        source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
+        source_ddm_history = resolve_source_ddm_history_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
         if source_ddm_checkpoint is not None:
             print(f"Loading sweep DDM checkpoint: {source_ddm_checkpoint}")
             state_dict = torch.load(source_ddm_checkpoint, map_location=device)
