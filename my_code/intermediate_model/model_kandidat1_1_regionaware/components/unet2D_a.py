@@ -45,29 +45,6 @@ class ConditionalResBlock2D(nn.Module):
         return h + self.skip(x)
 
 
-class CBAMLite2D(nn.Module):
-    def __init__(self, channels, reduction=8, kernel_size=7):
-        super().__init__()
-        hidden = max(4, channels // reduction)
-        self.channel_mlp = nn.Sequential(
-            nn.Linear(channels, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, channels),
-        )
-        self.spatial = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=kernel_size // 2)
-
-    def forward(self, x):
-        avg_pool = x.mean(dim=(2, 3))
-        max_pool = x.amax(dim=(2, 3))
-        channel_gate = torch.sigmoid(self.channel_mlp(avg_pool) + self.channel_mlp(max_pool))
-        x = x * channel_gate[:, :, None, None]
-
-        spatial_avg = x.mean(dim=1, keepdim=True)
-        spatial_max = x.amax(dim=1, keepdim=True)
-        spatial_gate = torch.sigmoid(self.spatial(torch.cat([spatial_avg, spatial_max], dim=1)))
-        return x * spatial_gate
-
-
 class SpatialLatentUNetAoAInit_a_new(nn.Module):
     def __init__(
         self,
