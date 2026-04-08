@@ -1,0 +1,187 @@
+import math
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+
+def time_embed(t, dim, device=None):
+    if device is None:
+        device = t.device
+
+    half_dim = dim // 2
+    emb_scale = math.log(10000) / max(half_dim - 1, 1)
+    emb_freq = torch.exp(torch.arange(half_dim, device=device) * -emb_scale)
+
+    emb = t.float().unsqueeze(1) * emb_freq.unsqueeze(0)
+    emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=1)
+    if dim % 2 == 1:
+        emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=1)
+    return emb
+
+
+class ConditionalResBlock2D(nn.Module):
+    def __init__(self, in_ch, out_ch, emb_dim, cond_dim):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1)
+        self.norm1 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
+        self.norm2 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
+        self.act = nn.GELU()
+        self.emb_proj = nn.Linear(emb_dim, out_ch)
+        self.cond_proj = nn.Linear(cond_dim, out_ch)
+        self.skip = nn.Conv2d(in_ch, out_ch, kernel_size=1) if in_ch != out_ch else nn.Identity()
+
+    def forward(self, x, emb, cond_vec):
+        cond_bias = self.emb_proj(emb) + self.cond_proj(cond_vec)
+        cond_bias = cond_bias.unsqueeze(-1).unsqueeze(-1)
+
+        h = self.conv1(x)
+        h = self.norm1(h + cond_bias)
+        h = self.act(h)
+        h = self.conv2(h)
+        h = self.norm2(h + cond_bias)
+        h = self.act(h)
+        return h + self.skip(x)
+
+
+class CBAMLite2D(nn.Module):
+    def __init__(self, channels, reduction=8, kernel_size=7):
+        super().__init__()
+        hidden = max(4, channels // reduction)
+        self.channel_mlp = nn.Sequential(
+            nn.Linear(channels, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, channels),
+        )
+        self.spatial = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=kernel_size // 2)
+
+    def forward(self, x):
+        avg_pool = x.mean(dim=(2, 3))
+        max_pool = x.amax(dim=(2, 3))
+        channel_gate = torch.sigmoid(self.channel_mlp(avg_pool) + self.channel_mlp(max_pool))
+        x = x * channel_gate[:, :, None, None]
+
+        spatial_avg = x.mean(dim=1, keepdim=True)
+        spatial_max = x.amax(dim=1, keepdim=True)
+        spatial_gate = torch.sigmoid(self.spatial(torch.cat([spatial_avg, spatial_max], dim=1)))
+        return x * spatial_gate
+
+
+class SpatialLatentUNetAoAInit_a_new(nn.Module):
+    def __init__(
+        self,
+        latent_channels=4,
+        c_dim=4,
+        hid_dim=64,
+        time_dim=64,
+        cond_dim=32,
+    ):
+        super().__init__()
+        self.latent_channels = latent_channels
+        self.c_dim = c_dim
+        self.time_dim = time_dim
+        self.cond_dim = cond_dim
+        self.use_coordconv = True
+
+        self.c_mlp = nn.Sequential(
+            nn.Linear(c_dim, cond_dim),
+            nn.GELU(),
+            nn.Linear(cond_dim, cond_dim),
+            nn.GELU(),
+        )
+        self.alpha_mlp = nn.Sequential(
+            nn.Linear(1, cond_dim),
+            nn.GELU(),
+            nn.Linear(cond_dim, cond_dim),
+            nn.GELU(),
+        )
+        self.emb_mlp = nn.Sequential(
+            nn.Linear(time_dim + cond_dim, hid_dim),
+            nn.GELU(),
+            nn.Linear(hid_dim, hid_dim),
+            nn.GELU(),
+        )
+
+        in_ch = latent_channels * 2 + 1 + cond_dim + 2
+        block_cond_dim = cond_dim * 2
+
+        self.in_conv = nn.Conv2d(in_ch, hid_dim, kernel_size=3, padding=1)
+        self.down1 = ConditionalResBlock2D(hid_dim, hid_dim, hid_dim, block_cond_dim)
+        self.pool1 = nn.AvgPool2d(2)
+        self.down2 = ConditionalResBlock2D(hid_dim, hid_dim * 2, hid_dim, block_cond_dim)
+        self.pool2 = nn.AvgPool2d(2)
+
+        self.mid = ConditionalResBlock2D(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim)
+        self.mid_attention = CBAMLite2D(hid_dim * 2)
+        self.dec2 = ConditionalResBlock2D(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
+        self.dec2_attention = CBAMLite2D(hid_dim)
+        self.dec1 = ConditionalResBlock2D(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
+        self.dec1_attention = CBAMLite2D(hid_dim)
+
+        self.latent_head = nn.Sequential(
+            nn.Conv2d(hid_dim, hid_dim, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hid_dim, latent_channels, kernel_size=1),
+        )
+        self.alpha_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(hid_dim, hid_dim // 2),
+            nn.GELU(),
+            nn.Linear(hid_dim // 2, 1),
+        )
+
+    def infer(self, x, alpha, c, x0, t):
+        with torch.no_grad():
+            return self.forward(x, alpha, c, x0, t)
+
+    @staticmethod
+    def coordinate_map(batch_size, h, w, device, dtype):
+        y = torch.linspace(-1.0, 1.0, h, device=device, dtype=dtype).view(1, 1, h, 1).expand(batch_size, 1, h, w)
+        x = torch.linspace(-1.0, 1.0, w, device=device, dtype=dtype).view(1, 1, 1, w).expand(batch_size, 1, h, w)
+        return torch.cat([x, y], dim=1)
+
+    def forward(self, x, alpha, c, x0, t):
+        if x.ndim != 4 or x.shape != x0.shape:
+            raise ValueError(
+                f"Expected x and x0 with shape [B,{self.latent_channels},H,W], got "
+                f"{tuple(x.shape)} and {tuple(x0.shape)}"
+            )
+
+        bsz, _, h, w = x.shape
+        t_emb = time_embed(t, self.time_dim, device=x.device)
+        c_emb = self.c_mlp(c)
+        alpha_emb = self.alpha_mlp(alpha.view(bsz, 1))
+        cond_vec = torch.cat([c_emb, alpha_emb], dim=1)
+        emb = self.emb_mlp(torch.cat([t_emb, c_emb], dim=1))
+
+        alpha_map = alpha.view(bsz, 1, 1, 1).expand(bsz, 1, h, w)
+        c_map = c_emb.unsqueeze(-1).unsqueeze(-1).expand(bsz, self.cond_dim, h, w)
+        coord_map = self.coordinate_map(bsz, h, w, device=x.device, dtype=x.dtype)
+
+        h1 = torch.cat([x, x0, alpha_map, c_map, coord_map], dim=1)
+        h1 = self.in_conv(h1)
+
+        s1 = self.down1(h1, emb, cond_vec)
+        h2 = self.pool1(s1)
+
+        s2 = self.down2(h2, emb, cond_vec)
+        h3 = self.pool2(s2)
+
+        h3 = self.mid(h3, emb, cond_vec)
+        h3 = self.mid_attention(h3)
+
+        h3 = F.interpolate(h3, size=s2.shape[-2:], mode="nearest")
+        h3 = torch.cat([h3, s2], dim=1)
+        h3 = self.dec2(h3, emb, cond_vec)
+        h3 = self.dec2_attention(h3)
+
+        h3 = F.interpolate(h3, size=s1.shape[-2:], mode="nearest")
+        h3 = torch.cat([h3, s1], dim=1)
+        h3 = self.dec1(h3, emb, cond_vec)
+        h3 = self.dec1_attention(h3)
+
+        latent_noise_pred = self.latent_head(h3)
+        alpha_noise_pred = self.alpha_head(h3)
+        return latent_noise_pred, alpha_noise_pred
