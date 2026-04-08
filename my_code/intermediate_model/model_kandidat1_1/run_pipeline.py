@@ -19,12 +19,12 @@ def main():
     prepared_a = pipeline.prepare_data_a()
 
     for fraction in fractions:
-        print(f"\nRunning isolated Kandidat 1 AE latent-norm fraction {fraction}%")
+        print(f"\nRunning isolated Kandidat 1 fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.CACHE_DIR = str(pipeline.cache_dir_a)
         model.DEVICE = "cpu"
         model.TRAIN_FRACTION = fraction
-        model.OUTPUT_DIR = str(Path(pipeline.repo_root) / "outputs" / "model_kandidat1_1_ae_latentnorm" / f"frac{fraction}")
+        model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
         model.CHECKPOINT_DIR = str(Path(pipeline.repo_root) / "my_code" / "checkpoints" / "model_kandidat1_1")
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
@@ -42,7 +42,7 @@ def main():
         model.SAVE_AE_CHECKPOINT = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
         model.main(prepared_a)
-        print(f"Isolated Kandidat 1 AE latent-norm output: {Path(model.OUTPUT_DIR)}")
+        print(f"Isolated Kandidat 1 output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":
