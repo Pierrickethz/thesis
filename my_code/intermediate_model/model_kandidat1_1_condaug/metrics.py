@@ -178,7 +178,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     diagnostic_rows = []
 
     with torch.no_grad():
-        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+        for _, x_target_batch, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
@@ -383,7 +383,7 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
     all_alpha_pred = []
 
     with torch.no_grad():
-        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+        for _, x_target_batch, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
