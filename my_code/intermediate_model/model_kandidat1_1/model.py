@@ -149,7 +149,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0"
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_ae_latentnorm"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 7.5e-3
@@ -164,11 +164,14 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy_latentnorm"
+SOURCE_SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
+USE_AE_LATENT_NORMALIZATION = True
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
 SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
+USE_SOURCE_DDM_CHECKPOINT = False
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -194,7 +197,7 @@ def resolve_source_shared_ae_path(repo_root: Path) -> Path | None:
             / "ddm_sweeps"
             / SOURCE_SWEEP_NAME
             / "shared_ae"
-            / f"sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt"
+            / f"sdf_ae_{SOURCE_SDF_AE_CHECKPOINT_TAG}.pt"
         )
         if candidate.exists():
             return candidate
@@ -310,7 +313,10 @@ def train_or_load_sdf_autoencoder(
     if source_checkpoint is not None:
         print(f"Loading shared AE from sweep: {source_checkpoint}")
         state_dict = torch.load(source_checkpoint, map_location=device)
-        sdf_model.load_state_dict(state_dict)
+        sdf_model.load_state_dict(state_dict, strict=False)
+        fit_latent_normalization_if_available(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE)
+        debug_latent_normalization(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="source-train")
+        debug_latent_normalization(sdf_model, val_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="source-val")
         history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
         if save_checkpoint and not checkpoint_path.exists():
             torch.save(sdf_model.state_dict(), checkpoint_path)
@@ -321,6 +327,8 @@ def train_or_load_sdf_autoencoder(
         print(f"Loading local AE checkpoint: {checkpoint_path}")
         state_dict = torch.load(checkpoint_path, map_location=device)
         sdf_model.load_state_dict(state_dict)
+        debug_latent_normalization(sdf_model, train_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="local-train")
+        debug_latent_normalization(sdf_model, val_sdf_np, device=device, batch_size=SDF_AE_BATCH_SIZE, label="local-val")
         history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
         return sdf_model, history
 
@@ -344,12 +352,94 @@ def train_or_load_sdf_autoencoder(
     return sdf_model, history
 
 
+def debug_latent_normalization(sdf_model, sdf_np, device: str, batch_size: int = 128, label: str = "latent"):
+    if not USE_AE_LATENT_NORMALIZATION or not hasattr(sdf_model, "encode_sdf_raw"):
+        return None
+
+    sdf_model.eval()
+    raw_sum = raw_sum2 = norm_sum = norm_sum2 = None
+    raw_min = raw_max = norm_min = norm_max = None
+    count = 0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            raw = sdf_model.encode_sdf_raw(batch)
+            norm = sdf_model.encode_sdf(batch)
+            raw_sum = raw.sum() if raw_sum is None else raw_sum + raw.sum()
+            raw_sum2 = (raw ** 2).sum() if raw_sum2 is None else raw_sum2 + (raw ** 2).sum()
+            norm_sum = norm.sum() if norm_sum is None else norm_sum + norm.sum()
+            norm_sum2 = (norm ** 2).sum() if norm_sum2 is None else norm_sum2 + (norm ** 2).sum()
+            raw_min = raw.min() if raw_min is None else torch.minimum(raw_min, raw.min())
+            raw_max = raw.max() if raw_max is None else torch.maximum(raw_max, raw.max())
+            norm_min = norm.min() if norm_min is None else torch.minimum(norm_min, norm.min())
+            norm_max = norm.max() if norm_max is None else torch.maximum(norm_max, norm.max())
+            count += int(raw.numel())
+
+    raw_mean = raw_sum / max(1, count)
+    raw_std = torch.sqrt((raw_sum2 / max(1, count) - raw_mean ** 2).clamp_min(0.0))
+    norm_mean = norm_sum / max(1, count)
+    norm_std = torch.sqrt((norm_sum2 / max(1, count) - norm_mean ** 2).clamp_min(0.0))
+    print(
+        f"[AE-NORM] {label} raw mean={float(raw_mean):.6e} std={float(raw_std):.6e} "
+        f"min={float(raw_min):.6e} max={float(raw_max):.6e} | "
+        f"encoded mean={float(norm_mean):.6e} std={float(norm_std):.6e} "
+        f"min={float(norm_min):.6e} max={float(norm_max):.6e}",
+        flush=True,
+    )
+    return {
+        "raw_mean": float(raw_mean),
+        "raw_std": float(raw_std),
+        "norm_mean": float(norm_mean),
+        "norm_std": float(norm_std),
+    }
+
+
+def fit_latent_normalization_if_available(sdf_model, sdf_np, device: str, batch_size: int = 128):
+    if not USE_AE_LATENT_NORMALIZATION or not hasattr(sdf_model, "encode_sdf_raw") or not hasattr(sdf_model, "set_latent_normalization"):
+        return None
+
+    sdf_model.eval()
+    sum_z = None
+    sum_z2 = None
+    count = 0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            z = sdf_model.encode_sdf_raw(batch)
+            reduce_dims = (0, 2, 3)
+            batch_sum = z.sum(dim=reduce_dims, keepdim=True)
+            batch_sum2 = (z ** 2).sum(dim=reduce_dims, keepdim=True)
+            batch_count = int(z.shape[0] * z.shape[2] * z.shape[3])
+            sum_z = batch_sum if sum_z is None else sum_z + batch_sum
+            sum_z2 = batch_sum2 if sum_z2 is None else sum_z2 + batch_sum2
+            count += batch_count
+
+    mean = sum_z / max(1, count)
+    var = (sum_z2 / max(1, count)) - mean ** 2
+    std = torch.sqrt(var.clamp_min(1e-12))
+    sdf_model.set_latent_normalization(mean, std)
+    print(
+        "[AE-NORM] fitted train latent normalization "
+        f"mean={[float(v) for v in mean.view(-1).detach().cpu().tolist()]} "
+        f"std={[float(v) for v in std.view(-1).detach().cpu().tolist()]}",
+        flush=True,
+    )
+    return mean, std
+
+
 def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 128):
     sdf_model.eval()
     mse_sum = 0.0
     mae_sum = 0.0
     n_items = 0
     valid_sum = 0.0
+    latent_mean_sum = 0.0
+    latent_std_sum = 0.0
+    latent_batches = 0
 
     with torch.no_grad():
         for start in range(0, len(sdf_np), batch_size):
@@ -361,6 +451,9 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
             mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
             _, valid_mask = SDF.sdf_validity_rate(recon)
             valid_sum += float(valid_mask.float().sum().item())
+            latent_mean_sum += float(latent.mean().detach().cpu().item())
+            latent_std_sum += float(latent.std(unbiased=False).detach().cpu().item())
+            latent_batches += 1
             n_items += int(batch.shape[0])
 
     num_values = n_items * int(np.prod(sdf_np.shape[1:]))
@@ -368,6 +461,8 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
         "recon_mse": float(mse_sum / num_values),
         "recon_mae": float(mae_sum / num_values),
         "recon_valid_sdf_rate": float(valid_sum / n_items),
+        "latent_mean": float(latent_mean_sum / max(1, latent_batches)),
+        "latent_std": float(latent_std_sum / max(1, latent_batches)),
         "n_test": int(n_items),
     }
 
@@ -652,8 +747,15 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
-        source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root)
-        source_ddm_history = resolve_source_ddm_history_path(repo_root)
+        print(
+            "[AE-NORM-DDM] config "
+            f"run_tag={RUN_TAG} use_source_ddm={USE_SOURCE_DDM_CHECKPOINT} "
+            f"source_ae_tag={SOURCE_SDF_AE_CHECKPOINT_TAG} local_ae_tag={SDF_AE_CHECKPOINT_TAG} "
+            f"T={T} end_x={A_NEW_END_X} lr={LR} epochs={EPOCHS}",
+            flush=True,
+        )
+        source_ddm_checkpoint = resolve_source_ddm_checkpoint_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
+        source_ddm_history = resolve_source_ddm_history_path(repo_root) if USE_SOURCE_DDM_CHECKPOINT else None
         if source_ddm_checkpoint is not None:
             print(f"Loading sweep DDM checkpoint: {source_ddm_checkpoint}")
             state_dict = torch.load(source_ddm_checkpoint, map_location=device)
@@ -671,6 +773,7 @@ def main(prepared):
                 torch.save(unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
         else:
+            print("[AE-NORM-DDM] Training new DDM on normalized AE latents", flush=True)
             history, optimizer = train_ddm_config(unet, sampler, sdf_model, train_loader, val_loader, device)
             if SAVE_DIFFUSION_CHECKPOINT:
                 torch.save(unet.state_dict(), checkpoint_path)

@@ -617,18 +617,37 @@ class SpatialSDFAutoencoder(nn.Module):
             *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
+        self.register_buffer("latent_shift", torch.zeros(1, self.latent_channels, 1, 1))
+        self.register_buffer("latent_scale", torch.ones(1, self.latent_channels, 1, 1))
 
-    def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
+    def encode_sdf_raw(self, sdf: torch.Tensor) -> torch.Tensor:
         if sdf.ndim != 4 or sdf.shape[1] != 1:
             raise ValueError(f"Expected sdf with shape [B,1,H,W], got {tuple(sdf.shape)}")
         return self.enc(sdf)
 
+    def normalize_latent(self, z: torch.Tensor) -> torch.Tensor:
+        return (z - self.latent_shift.to(device=z.device, dtype=z.dtype)) / self.latent_scale.to(device=z.device, dtype=z.dtype)
+
+    def denormalize_latent(self, z: torch.Tensor) -> torch.Tensor:
+        return z * self.latent_scale.to(device=z.device, dtype=z.dtype) + self.latent_shift.to(device=z.device, dtype=z.dtype)
+
+    def set_latent_normalization(self, mean: torch.Tensor, std: torch.Tensor, eps: float = 1e-6):
+        mean = mean.detach().to(device=self.latent_shift.device, dtype=self.latent_shift.dtype)
+        std = std.detach().to(device=self.latent_scale.device, dtype=self.latent_scale.dtype).clamp_min(float(eps))
+        self.latent_shift.copy_(mean.view_as(self.latent_shift))
+        self.latent_scale.copy_(std.view_as(self.latent_scale))
+
+    def encode_sdf_full(self, sdf: torch.Tensor) -> torch.Tensor:
+        return self.normalize_latent(self.encode_sdf_raw(sdf))
+
     def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
         return self.encode_sdf_full(sdf)
 
-    def decode_z(self, z: torch.Tensor, **kwargs):
+    def decode_z(self, z: torch.Tensor, normalized: bool = True, **kwargs):
         if z.ndim != 4:
             raise ValueError(f"z must be [B,C,H,W], got {tuple(z.shape)}")
+        if normalized:
+            z = self.denormalize_latent(z)
         out = self.dec(z)
         pv = torch.empty((z.shape[0], 0), device=z.device, dtype=z.dtype)
         intvls = torch.empty((z.shape[0], 0), device=z.device, dtype=z.dtype)
