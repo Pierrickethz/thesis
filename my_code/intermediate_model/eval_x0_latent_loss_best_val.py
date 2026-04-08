@@ -145,7 +145,9 @@ def main() -> None:
         )
 
         wrapper_unet = build_unet_from_config(config, device)
-        payload = torch.load(best_val_path, map_location=device)
+        # Resume checkpoints include RNG/NumPy state, so PyTorch 2.6's default
+        # weights_only=True rejects them. These files are produced by our sweep.
+        payload = torch.load(best_val_path, map_location=device, weights_only=False)
         wrapper_unet.load_state_dict(payload["model_state_dict"])
         wrapper_unet.eval()
 
