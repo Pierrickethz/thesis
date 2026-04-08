@@ -672,6 +672,19 @@ def main(prepared):
             if SAVE_DIFFUSION_CHECKPOINT and not checkpoint_path.exists():
                 torch.save(unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
+        elif checkpoint_path.exists():
+            print(f"Loading local CondAug DDM checkpoint: {checkpoint_path}")
+            state_dict = torch.load(checkpoint_path, map_location=device)
+            unet.load_state_dict(state_dict)
+            history = load_json(history_path) if history_path.exists() else {
+                "train_total": [],
+                "train_latent": [],
+                "train_alpha": [],
+                "val_total": [],
+                "val_latent": [],
+                "val_alpha": [],
+            }
+            optimizer = None
         else:
             print(
                 "[CONDAUG-DDM] Training new DDM with condition columns: "
@@ -771,8 +784,6 @@ def main(prepared):
                 init_sdf_test=init_sdf_test_for_plot,
                 target_sdf_test=target_sdf_test_for_plot,
                 c_test=c_test_np,
-                init_airfoils_xy=init_airfoils_test_np,
-                target_airfoils_xy=target_airfoils_test_np,
                 sdf_model=sdf_model,
                 sampler=sampler,
                 unet=unet,

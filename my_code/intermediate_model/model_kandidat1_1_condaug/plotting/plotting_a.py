@@ -856,65 +856,7 @@ def _plot_xy_panel(ax, airfoil_xy, title, color="black"):
     pts = np.asarray(airfoil_xy, dtype=np.float32)
     if pts.ndim == 3:
         pts = pts[0]
-    if pts.ndim != 2:
-        ax.text(0.5, 0.5, f"bad shape {pts.shape}", transform=ax.transAxes, ha="center", va="center")
-        return
-    if pts.shape[0] != 2 and pts.shape[1] == 2:
-        pts = pts.T
-    if pts.shape[0] != 2 or pts.shape[1] < 2:
-        ax.text(0.5, 0.5, f"bad shape {pts.shape}", transform=ax.transAxes, ha="center", va="center")
-        return
-
-    split = _split_xy_upper_lower_for_plot(pts)
-    if split is None:
-        ax.plot(pts[0], pts[1], color=color, linewidth=2.0)
-        return
-
-    x, y_upper, y_lower = split
-    ax.plot(x, y_upper, color=color, linewidth=2.0)
-    ax.plot(x, y_lower, color=color, linewidth=2.0)
-
-
-def _split_xy_upper_lower_for_plot(points_xy, tol=1e-3):
-    pts = np.asarray(points_xy, dtype=np.float32)
-    if pts.ndim != 2 or pts.shape[0] != 2 or pts.shape[1] < 4:
-        return None
-
-    x = pts[0]
-    y = pts[1]
-    finite = np.isfinite(x) & np.isfinite(y)
-    x = x[finite]
-    y = y[finite]
-    if x.size < 4:
-        return None
-
-    order = np.argsort(x)
-    x = x[order]
-    y = y[order]
-
-    x_unique = []
-    y_upper = []
-    y_lower = []
-    i = 0
-    n = len(x)
-    while i < n:
-        j = i + 1
-        while j < n and abs(float(x[j] - x[i])) < tol:
-            j += 1
-        xs = x[i:j]
-        ys = y[i:j]
-        x_unique.append(float(xs.mean()))
-        y_upper.append(float(ys.max()))
-        y_lower.append(float(ys.min()))
-        i = j
-
-    if len(x_unique) < 4:
-        return None
-    return (
-        np.asarray(x_unique, dtype=np.float32),
-        np.asarray(y_upper, dtype=np.float32),
-        np.asarray(y_lower, dtype=np.float32),
-    )
+    ax.plot(pts[0], pts[1], color=color, linewidth=2.0)
 
 
 def _plot_text_panel(ax, title, text=""):
@@ -1488,8 +1430,6 @@ def plot_true_vs_generated_airfoils_a_new(
     n_samples: int = 5,
     seed: int = 42,
     selected_indices=None,
-    init_airfoils_xy=None,
-    target_airfoils_xy=None,
 ):
     if selected_indices is not None:
         idx = np.asarray(selected_indices, dtype=np.int64).reshape(-1)
@@ -1503,8 +1443,6 @@ def plot_true_vs_generated_airfoils_a_new(
     init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
     target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
-    init_xy_sample = np.asarray(init_airfoils_xy[idx], dtype=np.float32) if init_airfoils_xy is not None else None
-    target_xy_sample = np.asarray(target_airfoils_xy[idx], dtype=np.float32) if target_airfoils_xy is not None else None
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
@@ -1524,43 +1462,17 @@ def plot_true_vs_generated_airfoils_a_new(
             f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
         ])
 
-    fig, ax = plt.subplots(n_samples, 3, figsize=(6.4 * 3, 4.1 * n_samples))
-    if n_samples == 1:
-        ax = np.asarray([ax])
-
-    for row in range(n_samples):
-        if init_xy_sample is not None:
-            _plot_xy_panel(ax[row, 0], init_xy_sample[row], "initial", color="black")
-        else:
-            ax[row, 0].axis("equal")
-            ax[row, 0].axis("off")
-            ax[row, 0].set_xlim(*AIRFOIL_XLIM)
-            ax[row, 0].set_ylim(*AIRFOIL_YLIM)
-            ax[row, 0].set_title("initial")
-            _plot_sdf_contours_panel(ax[row, 0], init_sample[row, 0], spec, color="black")
-
-        if target_xy_sample is not None:
-            _plot_xy_panel(ax[row, 1], target_xy_sample[row], "target final", color="black")
-        else:
-            ax[row, 1].axis("equal")
-            ax[row, 1].axis("off")
-            ax[row, 1].set_xlim(*AIRFOIL_XLIM)
-            ax[row, 1].set_ylim(*AIRFOIL_YLIM)
-            ax[row, 1].set_title("target final")
-            _plot_sdf_contours_panel(ax[row, 1], target_sample[row, 0], spec, color="black")
-
-        ax[row, 2].axis("equal")
-        ax[row, 2].axis("off")
-        ax[row, 2].set_xlim(*AIRFOIL_XLIM)
-        ax[row, 2].set_ylim(*AIRFOIL_YLIM)
-        ax[row, 2].set_title("generated final")
-        _plot_sdf_contours_panel(ax[row, 2], gen_sdf_np[row, 0], spec, color="#9467bd")
-        ax[row, 2].text(0.02, 0.94, text_overlays[row][2], transform=ax[row, 2].transAxes, fontsize=10, va="top")
-        ax[row, 0].text(0.02, 0.82, f"i={idx[row]}", transform=ax[row, 0].transAxes, fontsize=10, va="top")
-
-    plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=240)
-    plt.close(fig)
+    _plot_airfoil_columns(
+        columns=[init_sample, target_sample, gen_sdf_np],
+        titles=["initial", "target final", "generated final"],
+        plot_dir=plot_dir,
+        filename=filename,
+        spec=spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        indices=idx,
+        text_overlays=text_overlays,
+        use_chain_contours=True,
+    )
 
 
 def plot_trajectory_airfoils_b(init_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,

@@ -122,7 +122,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
     n_test = 0
 
     with torch.no_grad():
-        for _, x_target_batch, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
@@ -178,7 +178,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     diagnostic_rows = []
 
     with torch.no_grad():
-        for _, x_target_batch, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
@@ -206,7 +206,6 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             #testbatch to a numpy array
             gen_sdf_np = gen_sdf.detach().cpu().numpy()
             true_sdf_np = target_sdf_batch.detach().cpu().numpy()
-            true_airfoil_np = x_target_batch.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
 
@@ -221,10 +220,15 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     upsample_factor=8,
                     return_all_contours=False,
                 )
-                # Use the original target airfoil as the true geometry reference.
-                # Re-extracting the true contour from the cached SDF can fail for
-                # otherwise valid targets and would make the summary stats NaN.
-                pts_true = true_airfoil_np[i]
+                #now the true one (copy)
+                pts_true = sdf_to_airfoil_points_xy(
+                    true_sdf_np[i],
+                    spec=spec,
+                    level=0.0,
+                    min_points=10,
+                    upsample_factor=8,
+                    return_all_contours=False,
+                )
                 #calculate the airfoils_statistics
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
@@ -324,7 +328,7 @@ def test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device: st
     n_test = 0
 
     with torch.no_grad():
-        for _, x_target_batch, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
@@ -383,7 +387,7 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
     all_alpha_pred = []
 
     with torch.no_grad():
-        for _, x_target_batch, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
@@ -408,7 +412,6 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
 
             gen_sdf_np = gen_sdf.detach().cpu().numpy()
             true_sdf_np = target_sdf_batch.detach().cpu().numpy()
-            true_airfoil_np = x_target_batch.detach().cpu().numpy()
             gen_latent_np = gen_latent.detach().cpu().numpy()
             target_latent_np = target_latent.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
@@ -418,10 +421,7 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
 
             for i in range(bs):
                 pts_gen = sdf_to_airfoil_points_xy(gen_sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8)
-                # Use the original target airfoil as the true geometry reference.
-                # Re-extracting the true contour from the cached SDF can fail for
-                # otherwise valid targets and would make the summary stats NaN.
-                pts_true = true_airfoil_np[i]
+                pts_true = sdf_to_airfoil_points_xy(true_sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8)
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
 
