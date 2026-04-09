@@ -123,6 +123,106 @@ def prepare_datasets(prepared, fraction: int):
     return train_loader, val_loader, test_loader, n_train_fraction
 
 
+def train_ddm_config_light(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str, config: dict):
+    history = {
+        "train_total": [],
+        "train_latent": [],
+        "train_alpha": [],
+        "val_total": [],
+        "val_latent": [],
+        "val_alpha": [],
+    }
+    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=config["lr"])
+
+    for epoch in range(1, config["epochs"] + 1):
+        if epoch == 1:
+            print(epoch, end="")
+        else:
+            print(f",{epoch}", end="")
+        wrapper_unet.train()
+
+        train_total = 0.0
+        train_x = 0.0
+        train_alpha = 0.0
+        n_train = 0
+
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
+            c_batch = c_batch.to(device).float()
+            init_sdf_batch = init_sdf_batch.to(device).float()
+            target_sdf_batch = target_sdf_batch.to(device).float()
+            with torch.no_grad():
+                x0_cond = sdf_model.encode_sdf(init_sdf_batch)
+                x_0 = sdf_model.encode_sdf(target_sdf_batch)
+            alpha_0 = c_batch[:, 3:4]
+
+            bs = c_batch.shape[0]
+            t = torch.randint(0, config["T"], (bs,), device=device).long()
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+            alpha_noisy = alpha_noisy.view(bs, 1)
+            alpha_noise = alpha_noise.view(bs, 1)
+
+            x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            loss_x = torch.nn.functional.mse_loss(x_noise_pred, x_noise)
+            loss_alpha = base_sweep.compute_alpha_loss(alpha_noise_pred, alpha_noise, config["alpha_loss_type"])
+            alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+            total_loss = loss_x + config["alpha_loss_weight"] * loss_alpha + config["alpha_penalty_weight"] * alpha_penalty
+
+            opt.zero_grad()
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(wrapper_unet.parameters(), 1.0)
+            opt.step()
+
+            train_total += total_loss.item() * bs
+            train_x += loss_x.item() * bs
+            train_alpha += loss_alpha.item() * bs
+            n_train += bs
+
+        history["train_total"].append(train_total / n_train)
+        history["train_latent"].append(train_x / n_train)
+        history["train_alpha"].append(train_alpha / n_train)
+
+        wrapper_unet.eval()
+        val_total = 0.0
+        val_x = 0.0
+        val_alpha = 0.0
+        n_val = 0
+
+        with torch.no_grad():
+            for _, _, c_batch, init_sdf_batch, target_sdf_batch in val_loader:
+                c_batch = c_batch.to(device).float()
+                init_sdf_batch = init_sdf_batch.to(device).float()
+                target_sdf_batch = target_sdf_batch.to(device).float()
+                x0_cond = sdf_model.encode_sdf(init_sdf_batch)
+                x_0 = sdf_model.encode_sdf(target_sdf_batch)
+                alpha_0 = c_batch[:, 3:4]
+
+                bs = c_batch.shape[0]
+                t = torch.randint(0, config["T"], (bs,), device=device).long()
+                x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+                alpha_noisy = alpha_noisy.view(bs, 1)
+                alpha_noise = alpha_noise.view(bs, 1)
+
+                x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                loss_x = torch.nn.functional.mse_loss(x_noise_pred, x_noise)
+                loss_alpha = base_sweep.compute_alpha_loss(alpha_noise_pred, alpha_noise, config["alpha_loss_type"])
+                alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+                total_loss = loss_x + config["alpha_loss_weight"] * loss_alpha + config["alpha_penalty_weight"] * alpha_penalty
+
+                val_total += total_loss.item() * bs
+                val_x += loss_x.item() * bs
+                val_alpha += loss_alpha.item() * bs
+                n_val += bs
+
+        history["val_total"].append(val_total / n_val)
+        history["val_latent"].append(val_x / n_val)
+        history["val_alpha"].append(val_alpha / n_val)
+
+    print()
+    return history, opt
+
+
 def resolve_source_shared_ae() -> Path | None:
     for root in [Path("/cluster/home/pdeboer/thesis"), repo_root]:
         candidate = (
@@ -257,7 +357,7 @@ def main() -> None:
             f"T={config['T']} end_x={config['end_x']}",
             flush=True,
         )
-        history, optimizer = base_sweep.train_ddm_config(
+        history, optimizer = train_ddm_config_light(
             wrapper_unet,
             sampler,
             sdf_model,
@@ -265,7 +365,6 @@ def main() -> None:
             val_loader,
             device,
             config,
-            checkpoint_dir,
         )
         checkpoint_path = checkpoint_dir / f"model_a_unet_{config['run_tag']}.pt"
         history_path = checkpoint_dir / f"model_a_unet_history_{config['run_tag']}.json"
