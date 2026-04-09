@@ -51,14 +51,10 @@ def build_run_tag(config: dict) -> str:
 
 def build_configs(count: int, master_seed: int) -> list[dict]:
     rng = random.Random(master_seed)
-    seeds = [master_seed]
-    while len(seeds) < count:
-        seed = rng.randrange(1, 2_000_000_000)
-        if seed not in seeds:
-            seeds.append(seed)
+    seeds = rng.sample(range(1, 2_000_000_000), k=count)
 
     configs = []
-    for repeat_index, train_seed in enumerate(seeds[:count]):
+    for repeat_index, train_seed in enumerate(seeds):
         config = {
             **CONDSHAPE_CONFIG,
             "repeat_index": int(repeat_index),
