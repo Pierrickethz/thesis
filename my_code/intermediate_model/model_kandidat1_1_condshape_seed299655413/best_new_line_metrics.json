@@ -1,0 +1,26 @@
+{
+  "status": "best_new_side_branch",
+  "branch_name": "model_kandidat1_1_condshape",
+  "parent_reference": "model_kandidat1_1",
+  "replace_main_champion": false,
+  "metrics": {
+    "generated_samples": 140,
+    "sdf_mse": 0.00011934574992795076,
+    "sdf_mae": 0.00613358739231314,
+    "latent_mse": 0.002888959859098707,
+    "aoa_mae": 2.409886360168457,
+    "aoa_rmse": 2.8660346945160144,
+    "aoa_true_mean": 2.330188035964966,
+    "aoa_true_std": 1.477657675743103,
+    "aoa_pred_mean": -0.007352675776928663,
+    "aoa_pred_std": 1.1136406660079956,
+    "aoa_bias": -2.337540626525879,
+    "aoa_corr": 0.20467245242690324,
+    "contour_extraction_success_rate": 1.0
+  },
+  "notes": [
+    "Best result among the recent condition-based variants.",
+    "Keep as the main follow-up branch for future tests.",
+    "Main champion still remains better overall."
+  ]
+}
