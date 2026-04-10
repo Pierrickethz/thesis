@@ -60,7 +60,7 @@ condition_cols_a = [
     "mach",
     "reynolds",
     "cl_target",
-    "area_target",
+    "alpha",
 ]
 
 def build_sdf_spec(*airfoil_arrays):
@@ -159,7 +159,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
     final_target_df = df_split.loc[
         final_idx,
-        ["mach", "reynolds", "cl_target", "area_target"],
+        ["mach", "reynolds", "cl_target", "alpha"],
     ].reset_index(drop=True)
 
     return {

@@ -144,6 +144,8 @@ SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
 SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
+SAVE_DDM_EPOCH_CHECKPOINTS = True
+DDM_CHECKPOINT_EPOCHS = (50, 100, 150, 200)
 
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
@@ -379,6 +381,76 @@ def compute_alpha_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str)
     return F.mse_loss(pred, target)
 
 
+def _build_epoch_resume_payload(wrapper_unet, optimizer, history, epoch: int, device: str) -> dict:
+    return {
+        "epoch": epoch,
+        "model_state_dict": wrapper_unet.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "config": {
+            "conditioning_mode": CONDITIONING_MODE,
+            "alpha_loss_type": ALPHA_LOSS_TYPE,
+            "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+            "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+            "T": T,
+            "end_x": A_NEW_END_X,
+            "lr": LR,
+            "epochs": EPOCHS,
+            "repeat_index": 1,
+            "run_tag": RUN_TAG,
+            "fraction": TRAIN_FRACTION,
+            "device": device,
+        },
+        "history": history,
+        "rng_state": collect_rng_state(device),
+    }
+
+
+def evaluate_saved_ddm_checkpoints(unet, sampler, sdf_model, test_loader, device: str, checkpoint_root: Path, spec) -> dict:
+    checkpoint_specs = [
+        ("best_val", checkpoint_root / "resume_checkpoint_best_val.pt"),
+        ("latest", checkpoint_root / "resume_checkpoint_latest.pt"),
+    ]
+    for epoch in DDM_CHECKPOINT_EPOCHS:
+        checkpoint_specs.append((f"epoch_{int(epoch)}", checkpoint_root / f"resume_checkpoint_epoch_{int(epoch):04d}.pt"))
+
+    diagnostics = {}
+    final_state = {k: v.detach().cpu().clone() for k, v in unet.state_dict().items()}
+
+    try:
+        for label, path in checkpoint_specs:
+            if not path.exists():
+                continue
+            payload = torch.load(path, map_location=device)
+            state_dict = payload.get("model_state_dict", payload)
+            unet.load_state_dict(state_dict)
+
+            noise_metrics = test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device, T)
+            generation_metrics, _ = evaluate_block_a_latent_new(
+                unet=unet,
+                sampler=sampler,
+                sdf_model=sdf_model,
+                test_loader=test_loader,
+                device=device,
+                spec=spec,
+                sdf_to_airfoil_points_xy=SDF.sdf_to_airfoil_points_xy,
+            )
+            diagnostics[label] = {
+                "checkpoint_path": str(path),
+                "epoch": int(payload.get("epoch", -1)),
+                "test_total_loss": float(noise_metrics.get("test_total_loss", float("nan"))),
+                "test_latent_loss": float(noise_metrics.get("test_latent_loss", float("nan"))),
+                "test_aoa_noise_loss": float(noise_metrics.get("test_aoa_noise_loss", float("nan"))),
+                "sdf_mse": float(generation_metrics.get("sdf_mse", float("nan"))),
+                "latent_mse": float(generation_metrics.get("latent_mse", float("nan"))),
+                "aoa_mae": float(generation_metrics.get("aoa_mae", float("nan"))),
+                "aoa_rmse": float(generation_metrics.get("aoa_rmse", float("nan"))),
+            }
+    finally:
+        unet.load_state_dict(final_state)
+
+    return diagnostics
+
+
 def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
@@ -480,28 +552,10 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
 
-        resume_payload = {
-            "epoch": epoch,
-            "model_state_dict": wrapper_unet.state_dict(),
-            "optimizer_state_dict": opt.state_dict(),
-            "config": {
-                "conditioning_mode": CONDITIONING_MODE,
-                "alpha_loss_type": ALPHA_LOSS_TYPE,
-                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
-                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
-                "T": T,
-                "end_x": A_NEW_END_X,
-                "lr": LR,
-                "epochs": EPOCHS,
-                "repeat_index": 1,
-                "run_tag": RUN_TAG,
-                "fraction": TRAIN_FRACTION,
-                "device": device,
-            },
-            "history": history,
-            "rng_state": collect_rng_state(device),
-        }
+        resume_payload = _build_epoch_resume_payload(wrapper_unet, opt, history, epoch, device)
         save_torch_payload(resume_payload, latest_resume_path)
+        if SAVE_DDM_EPOCH_CHECKPOINTS and epoch in set(int(e) for e in DDM_CHECKPOINT_EPOCHS):
+            save_torch_payload(resume_payload, checkpoint_root / f"resume_checkpoint_epoch_{epoch:04d}.pt")
 
         current_val_total = history["val_total"][-1]
         if current_val_total < best_val_total:
@@ -683,27 +737,7 @@ def main(prepared):
                 torch.save(unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
                 save_torch_payload(
-                    {
-                        "epoch": EPOCHS,
-                        "model_state_dict": unet.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "config": {
-                            "conditioning_mode": CONDITIONING_MODE,
-                            "alpha_loss_type": ALPHA_LOSS_TYPE,
-                            "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
-                            "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
-                            "T": T,
-                            "end_x": A_NEW_END_X,
-                            "lr": LR,
-                            "epochs": EPOCHS,
-                            "repeat_index": 1,
-                            "run_tag": RUN_TAG,
-                            "fraction": TRAIN_FRACTION,
-                            "device": device,
-                        },
-                        "history": history,
-                        "rng_state": collect_rng_state(device),
-                    },
+                    _build_epoch_resume_payload(unet, optimizer, history, EPOCHS, device),
                     checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
                 )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
@@ -727,6 +761,16 @@ def main(prepared):
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
+        ddm_epoch_diagnostics = evaluate_saved_ddm_checkpoints(
+            unet=unet,
+            sampler=sampler,
+            sdf_model=sdf_model,
+            test_loader=test_loader,
+            device=device,
+            checkpoint_root=checkpoint_dir,
+            spec=spec,
+        )
+        save_json(ddm_epoch_diagnostics, metrics_dir / "ddm_epoch_diagnostics_a_new.json")
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_torch_payload(collect_rng_state(device), output_dir / "rng_state_final.pt")
@@ -848,6 +892,7 @@ def main(prepared):
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "ddm_checkpoint_epochs": [int(e) for e in DDM_CHECKPOINT_EPOCHS],
                 "T": T,
                 "end_x": A_NEW_END_X,
                 "lr": LR,
