@@ -39,6 +39,7 @@ def parse_args():
     parser.add_argument("--limit", type=int, default=140, help="Maximum number of samples to evaluate.")
     parser.add_argument("--resample-points", type=int, default=256, help="Number of contour points for xy metrics.")
     parser.add_argument("--near-zero-sigma", type=float, default=0.01, help="Sigma for near-zero weighted SDF metrics.")
+    parser.add_argument("--log-every", type=int, default=25, help="Print progress every N samples per variant.")
     parser.add_argument(
         "--output-dir",
         default=None,
@@ -203,6 +204,7 @@ def evaluate_variant(
     spec: SDF.SDFGridSpec,
     resample_points: int,
     near_zero_sigma: float,
+    log_every: int,
 ) -> tuple[dict, list[dict]]:
     xy_mse_vals = []
     x_mse_vals = []
@@ -218,6 +220,14 @@ def evaluate_variant(
     near_zero_sdf_mae_vals = []
     rows = []
     success_count = 0
+
+    total = len(target_airfoils)
+    print(
+        f"[g(sdf)] variant={variant.name} start "
+        f"n_samples={total} upsample_factor={variant.upsample_factor} "
+        f"upsample_order={variant.upsample_order} contour_mode={variant.contour_mode}",
+        flush=True,
+    )
 
     for idx in range(len(target_airfoils)):
         original_xy = np.asarray(target_airfoils[idx], dtype=np.float32)
@@ -254,7 +264,31 @@ def evaluate_variant(
             row.update(xy_metrics)
             row.update(chamfer_metrics)
             row.update(sdf_metrics)
+            print(
+                f"[g(sdf)] variant={variant.name} sample={idx} "
+                f"xy_mse={xy_metrics['xy_mse']:.8f} "
+                f"x_mse={xy_metrics['x_mse']:.8f} "
+                f"y_mse={xy_metrics['y_mse']:.8f} "
+                f"xy_rmse={xy_metrics['xy_rmse']:.8f} "
+                f"chamfer_l2={chamfer_metrics['chamfer_l2']:.8f} "
+                f"roundtrip_sdf_mse={sdf_metrics['roundtrip_sdf_mse']:.8f} "
+                f"roundtrip_weighted_sdf_mse={sdf_metrics['roundtrip_weighted_sdf_mse']:.8f}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[g(sdf)] variant={variant.name} sample={idx} failed "
+                f"n_recon_points={row['n_recon_points']}",
+                flush=True,
+            )
         rows.append(row)
+
+        if log_every > 0 and ((idx + 1) % log_every == 0 or (idx + 1) == total):
+            print(
+                f"[g(sdf)] variant={variant.name} progress "
+                f"{idx + 1}/{total} success={success_count} failed={(idx + 1) - success_count}",
+                flush=True,
+            )
 
     n_items = len(target_airfoils)
     failed = n_items - success_count
@@ -278,11 +312,24 @@ def evaluate_variant(
         "roundtrip_near_zero_sdf_mse": float(np.mean(near_zero_sdf_mse_vals)) if near_zero_sdf_mse_vals else float("nan"),
         "roundtrip_near_zero_sdf_mae": float(np.mean(near_zero_sdf_mae_vals)) if near_zero_sdf_mae_vals else float("nan"),
     }
+    print(
+        f"[g(sdf)] variant={variant.name} done "
+        f"success_rate={summary['success_rate']:.4f} "
+        f"xy_mse={summary['xy_mse']:.8f} "
+        f"xy_chamfer_l2={summary['xy_chamfer_l2']:.8f} "
+        f"roundtrip_weighted_sdf_mse={summary['roundtrip_weighted_sdf_mse']:.8f}",
+        flush=True,
+    )
     return summary, rows
 
 
 def main():
     args = parse_args()
+    print(
+        f"[g(sdf)] prepare_data_a split={args.split} limit={args.limit} "
+        f"resample_points={args.resample_points} near_zero_sigma={args.near_zero_sigma}",
+        flush=True,
+    )
     prepared = condshape_pipeline.prepare_data_a()
     target_airfoils, target_sdf = get_split_data(prepared, args.split)
     if args.limit is not None and args.limit > 0:
@@ -293,6 +340,8 @@ def main():
         Path(condshape_pipeline.repo_root) / "outputs" / "sdf_to_xy_playground" / args.split
     )
     ensure_dir(output_dir)
+    print(f"[g(sdf)] output_dir={output_dir}", flush=True)
+    print(f"[g(sdf)] evaluating {len(DEFAULT_VARIANTS)} contour variants on {len(target_airfoils)} samples", flush=True)
 
     summaries = []
     all_rows = []
@@ -304,6 +353,7 @@ def main():
             spec=prepared["spec"],
             resample_points=args.resample_points,
             near_zero_sigma=args.near_zero_sigma,
+            log_every=args.log_every,
         )
         summaries.append(summary)
         all_rows.extend(rows)
@@ -324,6 +374,7 @@ def main():
             "limit": int(len(target_airfoils)),
             "resample_points": args.resample_points,
             "near_zero_sigma": args.near_zero_sigma,
+            "log_every": args.log_every,
             "variants": summaries,
         },
         output_dir / "summary.json",
@@ -337,16 +388,17 @@ def main():
     except Exception:
         save_json(all_rows, output_dir / "per_sample.json")
 
-    print(f"Saved playground results to: {output_dir}")
+    print(f"[g(sdf)] saved playground results to: {output_dir}", flush=True)
     if summaries:
-        print("Top variants by success_rate -> xy_mse -> xy_chamfer_l2 -> weighted_sdf_mse:")
+        print("[g(sdf)] top variants by success_rate -> xy_mse -> xy_chamfer_l2 -> weighted_sdf_mse:", flush=True)
         for rank, row in enumerate(summaries[:5], start=1):
             print(
                 f"{rank}. {row['variant']} "
                 f"success_rate={row['success_rate']:.4f} "
                 f"xy_mse={row['xy_mse']:.8f} "
                 f"xy_chamfer_l2={row['xy_chamfer_l2']:.8f} "
-                f"roundtrip_weighted_sdf_mse={row['roundtrip_weighted_sdf_mse']:.8f}"
+                f"roundtrip_weighted_sdf_mse={row['roundtrip_weighted_sdf_mse']:.8f}",
+                flush=True,
             )
 
 
