@@ -62,8 +62,6 @@ condition_cols_a = [
     "cl_target",
     "alpha",
     "area_target",
-    "area_initial",
-    "delta_area",
     "cl_con",
     "area_con",
 ]
@@ -162,22 +160,15 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
 
     init_idx = pair_rows["_row_idx_init"].to_numpy(dtype=np.int64)
     final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
-    # Use target-side quantities that are known at inference time from the
-    # final/design specification, and keep initial-side geometry/state terms
-    # only for the actual starting airfoil.
     final_target_df = df_split.loc[
         final_idx,
         ["mach", "reynolds", "cl_target", "alpha", "area_target", "cl_con", "area_con"],
     ].reset_index(drop=True)
-    init_state_df = df_split.loc[init_idx, ["area_initial"]].reset_index(drop=True)
-    conditions_df = pd.concat([final_target_df, init_state_df], axis=1)
-    conditions_df["delta_area"] = conditions_df["area_target"] - conditions_df["area_initial"]
-    conditions_df = conditions_df[condition_cols_a]
 
     return {
         "init_airfoils_np": airfoils_np[init_idx],
         "target_airfoils_np": airfoils_np[final_idx],
-        "conditions_np": conditions_df[condition_cols_a].to_numpy(dtype=np.float32),
+        "conditions_np": final_target_df[condition_cols_a].to_numpy(dtype=np.float32),
         "condition_cols": list(condition_cols_a),
         "pair_case_nums": pair_rows["case_num"].to_numpy(dtype=np.int64),
         "num_initial_rows": int(len(init_rows)),
