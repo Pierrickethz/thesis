@@ -761,6 +761,8 @@ def main(prepared):
                 idx=FORWARD_PLOT_IDX,
             )
             plot_true_vs_generated_airfoils_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
                 init_sdf_test=init_sdf_test_for_plot,
                 target_sdf_test=target_sdf_test_for_plot,
                 c_test=c_test_np,

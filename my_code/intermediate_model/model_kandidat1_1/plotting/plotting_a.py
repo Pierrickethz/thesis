@@ -809,16 +809,18 @@ def plot_step_debug_b(
 
 
 def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, sdf_to_airfoil_points_xy,
-                          indices=None, text_overlays=None, use_chain_contours: bool = True):
+                          indices=None, text_overlays=None, use_chain_contours: bool = True, column_kinds=None):
     n_samples = len(columns[0])
     n_cols = len(columns)
+    if column_kinds is None:
+        column_kinds = ["sdf"] * n_cols
     fig, ax = plt.subplots(n_samples, n_cols, figsize=(6.4 * n_cols, 4.1 * n_samples))
     if n_samples == 1:
         ax = np.asarray([ax])
 
     for row in range(n_samples):
-        for col, sdf_batch in enumerate(columns):
-            sdf_img = sdf_batch[row]
+        for col, batch in enumerate(columns):
+            item = batch[row]
             ax[row, col].axis("equal")
             ax[row, col].axis("off")
             ax[row, col].set_xlim(*AIRFOIL_XLIM)
@@ -827,11 +829,18 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
                 ax[row, col].set_title(titles[col], fontsize=14)
             title_l = titles[col].lower()
             color = "#9467bd" if any(key in title_l for key in ("generated", "reconstruction", "model_b final", "final reconstruction")) else "black"
-            if use_chain_contours:
-                sdf_2d = sdf_img[0] if sdf_img.ndim == 3 else sdf_img
-                _plot_sdf_contours_panel(ax[row, col], sdf_2d, spec, color=color)
+            if column_kinds[col] == "xy":
+                pts = np.asarray(item, dtype=np.float32)
+                if pts.ndim == 3:
+                    pts = pts[0]
+                ax[row, col].plot(pts[0], pts[1], color=color, linewidth=1.7, alpha=0.95)
             else:
-                _plot_sdf_contours_panel(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec, color=color)
+                sdf_img = item
+                if use_chain_contours:
+                    sdf_2d = sdf_img[0] if sdf_img.ndim == 3 else sdf_img
+                    _plot_sdf_contours_panel(ax[row, col], sdf_2d, spec, color=color)
+                else:
+                    _plot_sdf_contours_panel(ax[row, col], sdf_img[0] if sdf_img.ndim == 3 else sdf_img, spec, color=color)
 
             if text_overlays is not None and text_overlays[row][col]:
                 ax[row, col].text(0.02, 0.94, text_overlays[row][col], transform=ax[row, col].transAxes, fontsize=10, va="top")
@@ -1416,6 +1425,8 @@ def plot_reverse_diffusion_a_new(
 
 
 def plot_true_vs_generated_airfoils_a_new(
+    init_airfoils_xy,
+    target_airfoils_xy,
     init_sdf_test,
     target_sdf_test,
     c_test,
@@ -1440,8 +1451,9 @@ def plot_true_vs_generated_airfoils_a_new(
         n_samples = max(1, min(n_samples, len(target_sdf_test)))
         idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
 
+    init_xy_sample = np.asarray(init_airfoils_xy[idx], dtype=np.float32)
+    target_xy_sample = np.asarray(target_airfoils_xy[idx], dtype=np.float32)
     init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
-    target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
 
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
@@ -1463,7 +1475,7 @@ def plot_true_vs_generated_airfoils_a_new(
         ])
 
     _plot_airfoil_columns(
-        columns=[init_sample, target_sample, gen_sdf_np],
+        columns=[init_xy_sample, target_xy_sample, gen_sdf_np],
         titles=["initial", "target final", "generated final"],
         plot_dir=plot_dir,
         filename=filename,
@@ -1472,6 +1484,7 @@ def plot_true_vs_generated_airfoils_a_new(
         indices=idx,
         text_overlays=text_overlays,
         use_chain_contours=True,
+        column_kinds=["xy", "xy", "sdf"],
     )
 
 
