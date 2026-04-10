@@ -360,9 +360,8 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_alpha": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=config["lr"], weight_decay=config["weight_decay"])
-    latest_resume_path = checkpoint_dir / "resume_checkpoint_latest.pt"
-    best_resume_path = checkpoint_dir / "resume_checkpoint_best_val.pt"
     best_val_total = float("inf")
+    best_epoch = 0
 
     for epoch in range(1, config["epochs"] + 1):
         if epoch == 1:
@@ -450,22 +449,14 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
 
-        resume_payload = {
-            "epoch": epoch,
-            "model_state_dict": wrapper_unet.state_dict(),
-            "optimizer_state_dict": opt.state_dict(),
-            "config": dict(config),
-            "history": history,
-            "rng_state": collect_rng_state(device),
-        }
-        save_torch_payload(resume_payload, latest_resume_path)
-
         current_val_total = history["val_total"][-1]
         if current_val_total < best_val_total:
             best_val_total = current_val_total
-            save_torch_payload(resume_payload, best_resume_path)
+            best_epoch = epoch
 
     print()
+    history["best_val_total"] = best_val_total
+    history["best_epoch"] = best_epoch
     return history, opt
 
 
@@ -522,6 +513,26 @@ def write_csv(rows: list[dict], path: Path) -> None:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def build_history_summary(history: dict) -> dict:
+    train_total = list(history.get("train_total", []))
+    val_total = list(history.get("val_total", []))
+    train_latent = list(history.get("train_latent", []))
+    val_latent = list(history.get("val_latent", []))
+    train_alpha = list(history.get("train_alpha", []))
+    val_alpha = list(history.get("val_alpha", []))
+    return {
+        "epochs_trained": len(train_total),
+        "best_epoch": int(history.get("best_epoch", len(val_total) if val_total else 0)),
+        "best_val_total": float(history.get("best_val_total", min(val_total) if val_total else float("nan"))),
+        "final_train_total": float(train_total[-1]) if train_total else None,
+        "final_val_total": float(val_total[-1]) if val_total else None,
+        "final_train_latent": float(train_latent[-1]) if train_latent else None,
+        "final_val_latent": float(val_latent[-1]) if val_latent else None,
+        "final_train_alpha": float(train_alpha[-1]) if train_alpha else None,
+        "final_val_alpha": float(val_alpha[-1]) if val_alpha else None,
+    }
 
 
 def main() -> None:
@@ -637,28 +648,9 @@ def main() -> None:
                 checkpoint_dir,
             )
             checkpoint_path = checkpoint_dir / f"model_a_unet_{config['run_tag']}.pt"
-            history_path = checkpoint_dir / f"model_a_unet_history_{config['run_tag']}.json"
             torch.save(wrapper_unet.state_dict(), checkpoint_path)
-            save_json(history, history_path)
-            save_torch_payload(
-                {
-                    "epoch": config["epochs"],
-                    "model_state_dict": wrapper_unet.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "config": {
-                        **config,
-                        "fraction": 100,
-                        "device": device,
-                        "seed": run_seed,
-                        "warmstart_checkpoint": None if warmstart_checkpoint is None else str(warmstart_checkpoint),
-                    },
-                    "history": history,
-                    "rng_state": collect_rng_state(device),
-                },
-                checkpoint_dir / f"resume_checkpoint_final_{config['run_tag']}.pt",
-            )
-            save_json(history, metrics_dir / "training_history_a_new.json")
-            pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
+            history_summary = build_history_summary(history)
+            save_json(history_summary, metrics_dir / "training_history_summary_a_new.json")
 
             noise_metrics, generation_metrics, airfoil_stats_df = collect_metrics(
                 wrapper_unet,
@@ -701,6 +693,7 @@ def main() -> None:
                 "ddm_test_alpha_loss": noise_metrics.get("test_alpha_loss"),
                 "ddm_checkpoint_path": str(checkpoint_path),
                 "run_output_dir": str(run_output_dir),
+                **history_summary,
             }
             print(
                 "[ddm_sweep_model_kandidat1_1_heavy] "

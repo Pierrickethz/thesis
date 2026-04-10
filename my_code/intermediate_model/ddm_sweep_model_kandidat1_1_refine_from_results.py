@@ -375,28 +375,9 @@ def main() -> None:
                 checkpoint_dir,
             )
             checkpoint_path = checkpoint_dir / f"model_a_unet_{config['run_tag']}.pt"
-            history_path = checkpoint_dir / f"model_a_unet_history_{config['run_tag']}.json"
             torch.save(wrapper_unet.state_dict(), checkpoint_path)
-            base_sweep.save_json(history, history_path)
-            base_sweep.save_torch_payload(
-                {
-                    "epoch": config["epochs"],
-                    "model_state_dict": wrapper_unet.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "config": {
-                        **config,
-                        "fraction": 100,
-                        "device": device,
-                        "seed": run_seed,
-                        "warmstart_checkpoint": None if warmstart_checkpoint is None else str(warmstart_checkpoint),
-                    },
-                    "history": history,
-                    "rng_state": base_sweep.collect_rng_state(device),
-                },
-                checkpoint_dir / f"resume_checkpoint_final_{config['run_tag']}.pt",
-            )
-            base_sweep.save_json(history, metrics_dir / "training_history_a_new.json")
-            base_sweep.pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
+            history_summary = base_sweep.build_history_summary(history)
+            base_sweep.save_json(history_summary, metrics_dir / "training_history_summary_a_new.json")
 
             noise_metrics, generation_metrics, airfoil_stats_df = base_sweep.collect_metrics(
                 wrapper_unet,
@@ -426,6 +407,7 @@ def main() -> None:
                 "ddm_test_alpha_loss": noise_metrics.get("test_alpha_loss"),
                 "ddm_checkpoint_path": str(checkpoint_path),
                 "run_output_dir": str(run_output_dir),
+                **history_summary,
             }
         except Exception as exc:
             status = "failed"
