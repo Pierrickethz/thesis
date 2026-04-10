@@ -218,7 +218,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     level=0.0,
                     min_points=10,
                     upsample_factor=8,
-                    return_all_contours=False,
+                    return_all_contours=True,
                 )
                 #now the true one (copy)
                 pts_true = sdf_to_airfoil_points_xy(
@@ -227,7 +227,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     level=0.0,
                     min_points=10,
                     upsample_factor=8,
-                    return_all_contours=False,
+                    return_all_contours=True,
                 )
                 #calculate the airfoils_statistics
                 stats_gen = airfoil_statistics(pts_gen)
@@ -420,8 +420,12 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
             all_alpha_pred.append(alpha_final_np.copy())
 
             for i in range(bs):
-                pts_gen = sdf_to_airfoil_points_xy(gen_sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8)
-                pts_true = sdf_to_airfoil_points_xy(true_sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8)
+                pts_gen = sdf_to_airfoil_points_xy(
+                    gen_sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=True
+                )
+                pts_true = sdf_to_airfoil_points_xy(
+                    true_sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8, return_all_contours=True
+                )
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
 

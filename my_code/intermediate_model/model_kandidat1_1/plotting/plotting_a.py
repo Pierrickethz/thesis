@@ -110,7 +110,7 @@ def _plot_sdf_contours_panel(
         level=0.0,
         min_points=10,
         upsample_factor=8,
-        return_all_contours=False,
+        return_all_contours=True,
     )
     if pts is not None:
         if contour_points_only:
@@ -1263,7 +1263,7 @@ def plot_sdf_test_samples(
             level=0.0,
             min_points=10,
             upsample_factor=8,
-            return_all_contours=False,
+            return_all_contours=True,
         )
         ax[1].axis("equal")
         ax[1].set_xlim(*AIRFOIL_XLIM)
