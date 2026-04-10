@@ -423,7 +423,7 @@ def evaluate_saved_ddm_checkpoints(unet, sampler, sdf_model, test_loader, device
         for label, path in checkpoint_specs:
             if not path.exists():
                 continue
-            payload = torch.load(path, map_location=device)
+            payload = torch.load(path, map_location=device, weights_only=False)
             state_dict = payload.get("model_state_dict", payload)
             unet.load_state_dict(state_dict)
 
