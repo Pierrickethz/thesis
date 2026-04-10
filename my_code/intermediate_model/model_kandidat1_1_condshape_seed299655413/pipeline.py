@@ -52,7 +52,7 @@ clamp = 0.10
 pad_x_frac = 0.05
 pad_y_frac = 0.10
 sdf_cache_chunk_size = 512
-seed = 299655413
+seed = 42
 
 condition_cols_a = [
     "mach",
@@ -437,7 +437,7 @@ def main():
     prepared_a = prepare_data_a()
 
     for fraction in fractions:
-        print(f"\nRunning isolated Kandidat 1 condshape seed299655413 fraction {fraction}%")
+        print(f"\nRunning isolated Kandidat 1 condshape fraction {fraction}%")
         model.DATA_DIR = str(data_dir_a)
         model.CACHE_DIR = str(cache_dir_a)
         model.TRAIN_FRACTION = fraction
@@ -457,7 +457,7 @@ def main():
         model.SAVE_AE_CHECKPOINT = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
         model.main(prepared_a)
-        print(f"Isolated Kandidat 1 condshape seed299655413 output: {Path(model.OUTPUT_DIR)}")
+        print(f"Isolated Kandidat 1 condshape output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":

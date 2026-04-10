@@ -19,7 +19,7 @@ def main():
     prepared_a = pipeline.prepare_data_a()
 
     for fraction in fractions:
-        print(f"\nRunning isolated Kandidat 1 condshape seed299655413 fraction {fraction}%")
+        print(f"\nRunning isolated Kandidat 1 condshape fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.CACHE_DIR = str(pipeline.cache_dir_a)
         model.DEVICE = "cpu"
@@ -42,7 +42,7 @@ def main():
         model.SAVE_AE_CHECKPOINT = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
         model.main(prepared_a)
-        print(f"Isolated Kandidat 1 condshape seed299655413 output: {Path(model.OUTPUT_DIR)}")
+        print(f"Isolated Kandidat 1 condshape output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":

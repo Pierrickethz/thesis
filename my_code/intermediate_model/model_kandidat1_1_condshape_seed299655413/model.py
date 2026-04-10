@@ -128,7 +128,7 @@ CACHE_DIR = None
 DEVICE = "auto"
 
 TRAIN_FRACTION = 100.0
-SEED = 299655413
+SEED = 42
 BATCH_SIZE = 32
 EPOCHS = 200
 LR = 5e-4
@@ -149,7 +149,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_condshape_seed299655413"
+RUN_TAG = "no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p0075_lr0p0005_ep200_r0_condshape"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 7.5e-3
@@ -168,8 +168,8 @@ SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 
-SOURCE_SWEEP_NAME = "ddm_model_a_condshape_seed_hunt_overnight"
-USE_SOURCE_DDM_CHECKPOINT = True
+SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
+USE_SOURCE_DDM_CHECKPOINT = False
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
