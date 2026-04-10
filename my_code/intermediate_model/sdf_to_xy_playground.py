@@ -5,6 +5,9 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 from scipy.ndimage import zoom
 
@@ -40,6 +43,8 @@ def parse_args():
     parser.add_argument("--resample-points", type=int, default=256, help="Number of contour points for xy metrics.")
     parser.add_argument("--near-zero-sigma", type=float, default=0.01, help="Sigma for near-zero weighted SDF metrics.")
     parser.add_argument("--log-every", type=int, default=25, help="Print progress every N samples per variant.")
+    parser.add_argument("--plot-samples", type=int, default=6, help="Number of representative samples to plot.")
+    parser.add_argument("--plot-top-k-variants", type=int, default=4, help="How many top variants to include in plots.")
     parser.add_argument(
         "--output-dir",
         default=None,
@@ -195,6 +200,86 @@ def get_split_data(prepared: dict, split: str) -> tuple[np.ndarray, np.ndarray]:
     target_airfoils = np.asarray(prepared[f"target_airfoils_{split}_np"], dtype=np.float32)
     target_sdf = np.asarray(np.load(prepared[f"cache_target_{split}"], mmap_mode="r"), dtype=np.float32)
     return target_airfoils, target_sdf
+
+
+def choose_plot_sample_indices(all_rows: list[dict], max_samples: int) -> list[int]:
+    baseline_rows = [row for row in all_rows if row.get("variant") == "baseline_cubic_x8" and row.get("success")]
+    if not baseline_rows or max_samples <= 0:
+        return []
+    baseline_rows = sorted(baseline_rows, key=lambda row: row.get("xy_mse", float("inf")))
+    n = min(max_samples, len(baseline_rows))
+    if n <= 3:
+        return [int(row["sample_index"]) for row in baseline_rows[:n]]
+
+    buckets = [
+        baseline_rows[: max(1, n // 3)],
+        baseline_rows[max(0, len(baseline_rows) // 2 - max(1, n // 6)): max(0, len(baseline_rows) // 2 - max(1, n // 6)) + max(1, n // 3)],
+        baseline_rows[-max(1, n - 2 * max(1, n // 3)):],
+    ]
+    picked = []
+    seen = set()
+    for bucket in buckets:
+        for row in bucket:
+            idx = int(row["sample_index"])
+            if idx not in seen:
+                seen.add(idx)
+                picked.append(idx)
+            if len(picked) >= n:
+                return picked
+    return picked[:n]
+
+
+def plot_variant_comparisons(
+    output_dir: Path,
+    top_variants: list[dict],
+    target_airfoils: np.ndarray,
+    target_sdf: np.ndarray,
+    spec: SDF.SDFGridSpec,
+    sample_indices: list[int],
+) -> None:
+    if not top_variants or not sample_indices:
+        return
+
+    plots_dir = ensure_dir(output_dir / "plots")
+    colors = ["#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#8c564b", "#17becf"]
+
+    for sample_idx in sample_indices:
+        sdf_true = np.asarray(target_sdf[sample_idx], dtype=np.float32)
+        xy_true = np.asarray(target_airfoils[sample_idx], dtype=np.float32)
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+
+        im = axes[0].imshow(
+            sdf_true[0] if sdf_true.ndim == 3 else sdf_true,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="coolwarm",
+        )
+        axes[0].plot(xy_true[0], xy_true[1], color="black", linewidth=2.0, label="true xy")
+        for color, variant in zip(colors, top_variants):
+            variant_obj = ContourVariant(**variant["config"])
+            xy_pred = extract_xy_variant(sdf_true, spec=spec, variant=variant_obj)
+            if xy_pred is not None:
+                axes[0].plot(xy_pred[0], xy_pred[1], color=color, linewidth=1.2, alpha=0.9, label=variant["variant"])
+        axes[0].set_title(f"Sample {sample_idx}: contours on SDF")
+        axes[0].set_aspect("equal")
+        axes[0].legend(fontsize=7, loc="best")
+        plt.colorbar(im, ax=axes[0], fraction=0.046, pad=0.04)
+
+        axes[1].plot(xy_true[0], xy_true[1], color="black", linewidth=2.0, label="true xy")
+        for color, variant in zip(colors, top_variants):
+            variant_obj = ContourVariant(**variant["config"])
+            xy_pred = extract_xy_variant(sdf_true, spec=spec, variant=variant_obj)
+            if xy_pred is not None:
+                axes[1].plot(xy_pred[0], xy_pred[1], color=color, linewidth=1.2, alpha=0.9, label=variant["variant"])
+        axes[1].set_title(f"Sample {sample_idx}: xy overlays")
+        axes[1].set_aspect("equal")
+        axes[1].set_xlim(spec.x_min, spec.x_max)
+        axes[1].set_ylim(spec.y_min, spec.y_max)
+        axes[1].legend(fontsize=7, loc="best")
+
+        fig.tight_layout()
+        fig.savefig(plots_dir / f"sample_{sample_idx:03d}_variant_compare.png", dpi=180, bbox_inches="tight")
+        plt.close(fig)
 
 
 def evaluate_variant(
@@ -368,6 +453,18 @@ def main():
         ),
     )
 
+    sample_indices = choose_plot_sample_indices(all_rows, args.plot_samples)
+    top_variants = summaries[: max(0, args.plot_top_k_variants)]
+    print(f"[g(sdf)] plotting {len(sample_indices)} samples for top {len(top_variants)} variants", flush=True)
+    plot_variant_comparisons(
+        output_dir=output_dir,
+        top_variants=top_variants,
+        target_airfoils=target_airfoils,
+        target_sdf=target_sdf,
+        spec=prepared["spec"],
+        sample_indices=sample_indices,
+    )
+
     save_json(
         {
             "split": args.split,
@@ -375,6 +472,9 @@ def main():
             "resample_points": args.resample_points,
             "near_zero_sigma": args.near_zero_sigma,
             "log_every": args.log_every,
+            "plot_samples": args.plot_samples,
+            "plot_top_k_variants": args.plot_top_k_variants,
+            "plot_sample_indices": sample_indices,
             "variants": summaries,
         },
         output_dir / "summary.json",
