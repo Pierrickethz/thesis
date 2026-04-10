@@ -589,7 +589,11 @@ def main(prepared):
     repo_root = script_path.parents[3]
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
     local_root = script_path.parent
-    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else local_root / "outputs")
+    output_dir = ensure_dir(
+        resolve_path_arg(OUTPUT_DIR, repo_root)
+        if OUTPUT_DIR
+        else local_root / "outputs" / "model_kandidat1_1_ae1e7"
+    )
     checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else local_root / "checkpoints")
     cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else local_root / "cache")
     plot_dir = ensure_dir(output_dir / "plots")
