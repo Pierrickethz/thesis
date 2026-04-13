@@ -95,6 +95,16 @@ def airfoil_statistics(points_xy, le_x_threshold=0.10):
     }
 
 
+def canonicalize_airfoil_loop(points_xy):
+    split = split_upper_lower(points_xy)
+    if split is None:
+        return None
+    x, yu, yl = split
+    upper = np.vstack((x[::-1], yu[::-1]))
+    lower = np.vstack((x[1:], yl[1:]))
+    return np.concatenate((upper, lower), axis=1).astype(np.float32)
+
+
 def mean_stat(dict_list, key):
     vals = [d[key] for d in dict_list if key in d and np.isfinite(d[key])]
     if len(vals) == 0:
@@ -168,6 +178,9 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     sdf_mae_sum = 0.0
     aoa_mae_sum = 0.0
     aoa_rmse_sum = 0.0
+    xy_mse_sum = 0.0
+    xy_mae_sum = 0.0
+    xy_pair_count = 0
     n_gen = 0
 
     geom_gen_list = []
@@ -232,11 +245,18 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                 #calculate the airfoils_statistics
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
+                canon_gen = canonicalize_airfoil_loop(pts_gen)
+                canon_true = canonicalize_airfoil_loop(pts_true)
                 if stats_gen is not None:
                     contour_ok += 1
                     geom_gen_list.append(stats_gen)
                 if stats_true is not None:
                     geom_true_list.append(stats_true)
+                if canon_gen is not None and canon_true is not None and canon_gen.shape == canon_true.shape:
+                    diff = canon_gen - canon_true
+                    xy_mse_sum += float(np.mean(diff ** 2))
+                    xy_mae_sum += float(np.mean(np.abs(diff)))
+                    xy_pair_count += 1
 
                 row = {
                     'sample_index': n_gen + i,
@@ -270,6 +290,9 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
         'generated_samples': int(n_gen),
         'sdf_mse': float(sdf_mse_sum / num_sdf_values),
         'sdf_mae': float(sdf_mae_sum / num_sdf_values),
+        'xy_mse': float(xy_mse_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
+        'xy_mae': float(xy_mae_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
+        'xy_rmse': float((xy_mse_sum / xy_pair_count) ** 0.5) if xy_pair_count > 0 else float('nan'),
         'aoa_mae': float(aoa_mae_sum / n_gen),
         'aoa_rmse': float((aoa_rmse_sum / n_gen) ** 0.5),
         'contour_extraction_success_rate': float(contour_ok / n_gen),
@@ -375,6 +398,9 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
     latent_mse_sum = 0.0
     aoa_mae_sum = 0.0
     aoa_rmse_sum = 0.0
+    xy_mse_sum = 0.0
+    xy_mae_sum = 0.0
+    xy_pair_count = 0
     n_gen = 0
 
     geom_gen_list = []
@@ -428,12 +454,19 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
                 )
                 stats_gen = airfoil_statistics(pts_gen)
                 stats_true = airfoil_statistics(pts_true)
+                canon_gen = canonicalize_airfoil_loop(pts_gen)
+                canon_true = canonicalize_airfoil_loop(pts_true)
 
                 if stats_gen is not None:
                     contour_ok += 1
                     geom_gen_list.append(stats_gen)
                 if stats_true is not None:
                     geom_true_list.append(stats_true)
+                if canon_gen is not None and canon_true is not None and canon_gen.shape == canon_true.shape:
+                    diff = canon_gen - canon_true
+                    xy_mse_sum += float(np.mean(diff ** 2))
+                    xy_mae_sum += float(np.mean(np.abs(diff)))
+                    xy_pair_count += 1
 
                 row = {
                     "sample_index": n_gen + i,
@@ -465,6 +498,9 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
         "generated_samples": int(n_gen),
         "sdf_mse": float(sdf_mse_sum / num_sdf_values),
         "sdf_mae": float(sdf_mae_sum / num_sdf_values),
+        "xy_mse": float(xy_mse_sum / xy_pair_count) if xy_pair_count > 0 else float("nan"),
+        "xy_mae": float(xy_mae_sum / xy_pair_count) if xy_pair_count > 0 else float("nan"),
+        "xy_rmse": float((xy_mse_sum / xy_pair_count) ** 0.5) if xy_pair_count > 0 else float("nan"),
         "latent_mse": float(latent_mse_sum / (n_gen * latent_numel)),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),

@@ -150,14 +150,15 @@ def evaluate_block_a_latent_new(
     unet.eval()
     bae_model.eval()
 
-    sdf_mse_sum = 0.0
-    sdf_mae_sum = 0.0
     latent_mse_sum = 0.0
     aoa_mae_sum = 0.0
     aoa_rmse_sum = 0.0
+    xy_mse_sum = 0.0
+    xy_mae_sum = 0.0
+    xy_pair_count = 0
     n_gen = 0
-    sdf_numel = None
     latent_numel = None
+    xy_numel = None
     contour_ok = 0
     geom_gen_list = []
     geom_true_list = []
@@ -201,23 +202,27 @@ def evaluate_block_a_latent_new(
             gen_xy_np = np.stack(gen_xy_np, axis=0).astype(np.float32)
             true_xy_np = np.stack(true_xy_np, axis=0).astype(np.float32)
 
-            gen_sdf_np = sdf_utils.batch_airfoils_to_sdf(gen_xy_np, spec, verbose=False)
-            true_sdf_np = sdf_utils.batch_airfoils_to_sdf(true_xy_np, spec, verbose=False)
-
-            gen_sdf = torch.from_numpy(gen_sdf_np).to(device)
-            true_sdf = torch.from_numpy(true_sdf_np).to(device)
             alpha_pred = alpha_scaler.inverse_transform(alpha_scaled_pred)
 
-            if sdf_numel is None:
-                sdf_numel = int(true_sdf[0].numel())
             if latent_numel is None:
                 latent_numel = int(target_latent[0].numel())
+            if xy_numel is None:
+                xy_numel = int(np.prod(true_xy_np.shape[1:]))
 
-            sdf_mse_sum += F.mse_loss(gen_sdf, true_sdf, reduction="sum").item()
-            sdf_mae_sum += F.l1_loss(gen_sdf, true_sdf, reduction="sum").item()
             latent_mse_sum += F.mse_loss(gen_latent, target_latent, reduction="sum").item()
             aoa_mae_sum += F.l1_loss(alpha_pred.view(-1, 1), alpha_true_batch, reduction="sum").item()
             aoa_rmse_sum += F.mse_loss(alpha_pred.view(-1, 1), alpha_true_batch, reduction="sum").item()
+            xy_mse_sum += F.mse_loss(
+                torch.from_numpy(gen_xy_np).to(device),
+                torch.from_numpy(true_xy_np).to(device),
+                reduction="sum",
+            ).item()
+            xy_mae_sum += F.l1_loss(
+                torch.from_numpy(gen_xy_np).to(device),
+                torch.from_numpy(true_xy_np).to(device),
+                reduction="sum",
+            ).item()
+            xy_pair_count += bs
 
             alpha_final_np = alpha_pred.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true_batch.detach().cpu().view(-1).numpy()
@@ -259,8 +264,9 @@ def evaluate_block_a_latent_new(
     alpha_corr = float(np.corrcoef(alpha_true_all, alpha_pred_all)[0, 1]) if n_gen > 1 else float("nan")
     metrics = {
         "generated_samples": int(n_gen),
-        "sdf_mse": float(sdf_mse_sum / (n_gen * sdf_numel)),
-        "sdf_mae": float(sdf_mae_sum / (n_gen * sdf_numel)),
+        "xy_mse": float(xy_mse_sum / (n_gen * xy_numel)) if xy_pair_count > 0 and xy_numel is not None else float("nan"),
+        "xy_mae": float(xy_mae_sum / (n_gen * xy_numel)) if xy_pair_count > 0 and xy_numel is not None else float("nan"),
+        "xy_rmse": float((xy_mse_sum / (n_gen * xy_numel)) ** 0.5) if xy_pair_count > 0 and xy_numel is not None else float("nan"),
         "latent_mse": float(latent_mse_sum / (n_gen * latent_numel)),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),

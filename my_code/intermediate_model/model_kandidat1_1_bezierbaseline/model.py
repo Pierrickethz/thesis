@@ -225,40 +225,23 @@ def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batc
     bae_model.eval()
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
-    sdf_mse_sum = 0.0
-    sdf_mae_sum = 0.0
     n_items = 0
 
     with torch.no_grad():
         for start in range(0, len(x_np), batch_size):
             end = min(start + batch_size, len(x_np))
             x_batch = torch.from_numpy(np.asarray(x_np[start:end], dtype=np.float32).copy()).to(device)
-            target_sdf = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32).copy()).to(device)
             z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
             recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            recon_xy_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
-            recon_xy_np = []
-            for i in range(recon_xy_np_raw.shape[0]):
-                loop = canonicalize_airfoil_loop(recon_xy_np_raw[i])
-                recon_xy_np.append(loop if loop is not None else recon_xy_np_raw[i])
-            recon_xy_np = np.stack(recon_xy_np, axis=0).astype(np.float32)
-            recon_sdf_np = SDF.batch_airfoils_to_sdf(recon_xy_np, spec, verbose=False)
-            recon_sdf = torch.from_numpy(recon_sdf_np).to(device)
 
             xy_mse_sum += F.mse_loss(recon_xy, x_batch, reduction="sum").item()
             xy_mae_sum += F.l1_loss(recon_xy, x_batch, reduction="sum").item()
-            sdf_mse_sum += F.mse_loss(recon_sdf, target_sdf, reduction="sum").item()
-            sdf_mae_sum += F.l1_loss(recon_sdf, target_sdf, reduction="sum").item()
             n_items += int(x_batch.shape[0])
 
     xy_numel = n_items * int(np.prod(x_np.shape[1:]))
-    sdf_numel = n_items * int(np.prod(sdf_np.shape[1:]))
     return {
-        "recon_mse": float(sdf_mse_sum / sdf_numel),
-        "recon_mae": float(sdf_mae_sum / sdf_numel),
         "xy_recon_mse": float(xy_mse_sum / xy_numel),
         "xy_recon_mae": float(xy_mae_sum / xy_numel),
-        "recon_valid_sdf_rate": 1.0,
         "n_test": int(n_items),
     }
 
