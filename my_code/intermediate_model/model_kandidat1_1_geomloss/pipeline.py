@@ -35,8 +35,8 @@ data_dir_a = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
     repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
 )
-cache_dir_a = repo_root / "my_code" / "cache" / "model_kandidat1_1"
-output_root_a = repo_root / "outputs" / "model_kandidat1_1"
+cache_dir_a = repo_root / "my_code" / "cache" / "model_kandidat1_1_geomloss"
+output_root_a = repo_root / "outputs" / "model_kandidat1_1_geomloss"
 
 force_train = True
 
@@ -321,7 +321,7 @@ def main():
         model.CACHE_DIR = str(cache_dir_a)
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "model_kandidat1_1")
+        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "model_kandidat1_1_geomloss")
         model.SEED = seed
         model.BATCH_SIZE = batch_size
         model.H = H
