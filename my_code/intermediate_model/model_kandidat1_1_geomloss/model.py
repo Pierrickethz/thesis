@@ -179,6 +179,7 @@ DDM_GEOMLOSS_HIDDEN_DIM = 128
 DDM_GEOMLOSS_PROFILE_WEIGHT = 1.0
 DDM_GEOMLOSS_SCALAR_WEIGHT = 0.5
 DDM_GEOMLOSS_LE_FRACTION = 0.15
+DDM_GEOMLOSS_NUM_PROFILE_SAMPLES = 9
 
 SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
 
@@ -331,12 +332,14 @@ def build_geometry_targets_from_sdf(
     sdf_batch: torch.Tensor,
     *,
     le_fraction: float,
+    num_profile_samples: int,
 ) -> torch.Tensor:
     geom = SDF._soft_airfoil_geometry(sdf_batch, tau=0.02, le_fraction=le_fraction)
     thickness = geom["thickness_profile"]
     camber = geom["camber_profile"]
     bsz, w = thickness.shape
     x_coords = torch.linspace(0.0, 1.0, w, device=sdf_batch.device, dtype=sdf_batch.dtype).view(1, w).expand(bsz, w)
+    sample_idx = torch.linspace(0, w - 1, int(num_profile_samples), device=sdf_batch.device).round().long()
 
     max_thickness = thickness.max(dim=1).values.unsqueeze(1)
     x_max_thickness = x_coords.gather(1, thickness.argmax(dim=1, keepdim=True))
@@ -346,6 +349,11 @@ def build_geometry_targets_from_sdf(
     x_max_camber_abs = x_coords.gather(1, camber_abs.argmax(dim=1, keepdim=True))
 
     le_thickness = geom["le_thickness"].unsqueeze(1)
+    te_cols = max(1, int(round(w * 0.05)))
+    te_thickness = thickness[:, -te_cols:].mean(dim=1, keepdim=True)
+    te_camber = camber[:, -te_cols:].mean(dim=1, keepdim=True)
+    sampled_thickness = thickness.index_select(1, sample_idx)
+    sampled_camber = camber.index_select(1, sample_idx)
     return torch.cat(
         [
             thickness,
@@ -355,6 +363,10 @@ def build_geometry_targets_from_sdf(
             max_camber_abs,
             x_max_camber_abs,
             le_thickness,
+            te_thickness,
+            te_camber,
+            sampled_thickness,
+            sampled_camber,
         ],
         dim=1,
     )
@@ -482,7 +494,8 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_geom": [],
     }
     width = W
-    geom_dim = 2 * width + 5
+    geom_scalar_dim = 7 + 2 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
+    geom_dim = 2 * width + geom_scalar_dim
     geometry_head = LatentGeometryHead(
         latent_channels=SDF_AE_LATENT_CHANNELS,
         latent_h=SDF_AE_LATENT_H,
@@ -539,6 +552,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             geom_target = build_geometry_targets_from_sdf(
                 target_sdf_batch,
                 le_fraction=DDM_GEOMLOSS_LE_FRACTION,
+                num_profile_samples=DDM_GEOMLOSS_NUM_PROFILE_SAMPLES,
             )
             loss_geom = compute_ddm_geometry_loss(
                 geom_pred,
@@ -603,6 +617,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
                 geom_target = build_geometry_targets_from_sdf(
                     target_sdf_batch,
                     le_fraction=DDM_GEOMLOSS_LE_FRACTION,
+                    num_profile_samples=DDM_GEOMLOSS_NUM_PROFILE_SAMPLES,
                 )
                 loss_geom = compute_ddm_geometry_loss(
                     geom_pred,
