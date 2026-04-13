@@ -206,6 +206,7 @@ def _geometry_loss_from_sdf(
     thickness_weight: float,
     camber_weight: float,
     curvature_weight: float,
+    smoothness_weight: float,
     area_weight: float,
     le_weight: float,
 ) -> torch.Tensor:
@@ -226,6 +227,15 @@ def _geometry_loss_from_sdf(
             F.mse_loss(recon_geom["upper_curvature"], target_geom["upper_curvature"])
             + F.mse_loss(recon_geom["lower_curvature"], target_geom["lower_curvature"])
         )
+    if smoothness_weight > 0.0:
+        upper_curv = recon_geom["upper_curvature"]
+        lower_curv = recon_geom["lower_curvature"]
+        if upper_curv.shape[1] > 1 and lower_curv.shape[1] > 1:
+            smoothness_loss = (
+                (upper_curv[:, 1:] - upper_curv[:, :-1]).pow(2).mean()
+                + (lower_curv[:, 1:] - lower_curv[:, :-1]).pow(2).mean()
+            )
+            loss = loss + float(smoothness_weight) * smoothness_loss
     if area_weight > 0.0:
         loss = loss + float(area_weight) * F.mse_loss(recon_geom["area"], target_geom["area"])
     if le_weight > 0.0:
@@ -844,6 +854,7 @@ class SpatialSDFAutoencoder(nn.Module):
         geomloss_thickness_weight: float = 1.0,
         geomloss_camber_weight: float = 1.0,
         geomloss_curvature_weight: float = 1.0,
+        geomloss_smoothness_weight: float = 0.0,
         geomloss_area_weight: float = 0.5,
         geomloss_le_weight: float = 0.5,
         latent_geom_weight: float = 0.0,
@@ -865,6 +876,7 @@ class SpatialSDFAutoencoder(nn.Module):
                 thickness_weight=geomloss_thickness_weight,
                 camber_weight=geomloss_camber_weight,
                 curvature_weight=geomloss_curvature_weight,
+                smoothness_weight=geomloss_smoothness_weight,
                 area_weight=geomloss_area_weight,
                 le_weight=geomloss_le_weight,
             )
@@ -915,6 +927,7 @@ class SpatialSDFAutoencoder(nn.Module):
         geomloss_thickness_weight: float = 1.0,
         geomloss_camber_weight: float = 1.0,
         geomloss_curvature_weight: float = 1.0,
+        geomloss_smoothness_weight: float = 0.0,
         geomloss_area_weight: float = 0.5,
         geomloss_le_weight: float = 0.5,
         latent_geom_weight: float = 0.0,
@@ -987,6 +1000,7 @@ class SpatialSDFAutoencoder(nn.Module):
                     geomloss_thickness_weight=geomloss_thickness_weight,
                     geomloss_camber_weight=geomloss_camber_weight,
                     geomloss_curvature_weight=geomloss_curvature_weight,
+                    geomloss_smoothness_weight=geomloss_smoothness_weight,
                     geomloss_area_weight=geomloss_area_weight,
                     geomloss_le_weight=geomloss_le_weight,
                     latent_geom_weight=latent_geom_weight,
@@ -1049,6 +1063,7 @@ class SpatialSDFAutoencoder(nn.Module):
                         geomloss_thickness_weight=geomloss_thickness_weight,
                         geomloss_camber_weight=geomloss_camber_weight,
                         geomloss_curvature_weight=geomloss_curvature_weight,
+                        geomloss_smoothness_weight=geomloss_smoothness_weight,
                         geomloss_area_weight=geomloss_area_weight,
                         geomloss_le_weight=geomloss_le_weight,
                         latent_geom_weight=latent_geom_weight,

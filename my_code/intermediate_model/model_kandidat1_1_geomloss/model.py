@@ -164,14 +164,15 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_geomloss_lathead_fronttail_curve"
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_geomloss_lathead_fronttail_curve_smooth"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 SDF_AE_GEOMLOSS_WEIGHT = 0.05
 SDF_AE_GEOMLOSS_TAU = 0.03
-SDF_AE_GEOMLOSS_THICKNESS_WEIGHT = 1.0
+SDF_AE_GEOMLOSS_THICKNESS_WEIGHT = 1.1
 SDF_AE_GEOMLOSS_CAMBER_WEIGHT = 0.75
-SDF_AE_GEOMLOSS_CURVATURE_WEIGHT = 1.0
+SDF_AE_GEOMLOSS_CURVATURE_WEIGHT = 1.5
+SDF_AE_GEOMLOSS_SMOOTHNESS_WEIGHT = 0.35
 SDF_AE_GEOMLOSS_AREA_WEIGHT = 0.10
 SDF_AE_GEOMLOSS_LE_WEIGHT = 0.10
 SDF_AE_LATENT_GEOM_WEIGHT = 0.02
@@ -341,8 +342,10 @@ def build_geometry_targets_from_sdf(
     geom = SDF._soft_airfoil_geometry(sdf_batch, tau=0.02, le_fraction=le_fraction)
     thickness = geom["thickness_profile"]
     camber = geom["camber_profile"]
-    upper = camber + 0.5 * thickness
-    lower = camber - 0.5 * thickness
+    upper = geom["upper_profile"]
+    lower = geom["lower_profile"]
+    upper_curvature = geom["upper_curvature"]
+    lower_curvature = geom["lower_curvature"]
     bsz, w = thickness.shape
     x_coords = torch.linspace(0.0, 1.0, w, device=sdf_batch.device, dtype=sdf_batch.dtype).view(1, w).expand(bsz, w)
     sample_idx = torch.linspace(0, w - 1, int(num_profile_samples), device=sdf_batch.device).round().long()
@@ -367,6 +370,12 @@ def build_geometry_targets_from_sdf(
     sampled_camber = camber.index_select(1, sample_idx)
     sampled_upper = upper.index_select(1, sample_idx)
     sampled_lower = lower.index_select(1, sample_idx)
+    sampled_upper_curvature = upper_curvature.index_select(1, sample_idx)
+    sampled_lower_curvature = lower_curvature.index_select(1, sample_idx)
+    front_upper_curvature = upper_curvature[:, :front_cols].mean(dim=1, keepdim=True)
+    front_lower_curvature = lower_curvature[:, :front_cols].mean(dim=1, keepdim=True)
+    tail_upper_curvature = upper_curvature[:, -front_cols:].mean(dim=1, keepdim=True)
+    tail_lower_curvature = lower_curvature[:, -front_cols:].mean(dim=1, keepdim=True)
     return torch.cat(
         [
             thickness,
@@ -386,6 +395,12 @@ def build_geometry_targets_from_sdf(
             sampled_camber,
             sampled_upper,
             sampled_lower,
+            sampled_upper_curvature,
+            sampled_lower_curvature,
+            front_upper_curvature,
+            front_lower_curvature,
+            tail_upper_curvature,
+            tail_lower_curvature,
         ],
         dim=1,
     )
@@ -402,10 +417,10 @@ def compute_ddm_geometry_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
     *,
+    width: int,
     profile_weight: float,
     scalar_weight: float,
 ) -> torch.Tensor:
-    width = (pred.shape[1] - 5) // 2
     pred_thickness, pred_camber, pred_scalars = split_geometry_prediction(pred, width)
     tgt_thickness, tgt_camber, tgt_scalars = split_geometry_prediction(target, width)
 
@@ -459,6 +474,7 @@ def train_or_load_sdf_autoencoder(
         geomloss_thickness_weight=SDF_AE_GEOMLOSS_THICKNESS_WEIGHT,
         geomloss_camber_weight=SDF_AE_GEOMLOSS_CAMBER_WEIGHT,
         geomloss_curvature_weight=SDF_AE_GEOMLOSS_CURVATURE_WEIGHT,
+        geomloss_smoothness_weight=SDF_AE_GEOMLOSS_SMOOTHNESS_WEIGHT,
         geomloss_area_weight=SDF_AE_GEOMLOSS_AREA_WEIGHT,
         geomloss_le_weight=SDF_AE_GEOMLOSS_LE_WEIGHT,
         latent_geom_weight=SDF_AE_LATENT_GEOM_WEIGHT,
@@ -517,7 +533,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_geom": [],
     }
     width = W
-    geom_scalar_dim = 11 + 4 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
+    geom_scalar_dim = 15 + 6 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
     geom_dim = 2 * width + geom_scalar_dim
     geometry_head = LatentGeometryHead(
         latent_channels=SDF_AE_LATENT_CHANNELS,
@@ -580,6 +596,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             loss_geom = compute_ddm_geometry_loss(
                 geom_pred,
                 geom_target,
+                width=width,
                 profile_weight=DDM_GEOMLOSS_PROFILE_WEIGHT,
                 scalar_weight=DDM_GEOMLOSS_SCALAR_WEIGHT,
             )
@@ -645,6 +662,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
                 loss_geom = compute_ddm_geometry_loss(
                     geom_pred,
                     geom_target,
+                    width=width,
                     profile_weight=DDM_GEOMLOSS_PROFILE_WEIGHT,
                     scalar_weight=DDM_GEOMLOSS_SCALAR_WEIGHT,
                 )
