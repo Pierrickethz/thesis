@@ -244,6 +244,10 @@ def _latent_geometry_targets_from_sdf(
     sampled_lower = lower.index_select(1, sample_idx)
     front_mask = x_coords <= 0.2
     tail_mask = x_coords >= 0.8
+    front_thickness = (thickness * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    front_camber = (camber * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    tail_thickness = (thickness * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    tail_camber = (camber * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     front_upper = (upper * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     front_lower = (lower * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     tail_upper = (upper * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
@@ -260,6 +264,10 @@ def _latent_geometry_targets_from_sdf(
             te_camber,
             sampled_upper,
             sampled_lower,
+            front_thickness,
+            front_camber,
+            tail_thickness,
+            tail_camber,
             front_upper,
             front_lower,
             tail_upper,
@@ -740,7 +748,7 @@ class SpatialSDFAutoencoder(nn.Module):
             *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
-        geom_out_dim = 11 + 2 * self.latent_geom_num_profile_samples
+        geom_out_dim = 15 + 2 * self.latent_geom_num_profile_samples
         self.latent_geometry_head = nn.Sequential(
             nn.Flatten(),
             nn.Linear(self.latent_channels * self.latent_h * self.latent_w, int(latent_geom_hidden_dim)),

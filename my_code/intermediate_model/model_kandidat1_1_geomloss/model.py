@@ -357,6 +357,11 @@ def build_geometry_targets_from_sdf(
     te_cols = max(1, int(round(w * 0.05)))
     te_thickness = thickness[:, -te_cols:].mean(dim=1, keepdim=True)
     te_camber = camber[:, -te_cols:].mean(dim=1, keepdim=True)
+    front_cols = max(1, int(round(w * 0.2)))
+    front_thickness = thickness[:, :front_cols].mean(dim=1, keepdim=True)
+    front_camber = camber[:, :front_cols].mean(dim=1, keepdim=True)
+    tail_thickness = thickness[:, -front_cols:].mean(dim=1, keepdim=True)
+    tail_camber = camber[:, -front_cols:].mean(dim=1, keepdim=True)
     sampled_thickness = thickness.index_select(1, sample_idx)
     sampled_camber = camber.index_select(1, sample_idx)
     sampled_upper = upper.index_select(1, sample_idx)
@@ -372,6 +377,10 @@ def build_geometry_targets_from_sdf(
             le_thickness,
             te_thickness,
             te_camber,
+            front_thickness,
+            front_camber,
+            tail_thickness,
+            tail_camber,
             sampled_thickness,
             sampled_camber,
             sampled_upper,
@@ -506,7 +515,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_geom": [],
     }
     width = W
-    geom_scalar_dim = 7 + 4 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
+    geom_scalar_dim = 11 + 4 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
     geom_dim = 2 * width + geom_scalar_dim
     geometry_head = LatentGeometryHead(
         latent_channels=SDF_AE_LATENT_CHANNELS,
