@@ -336,7 +336,7 @@ def build_geometry_targets_from_sdf(
     thickness = geom["thickness_profile"]
     camber = geom["camber_profile"]
     bsz, w = thickness.shape
-    x_coords = torch.linspace(0.0, 1.0, w, device=sdf_batch.device, dtype=sdf_batch.dtype).view(1, w)
+    x_coords = torch.linspace(0.0, 1.0, w, device=sdf_batch.device, dtype=sdf_batch.dtype).view(1, w).expand(bsz, w)
 
     max_thickness = thickness.max(dim=1).values.unsqueeze(1)
     x_max_thickness = x_coords.gather(1, thickness.argmax(dim=1, keepdim=True))
