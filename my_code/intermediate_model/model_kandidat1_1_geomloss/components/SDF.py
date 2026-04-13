@@ -169,6 +169,17 @@ def _soft_airfoil_geometry(
 
     y_mass = occ2.sum(dim=1)
     camber_profile = (occ2 * y_coords).sum(dim=1) / (y_mass + 1e-6)
+    upper_profile = camber_profile + 0.5 * thickness_profile
+    lower_profile = camber_profile - 0.5 * thickness_profile
+
+    def _curvature_proxy(profile: torch.Tensor) -> torch.Tensor:
+        if profile.shape[1] < 3:
+            return torch.zeros_like(profile)
+        center = profile[:, 2:] - 2.0 * profile[:, 1:-1] + profile[:, :-2]
+        return F.pad(center, (1, 1), mode="replicate")
+
+    upper_curvature = _curvature_proxy(upper_profile)
+    lower_curvature = _curvature_proxy(lower_profile)
 
     le_cols = max(1, int(round(w * float(le_fraction))))
     le_thickness = thickness_profile[:, :le_cols].mean(dim=1)
@@ -177,6 +188,10 @@ def _soft_airfoil_geometry(
     return {
         "thickness_profile": thickness_profile,
         "camber_profile": camber_profile,
+        "upper_profile": upper_profile,
+        "lower_profile": lower_profile,
+        "upper_curvature": upper_curvature,
+        "lower_curvature": lower_curvature,
         "area": area,
         "le_thickness": le_thickness,
         "le_camber": le_camber,
@@ -190,6 +205,7 @@ def _geometry_loss_from_sdf(
     tau: float,
     thickness_weight: float,
     camber_weight: float,
+    curvature_weight: float,
     area_weight: float,
     le_weight: float,
 ) -> torch.Tensor:
@@ -204,6 +220,11 @@ def _geometry_loss_from_sdf(
     if camber_weight > 0.0:
         loss = loss + float(camber_weight) * F.mse_loss(
             recon_geom["camber_profile"], target_geom["camber_profile"]
+        )
+    if curvature_weight > 0.0:
+        loss = loss + float(curvature_weight) * (
+            F.mse_loss(recon_geom["upper_curvature"], target_geom["upper_curvature"])
+            + F.mse_loss(recon_geom["lower_curvature"], target_geom["lower_curvature"])
         )
     if area_weight > 0.0:
         loss = loss + float(area_weight) * F.mse_loss(recon_geom["area"], target_geom["area"])
@@ -227,6 +248,8 @@ def _latent_geometry_targets_from_sdf(
     camber = geom["camber_profile"]
     upper = camber + 0.5 * thickness
     lower = camber - 0.5 * thickness
+    upper_curvature = geom["upper_curvature"]
+    lower_curvature = geom["lower_curvature"]
     bsz, w = thickness.shape
     x_coords = torch.linspace(0.0, 1.0, w, device=sdf.device, dtype=sdf.dtype).view(1, w).expand(bsz, w)
     sample_idx = torch.linspace(0, w - 1, int(num_profile_samples), device=sdf.device).round().long()
@@ -242,6 +265,8 @@ def _latent_geometry_targets_from_sdf(
     te_camber = camber[:, -te_cols:].mean(dim=1, keepdim=True)
     sampled_upper = upper.index_select(1, sample_idx)
     sampled_lower = lower.index_select(1, sample_idx)
+    sampled_upper_curvature = upper_curvature.index_select(1, sample_idx)
+    sampled_lower_curvature = lower_curvature.index_select(1, sample_idx)
     front_mask = x_coords <= 0.2
     tail_mask = x_coords >= 0.8
     front_thickness = (thickness * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
@@ -252,6 +277,10 @@ def _latent_geometry_targets_from_sdf(
     front_lower = (lower * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     tail_upper = (upper * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     tail_lower = (lower * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    front_upper_curvature = (upper_curvature * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    front_lower_curvature = (lower_curvature * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    tail_upper_curvature = (upper_curvature * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
+    tail_lower_curvature = (lower_curvature * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
 
     return torch.cat(
         [
@@ -264,6 +293,8 @@ def _latent_geometry_targets_from_sdf(
             te_camber,
             sampled_upper,
             sampled_lower,
+            sampled_upper_curvature,
+            sampled_lower_curvature,
             front_thickness,
             front_camber,
             tail_thickness,
@@ -272,6 +303,10 @@ def _latent_geometry_targets_from_sdf(
             front_lower,
             tail_upper,
             tail_lower,
+            front_upper_curvature,
+            front_lower_curvature,
+            tail_upper_curvature,
+            tail_lower_curvature,
         ],
         dim=1,
     )
@@ -748,7 +783,7 @@ class SpatialSDFAutoencoder(nn.Module):
             *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
-        geom_out_dim = 15 + 2 * self.latent_geom_num_profile_samples
+        geom_out_dim = 23 + 4 * self.latent_geom_num_profile_samples
         self.latent_geometry_head = nn.Sequential(
             nn.Flatten(),
             nn.Linear(self.latent_channels * self.latent_h * self.latent_w, int(latent_geom_hidden_dim)),
@@ -808,6 +843,7 @@ class SpatialSDFAutoencoder(nn.Module):
         geomloss_tau: float = 0.02,
         geomloss_thickness_weight: float = 1.0,
         geomloss_camber_weight: float = 1.0,
+        geomloss_curvature_weight: float = 1.0,
         geomloss_area_weight: float = 0.5,
         geomloss_le_weight: float = 0.5,
         latent_geom_weight: float = 0.0,
@@ -828,6 +864,7 @@ class SpatialSDFAutoencoder(nn.Module):
                 tau=geomloss_tau,
                 thickness_weight=geomloss_thickness_weight,
                 camber_weight=geomloss_camber_weight,
+                curvature_weight=geomloss_curvature_weight,
                 area_weight=geomloss_area_weight,
                 le_weight=geomloss_le_weight,
             )
@@ -877,6 +914,7 @@ class SpatialSDFAutoencoder(nn.Module):
         geomloss_tau: float = 0.02,
         geomloss_thickness_weight: float = 1.0,
         geomloss_camber_weight: float = 1.0,
+        geomloss_curvature_weight: float = 1.0,
         geomloss_area_weight: float = 0.5,
         geomloss_le_weight: float = 0.5,
         latent_geom_weight: float = 0.0,
@@ -948,6 +986,7 @@ class SpatialSDFAutoencoder(nn.Module):
                     geomloss_tau=geomloss_tau,
                     geomloss_thickness_weight=geomloss_thickness_weight,
                     geomloss_camber_weight=geomloss_camber_weight,
+                    geomloss_curvature_weight=geomloss_curvature_weight,
                     geomloss_area_weight=geomloss_area_weight,
                     geomloss_le_weight=geomloss_le_weight,
                     latent_geom_weight=latent_geom_weight,
@@ -1009,6 +1048,7 @@ class SpatialSDFAutoencoder(nn.Module):
                         geomloss_tau=geomloss_tau,
                         geomloss_thickness_weight=geomloss_thickness_weight,
                         geomloss_camber_weight=geomloss_camber_weight,
+                        geomloss_curvature_weight=geomloss_curvature_weight,
                         geomloss_area_weight=geomloss_area_weight,
                         geomloss_le_weight=geomloss_le_weight,
                         latent_geom_weight=latent_geom_weight,
