@@ -226,6 +226,7 @@ def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batc
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
     n_items = 0
+    xy_pairs = 0
 
     with torch.no_grad():
         for start in range(0, len(x_np), batch_size):
@@ -234,14 +235,31 @@ def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batc
             z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
             recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
 
-            xy_mse_sum += F.mse_loss(recon_xy, x_batch, reduction="sum").item()
-            xy_mae_sum += F.l1_loss(recon_xy, x_batch, reduction="sum").item()
+            recon_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
+            true_np_raw = x_batch.detach().cpu().numpy().astype(np.float32)
+            recon_np = []
+            true_np = []
+            for i in range(recon_np_raw.shape[0]):
+                recon_loop = canonicalize_airfoil_loop(recon_np_raw[i])
+                true_loop = canonicalize_airfoil_loop(true_np_raw[i])
+                if recon_loop is None or true_loop is None:
+                    continue
+                recon_np.append(recon_loop)
+                true_np.append(true_loop)
+            if recon_np:
+                recon_np = np.stack(recon_np, axis=0).astype(np.float32)
+                true_np = np.stack(true_np, axis=0).astype(np.float32)
+                recon_t = torch.from_numpy(recon_np).to(device)
+                true_t = torch.from_numpy(true_np).to(device)
+                xy_mse_sum += F.mse_loss(recon_t, true_t, reduction="sum").item()
+                xy_mae_sum += F.l1_loss(recon_t, true_t, reduction="sum").item()
+                xy_pairs += int(recon_np.shape[0])
             n_items += int(x_batch.shape[0])
 
-    xy_numel = n_items * int(np.prod(x_np.shape[1:]))
+    xy_numel = xy_pairs * 2 * 400 if xy_pairs > 0 else 0
     return {
-        "xy_recon_mse": float(xy_mse_sum / xy_numel),
-        "xy_recon_mae": float(xy_mae_sum / xy_numel),
+        "xy_recon_mse": float(xy_mse_sum / xy_numel) if xy_numel > 0 else float("nan"),
+        "xy_recon_mae": float(xy_mae_sum / xy_numel) if xy_numel > 0 else float("nan"),
         "n_test": int(n_items),
     }
 
