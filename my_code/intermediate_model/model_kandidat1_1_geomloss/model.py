@@ -337,6 +337,8 @@ def build_geometry_targets_from_sdf(
     geom = SDF._soft_airfoil_geometry(sdf_batch, tau=0.02, le_fraction=le_fraction)
     thickness = geom["thickness_profile"]
     camber = geom["camber_profile"]
+    upper = camber + 0.5 * thickness
+    lower = camber - 0.5 * thickness
     bsz, w = thickness.shape
     x_coords = torch.linspace(0.0, 1.0, w, device=sdf_batch.device, dtype=sdf_batch.dtype).view(1, w).expand(bsz, w)
     sample_idx = torch.linspace(0, w - 1, int(num_profile_samples), device=sdf_batch.device).round().long()
@@ -354,6 +356,8 @@ def build_geometry_targets_from_sdf(
     te_camber = camber[:, -te_cols:].mean(dim=1, keepdim=True)
     sampled_thickness = thickness.index_select(1, sample_idx)
     sampled_camber = camber.index_select(1, sample_idx)
+    sampled_upper = upper.index_select(1, sample_idx)
+    sampled_lower = lower.index_select(1, sample_idx)
     return torch.cat(
         [
             thickness,
@@ -367,6 +371,8 @@ def build_geometry_targets_from_sdf(
             te_camber,
             sampled_thickness,
             sampled_camber,
+            sampled_upper,
+            sampled_lower,
         ],
         dim=1,
     )
@@ -494,7 +500,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_geom": [],
     }
     width = W
-    geom_scalar_dim = 7 + 2 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
+    geom_scalar_dim = 7 + 4 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
     geom_dim = 2 * width + geom_scalar_dim
     geometry_head = LatentGeometryHead(
         latent_channels=SDF_AE_LATENT_CHANNELS,
