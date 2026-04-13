@@ -35,7 +35,7 @@ class scaler:
 try:
     if __package__:
         from .components import SDF
-        from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_forward_diffusion_a_new,
             plot_latent_chain_a_new,
@@ -52,7 +52,7 @@ except Exception:
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
     from components import SDF
-    from metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_forward_diffusion_a_new,
         plot_latent_chain_a_new,
@@ -236,7 +236,13 @@ def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batc
             target_sdf = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32).copy()).to(device)
             z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
             recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            recon_sdf_np = SDF.batch_airfoils_to_sdf(recon_xy.detach().cpu().numpy().astype(np.float32), spec, verbose=False)
+            recon_xy_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
+            recon_xy_np = []
+            for i in range(recon_xy_np_raw.shape[0]):
+                loop = canonicalize_airfoil_loop(recon_xy_np_raw[i])
+                recon_xy_np.append(loop if loop is not None else recon_xy_np_raw[i])
+            recon_xy_np = np.stack(recon_xy_np, axis=0).astype(np.float32)
+            recon_sdf_np = SDF.batch_airfoils_to_sdf(recon_xy_np, spec, verbose=False)
             recon_sdf = torch.from_numpy(recon_sdf_np).to(device)
 
             xy_mse_sum += F.mse_loss(recon_xy, x_batch, reduction="sum").item()

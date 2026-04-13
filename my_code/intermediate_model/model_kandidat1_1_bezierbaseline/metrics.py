@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 
-def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, n_grid=200):
+def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
     if points_xy is None or points_xy.shape[1] < 20:
         return None
 
@@ -14,34 +14,48 @@ def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, n_grid=200):
     if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
         return None
 
-    le_idx = int(np.argmin(x))
-    if le_idx <= 1 or le_idx >= len(x) - 2:
+    idx = np.argsort(x)
+    x = x[idx]
+    y = y[idx]
+
+    x_unique = []
+    y_upper = []
+    y_lower = []
+    i = 0
+    n = len(x)
+    while i < n:
+        j = i + 1
+        while j < n and abs(x[j] - x[i]) < tol:
+            j += 1
+        xs = x[i:j]
+        ys = y[i:j]
+        x_unique.append(xs.mean())
+        y_upper.append(np.max(ys))
+        y_lower.append(np.min(ys))
+        i = j
+
+    x_unique = np.asarray(x_unique, dtype=np.float32)
+    y_upper = np.asarray(y_upper, dtype=np.float32)
+    y_lower = np.asarray(y_lower, dtype=np.float32)
+    mask = (x_unique >= x_min) & (x_unique <= x_max)
+    x_unique = x_unique[mask]
+    y_upper = y_upper[mask]
+    y_lower = y_lower[mask]
+
+    if len(x_unique) < 20:
         return None
 
-    upper = pts[:, : le_idx + 1]
-    lower = pts[:, le_idx:]
+    return x_unique, y_upper, y_lower
 
-    xu = upper[0][::-1]
-    yu = upper[1][::-1]
-    xl = lower[0]
-    yl = lower[1]
 
-    xu_unique, xu_idx = np.unique(xu, return_index=True)
-    yu_unique = yu[xu_idx]
-    xl_unique, xl_idx = np.unique(xl, return_index=True)
-    yl_unique = yl[xl_idx]
-
-    lo = max(float(np.min(xu_unique)), float(np.min(xl_unique)), float(x_min))
-    hi = min(float(np.max(xu_unique)), float(np.max(xl_unique)), float(x_max))
-    if not np.isfinite(lo) or not np.isfinite(hi) or hi - lo < 1e-4:
+def canonicalize_airfoil_loop(points_xy):
+    split = split_upper_lower(points_xy)
+    if split is None:
         return None
-
-    x_grid = np.linspace(lo, hi, n_grid, dtype=np.float32)
-    yu_grid = np.interp(x_grid, xu_unique, yu_unique).astype(np.float32)
-    yl_grid = np.interp(x_grid, xl_unique, yl_unique).astype(np.float32)
-    if len(x_grid) < 20:
-        return None
-    return x_grid, yu_grid, yl_grid
+    x, yu, yl = split
+    upper = np.vstack((x[::-1], yu[::-1]))
+    lower = np.vstack((x[1:], yl[1:]))
+    return np.concatenate((upper, lower), axis=1).astype(np.float32)
 
 
 def airfoil_statistics(points_xy, le_x_threshold=0.10):
@@ -171,8 +185,19 @@ def evaluate_block_a_latent_new(
             )
 
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            gen_xy_np = gen_xy.detach().cpu().numpy().astype(np.float32)
-            true_xy_np = x_target_batch.detach().cpu().numpy().astype(np.float32)
+            gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
+            true_xy_np_raw = x_target_batch.detach().cpu().numpy().astype(np.float32)
+
+            gen_xy_np = []
+            true_xy_np = []
+            for i in range(bs):
+                gen_loop = canonicalize_airfoil_loop(gen_xy_np_raw[i])
+                true_loop = canonicalize_airfoil_loop(true_xy_np_raw[i])
+                gen_xy_np.append(gen_loop if gen_loop is not None else gen_xy_np_raw[i])
+                true_xy_np.append(true_loop if true_loop is not None else true_xy_np_raw[i])
+            gen_xy_np = np.stack(gen_xy_np, axis=0).astype(np.float32)
+            true_xy_np = np.stack(true_xy_np, axis=0).astype(np.float32)
+
             gen_sdf_np = sdf_utils.batch_airfoils_to_sdf(gen_xy_np, spec, verbose=False)
             true_sdf_np = sdf_utils.batch_airfoils_to_sdf(true_xy_np, spec, verbose=False)
 
