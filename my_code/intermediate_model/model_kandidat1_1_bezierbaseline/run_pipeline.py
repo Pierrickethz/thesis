@@ -3,13 +3,16 @@ from pathlib import Path
 if __package__:
     from . import model, pipeline
 else:
+    import importlib
     import sys
 
     _THIS_DIR = Path(__file__).resolve().parent
-    if str(_THIS_DIR) not in sys.path:
-        sys.path.insert(0, str(_THIS_DIR))
-    import model
-    import pipeline
+    _PARENT_DIR = _THIS_DIR.parent
+    if str(_PARENT_DIR) not in sys.path:
+        sys.path.insert(0, str(_PARENT_DIR))
+    _PKG = _THIS_DIR.name
+    model = importlib.import_module(f"{_PKG}.model")
+    pipeline = importlib.import_module(f"{_PKG}.pipeline")
 
 
 fractions = [100]
