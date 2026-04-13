@@ -125,6 +125,35 @@ def canonicalize_airfoil_loop(points_xy, n_points=399):
     return _resample_closed_loop(chosen, n_points=n_points)
 
 
+def shape_distance(points_a, points_b, n_grid=200):
+    split_a = split_upper_lower(points_a, n_grid=n_grid)
+    split_b = split_upper_lower(points_b, n_grid=n_grid)
+    if split_a is None or split_b is None:
+        return None
+
+    xa, yua, yla = split_a
+    xb, yub, ylb = split_b
+    x_min = max(float(xa.min()), float(xb.min()))
+    x_max = min(float(xa.max()), float(xb.max()))
+    if not np.isfinite(x_min) or not np.isfinite(x_max) or x_max <= x_min:
+        return None
+
+    x_grid = np.linspace(x_min, x_max, int(n_grid), dtype=np.float32)
+    yua_i = np.interp(x_grid, xa, yua).astype(np.float32)
+    yla_i = np.interp(x_grid, xa, yla).astype(np.float32)
+    yub_i = np.interp(x_grid, xb, yub).astype(np.float32)
+    ylb_i = np.interp(x_grid, xb, ylb).astype(np.float32)
+
+    diff = np.stack([yua_i - yub_i, yla_i - ylb_i], axis=0)
+    mse = float(np.mean(diff ** 2))
+    mae = float(np.mean(np.abs(diff)))
+    return {
+        "mse": mse,
+        "mae": mae,
+        "numel": int(diff.size),
+    }
+
+
 def airfoil_statistics(points_xy, le_x_threshold=0.10):
     split = split_upper_lower(points_xy)
     if split is None:
@@ -219,7 +248,10 @@ def evaluate_block_a_latent_new(
     aoa_rmse_sum = 0.0
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
+    shape_mse_sum = 0.0
+    shape_mae_sum = 0.0
     xy_pair_count = 0
+    shape_pair_count = 0
     n_gen = 0
     latent_numel = None
     xy_numel = None
@@ -321,6 +353,12 @@ def evaluate_block_a_latent_new(
                     row.update({f"true_{k}": float(v) for k, v in stats_true.items()})
                 rows.append(row)
 
+                shape_dist = shape_distance(pts_gen, pts_true)
+                if shape_dist is not None:
+                    shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
+                    shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
+                    shape_pair_count += shape_dist["numel"]
+
             n_gen += bs
 
     alpha_true_all = np.concatenate(all_alpha_true, axis=0)
@@ -331,6 +369,8 @@ def evaluate_block_a_latent_new(
         "xy_mse": float(xy_mse_sum / (n_gen * xy_numel)) if xy_pair_count > 0 and xy_numel is not None else float("nan"),
         "xy_mae": float(xy_mae_sum / (n_gen * xy_numel)) if xy_pair_count > 0 and xy_numel is not None else float("nan"),
         "xy_rmse": float((xy_mse_sum / (n_gen * xy_numel)) ** 0.5) if xy_pair_count > 0 and xy_numel is not None else float("nan"),
+        "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "latent_mse": float(latent_mse_sum / (n_gen * latent_numel)),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),

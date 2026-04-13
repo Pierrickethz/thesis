@@ -35,7 +35,7 @@ class scaler:
 try:
     if __package__:
         from .components import SDF
-        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, test_evaluation_latent_new
+        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_forward_diffusion_a_new,
             plot_latent_chain_a_new,
@@ -52,7 +52,7 @@ except Exception:
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
     from components import SDF
-    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, test_evaluation_latent_new
+    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_forward_diffusion_a_new,
         plot_latent_chain_a_new,
@@ -225,8 +225,11 @@ def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batc
     bae_model.eval()
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
+    shape_mse_sum = 0.0
+    shape_mae_sum = 0.0
     n_items = 0
     xy_pairs = 0
+    shape_pairs = 0
 
     with torch.no_grad():
         for start in range(0, len(x_np), batch_size):
@@ -254,12 +257,20 @@ def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batc
                 xy_mse_sum += F.mse_loss(recon_t, true_t, reduction="sum").item()
                 xy_mae_sum += F.l1_loss(recon_t, true_t, reduction="sum").item()
                 xy_pairs += int(recon_np.shape[0])
+                for j in range(recon_np.shape[0]):
+                    shape_dist = shape_distance(recon_np[j], true_np[j])
+                    if shape_dist is not None:
+                        shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
+                        shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
+                        shape_pairs += shape_dist["numel"]
             n_items += int(x_batch.shape[0])
 
     xy_numel = xy_pairs * 2 * 400 if xy_pairs > 0 else 0
     return {
         "xy_recon_mse": float(xy_mse_sum / xy_numel) if xy_numel > 0 else float("nan"),
         "xy_recon_mae": float(xy_mae_sum / xy_numel) if xy_numel > 0 else float("nan"),
+        "shape_recon_mse": float(shape_mse_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
+        "shape_recon_mae": float(shape_mae_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
         "n_test": int(n_items),
     }
 
