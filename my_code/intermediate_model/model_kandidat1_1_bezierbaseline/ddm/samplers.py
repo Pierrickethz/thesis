@@ -49,7 +49,8 @@ def get_index_from_list(vals, t, x_shape):
     while considering the batch dimension.
     """
     batch_size = t.shape[0]
-    out = vals.gather(-1, t.cpu())
+    vals = vals.to(t.device)
+    out = vals.gather(-1, t)
     return out.reshape(batch_size, *((1,) * (len(x_shape) - 1))).to(t.device)
 
 def get_modeled_index_from_list(vals, t, x_shape):
@@ -57,7 +58,8 @@ def get_modeled_index_from_list(vals, t, x_shape):
     Returns a specific index t of a passed list of values vals
     while considering the batch dimension.
     """
-    out = torch.gather(vals, 0, t.cpu().unsqueeze(-1).unsqueeze(-1)).to(t.device)
+    vals = vals.to(t.device)
+    out = torch.gather(vals, 0, t.unsqueeze(-1).unsqueeze(-1)).to(t.device)
     return out
 
 class DiffusionSchedule():
