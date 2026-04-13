@@ -1204,8 +1204,9 @@ def plot_sdf_autoencoder_reconstructions(
 ):
     n_samples = max(1, min(n_samples, len(sdf_batch)))
     idx = np.random.RandomState(seed).choice(len(sdf_batch), size=n_samples, replace=False)
-    sdf_sample = _primary_sdf_np(np.asarray(sdf_batch[idx], dtype=np.float32))
-    sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
+    sdf_full_sample = np.asarray(sdf_batch[idx], dtype=np.float32)
+    sdf_sample = _primary_sdf_np(sdf_full_sample)
+    sdf_tensor = torch.from_numpy(sdf_full_sample).to(device).float()
 
     with torch.no_grad():
         latent = sdf_model.encode_sdf(sdf_tensor)

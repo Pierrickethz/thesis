@@ -32,22 +32,18 @@ def _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device):
     return x, alpha, snapshots
 
 
-def plot_training_curves(history, test_total: float, plot_dir, filename: str):
-    if len(history.get("train_total", [])) == 0:
-        return
-    epochs = range(1, len(history["train_total"]) + 1)
-    plt.figure(figsize=(10, 6))
-    plt.plot(epochs, history["train_total"], label="train", linewidth=2)
-    plt.plot(epochs, history["val_total"], label="val", linewidth=2)
-    plt.axhline(test_total, linestyle="--", label="test", color="black")
-    plt.yscale("log")
-    plt.xlabel("epoch")
-    plt.ylabel("loss")
-    plt.legend()
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=200)
-    plt.close()
+def _sample_reverse_chain(unet, sampler, c_scaled, init_latent, steps, device):
+    x = torch.randn_like(init_latent)
+    alpha = torch.randn(init_latent.shape[0], 1, device=device)
+    snapshots = {}
+    requested = {int(s) for s in steps}
+    for i in range(sampler.T - 1, -1, -1):
+        if i in requested:
+            snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}
+        t = torch.full((init_latent.shape[0],), i, device=device, dtype=torch.long)
+        x, alpha = sampler.sample_timestep(unet, x, alpha, c_scaled, init_latent, t)
+    snapshots[0] = {"x": x.clone(), "alpha": alpha.clone()}
+    return x, alpha, snapshots
 
 
 def plot_sdf_autoencoder_reconstructions(
@@ -103,43 +99,6 @@ def plot_sdf_test_samples(
         ax[i].set_title(f"idx {int(idx)}")
     plt.tight_layout()
     plt.savefig(plot_dir / f"{prefix}.png", dpi=200)
-    plt.close(fig)
-
-
-def plot_forward_diffusion_a_new(
-    target_airfoils_xy,
-    bae_model,
-    sampler,
-    plot_dir,
-    device: str,
-    filename: str,
-    idx: int = 0,
-    snapshot_steps=(0, 199, 399, 599, 799, 999),
-):
-    idx = max(0, min(idx, len(target_airfoils_xy) - 1))
-    target = torch.from_numpy(np.asarray(target_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
-    with torch.no_grad():
-        latent = bae_model.encode(target, z_ae_mode=True, scale_input=True)
-
-    cols = []
-    for step in snapshot_steps:
-        step = int(step)
-        if step < 0 or step >= sampler.T:
-            continue
-        t = torch.tensor([step], device=device, dtype=torch.long)
-        noisy, _ = sampler.schedule_x.forward_diffusion_sample(latent, t, device=device)
-        with torch.no_grad():
-            xy, _, _ = bae_model.decode_z(noisy, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-        cols.append((f"t={step}", xy[0].detach().cpu().numpy()))
-
-    fig, ax = plt.subplots(1, len(cols) + 1, figsize=(3.2 * (len(cols) + 1), 3.0))
-    _plot_airfoil(ax[0], target[0].detach().cpu().numpy(), color="black")
-    ax[0].set_title("clean x0")
-    for j, (title, xy) in enumerate(cols, start=1):
-        _plot_airfoil(ax[j], xy, color="#9467bd")
-        ax[j].set_title(title)
-    plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)
 
 
@@ -202,45 +161,10 @@ def plot_true_vs_generated_airfoils_a_new(
     plt.close(fig)
 
 
-def plot_latent_chain_a_new(
-    init_airfoils_xy,
-    c_scaled_test,
-    bae_model,
-    sampler,
-    unet,
-    plot_dir,
-    device: str,
-    filename: str,
-    idx: int = 0,
-):
-    idx = max(0, min(idx, len(init_airfoils_xy) - 1))
-    init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
-    c_scaled = torch.from_numpy(np.asarray(c_scaled_test[idx:idx + 1], dtype=np.float32)).to(device)
-    init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
-    steps = {sampler.T - 1, int(0.75 * sampler.T), int(0.5 * sampler.T), int(0.25 * sampler.T), 0}
-    with torch.no_grad():
-        _, _, snapshots = _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device)
-
-    ordered = []
-    for step in sorted(snapshots.keys(), reverse=True):
-        xy, _, _ = bae_model.decode_z(snapshots[step]["x"], z_ae_mode=True, denormalize_output=True, normalized_data=False)
-        ordered.append((f"t={step}", xy[0].detach().cpu().numpy()))
-
-    fig, ax = plt.subplots(1, len(ordered) + 1, figsize=(3.2 * (len(ordered) + 1), 3.0))
-    _plot_airfoil(ax[0], init_xy[0].detach().cpu().numpy(), color="black")
-    ax[0].set_title("initial")
-    for j, (title, xy) in enumerate(ordered, start=1):
-        _plot_airfoil(ax[j], xy, color="#9467bd")
-        ax[j].set_title(title)
-    plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=200)
-    plt.close(fig)
-
-
-def plot_reverse_diffusion_a_new(
+def plot_bezier_chain_comparison_a_new(
     init_airfoils_xy,
     target_airfoils_xy,
-    c_scaled_val,
+    c_scaled_eval,
     bae_model,
     sampler,
     unet,
@@ -248,28 +172,67 @@ def plot_reverse_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 0,
+    forward_steps=(0, 200, 500, 999),
+    backward_steps=(999, 500, 200, 0),
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
     init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
-    c_scaled = torch.from_numpy(np.asarray(c_scaled_val[idx:idx + 1], dtype=np.float32)).to(device)
-    init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
-    steps = {sampler.T - 1, int(0.8 * sampler.T), int(0.6 * sampler.T), int(0.4 * sampler.T), int(0.2 * sampler.T), 0}
+    target_xy = torch.from_numpy(np.asarray(target_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
+    c_scaled = torch.from_numpy(np.asarray(c_scaled_eval[idx:idx + 1], dtype=np.float32)).to(device)
+
     with torch.no_grad():
-        _, _, snapshots = _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device)
+        init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
+        target_latent = bae_model.encode(target_xy, z_ae_mode=True, scale_input=True)
+        target_recon_xy, _, _ = bae_model.decode_z(
+            target_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
+        )
 
-    ordered = []
-    for step in sorted(snapshots.keys(), reverse=True):
-        xy, _, _ = bae_model.decode_z(snapshots[step]["x"], z_ae_mode=True, denormalize_output=True, normalized_data=False)
-        ordered.append((f"t={step}", xy[0].detach().cpu().numpy()))
+    forward_items = []
+    for step in forward_steps:
+        step_i = min(max(int(step), 0), sampler.T - 1)
+        t = torch.tensor([step_i], device=device, dtype=torch.long)
+        with torch.no_grad():
+            noisy_latent, _ = sampler.schedule_x.forward_diffusion_sample(target_latent, t, device=device)
+            noisy_xy, _, _ = bae_model.decode_z(
+                noisy_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
+            )
+        forward_items.append((f"forward t={int(step)}", noisy_xy[0].detach().cpu().numpy()))
 
-    fig, ax = plt.subplots(1, len(ordered) + 2, figsize=(3.0 * (len(ordered) + 2), 3.0))
-    _plot_airfoil(ax[0], np.asarray(init_airfoils_xy[idx], dtype=np.float32), color="black")
-    ax[0].set_title("initial")
-    for j, (title, xy) in enumerate(ordered, start=1):
-        _plot_airfoil(ax[j], xy, color="#9467bd")
+    with torch.no_grad():
+        _, _, reverse_snapshots = _sample_reverse_chain(
+            unet=unet,
+            sampler=sampler,
+            c_scaled=c_scaled,
+            init_latent=init_latent,
+            steps=backward_steps,
+            device=device,
+        )
+
+    backward_items = []
+    for step in backward_steps:
+        step_i = min(max(int(step), 0), sampler.T - 1)
+        snap = reverse_snapshots.get(step_i)
+        if snap is None:
+            continue
+        with torch.no_grad():
+            xy, _, _ = bae_model.decode_z(
+                snap["x"], z_ae_mode=True, denormalize_output=True, normalized_data=False
+            )
+        backward_items.append((f"backward t={int(step)}", xy[0].detach().cpu().numpy()))
+
+    columns = [("initial", init_xy[0].detach().cpu().numpy())]
+    columns.extend(forward_items)
+    columns.extend(backward_items)
+    columns.append(("reconstruction", target_recon_xy[0].detach().cpu().numpy()))
+    columns.append(("target", target_xy[0].detach().cpu().numpy()))
+
+    fig, ax = plt.subplots(1, len(columns), figsize=(2.8 * len(columns), 3.2))
+    if len(columns) == 1:
+        ax = [ax]
+    for j, (title, xy) in enumerate(columns):
+        color = "black" if title in {"initial", "target"} else "#9467bd"
+        _plot_airfoil(ax[j], xy, color=color)
         ax[j].set_title(title)
-    _plot_airfoil(ax[-1], np.asarray(target_airfoils_xy[idx], dtype=np.float32), color="black")
-    ax[-1].set_title("target")
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)

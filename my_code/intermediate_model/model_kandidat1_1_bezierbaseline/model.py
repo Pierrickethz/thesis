@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 class scaler:
@@ -37,12 +36,9 @@ try:
         from .components import SDF
         from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
-            plot_forward_diffusion_a_new,
-            plot_latent_chain_a_new,
-            plot_reverse_diffusion_a_new,
+            plot_bezier_chain_comparison_a_new,
             plot_sdf_autoencoder_reconstructions,
             plot_sdf_test_samples,
-            plot_training_curves,
             plot_true_vs_generated_airfoils_a_new,
         )
     else:
@@ -54,12 +50,9 @@ except Exception:
     from components import SDF
     from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
-        plot_forward_diffusion_a_new,
-        plot_latent_chain_a_new,
-        plot_reverse_diffusion_a_new,
+        plot_bezier_chain_comparison_a_new,
         plot_sdf_autoencoder_reconstructions,
         plot_sdf_test_samples,
-        plot_training_curves,
         plot_true_vs_generated_airfoils_a_new,
     )
 
@@ -124,7 +117,6 @@ TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
-SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
 
 EXTERNAL_ROOT = Path("/cluster/home/pdeboer/thesis/external/AIAA_Diffusion-main")
@@ -398,15 +390,6 @@ def main(prepared):
                 seed=SEED,
                 prefix="target_sdf_test_a_new",
             )
-            plot_forward_diffusion_a_new(
-                target_airfoils_xy=target_airfoils_val_np,
-                bae_model=bae_model,
-                sampler=sampler,
-                plot_dir=sdf_test_plot_dir,
-                device=device,
-                filename="forward_diffusion_sdf_a_new.png",
-                idx=min(FORWARD_PLOT_IDX, len(target_airfoils_val_np) - 1),
-            )
             plot_true_vs_generated_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
                 target_airfoils_xy=target_airfoils_test_np,
@@ -422,8 +405,9 @@ def main(prepared):
                 seed=SEED,
                 selected_indices=[108, 67, 139, 119, 42],
             )
-            plot_latent_chain_a_new(
+            plot_bezier_chain_comparison_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
                 c_scaled_test=c_test_scaled_np,
                 bae_model=bae_model,
                 sampler=sampler,
@@ -432,18 +416,6 @@ def main(prepared):
                 device=device,
                 filename="latent_chain_a_new.png",
                 idx=min(FORWARD_PLOT_IDX, len(init_airfoils_test_np) - 1),
-            )
-            plot_reverse_diffusion_a_new(
-                init_airfoils_xy=init_airfoils_val_np,
-                target_airfoils_xy=target_airfoils_val_np,
-                c_scaled_val=c_val_scaled_np,
-                bae_model=bae_model,
-                sampler=sampler,
-                unet=unet,
-                plot_dir=sdf_test_plot_dir,
-                device=device,
-                filename="reverse_diffusion_sdf_a_new.png",
-                idx=min(FORWARD_PLOT_IDX, len(init_airfoils_val_np) - 1),
             )
     finally:
         sys.stdout = old_stdout
