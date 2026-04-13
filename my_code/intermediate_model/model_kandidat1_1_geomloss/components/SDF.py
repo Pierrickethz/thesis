@@ -783,7 +783,7 @@ class SpatialSDFAutoencoder(nn.Module):
             *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
-        geom_out_dim = 23 + 4 * self.latent_geom_num_profile_samples
+        geom_out_dim = 19 + 4 * self.latent_geom_num_profile_samples
         self.latent_geometry_head = nn.Sequential(
             nn.Flatten(),
             nn.Linear(self.latent_channels * self.latent_h * self.latent_w, int(latent_geom_hidden_dim)),
