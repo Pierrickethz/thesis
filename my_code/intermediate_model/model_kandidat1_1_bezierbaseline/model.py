@@ -13,20 +13,23 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-if __package__:
-    from .components import SDF
-    from .data.utils import scaler
-    from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
-    from .plotting.plotting_a import (
-        plot_forward_diffusion_a_new,
-        plot_latent_chain_a_new,
-        plot_reverse_diffusion_a_new,
-        plot_sdf_autoencoder_reconstructions,
-        plot_sdf_test_samples,
-        plot_training_curves,
-        plot_true_vs_generated_airfoils_a_new,
-    )
-else:
+try:
+    if __package__:
+        from .components import SDF
+        from .data.utils import scaler
+        from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+        from .plotting.plotting_a import (
+            plot_forward_diffusion_a_new,
+            plot_latent_chain_a_new,
+            plot_reverse_diffusion_a_new,
+            plot_sdf_autoencoder_reconstructions,
+            plot_sdf_test_samples,
+            plot_training_curves,
+            plot_true_vs_generated_airfoils_a_new,
+        )
+    else:
+        raise ImportError
+except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))

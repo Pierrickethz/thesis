@@ -5,10 +5,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-if __package__:
-    from .components import SDF
-    from . import model
-else:
+try:
+    if __package__:
+        from .components import SDF
+        from . import model
+    else:
+        raise ImportError
+except Exception:
     import sys
 
     _THIS_DIR = Path(__file__).resolve().parent
