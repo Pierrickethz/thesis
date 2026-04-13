@@ -182,15 +182,20 @@ def resolve_external_root() -> Path:
     return EXTERNAL_ROOT_LOCAL
 
 
+def resolve_external_checkpoint(root: Path, name: str) -> Path:
+    direct = root / "model_data" / "model_checkpoints" / name
+    if direct.exists():
+        return direct
+    matches = sorted(root.rglob(name))
+    if matches:
+        return matches[0]
+    raise FileNotFoundError(f"Missing external checkpoint '{name}' under {root}")
+
+
 def load_external_models(device: str):
     external_root = resolve_external_root()
-    ext_ckpt_root = external_root / "model_data" / "model_checkpoints"
-    ae_path = ext_ckpt_root / BEZIER_AE_CHECKPOINT
-    ddm_path = ext_ckpt_root / DDM_BASELINE_CHECKPOINT
-    if not ae_path.exists():
-        raise FileNotFoundError(f"Missing external Bezier AE checkpoint: {ae_path}")
-    if not ddm_path.exists():
-        raise FileNotFoundError(f"Missing external DDM baseline checkpoint: {ddm_path}")
+    ae_path = resolve_external_checkpoint(external_root, BEZIER_AE_CHECKPOINT)
+    ddm_path = resolve_external_checkpoint(external_root, DDM_BASELINE_CHECKPOINT)
 
     bae_model = torch.load(ae_path, map_location=device, weights_only=False).to(device)
     bae_model.eval()
