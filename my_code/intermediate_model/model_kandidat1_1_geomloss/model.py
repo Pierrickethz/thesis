@@ -174,6 +174,12 @@ SDF_AE_GEOMLOSS_CAMBER_WEIGHT = 0.75
 SDF_AE_GEOMLOSS_AREA_WEIGHT = 0.10
 SDF_AE_GEOMLOSS_LE_WEIGHT = 0.10
 
+DDM_GEOMLOSS_WEIGHT = 0.05
+DDM_GEOMLOSS_HIDDEN_DIM = 128
+DDM_GEOMLOSS_PROFILE_WEIGHT = 1.0
+DDM_GEOMLOSS_SCALAR_WEIGHT = 0.5
+DDM_GEOMLOSS_LE_FRACTION = 0.15
+
 SOURCE_SWEEP_NAME = "ddm_model_a_refine_best_night"
 
 
@@ -303,6 +309,80 @@ class ConditioningModeWrapper(nn.Module):
         return self.base_unet(x, alpha_in, c_in, x0, t)
 
 
+class LatentGeometryHead(nn.Module):
+    def __init__(self, latent_channels: int, latent_h: int, latent_w: int, hidden_dim: int, out_dim: int):
+        super().__init__()
+        in_dim = int(latent_channels) * int(latent_h) * int(latent_w)
+        hidden_dim = int(hidden_dim)
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(in_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, out_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def build_geometry_targets_from_sdf(
+    sdf_batch: torch.Tensor,
+    *,
+    le_fraction: float,
+) -> torch.Tensor:
+    geom = SDF._soft_airfoil_geometry(sdf_batch, tau=0.02, le_fraction=le_fraction)
+    thickness = geom["thickness_profile"]
+    camber = geom["camber_profile"]
+    bsz, w = thickness.shape
+    x_coords = torch.linspace(0.0, 1.0, w, device=sdf_batch.device, dtype=sdf_batch.dtype).view(1, w)
+
+    max_thickness = thickness.max(dim=1).values.unsqueeze(1)
+    x_max_thickness = x_coords.gather(1, thickness.argmax(dim=1, keepdim=True))
+
+    camber_abs = camber.abs()
+    max_camber_abs = camber_abs.max(dim=1).values.unsqueeze(1)
+    x_max_camber_abs = x_coords.gather(1, camber_abs.argmax(dim=1, keepdim=True))
+
+    le_thickness = geom["le_thickness"].unsqueeze(1)
+    return torch.cat(
+        [
+            thickness,
+            camber,
+            max_thickness,
+            x_max_thickness,
+            max_camber_abs,
+            x_max_camber_abs,
+            le_thickness,
+        ],
+        dim=1,
+    )
+
+
+def split_geometry_prediction(pred: torch.Tensor, width: int):
+    thickness = pred[:, :width]
+    camber = pred[:, width : 2 * width]
+    scalars = pred[:, 2 * width :]
+    return thickness, camber, scalars
+
+
+def compute_ddm_geometry_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    profile_weight: float,
+    scalar_weight: float,
+) -> torch.Tensor:
+    width = (pred.shape[1] - 5) // 2
+    pred_thickness, pred_camber, pred_scalars = split_geometry_prediction(pred, width)
+    tgt_thickness, tgt_camber, tgt_scalars = split_geometry_prediction(target, width)
+
+    profile_loss = F.mse_loss(pred_thickness, tgt_thickness) + F.mse_loss(pred_camber, tgt_camber)
+    scalar_loss = F.mse_loss(pred_scalars, tgt_scalars)
+    return float(profile_weight) * profile_loss + float(scalar_weight) * scalar_loss
+
+
 def train_or_load_sdf_autoencoder(
     sdf_model,
     train_sdf_np,
@@ -395,11 +475,24 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "train_total": [],
         "train_latent": [],
         "train_alpha": [],
+        "train_geom": [],
         "val_total": [],
         "val_latent": [],
         "val_alpha": [],
+        "val_geom": [],
     }
-    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
+    width = W
+    geom_dim = 2 * width + 5
+    geometry_head = LatentGeometryHead(
+        latent_channels=SDF_AE_LATENT_CHANNELS,
+        latent_h=SDF_AE_LATENT_H,
+        latent_w=SDF_AE_LATENT_W,
+        hidden_dim=DDM_GEOMLOSS_HIDDEN_DIM,
+        out_dim=geom_dim,
+    ).to(device)
+    for param in sdf_model.parameters():
+        param.requires_grad_(False)
+    opt = torch.optim.Adam(list(wrapper_unet.parameters()) + list(geometry_head.parameters()), lr=LR)
     checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
     latest_resume_path = checkpoint_root / "resume_checkpoint_latest.pt"
     best_resume_path = checkpoint_root / "resume_checkpoint_best_val.pt"
@@ -412,10 +505,12 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             print(f",{epoch}", end="")
         sys.stdout.flush()
         wrapper_unet.train()
+        geometry_head.train()
 
         train_total = 0.0
         train_x = 0.0
         train_alpha = 0.0
+        train_geom = 0.0
         n_train = 0
 
         for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
@@ -438,7 +533,25 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             loss_x = F.mse_loss(x_noise_pred, x_noise)
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
-            total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+            alpha_bar_t_x = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_noisy.shape)
+            x0_pred = (x_noisy - torch.sqrt(1.0 - alpha_bar_t_x) * x_noise_pred) / torch.sqrt(alpha_bar_t_x)
+            geom_pred = geometry_head(x0_pred)
+            geom_target = build_geometry_targets_from_sdf(
+                target_sdf_batch,
+                le_fraction=DDM_GEOMLOSS_LE_FRACTION,
+            )
+            loss_geom = compute_ddm_geometry_loss(
+                geom_pred,
+                geom_target,
+                profile_weight=DDM_GEOMLOSS_PROFILE_WEIGHT,
+                scalar_weight=DDM_GEOMLOSS_SCALAR_WEIGHT,
+            )
+            total_loss = (
+                loss_x
+                + ALPHA_LOSS_WEIGHT * loss_alpha
+                + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                + DDM_GEOMLOSS_WEIGHT * loss_geom
+            )
 
             opt.zero_grad()
             total_loss.backward()
@@ -448,18 +561,22 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             train_total += total_loss.item() * bs
             train_x += loss_x.item() * bs
             train_alpha += loss_alpha.item() * bs
+            train_geom += loss_geom.item() * bs
             n_train += bs
 
         history["train_total"].append(train_total / n_train)
         history["train_latent"].append(train_x / n_train)
         history["train_alpha"].append(train_alpha / n_train)
+        history["train_geom"].append(train_geom / n_train)
 
         wrapper_unet.eval()
         val_total = 0.0
         val_x = 0.0
         val_alpha = 0.0
+        val_geom = 0.0
         n_val = 0
 
+        geometry_head.eval()
         with torch.no_grad():
             for _, _, c_batch, init_sdf_batch, target_sdf_batch in val_loader:
                 c_batch = c_batch.to(device).float()
@@ -480,16 +597,36 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
                 loss_x = F.mse_loss(x_noise_pred, x_noise)
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
-                total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                alpha_bar_t_x = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_noisy.shape)
+                x0_pred = (x_noisy - torch.sqrt(1.0 - alpha_bar_t_x) * x_noise_pred) / torch.sqrt(alpha_bar_t_x)
+                geom_pred = geometry_head(x0_pred)
+                geom_target = build_geometry_targets_from_sdf(
+                    target_sdf_batch,
+                    le_fraction=DDM_GEOMLOSS_LE_FRACTION,
+                )
+                loss_geom = compute_ddm_geometry_loss(
+                    geom_pred,
+                    geom_target,
+                    profile_weight=DDM_GEOMLOSS_PROFILE_WEIGHT,
+                    scalar_weight=DDM_GEOMLOSS_SCALAR_WEIGHT,
+                )
+                total_loss = (
+                    loss_x
+                    + ALPHA_LOSS_WEIGHT * loss_alpha
+                    + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                    + DDM_GEOMLOSS_WEIGHT * loss_geom
+                )
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
                 val_alpha += loss_alpha.item() * bs
+                val_geom += loss_geom.item() * bs
                 n_val += bs
 
         history["val_total"].append(val_total / n_val)
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
+        history["val_geom"].append(val_geom / n_val)
 
         resume_payload = {
             "epoch": epoch,
