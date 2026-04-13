@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 
-def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
+def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3, n_grid=200):
     if points_xy is None or points_xy.shape[1] < 20:
         return None
 
@@ -45,7 +45,10 @@ def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
     if len(x_unique) < 20:
         return None
 
-    return x_unique, y_upper, y_lower
+    x_grid = np.linspace(float(x_unique.min()), float(x_unique.max()), n_grid, dtype=np.float32)
+    y_upper_grid = np.interp(x_grid, x_unique, y_upper).astype(np.float32)
+    y_lower_grid = np.interp(x_grid, x_unique, y_lower).astype(np.float32)
+    return x_grid, y_upper_grid, y_lower_grid
 
 
 def canonicalize_airfoil_loop(points_xy):
