@@ -4,46 +4,44 @@ import torch
 import torch.nn.functional as F
 
 
-def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
+def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, n_grid=200):
     if points_xy is None or points_xy.shape[1] < 20:
         return None
 
-    x = points_xy[0]
-    y = points_xy[1]
+    pts = np.asarray(points_xy, dtype=np.float32)
+    x = pts[0]
+    y = pts[1]
     if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
         return None
 
-    idx = np.argsort(x)
-    x = x[idx]
-    y = y[idx]
-
-    x_unique = []
-    y_upper = []
-    y_lower = []
-    i = 0
-    n = len(x)
-    while i < n:
-        j = i + 1
-        while j < n and abs(x[j] - x[i]) < tol:
-            j += 1
-        xs = x[i:j]
-        ys = y[i:j]
-        x_unique.append(xs.mean())
-        y_upper.append(np.max(ys))
-        y_lower.append(np.min(ys))
-        i = j
-
-    x_unique = np.asarray(x_unique, dtype=np.float32)
-    y_upper = np.asarray(y_upper, dtype=np.float32)
-    y_lower = np.asarray(y_lower, dtype=np.float32)
-
-    mask = (x_unique >= x_min) & (x_unique <= x_max)
-    x_unique = x_unique[mask]
-    y_upper = y_upper[mask]
-    y_lower = y_lower[mask]
-    if len(x_unique) < 20:
+    le_idx = int(np.argmin(x))
+    if le_idx <= 1 or le_idx >= len(x) - 2:
         return None
-    return x_unique, y_upper, y_lower
+
+    upper = pts[:, : le_idx + 1]
+    lower = pts[:, le_idx:]
+
+    xu = upper[0][::-1]
+    yu = upper[1][::-1]
+    xl = lower[0]
+    yl = lower[1]
+
+    xu_unique, xu_idx = np.unique(xu, return_index=True)
+    yu_unique = yu[xu_idx]
+    xl_unique, xl_idx = np.unique(xl, return_index=True)
+    yl_unique = yl[xl_idx]
+
+    lo = max(float(np.min(xu_unique)), float(np.min(xl_unique)), float(x_min))
+    hi = min(float(np.max(xu_unique)), float(np.max(xl_unique)), float(x_max))
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi - lo < 1e-4:
+        return None
+
+    x_grid = np.linspace(lo, hi, n_grid, dtype=np.float32)
+    yu_grid = np.interp(x_grid, xu_unique, yu_unique).astype(np.float32)
+    yl_grid = np.interp(x_grid, xl_unique, yl_unique).astype(np.float32)
+    if len(x_grid) < 20:
+        return None
+    return x_grid, yu_grid, yl_grid
 
 
 def airfoil_statistics(points_xy, le_x_threshold=0.10):

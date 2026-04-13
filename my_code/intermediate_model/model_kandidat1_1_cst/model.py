@@ -135,24 +135,24 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "cst_no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_lr0p0005_ep200_r0"
+RUN_TAG = "cst_v2_no_alpha_anywhere_mse_aw0p5_ap1e-05_T150_endx0p05_lr0p0005_ep200_r0"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 7.5e-3
+A_NEW_END_X = 5e-2
 A_NEW_START_ALPHA = 1e-5
-A_NEW_END_ALPHA = 1.5e-3
+A_NEW_END_ALPHA = 1e-2
 
-CST_N_COEFF = 8
-CST_HIDDEN = (256, 128)
+CST_N_COEFF = 12
+CST_HIDDEN = (512, 256, 128)
 CST_BOTTLENECK_DIM = 3
-CST_BOTTLENECK_HIDDEN = 32
-CST_AE_EPOCHS = 120
+CST_BOTTLENECK_HIDDEN = 64
+CST_AE_EPOCHS = 300
 CST_AE_BATCH_SIZE = 64
 CST_AE_LR = 1e-3
 CST_AE_GRAD_CLIP = 1.0
-CST_AE_REG_FAC = 0.0
-CST_AE_CHECKPOINT_TAG = "cst8_spatial3_baseline"
-LATENT_REPEAT_DIM = 32
+CST_AE_REG_FAC = 1e-6
+CST_AE_CHECKPOINT_TAG = "cst12_spatial3_v2"
+LATENT_REPEAT_DIM = 30
 
 
 class AirfoilPairConditionDataset(Dataset):
@@ -515,9 +515,9 @@ def main(prepared):
             N_dim=LATENT_REPEAT_DIM,
             x_channels=CST_BOTTLENECK_DIM,
             c_dim=4,
-            hidden_dim=64,
+            hidden_dim=96,
             time_dim=64,
-            cond_dim=32,
+            cond_dim=48,
         ).to(device)
         unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
         sampler = sampler1D_a.SimpleSampler_AoA(
