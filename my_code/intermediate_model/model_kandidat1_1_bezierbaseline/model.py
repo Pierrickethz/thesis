@@ -358,7 +358,8 @@ def main(prepared):
             {
                 "source_bezier_ae": str(external["ae_path"]),
                 "source_ddm": str(external["ddm_path"]),
-                "conditioning_columns": ["mach", "reynolds", "cl_target", "area_target"],
+                "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
+                "min_area_definition": "area_target * area_initial",
                 "aoa_target_column": "alpha",
             },
             output_dir / "run_summary.json",

@@ -56,6 +56,13 @@ def ensure_dir(path: Path) -> Path:
     return path
 
 
+def calc_polygon_area(points_xy: np.ndarray) -> float:
+    pts = np.asarray(points_xy, dtype=np.float32)
+    x = pts[0]
+    y = pts[1]
+    return float(0.5 * abs(np.sum(x[:-1] * y[1:]) + x[-1] * y[0] - np.sum(y[:-1] * x[1:]) - y[-1] * x[0]))
+
+
 def build_sdf_spec(*airfoil_arrays):
     airfoil_arrays = [np.asarray(arr, dtype=np.float32) for arr in airfoil_arrays]
     merged = np.concatenate(airfoil_arrays, axis=2) if len(airfoil_arrays) > 1 else airfoil_arrays[0]
@@ -135,13 +142,27 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
 
     init_idx = pair_rows["_row_idx_init"].to_numpy(dtype=np.int64)
     final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
-    condition_cols = ["mach", "reynolds", "cl_target", "area_target"]
+    init_airfoils_np = airfoils_np[init_idx]
+    target_airfoils_np = airfoils_np[final_idx]
+    area_initial = np.asarray([calc_polygon_area(init_airfoils_np[i]) for i in range(len(init_airfoils_np))], dtype=np.float32)
+    area_target_ratio = df_split.loc[final_idx, "area_target"].to_numpy(dtype=np.float32)
+    min_area = (area_target_ratio * area_initial).astype(np.float32)
+    conditions_np = np.column_stack(
+        [
+            df_split.loc[final_idx, "mach"].to_numpy(dtype=np.float32),
+            df_split.loc[final_idx, "reynolds"].to_numpy(dtype=np.float32),
+            df_split.loc[final_idx, "cl_target"].to_numpy(dtype=np.float32),
+            min_area,
+        ]
+    ).astype(np.float32)
 
     return {
-        "init_airfoils_np": airfoils_np[init_idx],
-        "target_airfoils_np": airfoils_np[final_idx],
-        "conditions_np": df_split.loc[final_idx, condition_cols].to_numpy(dtype=np.float32),
+        "init_airfoils_np": init_airfoils_np,
+        "target_airfoils_np": target_airfoils_np,
+        "conditions_np": conditions_np,
         "alpha_np": df_split.loc[final_idx, ["alpha"]].to_numpy(dtype=np.float32),
+        "area_initial_np": area_initial,
+        "min_area_np": min_area,
         "pair_case_nums": pair_rows["case_num"].to_numpy(dtype=np.int64),
         "num_pairs": int(len(pair_rows)),
     }
@@ -185,6 +206,12 @@ def prepare_data_a():
         "alpha_train_np": train_pairs["alpha_np"],
         "alpha_val_np": val_pairs["alpha_np"],
         "alpha_test_np": test_pairs["alpha_np"],
+        "area_initial_train_np": train_pairs["area_initial_np"],
+        "area_initial_val_np": val_pairs["area_initial_np"],
+        "area_initial_test_np": test_pairs["area_initial_np"],
+        "min_area_train_np": train_pairs["min_area_np"],
+        "min_area_val_np": val_pairs["min_area_np"],
+        "min_area_test_np": test_pairs["min_area_np"],
         "spec": spec,
         "spec_dict": spec_dict,
         "cache_init_train": cache_init_train,
