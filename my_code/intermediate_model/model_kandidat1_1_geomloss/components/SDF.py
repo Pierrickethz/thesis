@@ -279,10 +279,6 @@ def _latent_geometry_targets_from_sdf(
     sampled_lower_curvature = lower_curvature.index_select(1, sample_idx)
     front_mask = x_coords <= 0.2
     tail_mask = x_coords >= 0.8
-    front_thickness = (thickness * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
-    front_camber = (camber * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
-    tail_thickness = (thickness * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
-    tail_camber = (camber * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     front_upper = (upper * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     front_lower = (lower * front_mask.float()).sum(dim=1, keepdim=True) / (front_mask.float().sum(dim=1, keepdim=True) + 1e-6)
     tail_upper = (upper * tail_mask.float()).sum(dim=1, keepdim=True) / (tail_mask.float().sum(dim=1, keepdim=True) + 1e-6)
@@ -305,10 +301,6 @@ def _latent_geometry_targets_from_sdf(
             sampled_lower,
             sampled_upper_curvature,
             sampled_lower_curvature,
-            front_thickness,
-            front_camber,
-            tail_thickness,
-            tail_camber,
             front_upper,
             front_lower,
             tail_upper,
@@ -320,6 +312,10 @@ def _latent_geometry_targets_from_sdf(
         ],
         dim=1,
     )
+
+
+def _latent_geometry_target_dim(num_profile_samples: int) -> int:
+    return 15 + 4 * int(num_profile_samples)
 
 
 @dataclass
@@ -793,7 +789,8 @@ class SpatialSDFAutoencoder(nn.Module):
             *_build_conv_block(c1, c1, activation=self.activation, norm_type=self.norm_type, dropout=self.dropout),
             nn.Conv2d(c1, 1, kernel_size=3, padding=1),
         )
-        geom_out_dim = 19 + 4 * self.latent_geom_num_profile_samples
+        base_geom_dim = _latent_geometry_target_dim(self.latent_geom_num_profile_samples)
+        geom_out_dim = 2 * base_geom_dim
         self.latent_geometry_head = nn.Sequential(
             nn.Flatten(),
             nn.Linear(self.latent_channels * self.latent_h * self.latent_w, int(latent_geom_hidden_dim)),
@@ -845,6 +842,7 @@ class SpatialSDFAutoencoder(nn.Module):
         recon: torch.Tensor,
         target: torch.Tensor,
         latent: Optional[torch.Tensor] = None,
+        source: Optional[torch.Tensor] = None,
         near_zero_threshold: float = 0.015,
         near_zero_weight: float = 0.0,
         loss_type: str = "mse",
@@ -884,12 +882,23 @@ class SpatialSDFAutoencoder(nn.Module):
             geom_loss = torch.zeros((), device=target.device, dtype=target.dtype)
         if latent_geom_weight > 0.0 and latent is not None:
             pred_geom = self.predict_geometry_from_latent(latent)
-            target_geom = _latent_geometry_targets_from_sdf(
+            target_final_geom = _latent_geometry_targets_from_sdf(
                 target,
                 tau=latent_geom_tau,
                 le_fraction=latent_geom_le_fraction,
                 num_profile_samples=self.latent_geom_num_profile_samples,
             )
+            if source is not None:
+                source_geom = _latent_geometry_targets_from_sdf(
+                    source,
+                    tau=latent_geom_tau,
+                    le_fraction=latent_geom_le_fraction,
+                    num_profile_samples=self.latent_geom_num_profile_samples,
+                )
+                target_delta_geom = target_final_geom - source_geom
+            else:
+                target_delta_geom = torch.zeros_like(target_final_geom)
+            target_geom = torch.cat([target_final_geom, target_delta_geom], dim=1)
             latent_geom_loss = F.mse_loss(pred_geom, target_geom)
         else:
             latent_geom_loss = torch.zeros((), device=target.device, dtype=target.dtype)
@@ -905,7 +914,9 @@ class SpatialSDFAutoencoder(nn.Module):
     def train_model(
         model: "SpatialSDFAutoencoder",
         sdf_train_np: np.ndarray,
+        sdf_train_source_np: Optional[np.ndarray] = None,
         sdf_val_np: Optional[np.ndarray] = None,
+        sdf_val_source_np: Optional[np.ndarray] = None,
         epochs: int = 80,
         batch_size: int = 64,
         lr: float = 1e-3,
@@ -938,11 +949,19 @@ class SpatialSDFAutoencoder(nn.Module):
 
         model = model.to(device)
         x_train = torch.from_numpy(np.asarray(sdf_train_np)).float()
-        train_loader = DataLoader(TensorDataset(x_train), batch_size=batch_size, shuffle=True, drop_last=False)
+        if sdf_train_source_np is not None:
+            x_train_source = torch.from_numpy(np.asarray(sdf_train_source_np)).float()
+        else:
+            x_train_source = x_train.clone()
+        train_loader = DataLoader(TensorDataset(x_train, x_train_source), batch_size=batch_size, shuffle=True, drop_last=False)
 
         if sdf_val_np is not None:
             x_val = torch.from_numpy(np.asarray(sdf_val_np)).float()
-            val_loader = DataLoader(TensorDataset(x_val), batch_size=batch_size, shuffle=False, drop_last=False)
+            if sdf_val_source_np is not None:
+                x_val_source = torch.from_numpy(np.asarray(sdf_val_source_np)).float()
+            else:
+                x_val_source = x_val.clone()
+            val_loader = DataLoader(TensorDataset(x_val, x_val_source), batch_size=batch_size, shuffle=False, drop_last=False)
         else:
             val_loader = None
 
@@ -983,14 +1002,16 @@ class SpatialSDFAutoencoder(nn.Module):
             tr_latent_geom = 0.0
             n_train = 0
 
-            for (xb,) in train_loader:
+            for xb, xb_source in train_loader:
                 xb = xb.to(device)
+                xb_source = xb_source.to(device)
                 latent = model.encode_sdf(xb)
                 recon, _, _ = model.decode_z(latent)
                 loss, base_loss, near_zero_loss, geom_loss, latent_geom_loss = model.reconstruction_loss(
                     recon,
                     xb,
                     latent=latent,
+                    source=xb_source,
                     near_zero_threshold=near_zero_threshold,
                     near_zero_weight=near_zero_weight,
                     loss_type=loss_type,
@@ -1046,14 +1067,16 @@ class SpatialSDFAutoencoder(nn.Module):
             va_latent_geom = 0.0
             n_val = 0
             with torch.no_grad():
-                for (xb,) in val_loader:
+                for xb, xb_source in val_loader:
                     xb = xb.to(device)
+                    xb_source = xb_source.to(device)
                     latent = model.encode_sdf(xb)
                     recon, _, _ = model.decode_z(latent)
                     loss, base_loss, near_zero_loss, geom_loss, latent_geom_loss = model.reconstruction_loss(
                         recon,
                         xb,
                         latent=latent,
+                        source=xb_source,
                         near_zero_threshold=near_zero_threshold,
                         near_zero_weight=near_zero_weight,
                         loss_type=loss_type,

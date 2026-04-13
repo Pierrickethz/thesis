@@ -164,15 +164,15 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_geomloss_lathead_fronttail_curve_smooth"
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_geomloss_lathead_curve_smooth_delta_v2"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 SDF_AE_GEOMLOSS_WEIGHT = 0.05
 SDF_AE_GEOMLOSS_TAU = 0.03
 SDF_AE_GEOMLOSS_THICKNESS_WEIGHT = 1.1
 SDF_AE_GEOMLOSS_CAMBER_WEIGHT = 0.75
-SDF_AE_GEOMLOSS_CURVATURE_WEIGHT = 1.5
-SDF_AE_GEOMLOSS_SMOOTHNESS_WEIGHT = 0.35
+SDF_AE_GEOMLOSS_CURVATURE_WEIGHT = 2.0
+SDF_AE_GEOMLOSS_SMOOTHNESS_WEIGHT = 0.45
 SDF_AE_GEOMLOSS_AREA_WEIGHT = 0.10
 SDF_AE_GEOMLOSS_LE_WEIGHT = 0.10
 SDF_AE_LATENT_GEOM_WEIGHT = 0.02
@@ -362,10 +362,6 @@ def build_geometry_targets_from_sdf(
     te_thickness = thickness[:, -te_cols:].mean(dim=1, keepdim=True)
     te_camber = camber[:, -te_cols:].mean(dim=1, keepdim=True)
     front_cols = max(1, int(round(w * 0.2)))
-    front_thickness = thickness[:, :front_cols].mean(dim=1, keepdim=True)
-    front_camber = camber[:, :front_cols].mean(dim=1, keepdim=True)
-    tail_thickness = thickness[:, -front_cols:].mean(dim=1, keepdim=True)
-    tail_camber = camber[:, -front_cols:].mean(dim=1, keepdim=True)
     sampled_thickness = thickness.index_select(1, sample_idx)
     sampled_camber = camber.index_select(1, sample_idx)
     sampled_upper = upper.index_select(1, sample_idx)
@@ -387,10 +383,6 @@ def build_geometry_targets_from_sdf(
             le_thickness,
             te_thickness,
             te_camber,
-            front_thickness,
-            front_camber,
-            tail_thickness,
-            tail_camber,
             sampled_thickness,
             sampled_camber,
             sampled_upper,
@@ -432,7 +424,9 @@ def compute_ddm_geometry_loss(
 def train_or_load_sdf_autoencoder(
     sdf_model,
     train_sdf_np,
+    train_source_sdf_np,
     val_sdf_np,
+    val_source_sdf_np,
     checkpoint_path: Path,
     history_path: Path,
     device: str,
@@ -460,7 +454,9 @@ def train_or_load_sdf_autoencoder(
     sdf_model, history, _ = SDF.SpatialSDFAutoencoder.train_model(
         model=sdf_model,
         sdf_train_np=train_sdf_np,
+        sdf_train_source_np=train_source_sdf_np,
         sdf_val_np=val_sdf_np,
+        sdf_val_source_np=val_source_sdf_np,
         epochs=SDF_AE_EPOCHS,
         batch_size=SDF_AE_BATCH_SIZE,
         lr=SDF_AE_LR,
@@ -533,7 +529,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         "val_geom": [],
     }
     width = W
-    geom_scalar_dim = 15 + 6 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
+    geom_scalar_dim = 11 + 6 * DDM_GEOMLOSS_NUM_PROFILE_SAMPLES
     geom_dim = 2 * width + geom_scalar_dim
     geometry_head = LatentGeometryHead(
         latent_channels=SDF_AE_LATENT_CHANNELS,
@@ -819,13 +815,17 @@ def main(prepared):
         ae_history_path = ae_root / f"sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json"
 
         target_sdf_train_np = np.load(cache_target_train, mmap_mode="r")
+        init_sdf_train_np = np.load(cache_init_train, mmap_mode="r")
         target_sdf_val_np = np.load(cache_target_val, mmap_mode="r")
+        init_sdf_val_np = np.load(cache_init_val, mmap_mode="r")
         target_sdf_test_np = np.load(cache_target_test, mmap_mode="r")
 
         sdf_model, ae_history = train_or_load_sdf_autoencoder(
             sdf_model=sdf_model,
             train_sdf_np=target_sdf_train_np,
+            train_source_sdf_np=init_sdf_train_np,
             val_sdf_np=target_sdf_val_np,
+            val_source_sdf_np=init_sdf_val_np,
             checkpoint_path=ae_checkpoint_path,
             history_path=ae_history_path,
             device=device,
