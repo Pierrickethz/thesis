@@ -164,7 +164,7 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_geomloss"
+SDF_AE_CHECKPOINT_TAG = "64x64_spatial16x16x4_v1_geomloss_lathead"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 SDF_AE_GEOMLOSS_WEIGHT = 0.05
@@ -173,6 +173,9 @@ SDF_AE_GEOMLOSS_THICKNESS_WEIGHT = 0.75
 SDF_AE_GEOMLOSS_CAMBER_WEIGHT = 0.75
 SDF_AE_GEOMLOSS_AREA_WEIGHT = 0.10
 SDF_AE_GEOMLOSS_LE_WEIGHT = 0.10
+SDF_AE_LATENT_GEOM_WEIGHT = 0.02
+SDF_AE_LATENT_GEOM_TAU = 0.02
+SDF_AE_LATENT_GEOM_LE_FRACTION = 0.15
 
 DDM_GEOMLOSS_WEIGHT = 0.05
 DDM_GEOMLOSS_HIDDEN_DIM = 128
@@ -447,6 +450,9 @@ def train_or_load_sdf_autoencoder(
         geomloss_camber_weight=SDF_AE_GEOMLOSS_CAMBER_WEIGHT,
         geomloss_area_weight=SDF_AE_GEOMLOSS_AREA_WEIGHT,
         geomloss_le_weight=SDF_AE_GEOMLOSS_LE_WEIGHT,
+        latent_geom_weight=SDF_AE_LATENT_GEOM_WEIGHT,
+        latent_geom_tau=SDF_AE_LATENT_GEOM_TAU,
+        latent_geom_le_fraction=SDF_AE_LATENT_GEOM_LE_FRACTION,
     )
     if save_checkpoint:
         torch.save(sdf_model.state_dict(), checkpoint_path)
