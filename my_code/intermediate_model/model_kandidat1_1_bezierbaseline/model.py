@@ -33,12 +33,11 @@ class scaler:
 
 try:
     if __package__:
-        from .components import SDF
         from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_chain_comparison_a_new,
-            plot_sdf_autoencoder_reconstructions,
-            plot_sdf_test_samples,
+            plot_bezier_autoencoder_reconstructions,
+            plot_bezier_test_samples,
             plot_true_vs_generated_airfoils_a_new,
         )
     else:
@@ -47,12 +46,11 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
-    from components import SDF
     from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_bezier_chain_comparison_a_new,
-        plot_sdf_autoencoder_reconstructions,
-        plot_sdf_test_samples,
+        plot_bezier_autoencoder_reconstructions,
+        plot_bezier_test_samples,
         plot_true_vs_generated_airfoils_a_new,
     )
 
@@ -110,7 +108,6 @@ def build_repro_metadata(device: str) -> dict:
 DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
-CACHE_DIR = None
 DEVICE = "auto"
 
 TRAIN_FRACTION = 100.0
@@ -134,38 +131,23 @@ class AirfoilBezierEvalDataset(Dataset):
         conditions_scaled_np: np.ndarray,
         alpha_scaled_np: np.ndarray,
         alpha_true_np: np.ndarray,
-        init_sdf_cache_path: Path,
-        target_sdf_cache_path: Path,
     ):
         self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
         self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
         self.conditions_scaled_np = np.asarray(conditions_scaled_np, dtype=np.float32)
         self.alpha_scaled_np = np.asarray(alpha_scaled_np, dtype=np.float32).reshape(-1, 1)
         self.alpha_true_np = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
-        self.init_sdf_cache_path = Path(init_sdf_cache_path)
-        self.target_sdf_cache_path = Path(target_sdf_cache_path)
-        self._init_sdf_np = None
-        self._target_sdf_np = None
-
-    def _ensure_sdf_open(self):
-        if self._init_sdf_np is None:
-            self._init_sdf_np = np.load(self.init_sdf_cache_path, mmap_mode="r")
-        if self._target_sdf_np is None:
-            self._target_sdf_np = np.load(self.target_sdf_cache_path, mmap_mode="r")
 
     def __len__(self):
         return int(self.conditions_scaled_np.shape[0])
 
     def __getitem__(self, idx: int):
-        self._ensure_sdf_open()
         x_init = torch.from_numpy(self.init_airfoils_np[idx].copy())
         x_target = torch.from_numpy(self.target_airfoils_np[idx].copy())
         c_scaled = torch.from_numpy(self.conditions_scaled_np[idx].copy())
         alpha_scaled = torch.from_numpy(self.alpha_scaled_np[idx].copy())
         alpha_true = torch.from_numpy(self.alpha_true_np[idx].copy())
-        init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32).copy())
-        target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32).copy())
-        return x_init, x_target, c_scaled, alpha_scaled, alpha_true, init_sdf, target_sdf
+        return x_init, x_target, c_scaled, alpha_scaled, alpha_true
 
 
 def resolve_external_root() -> Path:
@@ -213,7 +195,7 @@ def load_external_models(device: str):
     }
 
 
-def evaluate_bezier_autoencoder(bae_model, x_np, sdf_np, spec, device: str, batch_size: int = 128):
+def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 128):
     bae_model.eval()
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
@@ -271,7 +253,7 @@ def main(prepared):
     local_root = script_path.parent
     output_dir = ensure_dir(Path(OUTPUT_DIR) if OUTPUT_DIR else local_root / "outputs" / "frac100")
     plot_dir = ensure_dir(output_dir / "plots")
-    sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
+    bezier_test_plot_dir = ensure_dir(plot_dir / "bezier_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
 
     log_path = output_dir / "run.log"
@@ -299,13 +281,6 @@ def main(prepared):
         c_val_np = prepared["c_val_np"]
         c_test_np = prepared["c_test_np"]
         alpha_test_np = prepared["alpha_test_np"]
-        spec = prepared["spec"]
-        spec_dict = prepared["spec_dict"]
-        cache_init_test = prepared["cache_init_test"]
-        cache_target_test = prepared["cache_target_test"]
-
-        save_json(spec_dict, metrics_dir / "sdf_spec_a_new.json")
-
         external = load_external_models(device)
         bae_model = external["bae_model"]
         unet = external["unet"]
@@ -318,10 +293,9 @@ def main(prepared):
         alpha_test_scaled_np = alpha_scaler.transform(np.asarray(alpha_test_np, dtype=np.float32)).astype(np.float32)
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
-        target_sdf_test_np = np.load(cache_target_test, mmap_mode="r")
-        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, target_sdf_test_np, spec, device=device)
-        save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
-        save_json({"source": str(external["ae_path"])}, metrics_dir / "sdf_ae_history_a_new.json")
+        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
+        save_json(ae_test_metrics, metrics_dir / "bezier_ae_test_metrics_a_new.json")
+        save_json({"source": str(external["ae_path"])}, metrics_dir / "bezier_ae_history_a_new.json")
 
         test_dataset = AirfoilBezierEvalDataset(
             init_airfoils_np=init_airfoils_test_np,
@@ -329,8 +303,6 @@ def main(prepared):
             conditions_scaled_np=c_test_scaled_np,
             alpha_scaled_np=alpha_test_scaled_np,
             alpha_true_np=alpha_test_true_np,
-            init_sdf_cache_path=cache_init_test,
-            target_sdf_cache_path=cache_target_test,
         )
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
@@ -354,12 +326,10 @@ def main(prepared):
             bae_model=bae_model,
             test_loader=test_loader,
             device=device,
-            spec=spec,
-            sdf_utils=SDF,
             alpha_scaler=alpha_scaler,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
-        save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
+        save_json(block_a_metrics, metrics_dir / "bezier_generation_metrics_a_new.json")
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
 
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
@@ -375,20 +345,20 @@ def main(prepared):
         )
 
         if SAVE_DIFFUSION_PLOTS:
-            plot_sdf_autoencoder_reconstructions(
+            plot_bezier_autoencoder_reconstructions(
                 x_batch=target_airfoils_test_np,
                 bae_model=bae_model,
-                plot_dir=sdf_test_plot_dir,
+                plot_dir=bezier_test_plot_dir,
                 device=device,
-                filename="sdf_ae_reconstructions_a_new.png",
+                filename="bezier_ae_reconstructions_a_new.png",
                 seed=SEED,
             )
-            plot_sdf_test_samples(
+            plot_bezier_test_samples(
                 x_batch=target_airfoils_test_np,
-                plot_dir=sdf_test_plot_dir,
+                plot_dir=bezier_test_plot_dir,
                 n_samples=5,
                 seed=SEED,
-                prefix="target_sdf_test_a_new",
+                prefix="target_bezier_test_a_new",
             )
             plot_true_vs_generated_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
@@ -399,9 +369,9 @@ def main(prepared):
                 sampler=sampler,
                 unet=unet,
                 alpha_scaler=alpha_scaler,
-                plot_dir=sdf_test_plot_dir,
+                plot_dir=bezier_test_plot_dir,
                 device=device,
-                filename="true_vs_generated_airfoils_a_new.png",
+                filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
                 selected_indices=[108, 67, 139, 119, 42],
             )
@@ -412,9 +382,9 @@ def main(prepared):
                 bae_model=bae_model,
                 sampler=sampler,
                 unet=unet,
-                plot_dir=sdf_test_plot_dir,
+                plot_dir=bezier_test_plot_dir,
                 device=device,
-                filename="latent_chain_a_new.png",
+                filename="bezier_latent_chain_a_new.png",
                 idx=min(FORWARD_PLOT_IDX, len(init_airfoils_test_np) - 1),
             )
     finally:

@@ -210,7 +210,7 @@ def test_evaluation_latent_new(unet, sampler, bae_model, test_loader, device: st
     n_test = 0
 
     with torch.no_grad():
-        for x_init_batch, x_target_batch, c_scaled_batch, alpha_scaled_batch, _, _, _ in test_loader:
+        for x_init_batch, x_target_batch, c_scaled_batch, alpha_scaled_batch, _ in test_loader:
             x_init_batch = x_init_batch.to(device).float()
             x_target_batch = x_target_batch.to(device).float()
             c_scaled_batch = c_scaled_batch.to(device).float()
@@ -255,8 +255,6 @@ def evaluate_block_a_latent_new(
     bae_model,
     test_loader,
     device: str,
-    spec,
-    sdf_utils,
     alpha_scaler,
 ):
     unet.eval()
@@ -282,7 +280,7 @@ def evaluate_block_a_latent_new(
     all_alpha_pred = []
 
     with torch.no_grad():
-        for x_init_batch, x_target_batch, c_scaled_batch, _, alpha_true_batch, _, _ in test_loader:
+        for x_init_batch, x_target_batch, c_scaled_batch, _, alpha_true_batch in test_loader:
             x_init_batch = x_init_batch.to(device).float()
             x_target_batch = x_target_batch.to(device).float()
             c_scaled_batch = c_scaled_batch.to(device).float()

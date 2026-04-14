@@ -77,7 +77,7 @@ def _sample_reverse_chain(unet, sampler, c_scaled, init_latent, steps, device):
     return x, alpha, snapshots
 
 
-def plot_sdf_autoencoder_reconstructions(
+def plot_bezier_autoencoder_reconstructions(
     x_batch,
     bae_model,
     plot_dir,
@@ -110,12 +110,12 @@ def plot_sdf_autoencoder_reconstructions(
     plt.close(fig)
 
 
-def plot_sdf_test_samples(
+def plot_bezier_test_samples(
     x_batch,
     plot_dir,
     n_samples=5,
     seed: int = 42,
-    prefix="target_sdf_test_a_new",
+    prefix="target_bezier_test_a_new",
 ):
     rng = np.random.default_rng(seed)
     n = min(n_samples, len(x_batch))
