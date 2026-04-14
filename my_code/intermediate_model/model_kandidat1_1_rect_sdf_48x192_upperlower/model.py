@@ -111,7 +111,7 @@ SAVE_DIFFUSION_CHECKPOINT = True
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0140_lr4e-4_ep200_upperlower_curve"
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0140_lr4e-4_ep200_upperlower_curve_branch"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1.4e-2
@@ -126,9 +126,16 @@ SDF_AE_EPOCHS = 120
 SDF_AE_BATCH_SIZE = 64
 SDF_AE_LR = 1e-3
 SDF_AE_GRAD_CLIP = 1.0
-SDF_AE_CHECKPOINT_TAG = "48x192_spatial4x48x6_v1_basemse_upperlower_curve"
+SDF_AE_CHECKPOINT_TAG = "48x192_spatial4x48x6_v1_basemse_upperlower_curve_branch"
 SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
+SDF_AE_BRANCH_LOSS_WEIGHT = 0.12
+SDF_AE_BRANCH_ROLE_WEIGHTS = {
+    "upper": 1.0,
+    "lower": 1.0,
+    "curvature": 1.35,
+    "global": 0.75,
+}
 
 SOURCE_SWEEP_NAME = "ddm_model_a_alpha_study_200"
 
@@ -250,6 +257,8 @@ def train_or_load_sdf_autoencoder(
         verbose_every=10,
         near_zero_threshold=SDF_AE_NEAR_ZERO_THRESHOLD,
         near_zero_weight=SDF_AE_NEAR_ZERO_WEIGHT,
+        branch_loss_weight=SDF_AE_BRANCH_LOSS_WEIGHT,
+        branch_role_weights=SDF_AE_BRANCH_ROLE_WEIGHTS,
     )
     if save_checkpoint:
         torch.save(sdf_model.state_dict(), checkpoint_path)

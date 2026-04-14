@@ -149,6 +149,63 @@ def _elementwise_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str) 
     raise ValueError(f"Unsupported loss_type: {loss_type}")
 
 
+def _second_difference_same_length(values: torch.Tensor) -> torch.Tensor:
+    if values.shape[-1] < 3:
+        return torch.zeros_like(values)
+    center = values[..., 1:-1]
+    left = values[..., :-2]
+    right = values[..., 2:]
+    second = right - 2.0 * center + left
+    return F.pad(second, (1, 1), mode="replicate")
+
+
+def _branch_geometry_targets_from_sdf(target_sdf: torch.Tensor, latent_w: int):
+    if target_sdf.ndim != 4 or target_sdf.shape[1] != 1:
+        raise ValueError(f"Expected target_sdf [B,1,H,W], got {tuple(target_sdf.shape)}")
+    batch, _, H, W = target_sdf.shape
+    mask = (target_sdf[:, 0] <= 0.0).float()
+    x_idx = torch.linspace(0, W - 1, steps=latent_w, device=target_sdf.device).round().long()
+    mask = mask.index_select(dim=2, index=x_idx)
+    y_coords = torch.linspace(-1.0, 1.0, steps=H, device=target_sdf.device, dtype=target_sdf.dtype)
+    has_shape = mask.amax(dim=1) > 0.0
+
+    top_from_back = mask.flip(dims=[1]).argmax(dim=1)
+    top_idx = (H - 1 - top_from_back).long()
+    bottom_idx = mask.argmax(dim=1).long()
+
+    upper = y_coords[top_idx]
+    lower = y_coords[bottom_idx]
+    upper = torch.where(has_shape, upper, torch.zeros_like(upper))
+    lower = torch.where(has_shape, lower, torch.zeros_like(lower))
+    thickness = upper - lower
+    camber = 0.5 * (upper + lower)
+    curv_upper = _second_difference_same_length(upper)
+    curv_lower = _second_difference_same_length(lower)
+
+    x_norm = torch.linspace(0.0, 1.0, steps=latent_w, device=target_sdf.device, dtype=target_sdf.dtype).view(1, latent_w)
+    max_thickness_idx = thickness.argmax(dim=1)
+    max_camber_idx = camber.abs().argmax(dim=1)
+    global_stats = torch.stack(
+        [
+            thickness.max(dim=1).values,
+            x_norm.expand(batch, -1).gather(1, max_thickness_idx.view(-1, 1)).squeeze(1),
+            camber.abs().max(dim=1).values,
+            x_norm.expand(batch, -1).gather(1, max_camber_idx.view(-1, 1)).squeeze(1),
+            camber.mean(dim=1),
+            thickness.mean(dim=1),
+        ],
+        dim=1,
+    )
+    return {
+        "upper": upper,
+        "lower": lower,
+        "curvature": torch.stack([curv_upper, curv_lower], dim=1),
+        "global": global_stats,
+        "thickness": thickness,
+        "camber": camber,
+    }
+
+
 @dataclass
 class SDFGridSpec:
     H: int = 32
@@ -627,6 +684,15 @@ class SpatialSDFAutoencoder(nn.Module):
             nn.AdaptiveAvgPool2d((self.latent_h, self.latent_w)),
             nn.Conv2d(c3, self.global_channels, kernel_size=1),
         )
+        self.upper_profile_head = nn.Conv1d(self.upper_channels, 1, kernel_size=1)
+        self.lower_profile_head = nn.Conv1d(self.lower_channels, 1, kernel_size=1)
+        self.curvature_profile_head = nn.Conv1d(self.curvature_channels, 2, kernel_size=1)
+        self.global_stats_head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(self.global_channels * self.latent_h * self.latent_w, 32),
+            _make_activation(self.activation),
+            nn.Linear(32, 6),
+        )
 
         upsample_kwargs = {"scale_factor": 2, "mode": self.upsample_mode}
         if self.upsample_mode in {"bilinear", "bicubic"}:
@@ -679,6 +745,22 @@ class SpatialSDFAutoencoder(nn.Module):
     def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
         return self.encode_sdf_full(sdf)
 
+    def predict_branch_targets(self, z: torch.Tensor):
+        upper, lower, curvature_latent, global_latent = torch.split(
+            z,
+            [self.upper_channels, self.lower_channels, self.curvature_channels, self.global_channels],
+            dim=1,
+        )
+        upper_strip = upper.mean(dim=2)
+        lower_strip = lower.mean(dim=2)
+        curvature_strip = curvature_latent.mean(dim=2)
+        return {
+            "upper": self.upper_profile_head(upper_strip).squeeze(1),
+            "lower": self.lower_profile_head(lower_strip).squeeze(1),
+            "curvature": self.curvature_profile_head(curvature_strip),
+            "global": self.global_stats_head(global_latent),
+        }
+
     def decode_z(self, z: torch.Tensor, **kwargs):
         if z.ndim != 4:
             raise ValueError(f"z must be [B,C,H,W], got {tuple(z.shape)}")
@@ -721,14 +803,17 @@ class SpatialSDFAutoencoder(nn.Module):
             return self.encode_sdf(sdf)
         raise ValueError("encode expects [B,2,P] coords or [B,1,H,W] sdf")
 
-    @staticmethod
     def reconstruction_loss(
+        self,
         recon: torch.Tensor,
         target: torch.Tensor,
+        z: Optional[torch.Tensor] = None,
         near_zero_threshold: float = 0.015,
         near_zero_weight: float = 0.0,
         loss_type: str = "mse",
         near_zero_loss_type: str = "mse",
+        branch_loss_weight: float = 0.0,
+        branch_role_weights: Optional[dict] = None,
     ):
         base_loss = _elementwise_loss(recon, target, loss_type=loss_type).mean()
         near_zero_mask = (target.abs() <= near_zero_threshold).float()
@@ -737,8 +822,24 @@ class SpatialSDFAutoencoder(nn.Module):
             near_zero_loss = (near_zero_map * near_zero_mask).sum() / near_zero_mask.sum()
         else:
             near_zero_loss = torch.zeros((), device=target.device, dtype=target.dtype)
-        total_loss = base_loss + near_zero_weight * near_zero_loss
-        return total_loss, base_loss, near_zero_loss
+        branch_loss = torch.zeros((), device=target.device, dtype=target.dtype)
+        if z is not None and branch_loss_weight > 0.0:
+            pred_branch = self.predict_branch_targets(z)
+            target_branch = _branch_geometry_targets_from_sdf(target, self.latent_w)
+            weights = {
+                "upper": 1.0,
+                "lower": 1.0,
+                "curvature": 1.0,
+                "global": 1.0,
+            }
+            if branch_role_weights:
+                weights.update({k: float(v) for k, v in branch_role_weights.items() if k in weights})
+            branch_terms = []
+            for key in ("upper", "lower", "curvature", "global"):
+                branch_terms.append(weights[key] * F.mse_loss(pred_branch[key], target_branch[key]))
+            branch_loss = sum(branch_terms) / max(1.0, sum(weights.values()))
+        total_loss = base_loss + near_zero_weight * near_zero_loss + branch_loss_weight * branch_loss
+        return total_loss, base_loss, near_zero_loss, branch_loss
 
     @staticmethod
     def train_model(
@@ -756,6 +857,8 @@ class SpatialSDFAutoencoder(nn.Module):
         weight_decay: float = 0.0,
         loss_type: str = "mse",
         near_zero_loss_type: str = "mse",
+        branch_loss_weight: float = 0.0,
+        branch_role_weights: Optional[dict] = None,
         scheduler_type: str = "none",
         scheduler_patience: int = 10,
         scheduler_factor: float = 0.5,
@@ -790,8 +893,10 @@ class SpatialSDFAutoencoder(nn.Module):
             "val": [],
             "train_base": [],
             "train_near_zero": [],
+            "train_branch": [],
             "val_base": [],
             "val_near_zero": [],
+            "val_branch": [],
             "lr": [],
         }
         best_val = float("inf")
@@ -803,18 +908,23 @@ class SpatialSDFAutoencoder(nn.Module):
             tr = 0.0
             tr_base = 0.0
             tr_near = 0.0
+            tr_branch = 0.0
             n_train = 0
 
             for (xb,) in train_loader:
                 xb = xb.to(device)
-                recon, _, _, _, _ = model(xb)
-                loss, base_loss, near_zero_loss = model.reconstruction_loss(
+                z = model.encode_sdf(xb)
+                recon, _, _ = model.decode_z(z)
+                loss, base_loss, near_zero_loss, branch_loss = model.reconstruction_loss(
                     recon,
                     xb,
+                    z=z,
                     near_zero_threshold=near_zero_threshold,
                     near_zero_weight=near_zero_weight,
                     loss_type=loss_type,
                     near_zero_loss_type=near_zero_loss_type,
+                    branch_loss_weight=branch_loss_weight,
+                    branch_role_weights=branch_role_weights,
                 )
                 opt.zero_grad()
                 loss.backward()
@@ -826,11 +936,13 @@ class SpatialSDFAutoencoder(nn.Module):
                 tr += float(loss.detach().cpu().item()) * bs
                 tr_base += float(base_loss.detach().cpu().item()) * bs
                 tr_near += float(near_zero_loss.detach().cpu().item()) * bs
+                tr_branch += float(branch_loss.detach().cpu().item()) * bs
                 n_train += bs
 
             history["train"].append(tr / max(1, n_train))
             history["train_base"].append(tr_base / max(1, n_train))
             history["train_near_zero"].append(tr_near / max(1, n_train))
+            history["train_branch"].append(tr_branch / max(1, n_train))
             history["lr"].append(float(opt.param_groups[0]["lr"]))
 
             if val_loader is None:
@@ -845,29 +957,36 @@ class SpatialSDFAutoencoder(nn.Module):
             va = 0.0
             va_base = 0.0
             va_near = 0.0
+            va_branch = 0.0
             n_val = 0
             with torch.no_grad():
                 for (xb,) in val_loader:
                     xb = xb.to(device)
-                    recon, _, _, _, _ = model(xb)
-                    loss, base_loss, near_zero_loss = model.reconstruction_loss(
+                    z = model.encode_sdf(xb)
+                    recon, _, _ = model.decode_z(z)
+                    loss, base_loss, near_zero_loss, branch_loss = model.reconstruction_loss(
                         recon,
                         xb,
+                        z=z,
                         near_zero_threshold=near_zero_threshold,
                         near_zero_weight=near_zero_weight,
                         loss_type=loss_type,
                         near_zero_loss_type=near_zero_loss_type,
+                        branch_loss_weight=branch_loss_weight,
+                        branch_role_weights=branch_role_weights,
                     )
                     bs = int(xb.shape[0])
                     va += float(loss.detach().cpu().item()) * bs
                     va_base += float(base_loss.detach().cpu().item()) * bs
                     va_near += float(near_zero_loss.detach().cpu().item()) * bs
+                    va_branch += float(branch_loss.detach().cpu().item()) * bs
                     n_val += bs
 
             val_mean = va / max(1, n_val)
             history["val"].append(val_mean)
             history["val_base"].append(va_base / max(1, n_val))
             history["val_near_zero"].append(va_near / max(1, n_val))
+            history["val_branch"].append(va_branch / max(1, n_val))
 
             if val_mean < best_val:
                 if val_mean < (best_val - float(min_delta)):
@@ -889,7 +1008,7 @@ class SpatialSDFAutoencoder(nn.Module):
                 print(
                     f"Epoch {ep:4d} | train {history['train'][-1]:.6e} | "
                     f"val {history['val'][-1]:.6e} | base {history['val_base'][-1]:.6e} | "
-                    f"near0 {history['val_near_zero'][-1]:.6e}"
+                    f"near0 {history['val_near_zero'][-1]:.6e} | branch {history['val_branch'][-1]:.6e}"
                 )
 
             effective_early_stopping_patience = None
