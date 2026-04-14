@@ -114,10 +114,10 @@ CHANNEL_SEED_OFFSET = 1000
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p4000_lr4e-4_ep200_upperlower_curve_branch_channelwise_rownorm"
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p2000_lr4e-4_ep200_upperlower_curve_branch_channelwise_rownorm"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 4.0e-1
+A_NEW_END_X = 2.0e-1
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
@@ -145,7 +145,7 @@ CHANNEL_FOCUS_WEIGHTS = [
     [1.0, 1.0, 1.0, 1.0, 1.0, 3.0],
 ]
 CHANNEL_FOCUS_NAMES = [f"l{i+1}" for i in range(len(CHANNEL_FOCUS_WEIGHTS))]
-CHANNEL_FOCUS_END_X = [4.0e-1, 4.0e-1, 4.0e-1, 4.0e-1, 4.0e-1, 4.0e-1]
+CHANNEL_FOCUS_END_X = [2.0e-1, 2.0e-1, 2.0e-1, 2.0e-1, 2.0e-1, 2.0e-1]
 
 
 class AirfoilPairConditionSDFDataset(Dataset):

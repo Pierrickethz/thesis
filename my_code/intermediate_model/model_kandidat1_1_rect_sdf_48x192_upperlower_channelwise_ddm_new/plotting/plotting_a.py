@@ -936,39 +936,36 @@ def plot_latent_chain_a_new(
     g.manual_seed(seed)
     eps = torch.randn(latent.shape, generator=g, device=device)
 
-    valid_forward = []
-    forward_labels = {}
+    forward_spec = []
     for step in forward_steps:
         requested = int(step)
         step_i = min(max(requested, 0), sampler.T - 1)
-        if step_i not in valid_forward:
-            valid_forward.append(step_i)
-        forward_labels[step_i] = requested
+        forward_spec.append((requested, step_i))
 
-    forward_latents = []
-    forward_decoded = []
-    for step in valid_forward:
+    forward_latents = {}
+    forward_decoded = {}
+    for requested, step in forward_spec:
         t = torch.tensor([step], device=device, dtype=torch.long)
         alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, latent.shape)
         noisy_latent = torch.sqrt(alpha_bar_t) * latent + torch.sqrt(1.0 - alpha_bar_t) * eps
-        forward_latents.append((f"fwd {forward_labels.get(step, step)}", noisy_latent[0].detach().cpu().numpy()))
+        forward_latents[requested] = noisy_latent[0].detach().cpu().numpy()
         noisy_sdf = _decode_latent_batch(sdf_model, noisy_latent)[0, 0]
-        forward_decoded.append((f"fwd {forward_labels.get(step, step)}", noisy_sdf))
+        forward_decoded[requested] = noisy_sdf
 
-    valid_reverse = []
-    reverse_labels = {}
+    reverse_spec = []
+    reverse_step_ids = []
     for step in reverse_steps:
         requested = int(step)
         step_i = min(max(requested, 0), sampler.T - 1)
-        if step_i not in valid_reverse:
-            valid_reverse.append(step_i)
-        reverse_labels[step_i] = requested
+        reverse_spec.append((requested, step_i))
+        if step_i not in reverse_step_ids:
+            reverse_step_ids.append(step_i)
 
     gen_latent, _, snapshots = sampler.sample(
         model=unet,
         x0_cond=latent,
         c=c_tensor,
-        snapshot_steps=valid_reverse,
+        snapshot_steps=reverse_step_ids,
         return_snapshots=True,
     )
     gen_sdf = _decode_latent_batch(sdf_model, gen_latent)[0, 0]
@@ -976,15 +973,22 @@ def plot_latent_chain_a_new(
     chain_titles = []
     chain_latents = []
     chain_sdfs = []
-    for (title, latent_img), (_, sdf_img) in zip(forward_latents, forward_decoded):
-        chain_titles.append(title)
-        chain_latents.append(latent_img)
-        chain_sdfs.append(sdf_img)
-    for step in valid_reverse:
-        title = f"rev {reverse_labels.get(step, step)}"
-        chain_titles.append(title)
-        chain_latents.append(snapshots[step]["x"][0].detach().cpu().numpy())
-        chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step]["x"])[0, 0])
+    for requested, _ in forward_spec:
+        chain_titles.append(f"fwd {requested}")
+        chain_latents.append(forward_latents[requested])
+        chain_sdfs.append(forward_decoded[requested])
+    for requested, step_i in reverse_spec:
+        chain_titles.append(f"rev {requested}")
+        chain_latents.append(snapshots[step_i]["x"][0].detach().cpu().numpy())
+        chain_sdfs.append(_decode_latent_batch(sdf_model, snapshots[step_i]["x"])[0, 0])
+
+    print(
+        f"[PLOT latent_chain_a_new] requested_forward={tuple(forward_steps)} "
+        f"actual_forward={tuple(req for req, _ in forward_spec)} "
+        f"requested_reverse={tuple(reverse_steps)} "
+        f"actual_reverse={tuple(req for req, _ in reverse_spec)} "
+        f"n_chain_cols={len(chain_titles)}"
+    )
 
     n_latent_rows = int(latent_np.shape[0])
     total_rows = n_latent_rows + 2
