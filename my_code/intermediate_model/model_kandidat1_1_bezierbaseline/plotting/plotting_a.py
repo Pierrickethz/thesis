@@ -9,11 +9,23 @@ AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
 
+def _normalize_xy(xy):
+    pts = np.asarray(xy, dtype=np.float32)
+    if pts.ndim != 2:
+        return None
+    if pts.shape[0] == 2:
+        return pts
+    if pts.shape[1] == 2:
+        return pts.T
+    return None
+
+
 def _plot_airfoil(ax, xy, color="black", linewidth=1.5):
-    if xy is None:
+    pts = _normalize_xy(xy)
+    if pts is None:
         ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
     else:
-        ax.plot(xy[0], xy[1], color=color, linewidth=linewidth)
+        ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
     ax.set_aspect("equal")
