@@ -141,7 +141,7 @@ CHANNEL_FOCUS_WEIGHTS = [
     [1.0, 1.0, 1.0, 1.0, 1.0, 3.0],
 ]
 CHANNEL_FOCUS_NAMES = [f"l{i+1}" for i in range(len(CHANNEL_FOCUS_WEIGHTS))]
-CHANNEL_FOCUS_END_X = [4.5e-2, 4.5e-2, 4.5e-2, 4.5e-2, 3.0e-2, 4.5e-2]
+CHANNEL_FOCUS_END_X = [2.0e-2, 2.0e-2, 2.0e-2, 2.0e-2, 2.0e-2, 2.0e-2]
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -312,6 +312,20 @@ class ChannelwiseConditioningModeWrapper(nn.Module):
         return self.base_unet(x, alpha_in, c_in, x0, t)
 
 
+class ChannelwiseSchedule:
+    def __init__(self, schedules: list):
+        self.schedules = schedules
+
+    def forward_diffusion_sample(self, x0, t):
+        xt_parts = []
+        noise_parts = []
+        for ch, schedule in enumerate(self.schedules):
+            xt_ch, noise_ch = schedule.forward_diffusion_sample(x0[:, ch:ch+1], t)
+            xt_parts.append(xt_ch)
+            noise_parts.append(noise_ch)
+        return torch.cat(xt_parts, dim=1), torch.cat(noise_parts, dim=1)
+
+
 class EnsembleChannelModel(nn.Module):
     def __init__(self, models: list[nn.Module]):
         super().__init__()
@@ -327,6 +341,97 @@ class EnsembleChannelModel(nn.Module):
         merged = torch.cat(latent_preds, dim=1)
         alpha_mean = torch.stack(alpha_preds, dim=0).mean(dim=0)
         return merged, alpha_mean
+
+
+class ChannelwiseSamplerEnsemble:
+    def __init__(self, samplers: list):
+        if len(samplers) == 0:
+            raise ValueError("samplers must not be empty")
+        self.samplers = samplers
+        self.T = samplers[0].T
+        self.device = samplers[0].device
+        self.schedule_x = ChannelwiseSchedule([sampler.schedule_x for sampler in samplers])
+        self.schedule_alpha = samplers[0].schedule_alpha
+
+    def loss(
+        self,
+        x_noise,
+        x_noise_pred,
+        alpha_noise,
+        alpha_noise_pred,
+        weight_x=1.0,
+        weight_alpha=0.25,
+        return_components=False,
+    ):
+        loss_x = F.mse_loss(x_noise_pred, x_noise)
+        loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+        total = weight_x * loss_x + weight_alpha * loss_alpha
+        if return_components:
+            return total, loss_x, loss_alpha
+        return total
+
+    @torch.no_grad()
+    def sample(
+        self,
+        model,
+        x0_cond,
+        c,
+        alpha_start=None,
+        snapshot_steps=None,
+        return_snapshots=False,
+        debug=False,
+        debug_label="",
+        debug_steps=None,
+    ):
+        batch_size = x0_cond.shape[0]
+        device = x0_cond.device
+        n_channels = x0_cond.shape[1]
+
+        snapshots = {} if return_snapshots else None
+        snapshot_steps = set(snapshot_steps or []) if return_snapshots else set()
+        debug_steps = set(debug_steps or []) if debug else set()
+        if debug and not debug_steps:
+            debug_steps = {self.T - 1, max(0, self.T // 2), max(0, self.T // 5), 0}
+
+        x = torch.randn_like(x0_cond)
+        alpha = torch.randn(batch_size, 1, device=device) if alpha_start is None else alpha_start.clone()
+
+        if return_snapshots and (self.T - 1) in snapshot_steps:
+            snapshots[self.T - 1] = {"x": x.clone(), "alpha": alpha.clone()}
+
+        for i in reversed(range(self.T)):
+            t = torch.full((batch_size,), i, device=device, dtype=torch.long)
+            x_noise_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
+
+            x_parts = []
+            for ch in range(n_channels):
+                schedule = self.samplers[ch].schedule_x
+                x_ch = x[:, ch:ch+1]
+                pred_ch = x_noise_pred[:, ch:ch+1]
+                gamma_t_x = schedule.get(schedule.gammas, t, x_ch.shape)
+                alpha_t_x = schedule.get(schedule.alphas, t, x_ch.shape)
+                alpha_bar_t_x = schedule.get(schedule.alpha_bars, t, x_ch.shape)
+                z_x = torch.randn_like(x_ch) if i > 0 else torch.zeros_like(x_ch)
+                x_next = (1.0 / torch.sqrt(alpha_t_x)) * (
+                    x_ch - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * pred_ch
+                ) + torch.sqrt(gamma_t_x) * z_x
+                x_parts.append(x_next)
+            x = torch.cat(x_parts, dim=1)
+
+            gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
+            alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
+            alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)
+            z_a = torch.randn_like(alpha) if i > 0 else torch.zeros_like(alpha)
+            alpha = (1.0 / torch.sqrt(alpha_t_a)) * (
+                alpha - (gamma_t_a / torch.sqrt(1.0 - alpha_bar_t_a)) * alpha_noise_pred
+            ) + torch.sqrt(gamma_t_a) * z_a
+
+            if return_snapshots and i in snapshot_steps:
+                snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}
+
+        if return_snapshots:
+            return x, alpha, snapshots
+        return x, alpha
 
 
 def train_or_load_sdf_autoencoder(sdf_model, train_sdf_np, val_sdf_np, checkpoint_path: Path, history_path: Path, device: str, save_checkpoint: bool = True):
@@ -575,6 +680,7 @@ def main(prepared):
 
         ddm_models = []
         ddm_histories = {}
+        channel_samplers = []
         for channel_idx, focus_name in enumerate(CHANNEL_FOCUS_NAMES):
             channel_end_x = CHANNEL_FOCUS_END_X[channel_idx]
             sampler = sampler2D_a.SpatialSampler_AoA_a_new(
@@ -591,6 +697,7 @@ def main(prepared):
             history = train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device, channel_idx, focus_name)
             ddm_models.append(wrapper_unet)
             ddm_histories[focus_name] = history
+            channel_samplers.append(sampler)
             if SAVE_DIFFUSION_CHECKPOINT:
                 torch.save(wrapper_unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
@@ -598,10 +705,11 @@ def main(prepared):
             save_json(history, metrics_dir / f'training_history_{focus_name}_a_new.json')
 
         ensemble_unet = EnsembleChannelModel(ddm_models).to(device)
+        ensemble_sampler = ChannelwiseSamplerEnsemble(channel_samplers)
         history = ddm_histories[CHANNEL_FOCUS_NAMES[0]]
-        test_metrics = test_evaluation_latent_new(ensemble_unet, sampler, sdf_model, test_loader, device, T)
+        test_metrics = test_evaluation_latent_new(ensemble_unet, ensemble_sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / 'test_noise_metrics_a_new.json')
-        debug_metrics = latent_debug_diagnostics(ensemble_unet, sampler, sdf_model, test_loader, device, T)
+        debug_metrics = latent_debug_diagnostics(ensemble_unet, ensemble_sampler, sdf_model, test_loader, device, T)
         save_json(debug_metrics, metrics_dir / 'latent_debug_a_new.json')
         save_json(
             {
@@ -619,7 +727,7 @@ def main(prepared):
             history_for_plot = {'train_total': history['train_total'], 'val_total': history['val_total']}
             plot_training_curves(history_for_plot, test_metrics['test_total_loss'], plot_dir, filename='train_val_test_log_a_new.png')
 
-        block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(ensemble_unet, sampler, sdf_model, test_loader, device, spec, sdf_to_airfoil_points_xy)
+        block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(ensemble_unet, ensemble_sampler, sdf_model, test_loader, device, spec, sdf_to_airfoil_points_xy)
         save_json(block_a_metrics, metrics_dir / 'block_a_reconstruction_shape_metrics_a_new.json')
         save_json(block_a_metrics, metrics_dir / 'generation_metrics_a_new.json')
         airfoil_stats_df.to_csv(metrics_dir / 'block_a_airfoil_statistics_per_sample_a_new.csv', index=False)
@@ -631,10 +739,10 @@ def main(prepared):
             target_sdf_test_for_plot = np.load(cache_target_test, mmap_mode='r')
             plot_sdf_autoencoder_reconstructions(target_sdf_test_for_plot, sdf_model, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'sdf_ae_reconstructions_a_new.png', seed=SEED)
             plot_sdf_test_samples(target_sdf_test_for_plot, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, n_samples=5, seed=SEED, prefix='target_sdf_test_a_new')
-            plot_forward_diffusion_a_new(target_sdf_val_for_plot, sdf_model, sampler, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'forward_diffusion_sdf_a_new.png', idx=FORWARD_PLOT_IDX)
-            plot_true_vs_generated_airfoils_a_new(init_sdf_test_for_plot, target_sdf_test_for_plot, c_test_np, sdf_model, sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'true_vs_generated_airfoils_a_new.png', seed=SEED, selected_indices=[108, 67, 139, 119, 42])
-            plot_latent_chain_a_new(init_airfoils_test_np, init_sdf_test_for_plot, target_sdf_test_for_plot, c_test_np, sdf_model, sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'latent_chain_a_new.png', idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot)-1), seed=SEED)
-            plot_reverse_diffusion_a_new(init_sdf_val_for_plot, target_sdf_val_for_plot, c_val_np, sdf_model, sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'reverse_diffusion_sdf_a_new.png', idx=FORWARD_PLOT_IDX)
+            plot_forward_diffusion_a_new(target_sdf_val_for_plot, sdf_model, ensemble_sampler, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'forward_diffusion_sdf_a_new.png', idx=FORWARD_PLOT_IDX)
+            plot_true_vs_generated_airfoils_a_new(init_sdf_test_for_plot, target_sdf_test_for_plot, c_test_np, sdf_model, ensemble_sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'true_vs_generated_airfoils_a_new.png', seed=SEED, selected_indices=[108, 67, 139, 119, 42])
+            plot_latent_chain_a_new(init_airfoils_test_np, init_sdf_test_for_plot, target_sdf_test_for_plot, c_test_np, sdf_model, ensemble_sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'latent_chain_a_new.png', idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot)-1), seed=SEED)
+            plot_reverse_diffusion_a_new(init_sdf_val_for_plot, target_sdf_val_for_plot, c_val_np, sdf_model, ensemble_sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'reverse_diffusion_sdf_a_new.png', idx=FORWARD_PLOT_IDX)
 
         save_json({
             'train_fraction': TRAIN_FRACTION,
