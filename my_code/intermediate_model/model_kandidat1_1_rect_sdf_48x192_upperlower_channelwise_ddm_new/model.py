@@ -130,6 +130,7 @@ SDF_AE_NEAR_ZERO_THRESHOLD = 0.010
 SDF_AE_NEAR_ZERO_WEIGHT = 0.0
 SDF_AE_BRANCH_LOSS_WEIGHT = 0.12
 SDF_AE_BRANCH_ROLE_WEIGHTS = {"upper": 1.0, "lower": 1.0, "curvature": 1.35, "global": 0.75}
+SOURCE_AE_MODEL_DIRNAME = "model_kandidat1_1_rect_sdf_48x192_upperlower"
 
 CHANNEL_FOCUS_WEIGHTS = [
     [3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
@@ -551,7 +552,13 @@ def main(prepared):
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
         sdf_model = SDF.SpatialSDFAutoencoder(H=H, W=W, latent_channels=SDF_AE_LATENT_CHANNELS, latent_h=SDF_AE_LATENT_H, latent_w=SDF_AE_LATENT_W, channels=SDF_AE_CHANNELS).to(device)
-        ae_root = ensure_dir(checkpoint_dir / 'shared_ae')
+        ae_root = ensure_dir(
+            repo_root
+            / 'my_code'
+            / 'checkpoints'
+            / SOURCE_AE_MODEL_DIRNAME
+            / 'shared_ae'
+        )
         ae_checkpoint_path = ae_root / f'sdf_ae_{SDF_AE_CHECKPOINT_TAG}.pt'
         ae_history_path = ae_root / f'sdf_ae_history_{SDF_AE_CHECKPOINT_TAG}.json'
         target_sdf_train_np = np.load(cache_target_train, mmap_mode='r')
@@ -634,6 +641,7 @@ def main(prepared):
             'alpha_penalty_weight': ALPHA_PENALTY_WEIGHT,
             'channel_focus_names': CHANNEL_FOCUS_NAMES,
             'channelwise_single_output': True,
+            'source_ae_model_dirname': SOURCE_AE_MODEL_DIRNAME,
         }, output_dir / 'run_metadata.json')
         save_json({'run_tag': RUN_TAG, 'T': T, 'end_x': A_NEW_END_X, 'epochs': EPOCHS, 'lr': LR}, output_dir / 'ddm_run_config.json')
     finally:
