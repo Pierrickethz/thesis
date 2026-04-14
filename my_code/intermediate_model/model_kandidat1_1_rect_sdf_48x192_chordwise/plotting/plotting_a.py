@@ -33,6 +33,22 @@ AIRFOIL_YLIM = (-0.18, 0.18)
 BOUNDARY_EPS = 0.01
 
 
+def _normalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
+    mean = getattr(sdf_model, "latent_channel_mean", None)
+    std = getattr(sdf_model, "latent_channel_std", None)
+    if mean is None or std is None:
+        return latent
+    return (latent - mean.to(latent.device, latent.dtype)) / std.to(latent.device, latent.dtype)
+
+
+def _denormalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
+    mean = getattr(sdf_model, "latent_channel_mean", None)
+    std = getattr(sdf_model, "latent_channel_std", None)
+    if mean is None or std is None:
+        return latent
+    return latent * std.to(latent.device, latent.dtype) + mean.to(latent.device, latent.dtype)
+
+
 def plot_near_zero_band(ax, sdf_img, spec):
     mask = np.abs(sdf_img) <= BOUNDARY_EPS
     if not np.any(mask):
@@ -908,7 +924,7 @@ def plot_latent_chain_a_new(
     sdf_tensor = torch.from_numpy(init_sdf_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     with torch.no_grad():
-        latent = sdf_model.encode_sdf(sdf_tensor)
+        latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(sdf_tensor))
 
     latent_np = latent[0].detach().cpu().numpy()
     g = torch.Generator(device=device)
@@ -1183,6 +1199,7 @@ def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler
 
 def _decode_latent_batch(sdf_model, latent_tensor):
     with torch.no_grad():
+        latent_tensor = _denormalize_latent_channels(sdf_model, latent_tensor)
         sdf_tensor, _, _ = sdf_model.decode_z(latent_tensor)
     return sdf_tensor.detach().cpu().numpy()
 
@@ -1204,12 +1221,12 @@ def plot_sdf_autoencoder_reconstructions(
     sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
 
     with torch.no_grad():
-        latent = sdf_model.encode_sdf(sdf_tensor)
+        latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(sdf_tensor))
         recon_sdf, _, _ = sdf_model.decode_z(latent)
 
     recon_np = recon_sdf.detach().cpu().numpy()
     text_overlays = []
-    latent_np = latent.detach().cpu().numpy()
+    latent_np = _normalize_latent_channels(sdf_model, latent).detach().cpu().numpy()
     for row in range(n_samples):
         text_overlays.append([
             f"latent norm={np.linalg.norm(latent_np[row]):.3f}",
@@ -1298,7 +1315,7 @@ def plot_forward_diffusion_a_new(
     sdf_tensor = torch.from_numpy(sdf_sample).to(device).float()
 
     with torch.no_grad():
-        latent = sdf_model.encode_sdf(sdf_tensor)
+        latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(sdf_tensor))
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
@@ -1367,7 +1384,7 @@ def plot_reverse_diffusion_a_new(
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     with torch.no_grad():
-        x0_cond = sdf_model.encode_sdf(x0_sdf)
+        x0_cond = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(x0_sdf))
 
     valid_steps = []
     step_labels = {}
@@ -1447,9 +1464,9 @@ def plot_true_vs_generated_airfoils_a_new(
     x0_sdf = torch.from_numpy(init_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     with torch.no_grad():
-        x0_cond = sdf_model.encode_sdf(x0_sdf)
+        x0_cond = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(x0_sdf))
         gen_latent, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_tensor)
-        gen_sdf, _, _ = sdf_model.decode_z(gen_latent)
+        gen_sdf, _, _ = sdf_model.decode_z(_denormalize_latent_channels(sdf_model, gen_latent))
 
     gen_sdf_np = gen_sdf.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()

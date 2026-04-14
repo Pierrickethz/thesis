@@ -4,6 +4,22 @@ import torch
 import torch.nn.functional as F
 
 
+def _normalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
+    mean = getattr(sdf_model, "latent_channel_mean", None)
+    std = getattr(sdf_model, "latent_channel_std", None)
+    if mean is None or std is None:
+        return latent
+    return (latent - mean.to(latent.device, latent.dtype)) / std.to(latent.device, latent.dtype)
+
+
+def _denormalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
+    mean = getattr(sdf_model, "latent_channel_mean", None)
+    std = getattr(sdf_model, "latent_channel_std", None)
+    if mean is None or std is None:
+        return latent
+    return latent * std.to(latent.device, latent.dtype) + mean.to(latent.device, latent.dtype)
+
+
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
     if points_xy is None or points_xy.shape[1] < 20:
         return None
@@ -332,8 +348,8 @@ def test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device: st
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            x0_cond = sdf_model.encode_sdf(init_sdf_batch)
-            x_0 = sdf_model.encode_sdf(target_sdf_batch)
+            x0_cond = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(init_sdf_batch))
+            x_0 = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -391,12 +407,15 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            x0_cond = sdf_model.encode_sdf(init_sdf_batch)
-            target_latent = sdf_model.encode_sdf(target_sdf_batch)
+            x0_cond_raw = sdf_model.encode_sdf(init_sdf_batch)
+            target_latent_raw = sdf_model.encode_sdf(target_sdf_batch)
+            x0_cond = _normalize_latent_channels(sdf_model, x0_cond_raw)
+            target_latent = _normalize_latent_channels(sdf_model, target_latent_raw)
             alpha_true = c_batch[:, 3:4]
 
             gen_latent, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_batch)
-            gen_sdf, _, _ = sdf_model.decode_z(gen_latent)
+            gen_latent_denorm = _denormalize_latent_channels(sdf_model, gen_latent)
+            gen_sdf, _, _ = sdf_model.decode_z(gen_latent_denorm)
 
             bs = c_batch.shape[0]
             if sdf_numel is None:
@@ -406,14 +425,14 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
 
             sdf_mse_sum += F.mse_loss(gen_sdf, target_sdf_batch, reduction="sum").item()
             sdf_mae_sum += F.l1_loss(gen_sdf, target_sdf_batch, reduction="sum").item()
-            latent_mse_sum += F.mse_loss(gen_latent, target_latent, reduction="sum").item()
+            latent_mse_sum += F.mse_loss(gen_latent_denorm, target_latent_raw, reduction="sum").item()
             aoa_mae_sum += F.l1_loss(alpha_final.view(bs, 1), alpha_true, reduction="sum").item()
             aoa_rmse_sum += F.mse_loss(alpha_final.view(bs, 1), alpha_true, reduction="sum").item()
 
             gen_sdf_np = gen_sdf.detach().cpu().numpy()
             true_sdf_np = target_sdf_batch.detach().cpu().numpy()
-            gen_latent_np = gen_latent.detach().cpu().numpy()
-            target_latent_np = target_latent.detach().cpu().numpy()
+            gen_latent_np = gen_latent_denorm.detach().cpu().numpy()
+            target_latent_np = target_latent_raw.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
             all_alpha_true.append(alpha_true_np.copy())

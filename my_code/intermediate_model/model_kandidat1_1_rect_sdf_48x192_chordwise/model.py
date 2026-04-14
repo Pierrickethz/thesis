@@ -285,6 +285,56 @@ def evaluate_sdf_autoencoder(sdf_model, sdf_np, device: str, batch_size: int = 1
     }
 
 
+def compute_latent_channel_stats(sdf_model, sdf_np, device: str, batch_size: int = 128):
+    sdf_model.eval()
+    sum_c = None
+    sumsq_c = None
+    count = 0
+
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            latent = sdf_model.encode_sdf(batch)
+            dims = (0, 2, 3)
+            batch_sum = latent.sum(dim=dims)
+            batch_sumsq = (latent ** 2).sum(dim=dims)
+            batch_count = int(latent.shape[0] * latent.shape[2] * latent.shape[3])
+            if sum_c is None:
+                sum_c = batch_sum
+                sumsq_c = batch_sumsq
+            else:
+                sum_c += batch_sum
+                sumsq_c += batch_sumsq
+            count += batch_count
+
+    mean = sum_c / max(1, count)
+    var = sumsq_c / max(1, count) - mean ** 2
+    std = torch.sqrt(torch.clamp(var, min=1e-8))
+    return mean.detach().cpu(), std.detach().cpu()
+
+
+def attach_latent_channel_stats(sdf_model, mean: torch.Tensor, std: torch.Tensor):
+    sdf_model.latent_channel_mean = mean.view(1, -1, 1, 1)
+    sdf_model.latent_channel_std = std.view(1, -1, 1, 1)
+
+
+def normalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
+    mean = getattr(sdf_model, "latent_channel_mean", None)
+    std = getattr(sdf_model, "latent_channel_std", None)
+    if mean is None or std is None:
+        return latent
+    return (latent - mean.to(latent.device, latent.dtype)) / std.to(latent.device, latent.dtype)
+
+
+def denormalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
+    mean = getattr(sdf_model, "latent_channel_mean", None)
+    std = getattr(sdf_model, "latent_channel_std", None)
+    if mean is None or std is None:
+        return latent
+    return latent * std.to(latent.device, latent.dtype) + mean.to(latent.device, latent.dtype)
+
+
 def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
@@ -314,8 +364,8 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
             with torch.no_grad():
-                x0_cond = sdf_model.encode_sdf(init_sdf_batch)
-                x_0 = sdf_model.encode_sdf(target_sdf_batch)
+                x0_cond = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(init_sdf_batch))
+                x_0 = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -357,7 +407,8 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
                 x0_cond = sdf_model.encode_sdf(init_sdf_batch)
-                x_0 = sdf_model.encode_sdf(target_sdf_batch)
+                x0_cond = normalize_latent_channels(sdf_model, x0_cond)
+                x_0 = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
                 alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
@@ -487,6 +538,20 @@ def main(prepared):
             save_checkpoint=SAVE_AE_CHECKPOINT,
         )
         save_json(ae_history, metrics_dir / "sdf_ae_history_a_new.json")
+
+        latent_mean, latent_std = compute_latent_channel_stats(
+            sdf_model=sdf_model,
+            sdf_np=target_sdf_train_np,
+            device=device,
+        )
+        attach_latent_channel_stats(sdf_model, latent_mean, latent_std)
+        save_json(
+            {
+                "mean": latent_mean.tolist(),
+                "std": latent_std.tolist(),
+            },
+            metrics_dir / "latent_channel_stats_a_new.json",
+        )
 
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / "sdf_ae_test_metrics_a_new.json")
