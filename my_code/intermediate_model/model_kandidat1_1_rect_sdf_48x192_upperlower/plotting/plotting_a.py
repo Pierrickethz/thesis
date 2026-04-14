@@ -902,6 +902,7 @@ def _latent_montage(latent_img):
 def plot_latent_chain_a_new(
     init_airfoils_xy,
     init_sdf,
+    target_sdf,
     c_test,
     sdf_model,
     sampler,
@@ -919,14 +920,18 @@ def plot_latent_chain_a_new(
     idx = max(0, min(idx, len(init_sdf) - 1))
     init_xy = np.asarray(init_airfoils_xy[idx], dtype=np.float32)
     init_sdf_sample = np.asarray(init_sdf[idx:idx + 1], dtype=np.float32)
+    target_sdf_sample = np.asarray(target_sdf[idx:idx + 1], dtype=np.float32)
     c_sample = np.asarray(c_test[idx:idx + 1], dtype=np.float32)
 
     sdf_tensor = torch.from_numpy(init_sdf_sample).to(device).float()
+    target_sdf_tensor = torch.from_numpy(target_sdf_sample).to(device).float()
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     with torch.no_grad():
         latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(sdf_tensor))
+        target_latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_tensor))
 
     latent_np = latent[0].detach().cpu().numpy()
+    target_latent_np = target_latent[0].detach().cpu().numpy()
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     eps = torch.randn(latent.shape, generator=g, device=device)
@@ -984,7 +989,7 @@ def plot_latent_chain_a_new(
     n_latent_rows = int(latent_np.shape[0])
     total_rows = n_latent_rows + 2
     n_chain_cols = len(chain_titles)
-    n_cols = 5 + n_chain_cols
+    n_cols = 6 + n_chain_cols
 
     fig, ax = plt.subplots(
         total_rows,
@@ -1083,9 +1088,34 @@ def plot_latent_chain_a_new(
     ax[contour_xy_row, decoded_col].set_ylim(*AIRFOIL_YLIM)
     _plot_sdf_contours_panel(ax[contour_xy_row, decoded_col], gen_sdf, spec, color="#9467bd")
 
-    final_col = decoded_col + 1
-    _plot_sdf_contours_panel(ax[sdf_row, final_col], gen_sdf, spec, color="#9467bd")
-    ax[sdf_row, final_col].set_title("final")
+    target_col = decoded_col + 1
+    for row in range(n_latent_rows):
+        ax[row, target_col].imshow(
+            target_latent_np[row],
+            origin="lower",
+            cmap="plasma",
+            aspect="auto",
+        )
+        if row == 0:
+            ax[row, target_col].set_title("target latent")
+        ax[row, target_col].axis("off")
+
+    target_sdf_im = ax[contour_sdf_row, target_col].imshow(
+        target_sdf_sample[0, 0],
+        origin="lower",
+        extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+        cmap="plasma",
+        aspect="auto",
+    )
+    ax[contour_sdf_row, target_col].axis("off")
+    ax[contour_sdf_row, target_col].set_title("target sdf")
+    plt.colorbar(target_sdf_im, ax=ax[contour_sdf_row, target_col], fraction=0.018, pad=0.01)
+
+    ax[contour_xy_row, target_col].axis("equal")
+    ax[contour_xy_row, target_col].axis("off")
+    ax[contour_xy_row, target_col].set_xlim(*AIRFOIL_XLIM)
+    ax[contour_xy_row, target_col].set_ylim(*AIRFOIL_YLIM)
+    _plot_sdf_contours_panel(ax[contour_xy_row, target_col], target_sdf_sample[0, 0], spec, color="black")
 
     fig.suptitle(f"latent chain idx={idx}", fontsize=14)
     plt.savefig(plot_dir / filename, dpi=220)

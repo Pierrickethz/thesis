@@ -667,6 +667,7 @@ def main(prepared):
             plot_latent_chain_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
                 init_sdf=init_sdf_test_for_plot,
+                target_sdf=target_sdf_test_for_plot,
                 c_test=c_test_np,
                 sdf_model=sdf_model,
                 sampler=sampler,
