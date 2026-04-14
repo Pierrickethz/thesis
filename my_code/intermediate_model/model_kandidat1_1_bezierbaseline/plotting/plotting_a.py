@@ -20,6 +20,10 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.5):
     ax.axis("off")
 
 
+def _blank_axis(ax):
+    ax.axis("off")
+
+
 def _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device):
     x = torch.randn_like(init_latent)
     alpha = torch.randn(init_latent.shape[0], 1, device=device)
@@ -164,7 +168,7 @@ def plot_true_vs_generated_airfoils_a_new(
 def plot_bezier_chain_comparison_a_new(
     init_airfoils_xy,
     target_airfoils_xy,
-    c_scaled_eval,
+    c_scaled_test,
     bae_model,
     sampler,
     unet,
@@ -178,13 +182,13 @@ def plot_bezier_chain_comparison_a_new(
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
     init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
     target_xy = torch.from_numpy(np.asarray(target_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
-    c_scaled = torch.from_numpy(np.asarray(c_scaled_eval[idx:idx + 1], dtype=np.float32)).to(device)
+    c_scaled = torch.from_numpy(np.asarray(c_scaled_test[idx:idx + 1], dtype=np.float32)).to(device)
 
     with torch.no_grad():
         init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
         target_latent = bae_model.encode(target_xy, z_ae_mode=True, scale_input=True)
-        target_recon_xy, _, _ = bae_model.decode_z(
-            target_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
+        init_recon_xy, _, _ = bae_model.decode_z(
+            init_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
     forward_items = []
@@ -199,7 +203,7 @@ def plot_bezier_chain_comparison_a_new(
         forward_items.append((f"forward t={int(step)}", noisy_xy[0].detach().cpu().numpy()))
 
     with torch.no_grad():
-        _, _, reverse_snapshots = _sample_reverse_chain(
+        final_latent, _, reverse_snapshots = _sample_reverse_chain(
             unet=unet,
             sampler=sampler,
             c_scaled=c_scaled,
@@ -220,19 +224,32 @@ def plot_bezier_chain_comparison_a_new(
             )
         backward_items.append((f"backward t={int(step)}", xy[0].detach().cpu().numpy()))
 
+    with torch.no_grad():
+        final_decoded_xy, _, _ = bae_model.decode_z(
+            final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
+        )
+
     columns = [("initial", init_xy[0].detach().cpu().numpy())]
+    columns.append(("bezier encoded initial", init_recon_xy[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("reconstruction", target_recon_xy[0].detach().cpu().numpy()))
-    columns.append(("target", target_xy[0].detach().cpu().numpy()))
+    columns.append(("bezier decoded", final_decoded_xy[0].detach().cpu().numpy()))
+    columns.append(("xy reconstruction", final_decoded_xy[0].detach().cpu().numpy()))
 
-    fig, ax = plt.subplots(1, len(columns), figsize=(2.8 * len(columns), 3.2))
+    fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))
     if len(columns) == 1:
-        ax = [ax]
+        ax = np.asarray([[ax[0]], [ax[1]]])
+
     for j, (title, xy) in enumerate(columns):
-        color = "black" if title in {"initial", "target"} else "#9467bd"
-        _plot_airfoil(ax[j], xy, color=color)
-        ax[j].set_title(title)
+        color = "black" if title == "initial" else "#9467bd"
+        _plot_airfoil(ax[0, j], xy, color=color)
+        ax[0, j].set_title(title)
+        _blank_axis(ax[1, j])
+
+    target_col = len(columns) - 1
+    _plot_airfoil(ax[1, target_col], target_xy[0].detach().cpu().numpy(), color="black")
+    ax[1, target_col].set_title("xy target")
+
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)
