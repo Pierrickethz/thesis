@@ -586,15 +586,20 @@ class SpatialSDFAutoencoder(nn.Module):
                 f"Expected upper/lower/global latent width to match encoder width and height <= encoder height: "
                 f"got encoder={self.enc_h}x{self.enc_w}, latent={self.latent_h}x{self.latent_w}"
             )
-        if self.latent_channels % 3 != 0:
-            raise ValueError(f"latent_channels must be divisible by 3 for upper/lower/global branches, got {self.latent_channels}")
+        if self.latent_channels != 6:
+            raise ValueError(
+                f"Expected latent_channels=6 for upper/lower/curvature/global layout (2/2/1/1), got {self.latent_channels}"
+            )
 
         c1, c2, c3 = channels
         self.activation = str(activation)
         self.norm_type = str(norm_type)
         self.dropout = float(dropout)
         self.upsample_mode = str(upsample_mode)
-        self.branch_channels = self.latent_channels // 3
+        self.upper_channels = 2
+        self.lower_channels = 2
+        self.curvature_channels = 1
+        self.global_channels = 1
         self.split_row = self.enc_h // 2
 
         self.enc_backbone = nn.Sequential(
@@ -608,15 +613,19 @@ class SpatialSDFAutoencoder(nn.Module):
         )
         self.upper_head = nn.Sequential(
             nn.AdaptiveAvgPool2d((self.latent_h, self.latent_w)),
-            nn.Conv2d(c3, self.branch_channels, kernel_size=1),
+            nn.Conv2d(c3, self.upper_channels, kernel_size=1),
         )
         self.lower_head = nn.Sequential(
             nn.AdaptiveAvgPool2d((self.latent_h, self.latent_w)),
-            nn.Conv2d(c3, self.branch_channels, kernel_size=1),
+            nn.Conv2d(c3, self.lower_channels, kernel_size=1),
+        )
+        self.curvature_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((self.latent_h, self.latent_w)),
+            nn.Conv2d(c3, self.curvature_channels, kernel_size=1),
         )
         self.global_head = nn.Sequential(
             nn.AdaptiveAvgPool2d((self.latent_h, self.latent_w)),
-            nn.Conv2d(c3, self.branch_channels, kernel_size=1),
+            nn.Conv2d(c3, self.global_channels, kernel_size=1),
         )
 
         upsample_kwargs = {"scale_factor": 2, "mode": self.upsample_mode}
@@ -663,8 +672,9 @@ class SpatialSDFAutoencoder(nn.Module):
         lower_feat = h[:, :, self.split_row :, :]
         upper_latent = self.upper_head(upper_feat)
         lower_latent = self.lower_head(lower_feat)
+        curvature_latent = self.curvature_head(h)
         global_latent = self.global_head(h)
-        return torch.cat([upper_latent, lower_latent, global_latent], dim=1)
+        return torch.cat([upper_latent, lower_latent, curvature_latent, global_latent], dim=1)
 
     def encode_sdf(self, sdf: torch.Tensor) -> torch.Tensor:
         return self.encode_sdf_full(sdf)
@@ -677,11 +687,16 @@ class SpatialSDFAutoencoder(nn.Module):
         interp_kwargs = {"size": (self.enc_h, self.enc_w), "mode": self.upsample_mode}
         if self.upsample_mode in {"bilinear", "bicubic"}:
             interp_kwargs["align_corners"] = False
-        upper, lower, global_latent = torch.split(z, self.branch_channels, dim=1)
+        upper, lower, curvature_latent, global_latent = torch.split(
+            z,
+            [self.upper_channels, self.lower_channels, self.curvature_channels, self.global_channels],
+            dim=1,
+        )
         upper_full = F.interpolate(upper, **interp_kwargs) * self.top_mask.to(z.device, z.dtype)
         lower_full = F.interpolate(lower, **interp_kwargs) * self.bottom_mask.to(z.device, z.dtype)
+        curvature_full = F.interpolate(curvature_latent, **interp_kwargs)
         global_full = F.interpolate(global_latent, **interp_kwargs)
-        h = self.latent_expand(torch.cat([upper_full, lower_full, global_full], dim=1))
+        h = self.latent_expand(torch.cat([upper_full, lower_full, curvature_full, global_full], dim=1))
         out = self.dec(h)
         pv = torch.empty((z.shape[0], 0), device=z.device, dtype=z.dtype)
         intvls = torch.empty((z.shape[0], 0), device=z.device, dtype=z.dtype)
