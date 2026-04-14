@@ -212,7 +212,7 @@ def _plot_sdf_snapshot_row(
 
 def plot_forward_diffusion_a(target_sdf_val, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(0, 5, 10, 20, 30, 49), seed: int = 0):
+                             snapshot_steps=(0, 20, 30, 60, 200), seed: int = 0):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
     sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     sdf_vis = torch.from_numpy(sdf_sample).to(device).float()
@@ -311,7 +311,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
 
 def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
-                             snapshot_steps=(0, 20, 30, 60, 150), seed: int = 0,
+                             snapshot_steps=(0, 20, 30, 60, 200), seed: int = 0,
                              delta_scale: float = 1.0):
     idx = max(0, min(idx, len(next_sdf) - 1))
     curr_sample = np.asarray(current_sdf[idx:idx + 1], dtype=np.float32)
@@ -398,7 +398,7 @@ def plot_forward_diffusion_b(current_sdf, next_sdf, sdf_model, sampler, spec, sd
 
 def plot_reverse_diffusion_b(x_curr, x_next_true, c_tensor, sdf_model, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              step_scale: float, plot_dir: Path, filename: str,
-                             snapshot_steps=(150, 60, 20, 0), step_clip=None,
+                             snapshot_steps=(200, 60, 20, 0), step_clip=None,
                              delta_scale: float = 1.0):
     with torch.no_grad():
         x_curr_latent = sdf_model.encode_sdf(x_curr)
@@ -527,8 +527,8 @@ def plot_latent_chain_b(
     filename: str,
     idx: int = 0,
     delta_scale: float = 1.0,
-    forward_steps=(0, 20, 30, 60, 150),
-    reverse_steps=(150, 60, 30, 20, 0),
+    forward_steps=(0, 20, 30, 60, 200),
+    reverse_steps=(200, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(next_sdf) - 1))
@@ -913,8 +913,8 @@ def plot_latent_chain_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 20, 30, 60, 150),
-    reverse_steps=(150, 60, 30, 20, 0),
+    forward_steps=(0, 20, 30, 60, 200),
+    reverse_steps=(200, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(init_sdf) - 1))
@@ -1337,7 +1337,7 @@ def plot_forward_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(150, 60, 30, 20, 0),
+    snapshot_steps=(200, 60, 30, 20, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(target_sdf_val) - 1))
@@ -1404,7 +1404,7 @@ def plot_reverse_diffusion_a_new(
     device: str,
     filename: str,
     idx: int = 222,
-    snapshot_steps=(150, 60, 30, 20, 0),
+    snapshot_steps=(200, 60, 30, 20, 0),
 ):
     idx = max(0, min(idx, len(init_sdf_val) - 1))
     init_sample = np.asarray(init_sdf_val[idx:idx + 1], dtype=np.float32)
