@@ -110,7 +110,7 @@ SAVE_DIFFUSION_CHECKPOINT = True
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p0200_lr4e-4_ep200_upperlower_curve_branch_channelwise"
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p0200_lr4e-4_ep200_upperlower_curve_branch_channelwise_rownorm"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 2.0e-2
@@ -503,10 +503,10 @@ def compute_latent_channel_stats(sdf_model, sdf_np, device: str, batch_size: int
             end = min(start + batch_size, len(sdf_np))
             batch = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
             latent = sdf_model.encode_sdf(batch)
-            dims = (0, 2, 3)
+            dims = (0, 3)
             batch_sum = latent.sum(dim=dims)
             batch_sumsq = (latent ** 2).sum(dim=dims)
-            batch_count = int(latent.shape[0] * latent.shape[2] * latent.shape[3])
+            batch_count = int(latent.shape[0] * latent.shape[3])
             sum_c = batch_sum if sum_c is None else sum_c + batch_sum
             sumsq_c = batch_sumsq if sumsq_c is None else sumsq_c + batch_sumsq
             count += batch_count
@@ -517,8 +517,8 @@ def compute_latent_channel_stats(sdf_model, sdf_np, device: str, batch_size: int
 
 
 def attach_latent_channel_stats(sdf_model, mean: torch.Tensor, std: torch.Tensor):
-    sdf_model.latent_channel_mean = mean.view(1, -1, 1, 1)
-    sdf_model.latent_channel_std = std.view(1, -1, 1, 1)
+    sdf_model.latent_channel_mean = mean.unsqueeze(0).unsqueeze(-1)
+    sdf_model.latent_channel_std = std.unsqueeze(0).unsqueeze(-1)
 
 
 def normalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
