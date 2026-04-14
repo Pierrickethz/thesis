@@ -20,7 +20,6 @@ def main():
     for fraction in fractions:
         print(f"\nRunning isolated Kandidat 1 Bezier baseline fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
-        model.CACHE_DIR = str(pipeline.cache_dir_a)
         model.DEVICE = "auto"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
