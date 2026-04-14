@@ -141,8 +141,8 @@ class BezierAutoencoder(nn.Module):
         if not self.unrestricted:
             # Note: Persistent=False means that the buffer will be deleted from the model's state_dict when calling model.state_dict().
             # set the first and last control points to be the same:
-            self.register_buffer('cp_loop_point', torch.tensor(trailing_point, requires_grad=False).view(batch_size, 2, 1), persistent=False)
-            self.register_buffer('cp_loop_point_batch', torch.tensor(trailing_point, requires_grad=False).view(batch_size, 2, 1), persistent=False)
+            self.register_buffer('cp_loop_point', torch.tensor(trailing_point, requires_grad=False).view(1, 2, 1), persistent=False)
+            self.register_buffer('cp_loop_point_batch', torch.tensor(trailing_point, requires_grad=False).view(1, 2, 1), persistent=False)
 
         # kept the intvls parameter out of init in case we want to use it as a trainable parameter later
         self.bezier_decoder = BezierLayer(n_control_points=n_control_points, n_data_points=n_data_points)

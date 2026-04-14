@@ -5,6 +5,8 @@ import json
 import math
 import os
 import random
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,71 @@ def ensure_dir(path: Path) -> Path:
 def save_json(obj: Any, path: Path) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2)
+
+
+def try_git_info() -> dict[str, Any]:
+    def _run(args: list[str]) -> str | None:
+        try:
+            out = subprocess.check_output(args, cwd=ROOT, stderr=subprocess.DEVNULL, text=True)
+            return out.strip()
+        except Exception:
+            return None
+
+    return {
+        "commit": _run(["git", "rev-parse", "HEAD"]),
+        "branch": _run(["git", "rev-parse", "--abbrev-ref", "HEAD"]),
+        "status_short": _run(["git", "status", "--short"]),
+    }
+
+
+def capture_repro_bundle(run_root: Path) -> None:
+    repro_dir = ensure_dir(run_root / "repro")
+    shutil.copy2(Path(__file__), repro_dir / "overnight_bezier_sweep.py")
+    save_json(
+        {
+            "root": str(ROOT),
+            "device": DEVICE,
+            "default_batch_size": DEFAULT_BATCH_SIZE,
+            "global_seed": GLOBAL_SWEEP_SEED,
+            "counts": {
+                "ae": AE_SWEEP_COUNT,
+                "ddm": DDM_SWEEP_COUNT,
+                "seed": SEED_SWEEP_COUNT,
+            },
+            "wandb": {
+                "entity": WANDB_ENTITY,
+                "mode": WANDB_MODE,
+                "project_prefix": WANDB_PROJECT_PREFIX,
+                "group": WANDB_GROUP,
+                "projects": {
+                    "ae": AE_WANDB_PROJECT,
+                    "ddm": DDM_WANDB_PROJECT,
+                    "seed": SEED_WANDB_PROJECT,
+                },
+            },
+            "python": {
+                "version": os.sys.version,
+            },
+            "libraries": {
+                "torch": torch.__version__,
+                "numpy": np.__version__,
+                "pandas": pd.__version__,
+                "wandb": getattr(wandb, "__version__", None) if wandb is not None else None,
+            },
+            "env": {
+                "WANDB_ENTITY": os.environ.get("WANDB_ENTITY"),
+                "WANDB_MODE": os.environ.get("WANDB_MODE"),
+                "BEZIER_WANDB_PREFIX": os.environ.get("BEZIER_WANDB_PREFIX"),
+                "BEZIER_WANDB_GROUP": os.environ.get("BEZIER_WANDB_GROUP"),
+                "BEZIER_SWEEP_SEED": os.environ.get("BEZIER_SWEEP_SEED"),
+                "BEZIER_AE_SWEEP_COUNT": os.environ.get("BEZIER_AE_SWEEP_COUNT"),
+                "BEZIER_DDM_SWEEP_COUNT": os.environ.get("BEZIER_DDM_SWEEP_COUNT"),
+                "BEZIER_SEED_SWEEP_COUNT": os.environ.get("BEZIER_SEED_SWEEP_COUNT"),
+            },
+            "git": try_git_info(),
+        },
+        repro_dir / "repro_metadata.json",
+    )
 
 
 class StandardScaler:
@@ -596,6 +663,7 @@ def main():
     set_seed(GLOBAL_SWEEP_SEED)
     prepared = prepare_bezier_data()
     run_root = ensure_dir(OUTPUT_ROOT / "latest")
+    capture_repro_bundle(run_root)
     stage1_dir = ensure_dir(run_root / "stage1_ae")
     stage2_dir = ensure_dir(run_root / "stage2_ddm")
     stage3_dir = ensure_dir(run_root / "stage3_seed_refine")
