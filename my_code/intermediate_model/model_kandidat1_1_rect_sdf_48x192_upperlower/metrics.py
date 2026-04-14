@@ -590,6 +590,7 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
     final_target_mse_per_channel = []
     final_init_mse_per_channel = []
     forward_target_corr_per_channel = []
+    final_channel_stats = []
 
     for ch in range(n_channels):
         x0_ch = x0_all[:, ch]
@@ -609,12 +610,20 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
         final_target_mse_per_channel.append(float(np.mean((final_ch - target_ch) ** 2)))
         final_init_mse_per_channel.append(float(np.mean((final_ch - init_ch) ** 2)))
         forward_target_corr_per_channel.append(_safe_corrcoef_flat(xt_ch, target_ch))
+        final_channel_stats.append(
+            {
+                "channel": ch + 1,
+                "final_mean": float(np.mean(final_ch)),
+                "final_std": float(np.std(final_ch)),
+            }
+        )
 
     debug = {
         "n_debug_samples": int(sample_count),
         "t_debug": int(max(0, T - 1)),
         "forward_channel_stats": forward_channel_stats,
         "forward_target_corr_per_channel": forward_target_corr_per_channel,
+        "final_channel_stats": final_channel_stats,
         "final_target_mse_per_channel": final_target_mse_per_channel,
         "final_init_mse_per_channel": final_init_mse_per_channel,
         "mean_final_target_mse": float(np.mean(final_target_mse_per_channel)),
@@ -635,6 +644,13 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
     print(
         "[DEBUG] final-init mse per channel = "
         + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(final_init_mse_per_channel))
+    )
+    print(
+        "[DEBUG] final mean/std per channel = "
+        + ", ".join(
+            f"l{i+1}:({d['final_mean']:.3f},{d['final_std']:.3f})"
+            for i, d in enumerate(final_channel_stats)
+        )
     )
     print(
         f"[DEBUG] mean final-target mse={debug['mean_final_target_mse']:.4f} | "
