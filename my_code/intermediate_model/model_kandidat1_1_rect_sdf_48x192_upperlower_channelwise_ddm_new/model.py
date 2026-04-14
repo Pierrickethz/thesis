@@ -141,6 +141,7 @@ CHANNEL_FOCUS_WEIGHTS = [
     [1.0, 1.0, 1.0, 1.0, 1.0, 3.0],
 ]
 CHANNEL_FOCUS_NAMES = [f"l{i+1}" for i in range(len(CHANNEL_FOCUS_WEIGHTS))]
+CHANNEL_FOCUS_END_X = [2.6e-2, 2.6e-2, 2.6e-2, 2.6e-2, 2.0e-2, 2.6e-2]
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -572,10 +573,18 @@ def main(prepared):
         ae_test_metrics = evaluate_sdf_autoencoder(sdf_model, target_sdf_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / 'sdf_ae_test_metrics_a_new.json')
 
-        sampler = sampler2D_a.SpatialSampler_AoA_a_new(T=T, start_x=A_NEW_START_X, end_x=A_NEW_END_X, start_alpha=A_NEW_START_ALPHA, end_alpha=A_NEW_END_ALPHA, device=device)
         ddm_models = []
         ddm_histories = {}
         for channel_idx, focus_name in enumerate(CHANNEL_FOCUS_NAMES):
+            channel_end_x = CHANNEL_FOCUS_END_X[channel_idx]
+            sampler = sampler2D_a.SpatialSampler_AoA_a_new(
+                T=T,
+                start_x=A_NEW_START_X,
+                end_x=channel_end_x,
+                start_alpha=A_NEW_START_ALPHA,
+                end_alpha=A_NEW_END_ALPHA,
+                device=device,
+            )
             wrapper_unet = build_ddm_model(device)
             checkpoint_path = checkpoint_dir / f'model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}_{focus_name}.pt'
             history_path = checkpoint_dir / f'model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}_{focus_name}.json'
@@ -598,6 +607,7 @@ def main(prepared):
             {
                 k: {
                     'target_channel': i,
+                    'end_x': CHANNEL_FOCUS_END_X[i],
                     'history_json': f'training_history_{k}_a_new.json',
                 }
                 for i, k in enumerate(CHANNEL_FOCUS_NAMES)
@@ -640,6 +650,7 @@ def main(prepared):
             'alpha_loss_weight': ALPHA_LOSS_WEIGHT,
             'alpha_penalty_weight': ALPHA_PENALTY_WEIGHT,
             'channel_focus_names': CHANNEL_FOCUS_NAMES,
+            'channel_focus_end_x': CHANNEL_FOCUS_END_X,
             'channelwise_single_output': True,
             'source_ae_model_dirname': SOURCE_AE_MODEL_DIRNAME,
         }, output_dir / 'run_metadata.json')
