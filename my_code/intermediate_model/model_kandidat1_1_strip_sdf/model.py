@@ -1,0 +1,594 @@
+
+from __future__ import annotations
+import json
+import random
+import sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset, Subset
+
+if __package__:
+    from .components import strip_sdf, sampler1D_a, unet1D_a
+    from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from .plotting.plotting_a import (
+        plot_forward_diffusion_a_new,
+        plot_latent_chain_a_new,
+        plot_reverse_diffusion_a_new,
+        plot_strip_autoencoder_reconstructions,
+        plot_strip_test_samples,
+        plot_training_curves,
+        plot_true_vs_generated_airfoils_a_new,
+    )
+else:
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from components import strip_sdf, sampler1D_a, unet1D_a
+    from metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from plotting.plotting_a import (
+        plot_forward_diffusion_a_new,
+        plot_latent_chain_a_new,
+        plot_reverse_diffusion_a_new,
+        plot_strip_autoencoder_reconstructions,
+        plot_strip_test_samples,
+        plot_training_curves,
+        plot_true_vs_generated_airfoils_a_new,
+    )
+
+
+class Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+    def write(self, data):
+        for stream in self.streams:
+            stream.write(data); stream.flush()
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except Exception:
+        pass
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_json(obj, path: Path) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
+
+def load_json(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+DATA_DIR = None
+OUTPUT_DIR = None
+CHECKPOINT_DIR = None
+CACHE_DIR = None
+DEVICE = "auto"
+
+TRAIN_FRACTION = 100.0
+SEED = 42
+BATCH_SIZE = 32
+EPOCHS = 200
+LR = 5e-4
+N_STRIPS = 128
+T = 150
+FORWARD_PLOT_IDX = 222
+SAVE_TRAINING_PLOTS = False
+SAVE_DIFFUSION_PLOTS = True
+SAVE_AE_CHECKPOINT = True
+SAVE_DIFFUSION_CHECKPOINT = True
+
+CONDITIONING_MODE = "no_alpha_anywhere"
+ALPHA_LOSS_WEIGHT = 0.5
+ALPHA_PENALTY_WEIGHT = 1e-5
+RUN_TAG = "strip_sdf_no_alpha_anywhere_aw0p5_ap1e-05_T150_lr0p0005_ep200"
+MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
+A_NEW_START_X = 1e-4
+A_NEW_END_X = 7.5e-3
+A_NEW_START_ALPHA = 1e-5
+A_NEW_END_ALPHA = 1.5e-3
+
+STRIP_AE_LATENT_W = 32
+STRIP_AE_LATENT_CHANNELS = 4
+STRIP_AE_CHANNELS = (32, 64, 96)
+STRIP_AE_EPOCHS = 120
+STRIP_AE_BATCH_SIZE = 64
+STRIP_AE_LR = 1e-3
+STRIP_AE_CHECKPOINT_TAG = "strip128_latent32x4_v1"
+
+
+def resolve_data_dir(repo_root: Path, data_dir_arg):
+    if data_dir_arg is not None:
+        return resolve_path_arg(data_dir_arg, repo_root)
+    return (repo_root / "data" / "biased_data").resolve()
+
+
+def resolve_path_arg(path_arg, base_dir: Path) -> Path:
+    path = Path(path_arg).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
+
+
+class AirfoilPairConditionStripDataset(Dataset):
+    def __init__(self, init_airfoils_np, target_airfoils_np, conditions_np, init_strip_cache_path, target_strip_cache_path):
+        self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
+        self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
+        self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
+        self.init_strip_cache_path = Path(init_strip_cache_path)
+        self.target_strip_cache_path = Path(target_strip_cache_path)
+        self._init_strip_np = None
+        self._target_strip_np = None
+
+    def _ensure_open(self):
+        if self._init_strip_np is None:
+            self._init_strip_np = np.load(self.init_strip_cache_path, mmap_mode="r")
+        if self._target_strip_np is None:
+            self._target_strip_np = np.load(self.target_strip_cache_path, mmap_mode="r")
+
+    def __len__(self):
+        return int(self.conditions_np.shape[0])
+
+    def __getitem__(self, idx: int):
+        self._ensure_open()
+        x_init = torch.from_numpy(self.init_airfoils_np[idx].copy())
+        x_target = torch.from_numpy(self.target_airfoils_np[idx].copy())
+        c = torch.from_numpy(self.conditions_np[idx].copy())
+        init_strip = torch.from_numpy(np.asarray(self._init_strip_np[idx], dtype=np.float32))
+        target_strip = torch.from_numpy(np.asarray(self._target_strip_np[idx], dtype=np.float32))
+        return x_init, x_target, c, init_strip, target_strip
+
+
+class ConditioningModeWrapper(nn.Module):
+    def __init__(self, base_unet: nn.Module, conditioning_mode: str):
+        super().__init__()
+        self.base_unet = base_unet
+        self.conditioning_mode = conditioning_mode
+
+    def _transform(self, alpha, c):
+        alpha_in = alpha
+        c_in = c
+        if self.conditioning_mode in {"zero_alpha_in_c", "no_alpha_anywhere"} and c.shape[1] >= 4:
+            c_in = c.clone()
+            c_in[:, 3] = 0.0
+        if self.conditioning_mode in {"no_alpha_input", "no_alpha_anywhere"}:
+            alpha_in = torch.zeros_like(alpha)
+        return alpha_in, c_in
+
+    def forward(self, x, alpha, c, x0, t):
+        alpha_in, c_in = self._transform(alpha, c)
+        return self.base_unet(x, alpha_in, c_in, x0, t)
+
+
+def train_or_load_strip_autoencoder(strip_model, train_np, val_np, checkpoint_path: Path, history_path: Path, device: str, save_checkpoint: bool = True):
+    if checkpoint_path.exists():
+        print(f"Loading local strip AE checkpoint: {checkpoint_path}")
+        state_dict = torch.load(checkpoint_path, map_location=device)
+        strip_model.load_state_dict(state_dict)
+        history = load_json(history_path) if history_path.exists() else {"train": [], "val": []}
+        return strip_model, history
+    history = {"train": [], "val": []}
+    strip_model, history, _ = strip_sdf.SpatialStripAutoencoder.train_model(
+        model=strip_model,
+        sdf_train_np=train_np,
+        sdf_val_np=val_np,
+        epochs=STRIP_AE_EPOCHS,
+        batch_size=STRIP_AE_BATCH_SIZE,
+        lr=STRIP_AE_LR,
+        device=device,
+        grad_clip=1.0,
+        verbose_every=10,
+    )
+    if save_checkpoint:
+        torch.save(strip_model.state_dict(), checkpoint_path)
+        save_json(history, history_path)
+    return strip_model, history
+
+
+def evaluate_strip_autoencoder(strip_model, strip_np, device: str, batch_size: int = 128):
+    strip_model.eval()
+    mse_sum = mae_sum = 0.0
+    n_items = 0
+    valid_sum = 0.0
+    with torch.no_grad():
+        for start in range(0, len(strip_np), batch_size):
+            end = min(start + batch_size, len(strip_np))
+            batch = torch.from_numpy(np.asarray(strip_np[start:end], dtype=np.float32)).to(device)
+            latent = strip_model.encode_sdf(batch)
+            recon, _, _ = strip_model.decode_z(latent)
+            mse_sum += F.mse_loss(recon, batch, reduction="sum").item()
+            mae_sum += F.l1_loss(recon, batch, reduction="sum").item()
+            _, valid_mask = strip_sdf.strip_validity_rate(recon)
+            valid_sum += float(valid_mask.float().sum().item())
+            n_items += int(batch.shape[0])
+    num_values = n_items * int(np.prod(strip_np.shape[1:]))
+    return {
+        "recon_mse": float(mse_sum / num_values),
+        "recon_mae": float(mae_sum / num_values),
+        "recon_valid_strip_rate": float(valid_sum / n_items),
+        "n_test": int(n_items),
+    }
+
+
+def train_ddm_config(wrapper_unet, sampler, strip_model, train_loader, val_loader, device: str):
+    history = {
+        "train_total": [], "train_latent": [], "train_alpha": [],
+        "val_total": [], "val_latent": [], "val_alpha": [],
+    }
+    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
+
+    for epoch in range(1, EPOCHS + 1):
+        if epoch == 1:
+            print(epoch, end="")
+        else:
+            print(f",{epoch}", end="")
+        sys.stdout.flush()
+        wrapper_unet.train()
+        train_total = train_x = train_alpha = 0.0
+        n_train = 0
+
+        for _, _, c_batch, init_strip_batch, target_strip_batch in train_loader:
+            c_batch = c_batch.to(device).float()
+            init_strip_batch = init_strip_batch.to(device).float()
+            target_strip_batch = target_strip_batch.to(device).float()
+            with torch.no_grad():
+                x0_cond = strip_model.encode_sdf(init_strip_batch)
+                x_0 = strip_model.encode_sdf(target_strip_batch)
+            alpha_0 = c_batch[:, 3:4]
+
+            bs = c_batch.shape[0]
+            t = torch.randint(0, T, (bs,), device=device).long()
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+            alpha_noisy = alpha_noisy.view(bs, 1)
+            alpha_noise = alpha_noise.view(bs, 1)
+
+            x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            loss_x = F.mse_loss(x_noise_pred, x_noise)
+            loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+            alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+            total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+
+            opt.zero_grad()
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(wrapper_unet.parameters(), 1.0)
+            opt.step()
+
+            train_total += total_loss.item() * bs
+            train_x += loss_x.item() * bs
+            train_alpha += loss_alpha.item() * bs
+            n_train += bs
+
+        history["train_total"].append(train_total / n_train)
+        history["train_latent"].append(train_x / n_train)
+        history["train_alpha"].append(train_alpha / n_train)
+
+        wrapper_unet.eval()
+        val_total = val_x = val_alpha = 0.0
+        n_val = 0
+        with torch.no_grad():
+            for _, _, c_batch, init_strip_batch, target_strip_batch in val_loader:
+                c_batch = c_batch.to(device).float()
+                init_strip_batch = init_strip_batch.to(device).float()
+                target_strip_batch = target_strip_batch.to(device).float()
+                x0_cond = strip_model.encode_sdf(init_strip_batch)
+                x_0 = strip_model.encode_sdf(target_strip_batch)
+                alpha_0 = c_batch[:, 3:4]
+
+                bs = c_batch.shape[0]
+                t = torch.randint(0, T, (bs,), device=device).long()
+                x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+                alpha_noisy = alpha_noisy.view(bs, 1)
+                alpha_noise = alpha_noise.view(bs, 1)
+
+                x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                loss_x = F.mse_loss(x_noise_pred, x_noise)
+                loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+                alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+                total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+
+                val_total += total_loss.item() * bs
+                val_x += loss_x.item() * bs
+                val_alpha += loss_alpha.item() * bs
+                n_val += bs
+
+        history["val_total"].append(val_total / n_val)
+        history["val_latent"].append(val_x / n_val)
+        history["val_alpha"].append(val_alpha / n_val)
+    print()
+    return history
+
+
+def main(prepared):
+    script_path = Path(__file__).resolve()
+    repo_root = script_path.parents[3]
+    data_dir = resolve_data_dir(repo_root, DATA_DIR)
+    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_kandidat1_1_strip_sdf")
+    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "model_kandidat1_1_strip_sdf")
+    plot_dir = ensure_dir(output_dir / "plots")
+    strip_test_plot_dir = ensure_dir(plot_dir / "strip_test")
+    metrics_dir = ensure_dir(output_dir / "metrics")
+    log_path = output_dir / "run.log"
+    log_file = open(log_path, "w", encoding="utf-8")
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    sys.stdout = Tee(sys.__stdout__, log_file)
+    sys.stderr = Tee(sys.__stderr__, log_file)
+
+    try:
+        set_seed(SEED)
+        if DEVICE == "cpu":
+            device = "cpu"
+        elif DEVICE == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("Requested cuda but CUDA is not available.")
+            device = "cuda"
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        strip_to_airfoil_points_xy = strip_sdf.strip_to_airfoil_points_xy
+        init_airfoils_train_np = prepared["init_airfoils_train_np"]
+        target_airfoils_train_np = prepared["target_airfoils_train_np"]
+        init_airfoils_val_np = prepared["init_airfoils_val_np"]
+        target_airfoils_val_np = prepared["target_airfoils_val_np"]
+        init_airfoils_test_np = prepared["init_airfoils_test_np"]
+        target_airfoils_test_np = prepared["target_airfoils_test_np"]
+        c_train_np = prepared["c_train_np"]
+        c_val_np = prepared["c_val_np"]
+        c_test_np = prepared["c_test_np"]
+        spec = prepared["spec"]
+        spec_dict = prepared["spec_dict"]
+        cache_init_train = prepared["cache_init_train"]
+        cache_target_train = prepared["cache_target_train"]
+        cache_init_val = prepared["cache_init_val"]
+        cache_target_val = prepared["cache_target_val"]
+        cache_init_test = prepared["cache_init_test"]
+        cache_target_test = prepared["cache_target_test"]
+        pair_counts = prepared.get("pair_counts", {})
+
+        save_json(spec_dict, metrics_dir / "strip_spec_a_new.json")
+
+        train_dataset = AirfoilPairConditionStripDataset(init_airfoils_train_np, target_airfoils_train_np, c_train_np, cache_init_train, cache_target_train)
+        val_dataset = AirfoilPairConditionStripDataset(init_airfoils_val_np, target_airfoils_val_np, c_val_np, cache_init_val, cache_target_val)
+        test_dataset = AirfoilPairConditionStripDataset(init_airfoils_test_np, target_airfoils_test_np, c_test_np, cache_init_test, cache_target_test)
+
+        n_train_total = len(train_dataset)
+        n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
+        n_train_fraction = max(1, min(n_train_total, n_train_fraction))
+        train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
+        train_subset = Subset(train_dataset, train_idx)
+        loader_gen = torch.Generator()
+        loader_gen.manual_seed(SEED)
+
+        train_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, drop_last=len(train_subset) >= BATCH_SIZE, generator=loader_gen)
+        val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+
+        strip_model = strip_sdf.SpatialStripAutoencoder(
+            n_strips=N_STRIPS,
+            latent_channels=STRIP_AE_LATENT_CHANNELS,
+            latent_w=STRIP_AE_LATENT_W,
+            channels=STRIP_AE_CHANNELS,
+        ).to(device)
+
+        ae_root = ensure_dir(checkpoint_dir / "shared_ae")
+        ae_checkpoint_path = ae_root / f"strip_ae_{STRIP_AE_CHECKPOINT_TAG}.pt"
+        ae_history_path = ae_root / f"strip_ae_history_{STRIP_AE_CHECKPOINT_TAG}.json"
+
+        target_strip_train_np = np.load(cache_target_train, mmap_mode="r")
+        target_strip_val_np = np.load(cache_target_val, mmap_mode="r")
+        target_strip_test_np = np.load(cache_target_test, mmap_mode="r")
+
+        strip_model, ae_history = train_or_load_strip_autoencoder(
+            strip_model=strip_model,
+            train_np=target_strip_train_np,
+            val_np=target_strip_val_np,
+            checkpoint_path=ae_checkpoint_path,
+            history_path=ae_history_path,
+            device=device,
+            save_checkpoint=SAVE_AE_CHECKPOINT,
+        )
+        save_json(ae_history, metrics_dir / "strip_ae_history_a_new.json")
+        ae_test_metrics = evaluate_strip_autoencoder(strip_model, target_strip_test_np, device=device)
+        save_json(ae_test_metrics, metrics_dir / "strip_ae_test_metrics_a_new.json")
+
+        base_unet = unet1D_a.SpatialLatentUNetAoAInit_a_new(
+            latent_channels=STRIP_AE_LATENT_CHANNELS,
+            c_dim=4,
+            hid_dim=64,
+            time_dim=64,
+            cond_dim=32,
+        ).to(device)
+        unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
+
+        sampler = sampler1D_a.SpatialSampler_AoA_a_new(
+            T=T,
+            start_x=A_NEW_START_X,
+            end_x=A_NEW_END_X,
+            start_alpha=A_NEW_START_ALPHA,
+            end_alpha=A_NEW_END_ALPHA,
+            device=device,
+        )
+
+        checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
+        history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
+
+        history = train_ddm_config(unet, sampler, strip_model, train_loader, val_loader, device)
+        if SAVE_DIFFUSION_CHECKPOINT:
+            torch.save(unet.state_dict(), checkpoint_path)
+            save_json(history, history_path)
+        pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
+        save_json(history, metrics_dir / "training_history_a_new.json")
+
+        test_metrics = test_evaluation_latent_new(unet, sampler, strip_model, test_loader, device, T)
+        save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
+
+        if SAVE_TRAINING_PLOTS:
+            history_for_plot = {"train_total": history["train_total"], "val_total": history["val_total"]}
+            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_a_new.png")
+
+        block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
+            unet=unet,
+            sampler=sampler,
+            sdf_model=strip_model,
+            test_loader=test_loader,
+            device=device,
+            spec=spec,
+            strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+        )
+        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
+        save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
+        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+
+        if SAVE_DIFFUSION_PLOTS:
+            init_strip_val_for_plot = np.load(cache_init_val, mmap_mode="r")
+            target_strip_val_for_plot = np.load(cache_target_val, mmap_mode="r")
+            init_strip_test_for_plot = np.load(cache_init_test, mmap_mode="r")
+            target_strip_test_for_plot = np.load(cache_target_test, mmap_mode="r")
+
+            plot_strip_autoencoder_reconstructions(
+                strip_batch=target_strip_test_for_plot,
+                airfoil_xy_batch=target_airfoils_test_np,
+                sdf_model=strip_model,
+                spec=spec,
+                strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+                plot_dir=strip_test_plot_dir,
+                device=device,
+                filename="strip_ae_reconstructions_a_new.png",
+                seed=SEED,
+            )
+            plot_strip_test_samples(
+                strip_batch=target_strip_test_for_plot,
+                spec=spec,
+                strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+                plot_dir=strip_test_plot_dir,
+                n_samples=5,
+                seed=SEED,
+                prefix="target_strip_test_a_new",
+            )
+            plot_forward_diffusion_a_new(
+                target_sdf_val=target_strip_val_for_plot,
+                sdf_model=strip_model,
+                sampler=sampler,
+                spec=spec,
+                strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+                plot_dir=strip_test_plot_dir,
+                device=device,
+                filename="forward_diffusion_strip_a_new.png",
+                idx=min(FORWARD_PLOT_IDX, len(target_strip_val_for_plot) - 1),
+            )
+            plot_true_vs_generated_airfoils_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
+                init_sdf_test=init_strip_test_for_plot,
+                target_sdf_test=target_strip_test_for_plot,
+                c_test=c_test_np,
+                sdf_model=strip_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+                plot_dir=strip_test_plot_dir,
+                device=device,
+                filename="true_vs_generated_airfoils_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 139, 119, 42],
+            )
+            plot_latent_chain_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                init_sdf=init_strip_test_for_plot,
+                c_test=c_test_np,
+                sdf_model=strip_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+                plot_dir=strip_test_plot_dir,
+                device=device,
+                filename="latent_chain_a_new.png",
+                idx=min(FORWARD_PLOT_IDX, len(init_strip_test_for_plot) - 1),
+                seed=SEED,
+            )
+            plot_reverse_diffusion_a_new(
+                init_sdf_val=init_strip_val_for_plot,
+                target_sdf_val=target_strip_val_for_plot,
+                c_val=c_val_np,
+                sdf_model=strip_model,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                strip_to_airfoil_points_xy=strip_to_airfoil_points_xy,
+                plot_dir=strip_test_plot_dir,
+                device=device,
+                filename="reverse_diffusion_strip_a_new.png",
+                idx=min(FORWARD_PLOT_IDX, len(init_strip_val_for_plot) - 1),
+            )
+
+        save_json(
+            {
+                "data_dir": str(data_dir),
+                "train_fraction": TRAIN_FRACTION,
+                "n_train_fraction": n_train_fraction,
+                "checkpoint_path": str(checkpoint_path),
+                "ae_checkpoint_path": str(ae_checkpoint_path),
+                "cache_init_train": str(cache_init_train),
+                "cache_target_train": str(cache_target_train),
+                "cache_init_val": str(cache_init_val),
+                "cache_target_val": str(cache_target_val),
+                "cache_init_test": str(cache_init_test),
+                "cache_target_test": str(cache_target_test),
+                "pair_counts": pair_counts,
+                "seed": SEED,
+                "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
+                "latent_shape": [STRIP_AE_LATENT_CHANNELS, STRIP_AE_LATENT_W],
+                "start_x": A_NEW_START_X,
+                "end_x": A_NEW_END_X,
+                "start_alpha": A_NEW_START_ALPHA,
+                "end_alpha": A_NEW_END_ALPHA,
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+            },
+            output_dir / "run_metadata.json",
+        )
+        save_json(
+            {
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "T": T,
+                "end_x": A_NEW_END_X,
+                "lr": LR,
+                "epochs": EPOCHS,
+                "run_tag": RUN_TAG,
+                "representation": "strip_sdf",
+            },
+            output_dir / "ddm_run_config.json",
+        )
+    finally:
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+        log_file.close()

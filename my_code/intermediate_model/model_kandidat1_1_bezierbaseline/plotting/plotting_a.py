@@ -4,6 +4,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
+try:
+    if __package__:
+        from ..metrics import canonicalize_airfoil_loop
+    else:
+        raise ImportError
+except Exception:
+    try:
+        from metrics import canonicalize_airfoil_loop
+    except Exception:
+        canonicalize_airfoil_loop = None
+
 
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
@@ -25,6 +36,10 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.5):
     if pts is None:
         ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
     else:
+        if canonicalize_airfoil_loop is not None and pts.shape[1] >= 8:
+            canon = canonicalize_airfoil_loop(pts)
+            if canon is not None:
+                pts = canon
         ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
