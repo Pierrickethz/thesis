@@ -1004,13 +1004,6 @@ class SpatialSDFAutoencoder(nn.Module):
                 else:
                     scheduler.step()
 
-            if ep == 1 or ep % verbose_every == 0 or ep == epochs:
-                print(
-                    f"Epoch {ep:4d} | train {history['train'][-1]:.6e} | "
-                    f"val {history['val'][-1]:.6e} | base {history['val_base'][-1]:.6e} | "
-                    f"near0 {history['val_near_zero'][-1]:.6e} | branch {history['val_branch'][-1]:.6e}"
-                )
-
             effective_early_stopping_patience = None
             if early_stopping_patience is not None:
                 effective_early_stopping_patience = max(1, int(early_stopping_patience) * 4)

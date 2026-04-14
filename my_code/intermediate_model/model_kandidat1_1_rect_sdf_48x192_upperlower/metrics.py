@@ -4,6 +4,16 @@ import torch
 import torch.nn.functional as F
 
 
+def _safe_corrcoef_flat(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=np.float32).reshape(-1)
+    b = np.asarray(b, dtype=np.float32).reshape(-1)
+    if a.size == 0 or b.size == 0:
+        return float("nan")
+    if np.std(a) < 1e-8 or np.std(b) < 1e-8:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def _normalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
     mean = getattr(sdf_model, "latent_channel_mean", None)
     std = getattr(sdf_model, "latent_channel_std", None)
@@ -518,3 +528,116 @@ def evaluate_block_a_latent_new(unet, sampler, sdf_model, test_loader, device: s
         f"bias={metrics['aoa_bias']:.3f}, corr={metrics['aoa_corr']:.3f}"
     )
     return metrics, pd.DataFrame(rows)
+
+
+def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str, T: int, max_samples: int = 64):
+    unet.eval()
+    sdf_model.eval()
+
+    x0_chunks = []
+    xt_chunks = []
+    init_chunks = []
+    final_chunks = []
+    target_chunks = []
+    sample_count = 0
+
+    with torch.no_grad():
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
+            c_batch = c_batch.to(device).float()
+            init_sdf_batch = init_sdf_batch.to(device).float()
+            target_sdf_batch = target_sdf_batch.to(device).float()
+
+            init_latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(init_sdf_batch))
+            target_latent = _normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
+
+            bs = min(int(c_batch.shape[0]), max_samples - sample_count)
+            if bs <= 0:
+                break
+
+            init_latent = init_latent[:bs]
+            target_latent = target_latent[:bs]
+            c_batch = c_batch[:bs]
+            alpha_0 = c_batch[:, 3:4]
+            t = torch.full((bs,), max(0, T - 1), device=device, dtype=torch.long)
+
+            x_t, _ = sampler.schedule_x.forward_diffusion_sample(target_latent, t)
+            alpha_t, _ = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+            alpha_t = alpha_t.view(bs, 1)
+
+            final_latent, _ = sampler.sample(model=unet, x0_cond=init_latent, c=c_batch)
+
+            x0_chunks.append(target_latent.detach().cpu())
+            xt_chunks.append(x_t.detach().cpu())
+            init_chunks.append(init_latent.detach().cpu())
+            final_chunks.append(final_latent.detach().cpu())
+            target_chunks.append(target_latent.detach().cpu())
+            sample_count += bs
+
+            if sample_count >= max_samples:
+                break
+
+    if sample_count == 0:
+        return {"n_debug_samples": 0}
+
+    x0_all = torch.cat(x0_chunks, dim=0).numpy()
+    xt_all = torch.cat(xt_chunks, dim=0).numpy()
+    init_all = torch.cat(init_chunks, dim=0).numpy()
+    final_all = torch.cat(final_chunks, dim=0).numpy()
+    target_all = torch.cat(target_chunks, dim=0).numpy()
+
+    n_channels = int(target_all.shape[1])
+    forward_channel_stats = []
+    final_target_mse_per_channel = []
+    final_init_mse_per_channel = []
+    forward_target_corr_per_channel = []
+
+    for ch in range(n_channels):
+        x0_ch = x0_all[:, ch]
+        xt_ch = xt_all[:, ch]
+        init_ch = init_all[:, ch]
+        final_ch = final_all[:, ch]
+        target_ch = target_all[:, ch]
+        forward_channel_stats.append(
+            {
+                "channel": ch + 1,
+                "target_mean": float(np.mean(x0_ch)),
+                "target_std": float(np.std(x0_ch)),
+                "forward_T_mean": float(np.mean(xt_ch)),
+                "forward_T_std": float(np.std(xt_ch)),
+            }
+        )
+        final_target_mse_per_channel.append(float(np.mean((final_ch - target_ch) ** 2)))
+        final_init_mse_per_channel.append(float(np.mean((final_ch - init_ch) ** 2)))
+        forward_target_corr_per_channel.append(_safe_corrcoef_flat(xt_ch, target_ch))
+
+    debug = {
+        "n_debug_samples": int(sample_count),
+        "t_debug": int(max(0, T - 1)),
+        "forward_channel_stats": forward_channel_stats,
+        "forward_target_corr_per_channel": forward_target_corr_per_channel,
+        "final_target_mse_per_channel": final_target_mse_per_channel,
+        "final_init_mse_per_channel": final_init_mse_per_channel,
+        "mean_final_target_mse": float(np.mean(final_target_mse_per_channel)),
+        "mean_final_init_mse": float(np.mean(final_init_mse_per_channel)),
+    }
+    print(
+        "[DEBUG] forward@T std per channel = "
+        + ", ".join(f"l{i+1}:{d['forward_T_std']:.3f}" for i, d in enumerate(forward_channel_stats))
+    )
+    print(
+        "[DEBUG] forward@T corr(target) per channel = "
+        + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(forward_target_corr_per_channel))
+    )
+    print(
+        "[DEBUG] final-target mse per channel = "
+        + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(final_target_mse_per_channel))
+    )
+    print(
+        "[DEBUG] final-init mse per channel = "
+        + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(final_init_mse_per_channel))
+    )
+    print(
+        f"[DEBUG] mean final-target mse={debug['mean_final_target_mse']:.4f} | "
+        f"mean final-init mse={debug['mean_final_init_mse']:.4f}"
+    )
+    return debug

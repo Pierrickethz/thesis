@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 if __package__:
     from .components import SDF, sampler2D_a, unet2D_a
-    from .metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from .metrics import evaluate_block_a_latent_new, latent_debug_diagnostics, test_evaluation_latent_new
     from .plotting.plotting_a import (
         plot_forward_diffusion_a_new,
         plot_latent_chain_a_new,
@@ -29,7 +29,7 @@ else:
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
     from components import SDF, sampler2D_a, unet2D_a
-    from metrics import evaluate_block_a_latent_new, test_evaluation_latent_new
+    from metrics import evaluate_block_a_latent_new, latent_debug_diagnostics, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_forward_diffusion_a_new,
         plot_latent_chain_a_new,
@@ -97,7 +97,7 @@ EPOCHS = 200
 LR = 4e-4
 H = 48
 W = 192
-T = 200
+T = 300
 CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
@@ -111,7 +111,7 @@ SAVE_DIFFUSION_CHECKPOINT = True
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T200_endx0p0140_lr4e-4_ep200_upperlower_curve_branch"
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p0140_lr4e-4_ep200_upperlower_curve_branch"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1.4e-2
@@ -356,11 +356,6 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
 
     for epoch in range(1, EPOCHS + 1):
-        if epoch == 1:
-            print(epoch, end="")
-        else:
-            print(f",{epoch}", end="")
-        sys.stdout.flush()
         wrapper_unet.train()
 
         train_total = 0.0
@@ -442,7 +437,17 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
 
-    print()
+        if epoch == 1 or epoch % 25 == 0 or epoch == EPOCHS:
+            print(
+                f"[DDM] epoch={epoch:03d} "
+                f"train_total={history['train_total'][-1]:.6e} "
+                f"val_total={history['val_total'][-1]:.6e} "
+                f"train_latent={history['train_latent'][-1]:.6e} "
+                f"val_latent={history['val_latent'][-1]:.6e} "
+                f"train_alpha={history['train_alpha'][-1]:.6e} "
+                f"val_alpha={history['val_alpha'][-1]:.6e}"
+            )
+
     return history
 
 
@@ -595,6 +600,8 @@ def main(prepared):
 
         test_metrics = test_evaluation_latent_new(unet, sampler, sdf_model, test_loader, device, T)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
+        debug_metrics = latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device, T)
+        save_json(debug_metrics, metrics_dir / "latent_debug_a_new.json")
 
         if SAVE_TRAINING_PLOTS:
             history_for_plot = {"train_total": history["train_total"], "val_total": history["val_total"]}
