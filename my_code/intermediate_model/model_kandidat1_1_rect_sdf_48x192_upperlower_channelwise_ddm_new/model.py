@@ -141,7 +141,7 @@ CHANNEL_FOCUS_WEIGHTS = [
     [1.0, 1.0, 1.0, 1.0, 1.0, 3.0],
 ]
 CHANNEL_FOCUS_NAMES = [f"l{i+1}" for i in range(len(CHANNEL_FOCUS_WEIGHTS))]
-CHANNEL_FOCUS_END_X = [2.6e-2, 2.6e-2, 2.6e-2, 2.6e-2, 2.0e-2, 2.6e-2]
+CHANNEL_FOCUS_END_X = [4.5e-2, 4.5e-2, 4.5e-2, 4.5e-2, 3.0e-2, 4.5e-2]
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
