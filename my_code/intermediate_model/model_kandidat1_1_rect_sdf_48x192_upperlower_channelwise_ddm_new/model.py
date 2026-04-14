@@ -95,6 +95,7 @@ BATCH_SIZE = 32
 EPOCHS = 200
 LR = 4e-4
 WEIGHT_DECAY = 1e-5
+DDM_HID_DIM = 32
 H = 48
 W = 192
 T = 300
@@ -536,7 +537,7 @@ def build_ddm_model(device: str):
     base_unet = SpatialLatentUNetAoAInitChannelwise(
         latent_channels=SDF_AE_LATENT_CHANNELS,
         c_dim=4,
-        hid_dim=64,
+        hid_dim=DDM_HID_DIM,
         time_dim=64,
         cond_dim=32,
     ).to(device)
@@ -787,6 +788,7 @@ def main(prepared):
             'channel_focus_names': CHANNEL_FOCUS_NAMES,
             'channel_focus_end_x': CHANNEL_FOCUS_END_X,
             'ddm_dropout': DDM_DROPOUT,
+            'ddm_hid_dim': DDM_HID_DIM,
             'weight_decay': WEIGHT_DECAY,
             'channel_seed_offset': CHANNEL_SEED_OFFSET,
             'channelwise_single_output': True,
