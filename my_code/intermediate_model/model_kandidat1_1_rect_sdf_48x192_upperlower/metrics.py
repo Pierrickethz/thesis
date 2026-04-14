@@ -629,6 +629,26 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
         "mean_final_target_mse": float(np.mean(final_target_mse_per_channel)),
         "mean_final_init_mse": float(np.mean(final_init_mse_per_channel)),
     }
+    l1_x0 = x0_all[:, 0]
+    l1_xt = xt_all[:, 0]
+    l1_init = init_all[:, 0]
+    l1_final = final_all[:, 0]
+    l1_target = target_all[:, 0]
+    debug["l1_debug"] = {
+        "target_mean": float(np.mean(l1_target)),
+        "target_std": float(np.std(l1_target)),
+        "forward_T_mean": float(np.mean(l1_xt)),
+        "forward_T_std": float(np.std(l1_xt)),
+        "forward_target_corr": _safe_corrcoef_flat(l1_xt, l1_target),
+        "forward_init_corr": _safe_corrcoef_flat(l1_xt, l1_init),
+        "final_mean": float(np.mean(l1_final)),
+        "final_std": float(np.std(l1_final)),
+        "final_target_mse": float(np.mean((l1_final - l1_target) ** 2)),
+        "final_init_mse": float(np.mean((l1_final - l1_init) ** 2)),
+        "final_target_corr": _safe_corrcoef_flat(l1_final, l1_target),
+        "final_init_corr": _safe_corrcoef_flat(l1_final, l1_init),
+        "init_target_mse": float(np.mean((l1_init - l1_target) ** 2)),
+    }
     print(
         "[DEBUG] forward@T std per channel = "
         + ", ".join(f"l{i+1}:{d['forward_T_std']:.3f}" for i, d in enumerate(forward_channel_stats))
@@ -655,5 +675,16 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
     print(
         f"[DEBUG] mean final-target mse={debug['mean_final_target_mse']:.4f} | "
         f"mean final-init mse={debug['mean_final_init_mse']:.4f}"
+    )
+    print(
+        "[DEBUG][l1] "
+        f"forward_corr_target={debug['l1_debug']['forward_target_corr']:.3f} "
+        f"forward_corr_init={debug['l1_debug']['forward_init_corr']:.3f} "
+        f"final_target_mse={debug['l1_debug']['final_target_mse']:.4f} "
+        f"final_init_mse={debug['l1_debug']['final_init_mse']:.4f} "
+        f"final_corr_target={debug['l1_debug']['final_target_corr']:.3f} "
+        f"final_corr_init={debug['l1_debug']['final_init_corr']:.3f} "
+        f"final_mean={debug['l1_debug']['final_mean']:.3f} "
+        f"final_std={debug['l1_debug']['final_std']:.3f}"
     )
     return debug
