@@ -114,10 +114,10 @@ CHANNEL_SEED_OFFSET = 1000
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p0500_lr4e-4_ep200_upperlower_curve_branch_channelwise_rownorm"
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T300_endx0p4000_lr4e-4_ep200_upperlower_curve_branch_channelwise_rownorm"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 5.0e-2
+A_NEW_END_X = 4.0e-1
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
@@ -145,7 +145,7 @@ CHANNEL_FOCUS_WEIGHTS = [
     [1.0, 1.0, 1.0, 1.0, 1.0, 3.0],
 ]
 CHANNEL_FOCUS_NAMES = [f"l{i+1}" for i in range(len(CHANNEL_FOCUS_WEIGHTS))]
-CHANNEL_FOCUS_END_X = [5.0e-2, 5.0e-2, 5.0e-2, 5.0e-2, 5.0e-2, 5.0e-2]
+CHANNEL_FOCUS_END_X = [4.0e-1, 4.0e-1, 4.0e-1, 4.0e-1, 4.0e-1, 4.0e-1]
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
@@ -767,10 +767,52 @@ def main(prepared):
             target_sdf_test_for_plot = np.load(cache_target_test, mmap_mode='r')
             plot_sdf_autoencoder_reconstructions(target_sdf_test_for_plot, sdf_model, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'sdf_ae_reconstructions_a_new.png', seed=SEED)
             plot_sdf_test_samples(target_sdf_test_for_plot, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, n_samples=5, seed=SEED, prefix='target_sdf_test_a_new')
-            plot_forward_diffusion_a_new(target_sdf_val_for_plot, sdf_model, ensemble_sampler, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'forward_diffusion_sdf_a_new.png', idx=FORWARD_PLOT_IDX)
+            plot_forward_diffusion_a_new(
+                target_sdf_val_for_plot,
+                sdf_model,
+                ensemble_sampler,
+                spec,
+                sdf_to_airfoil_points_xy,
+                sdf_test_plot_dir,
+                device,
+                'forward_diffusion_sdf_a_new.png',
+                idx=FORWARD_PLOT_IDX,
+                snapshot_steps=(0, 50, 150, 250, 300),
+            )
             plot_true_vs_generated_airfoils_a_new(init_sdf_test_for_plot, target_sdf_test_for_plot, c_test_np, sdf_model, ensemble_sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'true_vs_generated_airfoils_a_new.png', seed=SEED, selected_indices=[108, 67, 139, 119, 42])
-            plot_latent_chain_a_new(init_airfoils_test_np, init_sdf_test_for_plot, target_sdf_test_for_plot, c_test_np, sdf_model, ensemble_sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'latent_chain_a_new.png', idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot)-1), seed=SEED)
-            plot_reverse_diffusion_a_new(init_sdf_val_for_plot, target_sdf_val_for_plot, c_val_np, sdf_model, ensemble_sampler, ensemble_unet, spec, sdf_to_airfoil_points_xy, sdf_test_plot_dir, device, 'reverse_diffusion_sdf_a_new.png', idx=FORWARD_PLOT_IDX)
+            plot_latent_chain_a_new(
+                init_airfoils_test_np,
+                init_sdf_test_for_plot,
+                target_sdf_test_for_plot,
+                c_test_np,
+                sdf_model,
+                ensemble_sampler,
+                ensemble_unet,
+                spec,
+                sdf_to_airfoil_points_xy,
+                sdf_test_plot_dir,
+                device,
+                'latent_chain_a_new.png',
+                idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot)-1),
+                forward_steps=(0, 50, 150, 250, 300),
+                reverse_steps=(300, 250, 150, 50, 0),
+                seed=SEED,
+            )
+            plot_reverse_diffusion_a_new(
+                init_sdf_val_for_plot,
+                target_sdf_val_for_plot,
+                c_val_np,
+                sdf_model,
+                ensemble_sampler,
+                ensemble_unet,
+                spec,
+                sdf_to_airfoil_points_xy,
+                sdf_test_plot_dir,
+                device,
+                'reverse_diffusion_sdf_a_new.png',
+                idx=FORWARD_PLOT_IDX,
+                snapshot_steps=(300, 250, 150, 50, 0),
+            )
 
         save_json({
             'train_fraction': TRAIN_FRACTION,
