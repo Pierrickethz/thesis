@@ -21,13 +21,14 @@ def time_embed(t, dim, device=None):
 
 
 class ConditionalResBlock2D(nn.Module):
-    def __init__(self, in_ch, out_ch, emb_dim, cond_dim):
+    def __init__(self, in_ch, out_ch, emb_dim, cond_dim, dropout_p: float = 0.0):
         super().__init__()
         self.conv1 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
         self.conv2 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1)
         self.norm1 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
         self.norm2 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
         self.act = nn.GELU()
+        self.dropout = nn.Dropout2d(p=dropout_p) if dropout_p > 0.0 else nn.Identity()
         self.emb_proj = nn.Linear(emb_dim, out_ch)
         self.cond_proj = nn.Linear(cond_dim, out_ch)
         self.skip = nn.Conv2d(in_ch, out_ch, kernel_size=1) if in_ch != out_ch else nn.Identity()
@@ -39,9 +40,11 @@ class ConditionalResBlock2D(nn.Module):
         h = self.conv1(x)
         h = self.norm1(h + cond_bias)
         h = self.act(h)
+        h = self.dropout(h)
         h = self.conv2(h)
         h = self.norm2(h + cond_bias)
         h = self.act(h)
+        h = self.dropout(h)
         return h + self.skip(x)
 
 

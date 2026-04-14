@@ -94,6 +94,7 @@ SEED = 42
 BATCH_SIZE = 32
 EPOCHS = 200
 LR = 4e-4
+WEIGHT_DECAY = 1e-5
 H = 48
 W = 192
 T = 300
@@ -106,6 +107,8 @@ SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
 SAVE_AE_CHECKPOINT = True
 SAVE_DIFFUSION_CHECKPOINT = True
+DDM_DROPOUT = 0.08
+CHANNEL_SEED_OFFSET = 1000
 
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
@@ -226,13 +229,13 @@ class SpatialLatentUNetAoAInitChannelwise(nn.Module):
         block_cond_dim = cond_dim * 2
 
         self.in_conv = nn.Conv2d(in_ch, hid_dim, kernel_size=3, padding=1)
-        self.down1 = unet2D_a.ConditionalResBlock2D(hid_dim, hid_dim, hid_dim, block_cond_dim)
+        self.down1 = unet2D_a.ConditionalResBlock2D(hid_dim, hid_dim, hid_dim, block_cond_dim, dropout_p=DDM_DROPOUT)
         self.pool1 = nn.AvgPool2d(2)
-        self.down2 = unet2D_a.ConditionalResBlock2D(hid_dim, hid_dim * 2, hid_dim, block_cond_dim)
+        self.down2 = unet2D_a.ConditionalResBlock2D(hid_dim, hid_dim * 2, hid_dim, block_cond_dim, dropout_p=DDM_DROPOUT)
         self.pool2 = nn.AvgPool2d(2)
-        self.mid = unet2D_a.ConditionalResBlock2D(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim)
-        self.dec2 = unet2D_a.ConditionalResBlock2D(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
-        self.dec1 = unet2D_a.ConditionalResBlock2D(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
+        self.mid = unet2D_a.ConditionalResBlock2D(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim, dropout_p=DDM_DROPOUT)
+        self.dec2 = unet2D_a.ConditionalResBlock2D(hid_dim * 4, hid_dim, hid_dim, block_cond_dim, dropout_p=DDM_DROPOUT)
+        self.dec1 = unet2D_a.ConditionalResBlock2D(hid_dim * 2, hid_dim, hid_dim, block_cond_dim, dropout_p=DDM_DROPOUT)
 
         self.latent_head = nn.Sequential(
             nn.Conv2d(hid_dim, hid_dim, kernel_size=3, padding=1),
@@ -545,7 +548,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         'train_total': [], 'train_latent': [], 'train_alpha': [],
         'val_total': [], 'val_latent': [], 'val_alpha': [],
     }
-    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
+    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     for epoch in range(1, EPOCHS + 1):
         wrapper_unet.train()
         train_total = train_x = train_alpha = 0.0
@@ -694,6 +697,17 @@ def main(prepared):
         ddm_histories = {}
         channel_samplers = []
         for channel_idx, focus_name in enumerate(CHANNEL_FOCUS_NAMES):
+            channel_seed = SEED + CHANNEL_SEED_OFFSET + channel_idx
+            set_seed(channel_seed)
+            train_generator = torch.Generator()
+            train_generator.manual_seed(channel_seed)
+            train_loader = DataLoader(
+                train_subset,
+                batch_size=BATCH_SIZE,
+                shuffle=True,
+                drop_last=len(train_subset) >= BATCH_SIZE,
+                generator=train_generator,
+            )
             channel_end_x = CHANNEL_FOCUS_END_X[channel_idx]
             sampler = sampler2D_a.SpatialSampler_AoA_a_new(
                 T=T,
@@ -728,6 +742,7 @@ def main(prepared):
                 k: {
                     'target_channel': i,
                     'end_x': CHANNEL_FOCUS_END_X[i],
+                    'seed': SEED + CHANNEL_SEED_OFFSET + i,
                     'history_json': f'training_history_{k}_a_new.json',
                 }
                 for i, k in enumerate(CHANNEL_FOCUS_NAMES)
@@ -771,6 +786,9 @@ def main(prepared):
             'alpha_penalty_weight': ALPHA_PENALTY_WEIGHT,
             'channel_focus_names': CHANNEL_FOCUS_NAMES,
             'channel_focus_end_x': CHANNEL_FOCUS_END_X,
+            'ddm_dropout': DDM_DROPOUT,
+            'weight_decay': WEIGHT_DECAY,
+            'channel_seed_offset': CHANNEL_SEED_OFFSET,
             'channelwise_single_output': True,
             'source_ae_model_dirname': SOURCE_AE_MODEL_DIRNAME,
         }, output_dir / 'run_metadata.json')
