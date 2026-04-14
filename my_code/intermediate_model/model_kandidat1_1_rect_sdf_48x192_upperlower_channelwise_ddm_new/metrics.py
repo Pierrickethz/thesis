@@ -697,6 +697,13 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
         "final_target_corr": _safe_corrcoef_flat(l1_final, l1_target),
         "final_init_corr": _safe_corrcoef_flat(l1_final, l1_init),
         "init_target_mse": float(np.mean((l1_init - l1_target) ** 2)),
+        "target_row_means": np.mean(l1_target, axis=(0, 2)).astype(np.float32).tolist(),
+        "forward_row_means": np.mean(l1_xt, axis=(0, 2)).astype(np.float32).tolist(),
+        "init_row_means": np.mean(l1_init, axis=(0, 2)).astype(np.float32).tolist(),
+        "final_row_means": np.mean(l1_final, axis=(0, 2)).astype(np.float32).tolist(),
+        "target_row_stds": np.std(l1_target, axis=(0, 2)).astype(np.float32).tolist(),
+        "forward_row_stds": np.std(l1_xt, axis=(0, 2)).astype(np.float32).tolist(),
+        "final_row_stds": np.std(l1_final, axis=(0, 2)).astype(np.float32).tolist(),
     }
     print(
         "[DEBUG] forward@T std per channel = "
@@ -775,5 +782,18 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
         f"final_corr_init={debug['l1_debug']['final_init_corr']:.3f} "
         f"final_mean={debug['l1_debug']['final_mean']:.3f} "
         f"final_std={debug['l1_debug']['final_std']:.3f}"
+    )
+    print(
+        "[DEBUG][l1 rows mean] "
+        f"target={np.array2string(np.asarray(debug['l1_debug']['target_row_means']), precision=3)} "
+        f"forward={np.array2string(np.asarray(debug['l1_debug']['forward_row_means']), precision=3)} "
+        f"init={np.array2string(np.asarray(debug['l1_debug']['init_row_means']), precision=3)} "
+        f"final={np.array2string(np.asarray(debug['l1_debug']['final_row_means']), precision=3)}"
+    )
+    print(
+        "[DEBUG][l1 rows std] "
+        f"target={np.array2string(np.asarray(debug['l1_debug']['target_row_stds']), precision=3)} "
+        f"forward={np.array2string(np.asarray(debug['l1_debug']['forward_row_stds']), precision=3)} "
+        f"final={np.array2string(np.asarray(debug['l1_debug']['final_row_stds']), precision=3)}"
     )
     return debug
