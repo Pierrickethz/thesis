@@ -111,10 +111,10 @@ SAVE_DIFFUSION_CHECKPOINT = True
 CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_PENALTY_WEIGHT = 0.0
-RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0090_lr4e-4_ep200_upperlower"
+RUN_TAG = "no_alpha_anywhere_aw0p5_ap0p0_T150_endx0p0120_lr4e-4_ep200_upperlower"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 9.0e-3
+A_NEW_END_X = 1.2e-2
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 
