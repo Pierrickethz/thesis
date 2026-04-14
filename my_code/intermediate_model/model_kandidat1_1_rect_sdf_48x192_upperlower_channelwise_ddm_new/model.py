@@ -187,6 +187,129 @@ class ConditioningModeWrapper(nn.Module):
         return self.base_unet(x, alpha_in, c_in, x0, t)
 
 
+class SpatialLatentUNetAoAInitChannelwise(nn.Module):
+    def __init__(
+        self,
+        latent_channels: int,
+        c_dim: int = 4,
+        hid_dim: int = 64,
+        time_dim: int = 64,
+        cond_dim: int = 32,
+    ):
+        super().__init__()
+        self.latent_channels = latent_channels
+        self.time_dim = time_dim
+        self.cond_dim = cond_dim
+
+        self.c_mlp = nn.Sequential(
+            nn.Linear(c_dim, cond_dim),
+            nn.GELU(),
+            nn.Linear(cond_dim, cond_dim),
+            nn.GELU(),
+        )
+        self.alpha_mlp = nn.Sequential(
+            nn.Linear(1, cond_dim),
+            nn.GELU(),
+            nn.Linear(cond_dim, cond_dim),
+            nn.GELU(),
+        )
+        self.emb_mlp = nn.Sequential(
+            nn.Linear(time_dim + cond_dim, hid_dim),
+            nn.GELU(),
+            nn.Linear(hid_dim, hid_dim),
+            nn.GELU(),
+        )
+
+        in_ch = 1 + latent_channels + 1 + cond_dim
+        block_cond_dim = cond_dim * 2
+
+        self.in_conv = nn.Conv2d(in_ch, hid_dim, kernel_size=3, padding=1)
+        self.down1 = unet2D_a.ConditionalResBlock2D(hid_dim, hid_dim, hid_dim, block_cond_dim)
+        self.pool1 = nn.AvgPool2d(2)
+        self.down2 = unet2D_a.ConditionalResBlock2D(hid_dim, hid_dim * 2, hid_dim, block_cond_dim)
+        self.pool2 = nn.AvgPool2d(2)
+        self.mid = unet2D_a.ConditionalResBlock2D(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim)
+        self.dec2 = unet2D_a.ConditionalResBlock2D(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
+        self.dec1 = unet2D_a.ConditionalResBlock2D(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
+
+        self.latent_head = nn.Sequential(
+            nn.Conv2d(hid_dim, hid_dim, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hid_dim, 1, kernel_size=1),
+        )
+        self.alpha_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(hid_dim, hid_dim // 2),
+            nn.GELU(),
+            nn.Linear(hid_dim // 2, 1),
+        )
+
+    def forward(self, x, alpha, c, x0, t):
+        if x.ndim != 4 or x.shape[1] != 1:
+            raise ValueError(f"Expected x with shape [B,1,H,W], got {tuple(x.shape)}")
+        if x0.ndim != 4 or x0.shape[1] != self.latent_channels:
+            raise ValueError(
+                f"Expected x0 with shape [B,{self.latent_channels},H,W], got {tuple(x0.shape)}"
+            )
+        if x.shape[0] != x0.shape[0] or x.shape[-2:] != x0.shape[-2:]:
+            raise ValueError(f"x and x0 must align spatially, got {tuple(x.shape)} and {tuple(x0.shape)}")
+
+        bsz, _, h, w = x.shape
+        t_emb = unet2D_a.time_embed(t, self.time_dim, device=x.device)
+        c_emb = self.c_mlp(c)
+        alpha_emb = self.alpha_mlp(alpha.view(bsz, 1))
+        cond_vec = torch.cat([c_emb, alpha_emb], dim=1)
+        emb = self.emb_mlp(torch.cat([t_emb, c_emb], dim=1))
+
+        alpha_map = alpha.view(bsz, 1, 1, 1).expand(bsz, 1, h, w)
+        c_map = c_emb.unsqueeze(-1).unsqueeze(-1).expand(bsz, self.cond_dim, h, w)
+
+        h1 = torch.cat([x, x0, alpha_map, c_map], dim=1)
+        h1 = self.in_conv(h1)
+
+        s1 = self.down1(h1, emb, cond_vec)
+        h2 = self.pool1(s1)
+
+        s2 = self.down2(h2, emb, cond_vec)
+        h3 = self.pool2(s2)
+
+        h3 = self.mid(h3, emb, cond_vec)
+
+        h3 = F.interpolate(h3, size=s2.shape[-2:], mode="nearest")
+        h3 = torch.cat([h3, s2], dim=1)
+        h3 = self.dec2(h3, emb, cond_vec)
+
+        h3 = F.interpolate(h3, size=s1.shape[-2:], mode="nearest")
+        h3 = torch.cat([h3, s1], dim=1)
+        h3 = self.dec1(h3, emb, cond_vec)
+
+        latent_noise_pred = self.latent_head(h3)
+        alpha_noise_pred = self.alpha_head(h3)
+        return latent_noise_pred, alpha_noise_pred
+
+
+class ChannelwiseConditioningModeWrapper(nn.Module):
+    def __init__(self, base_unet: nn.Module, conditioning_mode: str):
+        super().__init__()
+        self.base_unet = base_unet
+        self.conditioning_mode = conditioning_mode
+
+    def _transform(self, alpha, c):
+        alpha_in = alpha
+        c_in = c
+        if self.conditioning_mode in {"zero_alpha_in_c", "no_alpha_anywhere"} and c.shape[1] >= 4:
+            c_in = c.clone()
+            c_in[:, 3] = 0.0
+        if self.conditioning_mode in {"no_alpha_input", "no_alpha_anywhere"}:
+            alpha_in = torch.zeros_like(alpha)
+        return alpha_in, c_in
+
+    def forward(self, x, alpha, c, x0, t):
+        alpha_in, c_in = self._transform(alpha, c)
+        return self.base_unet(x, alpha_in, c_in, x0, t)
+
+
 class EnsembleChannelModel(nn.Module):
     def __init__(self, models: list[nn.Module]):
         super().__init__()
@@ -194,11 +317,12 @@ class EnsembleChannelModel(nn.Module):
     def forward(self, x, alpha, c, x0, t):
         latent_preds = []
         alpha_preds = []
-        for model in self.models:
-            lp, ap = model(x, alpha, c, x0, t)
+        for i, model in enumerate(self.models):
+            xi = x[:, i:i+1]
+            lp, ap = model(xi, alpha, c, x0, t)
             latent_preds.append(lp)
             alpha_preds.append(ap)
-        merged = torch.cat([latent_preds[i][:, i:i+1] for i in range(len(latent_preds))], dim=1)
+        merged = torch.cat(latent_preds, dim=1)
         alpha_mean = torch.stack(alpha_preds, dim=0).mean(dim=0)
         return merged, alpha_mean
 
@@ -286,27 +410,18 @@ def normalize_latent_channels(sdf_model, latent: torch.Tensor) -> torch.Tensor:
     return (latent - mean.to(latent.device, latent.dtype)) / std.to(latent.device, latent.dtype)
 
 
-def weighted_latent_loss(x_noise_pred: torch.Tensor, x_noise: torch.Tensor, channel_weights: list[float]):
-    per_elem = (x_noise_pred - x_noise) ** 2
-    weights = torch.tensor(channel_weights, device=per_elem.device, dtype=per_elem.dtype).view(1, -1, 1, 1)
-    if weights.shape[1] != per_elem.shape[1]:
-        raise ValueError(f"channel weight mismatch: got {weights.shape[1]} vs latent {per_elem.shape[1]}")
-    weighted = per_elem * weights
-    return weighted.mean(), per_elem.mean(dim=(0,2,3))
-
-
 def build_ddm_model(device: str):
-    base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
+    base_unet = SpatialLatentUNetAoAInitChannelwise(
         latent_channels=SDF_AE_LATENT_CHANNELS,
         c_dim=4,
         hid_dim=64,
         time_dim=64,
         cond_dim=32,
     ).to(device)
-    return ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
+    return ChannelwiseConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
 
 
-def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str, channel_weights: list[float], focus_name: str):
+def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device: str, channel_idx: int, focus_name: str):
     history = {
         'train_total': [], 'train_latent': [], 'train_alpha': [],
         'val_total': [], 'val_latent': [], 'val_alpha': [],
@@ -322,7 +437,8 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             target_sdf_batch = target_sdf_batch.to(device).float()
             with torch.no_grad():
                 x0_cond = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(init_sdf_batch))
-                x_0 = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
+                x_0_full = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
+                x_0 = x_0_full[:, channel_idx:channel_idx+1]
             alpha_0 = c_batch[:, 3:4]
             bs = c_batch.shape[0]
             t = torch.randint(0, T, (bs,), device=device).long()
@@ -331,7 +447,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
             x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-            loss_x, _ = weighted_latent_loss(x_noise_pred, x_noise, channel_weights)
+            loss_x = F.mse_loss(x_noise_pred, x_noise)
             loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
@@ -347,14 +463,14 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
         wrapper_unet.eval()
         val_total = val_x = val_alpha = 0.0
         n_val = 0
-        val_pc_accum = torch.zeros(SDF_AE_LATENT_CHANNELS, device=device)
         with torch.no_grad():
             for _, _, c_batch, init_sdf_batch, target_sdf_batch in val_loader:
                 c_batch = c_batch.to(device).float()
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
                 x0_cond = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(init_sdf_batch))
-                x_0 = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
+                x_0_full = normalize_latent_channels(sdf_model, sdf_model.encode_sdf(target_sdf_batch))
+                x_0 = x_0_full[:, channel_idx:channel_idx+1]
                 alpha_0 = c_batch[:, 3:4]
                 bs = c_batch.shape[0]
                 t = torch.randint(0, T, (bs,), device=device).long()
@@ -363,7 +479,7 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
                 x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-                loss_x, per_channel = weighted_latent_loss(x_noise_pred, x_noise, channel_weights)
+                loss_x = F.mse_loss(x_noise_pred, x_noise)
                 loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
@@ -371,16 +487,12 @@ def train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader,
                 val_x += loss_x.item() * bs
                 val_alpha += loss_alpha.item() * bs
                 n_val += bs
-                val_pc_accum += per_channel * bs
         history['val_total'].append(val_total / n_val)
         history['val_latent'].append(val_x / n_val)
         history['val_alpha'].append(val_alpha / n_val)
         if epoch == 1 or epoch % 25 == 0 or epoch == EPOCHS:
-            val_pc = (val_pc_accum / max(1, n_val)).detach().cpu().numpy().tolist()
-            wtxt = ', '.join(f'l{i+1}:{w:.1f}' for i, w in enumerate(channel_weights))
-            pctxt = ', '.join(f'l{i+1}:{v:.4f}' for i, v in enumerate(val_pc))
             print(f"[DDM:{focus_name}] epoch={epoch:03d}")
-            print(f"[DDM:{focus_name}] train_total={history['train_total'][-1]:.4e} val_total={history['val_total'][-1]:.4e} weights=[{wtxt}] val_per_channel=[{pctxt}]")
+            print(f"[DDM:{focus_name}] train_total={history['train_total'][-1]:.4e} val_total={history['val_total'][-1]:.4e} target_channel=l{channel_idx+1}")
     return history
 
 
@@ -456,11 +568,11 @@ def main(prepared):
         sampler = sampler2D_a.SpatialSampler_AoA_a_new(T=T, start_x=A_NEW_START_X, end_x=A_NEW_END_X, start_alpha=A_NEW_START_ALPHA, end_alpha=A_NEW_END_ALPHA, device=device)
         ddm_models = []
         ddm_histories = {}
-        for focus_name, channel_weights in zip(CHANNEL_FOCUS_NAMES, CHANNEL_FOCUS_WEIGHTS):
+        for channel_idx, focus_name in enumerate(CHANNEL_FOCUS_NAMES):
             wrapper_unet = build_ddm_model(device)
             checkpoint_path = checkpoint_dir / f'model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}_{focus_name}.pt'
             history_path = checkpoint_dir / f'model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}_{focus_name}.json'
-            history = train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device, channel_weights, focus_name)
+            history = train_ddm_config(wrapper_unet, sampler, sdf_model, train_loader, val_loader, device, channel_idx, focus_name)
             ddm_models.append(wrapper_unet)
             ddm_histories[focus_name] = history
             if SAVE_DIFFUSION_CHECKPOINT:
@@ -475,7 +587,16 @@ def main(prepared):
         save_json(test_metrics, metrics_dir / 'test_noise_metrics_a_new.json')
         debug_metrics = latent_debug_diagnostics(ensemble_unet, sampler, sdf_model, test_loader, device, T)
         save_json(debug_metrics, metrics_dir / 'latent_debug_a_new.json')
-        save_json({k: {'weights': w, 'history_json': f'training_history_{k}_a_new.json'} for k, w in zip(CHANNEL_FOCUS_NAMES, CHANNEL_FOCUS_WEIGHTS)}, metrics_dir / 'channelwise_ddm_config_a_new.json')
+        save_json(
+            {
+                k: {
+                    'target_channel': i,
+                    'history_json': f'training_history_{k}_a_new.json',
+                }
+                for i, k in enumerate(CHANNEL_FOCUS_NAMES)
+            },
+            metrics_dir / 'channelwise_ddm_config_a_new.json',
+        )
 
         if SAVE_TRAINING_PLOTS:
             history_for_plot = {'train_total': history['train_total'], 'val_total': history['val_total']}
@@ -511,8 +632,8 @@ def main(prepared):
             'conditioning_mode': CONDITIONING_MODE,
             'alpha_loss_weight': ALPHA_LOSS_WEIGHT,
             'alpha_penalty_weight': ALPHA_PENALTY_WEIGHT,
-            'channel_focus_weights': CHANNEL_FOCUS_WEIGHTS,
             'channel_focus_names': CHANNEL_FOCUS_NAMES,
+            'channelwise_single_output': True,
         }, output_dir / 'run_metadata.json')
         save_json({'run_tag': RUN_TAG, 'T': T, 'end_x': A_NEW_END_X, 'epochs': EPOCHS, 'lr': LR}, output_dir / 'ddm_run_config.json')
     finally:
