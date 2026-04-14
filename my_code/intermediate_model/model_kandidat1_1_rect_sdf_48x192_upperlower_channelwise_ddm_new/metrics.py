@@ -589,8 +589,15 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
     forward_channel_stats = []
     final_target_mse_per_channel = []
     final_init_mse_per_channel = []
+    init_target_mse_per_channel = []
     forward_target_corr_per_channel = []
+    forward_init_corr_per_channel = []
+    init_target_corr_per_channel = []
+    final_target_corr_per_channel = []
+    final_init_corr_per_channel = []
     final_channel_stats = []
+    target_channel_stats = []
+    init_channel_stats = []
 
     for ch in range(n_channels):
         x0_ch = x0_all[:, ch]
@@ -605,11 +612,17 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
                 "target_std": float(np.std(x0_ch)),
                 "forward_T_mean": float(np.mean(xt_ch)),
                 "forward_T_std": float(np.std(xt_ch)),
+                "forward_to_target_std_ratio": float(np.std(xt_ch) / max(np.std(x0_ch), 1e-8)),
             }
         )
         final_target_mse_per_channel.append(float(np.mean((final_ch - target_ch) ** 2)))
         final_init_mse_per_channel.append(float(np.mean((final_ch - init_ch) ** 2)))
+        init_target_mse_per_channel.append(float(np.mean((init_ch - target_ch) ** 2)))
         forward_target_corr_per_channel.append(_safe_corrcoef_flat(xt_ch, target_ch))
+        forward_init_corr_per_channel.append(_safe_corrcoef_flat(xt_ch, init_ch))
+        init_target_corr_per_channel.append(_safe_corrcoef_flat(init_ch, target_ch))
+        final_target_corr_per_channel.append(_safe_corrcoef_flat(final_ch, target_ch))
+        final_init_corr_per_channel.append(_safe_corrcoef_flat(final_ch, init_ch))
         final_channel_stats.append(
             {
                 "channel": ch + 1,
@@ -617,18 +630,54 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
                 "final_std": float(np.std(final_ch)),
             }
         )
+        target_channel_stats.append(
+            {
+                "channel": ch + 1,
+                "target_mean": float(np.mean(target_ch)),
+                "target_std": float(np.std(target_ch)),
+            }
+        )
+        init_channel_stats.append(
+            {
+                "channel": ch + 1,
+                "init_mean": float(np.mean(init_ch)),
+                "init_std": float(np.std(init_ch)),
+            }
+        )
 
     debug = {
         "n_debug_samples": int(sample_count),
         "t_debug": int(max(0, T - 1)),
         "forward_channel_stats": forward_channel_stats,
+        "target_channel_stats": target_channel_stats,
+        "init_channel_stats": init_channel_stats,
         "forward_target_corr_per_channel": forward_target_corr_per_channel,
+        "forward_init_corr_per_channel": forward_init_corr_per_channel,
+        "init_target_mse_per_channel": init_target_mse_per_channel,
+        "init_target_corr_per_channel": init_target_corr_per_channel,
         "final_channel_stats": final_channel_stats,
         "final_target_mse_per_channel": final_target_mse_per_channel,
         "final_init_mse_per_channel": final_init_mse_per_channel,
+        "final_target_corr_per_channel": final_target_corr_per_channel,
+        "final_init_corr_per_channel": final_init_corr_per_channel,
         "mean_final_target_mse": float(np.mean(final_target_mse_per_channel)),
         "mean_final_init_mse": float(np.mean(final_init_mse_per_channel)),
+        "mean_init_target_mse": float(np.mean(init_target_mse_per_channel)),
     }
+    improvement_to_target_mse = [
+        init_mse - final_mse
+        for init_mse, final_mse in zip(init_target_mse_per_channel, final_target_mse_per_channel)
+    ]
+    improvement_to_target_corr = [
+        final_corr - init_corr
+        for init_corr, final_corr in zip(init_target_corr_per_channel, final_target_corr_per_channel)
+    ]
+    best_mse_idx = int(np.argmax(improvement_to_target_mse))
+    worst_mse_idx = int(np.argmin(improvement_to_target_mse))
+    debug["improvement_to_target_mse_per_channel"] = improvement_to_target_mse
+    debug["improvement_to_target_corr_per_channel"] = improvement_to_target_corr
+    debug["best_target_mse_improvement_channel"] = best_mse_idx + 1
+    debug["worst_target_mse_improvement_channel"] = worst_mse_idx + 1
     l1_x0 = x0_all[:, 0]
     l1_xt = xt_all[:, 0]
     l1_init = init_all[:, 0]
@@ -658,12 +707,26 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
         + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(forward_target_corr_per_channel))
     )
     print(
+        "[DEBUG] forward@T corr(init) per channel = "
+        + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(forward_init_corr_per_channel))
+    )
+    print(
+        "[DEBUG] forward@T std/target_std per channel = "
+        + ", ".join(
+            f"l{i+1}:{d['forward_to_target_std_ratio']:.3f}" for i, d in enumerate(forward_channel_stats)
+        )
+    )
+    print(
         "[DEBUG] final-target mse per channel = "
         + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(final_target_mse_per_channel))
     )
     print(
         "[DEBUG] final-init mse per channel = "
         + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(final_init_mse_per_channel))
+    )
+    print(
+        "[DEBUG] init-target mse per channel = "
+        + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(init_target_mse_per_channel))
     )
     print(
         "[DEBUG] final mean/std per channel = "
@@ -673,8 +736,34 @@ def latent_debug_diagnostics(unet, sampler, sdf_model, test_loader, device: str,
         )
     )
     print(
+        "[DEBUG] final corr(target) per channel = "
+        + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(final_target_corr_per_channel))
+    )
+    print(
+        "[DEBUG] final corr(init) per channel = "
+        + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(final_init_corr_per_channel))
+    )
+    print(
+        "[DEBUG] init corr(target) per channel = "
+        + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(init_target_corr_per_channel))
+    )
+    print(
+        "[DEBUG] target-mse improvement vs init per channel = "
+        + ", ".join(f"l{i+1}:{v:.4f}" for i, v in enumerate(improvement_to_target_mse))
+    )
+    print(
+        "[DEBUG] target-corr improvement vs init per channel = "
+        + ", ".join(f"l{i+1}:{v:.3f}" for i, v in enumerate(improvement_to_target_corr))
+    )
+    print(
         f"[DEBUG] mean final-target mse={debug['mean_final_target_mse']:.4f} | "
-        f"mean final-init mse={debug['mean_final_init_mse']:.4f}"
+        f"mean final-init mse={debug['mean_final_init_mse']:.4f} | "
+        f"mean init-target mse={debug['mean_init_target_mse']:.4f}"
+    )
+    print(
+        "[DEBUG] best/worst target-mse improvement channels = "
+        f"best:l{debug['best_target_mse_improvement_channel']} "
+        f"worst:l{debug['worst_target_mse_improvement_channel']}"
     )
     print(
         "[DEBUG][l1] "

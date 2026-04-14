@@ -315,6 +315,18 @@ class ChannelwiseConditioningModeWrapper(nn.Module):
 class ChannelwiseSchedule:
     def __init__(self, schedules: list):
         self.schedules = schedules
+        self.alpha_bars = torch.stack([schedule.alpha_bars for schedule in schedules], dim=0)
+        self.gammas = torch.stack([schedule.gammas for schedule in schedules], dim=0)
+        self.alphas = torch.stack([schedule.alphas for schedule in schedules], dim=0)
+
+    def get(self, vals, t, x_shape):
+        if vals.ndim == 1:
+            out = vals[t]
+            return out.view(-1, *([1] * (len(x_shape) - 1)))
+        if vals.ndim != 2:
+            raise ValueError(f"Expected vals with ndim 1 or 2, got shape {tuple(vals.shape)}")
+        gathered = vals[:, t].transpose(0, 1).contiguous()
+        return gathered.view(-1, vals.shape[0], *([1] * (len(x_shape) - 2)))
 
     def forward_diffusion_sample(self, x0, t):
         xt_parts = []
