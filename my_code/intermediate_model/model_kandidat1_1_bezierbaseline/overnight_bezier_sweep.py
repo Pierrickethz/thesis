@@ -56,6 +56,7 @@ GLOBAL_SWEEP_SEED = int(os.environ.get("BEZIER_SWEEP_SEED", "42"))
 AE_SWEEP_COUNT = int(os.environ.get("BEZIER_AE_SWEEP_COUNT", "5"))
 DDM_SWEEP_COUNT = int(os.environ.get("BEZIER_DDM_SWEEP_COUNT", "5"))
 SEED_SWEEP_COUNT = int(os.environ.get("BEZIER_SEED_SWEEP_COUNT", "5"))
+START_STAGE = int(os.environ.get("BEZIER_START_STAGE", "1"))
 
 WANDB_ENTITY = os.environ.get("WANDB_ENTITY")
 WANDB_MODE = os.environ.get("WANDB_MODE", "online")
@@ -674,6 +675,7 @@ def main():
     save_json(
         {
             "global_seed": GLOBAL_SWEEP_SEED,
+            "start_stage": START_STAGE,
             "ae_sweep_count": AE_SWEEP_COUNT,
             "ddm_sweep_count": DDM_SWEEP_COUNT,
             "seed_sweep_count": SEED_SWEEP_COUNT,
@@ -684,31 +686,67 @@ def main():
         run_root / "sweep_plan.json",
     )
 
-    ae_results = [train_ae_candidate(cfg, prepared, stage1_dir) for cfg in ae_configs]
-    run_stage("stage1_ae", ae_results, stage1_dir)
-    best_ae = min(ae_results, key=lambda r: r.score)
+    if START_STAGE <= 1:
+        ae_results = [train_ae_candidate(cfg, prepared, stage1_dir) for cfg in ae_configs]
+        run_stage("stage1_ae", ae_results, stage1_dir)
+        best_ae = min(ae_results, key=lambda r: r.score)
+    else:
+        best_ae_summary_path = stage1_dir / "stage1_ae_best_summary.json"
+        best_ae_summary = json.loads(best_ae_summary_path.read_text(encoding="utf-8"))
+        best_ae = SweepResult(
+            name=str(best_ae_summary["name"]),
+            stage="ae",
+            score=float(best_ae_summary["score"]),
+            metrics={},
+            checkpoint_path=str(best_ae_summary["checkpoint_path"]),
+            config=json.loads(best_ae_summary["config_json"]) if "config_json" in best_ae_summary else {},
+        )
 
-    ddm_results = [train_ddm_candidate(cfg, prepared, best_ae.checkpoint_path, stage2_dir) for cfg in ddm_configs]
-    run_stage("stage2_ddm", ddm_results, stage2_dir)
-    best_ddm = min(ddm_results, key=lambda r: r.score)
+    if START_STAGE <= 2:
+        ddm_results = [train_ddm_candidate(cfg, prepared, best_ae.checkpoint_path, stage2_dir) for cfg in ddm_configs]
+        run_stage("stage2_ddm", ddm_results, stage2_dir)
+        best_ddm = min(ddm_results, key=lambda r: r.score)
+    else:
+        best_ddm_summary_path = stage2_dir / "stage2_ddm_best_summary.json"
+        best_ddm_summary = json.loads(best_ddm_summary_path.read_text(encoding="utf-8"))
+        best_ddm = SweepResult(
+            name=str(best_ddm_summary["name"]),
+            stage="ddm",
+            score=float(best_ddm_summary["score"]),
+            metrics={},
+            checkpoint_path=str(best_ddm_summary["checkpoint_path"]),
+            config=json.loads(best_ddm_summary["config_json"]) if "config_json" in best_ddm_summary else {},
+        )
 
     payload = torch.load(best_ddm.checkpoint_path, map_location="cpu", weights_only=False)
     best_ddm_config = dict(payload["config"])
-    seed_results = []
-    for seed in seed_list:
-        seed_results.append(
-            train_ddm_candidate(
-                config=best_ddm_config,
-                prepared=prepared,
-                ae_checkpoint_path=best_ae.checkpoint_path,
-                stage_dir=stage3_dir,
-                seed=int(seed),
-                wandb_project=SEED_WANDB_PROJECT,
-                wandb_group=f"{WANDB_GROUP}-stage3-seed",
+    if START_STAGE <= 3:
+        seed_results = []
+        for seed in seed_list:
+            seed_results.append(
+                train_ddm_candidate(
+                    config=best_ddm_config,
+                    prepared=prepared,
+                    ae_checkpoint_path=best_ae.checkpoint_path,
+                    stage_dir=stage3_dir,
+                    seed=int(seed),
+                    wandb_project=SEED_WANDB_PROJECT,
+                    wandb_group=f"{WANDB_GROUP}-stage3-seed",
+                )
             )
+        run_stage("stage3_seed_refine", seed_results, stage3_dir)
+        best_seed = min(seed_results, key=lambda r: r.score)
+    else:
+        best_seed_summary_path = stage3_dir / "stage3_seed_refine_best_summary.json"
+        best_seed_summary = json.loads(best_seed_summary_path.read_text(encoding="utf-8"))
+        best_seed = SweepResult(
+            name=str(best_seed_summary["name"]),
+            stage="seed",
+            score=float(best_seed_summary["score"]),
+            metrics={},
+            checkpoint_path=str(best_seed_summary["checkpoint_path"]),
+            config=json.loads(best_seed_summary["config_json"]) if "config_json" in best_seed_summary else {},
         )
-    run_stage("stage3_seed_refine", seed_results, stage3_dir)
-    best_seed = min(seed_results, key=lambda r: r.score)
 
     summary = {
         "best_ae": {

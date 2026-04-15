@@ -202,7 +202,9 @@ def mean_stat(dict_list, key):
 def test_evaluation_latent_new(unet, sampler, bae_model, test_loader, device: str, weights):
     unet.eval()
     bae_model.eval()
-    lossfn = sampler.lossfn_builder(weights=weights, apply_reg=False, punish_tail_crossing=False)
+    lossfn = None
+    if hasattr(sampler, "lossfn_builder"):
+        lossfn = sampler.lossfn_builder(weights=weights, apply_reg=False, punish_tail_crossing=False)
 
     test_total = 0.0
     test_x = 0.0
@@ -221,20 +223,40 @@ def test_evaluation_latent_new(unet, sampler, bae_model, test_loader, device: st
 
             bs = c_scaled_batch.shape[0]
             t = torch.randint(0, sampler.T, (bs,), device=device).long()
-            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(target_latent, t, device=device)
-            alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(alpha_scaled_batch, t, device=device)
+            try:
+                x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(target_latent, t, device=device)
+            except TypeError:
+                x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(target_latent, t)
+            alpha_schedule = getattr(sampler, "schedule_AoA", None)
+            if alpha_schedule is None:
+                alpha_schedule = getattr(sampler, "schedule_alpha")
+            try:
+                alpha_noisy, alpha_noise = alpha_schedule.forward_diffusion_sample(alpha_scaled_batch, t, device=device)
+            except TypeError:
+                alpha_noisy, alpha_noise = alpha_schedule.forward_diffusion_sample(alpha_scaled_batch, t)
 
             x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_scaled_batch, init_latent, t)
-            total_loss, loss_x, loss_alpha, _ = lossfn(
-                x_noisy=x_noisy,
-                x_noise=x_noise,
-                x_noise_pred=x_noise_pred,
-                alpha_noise=alpha_noise,
-                alpha_noise_pred=alpha_noise_pred,
-                t=t,
-                bae_model=bae_model,
-                return_components=True,
-            )
+            if lossfn is not None:
+                total_loss, loss_x, loss_alpha, _ = lossfn(
+                    x_noisy=x_noisy,
+                    x_noise=x_noise,
+                    x_noise_pred=x_noise_pred,
+                    alpha_noise=alpha_noise,
+                    alpha_noise_pred=alpha_noise_pred,
+                    t=t,
+                    bae_model=bae_model,
+                    return_components=True,
+                )
+            else:
+                total_loss, loss_x, loss_alpha = sampler.loss(
+                    x_noise=x_noise,
+                    x_noise_pred=x_noise_pred,
+                    alpha_noise=alpha_noise,
+                    alpha_noise_pred=alpha_noise_pred,
+                    weight_x=float(weights[0]),
+                    weight_alpha=float(weights[1]),
+                    return_components=True,
+                )
 
             test_total += total_loss.item() * bs
             test_x += loss_x.item() * bs
