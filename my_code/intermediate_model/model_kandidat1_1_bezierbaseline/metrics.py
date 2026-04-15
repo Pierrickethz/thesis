@@ -316,6 +316,7 @@ def evaluate_block_a_latent_new(
                 x0_cond=init_latent,
                 c=c_scaled_batch,
             )
+            bs = x_target_batch.shape[0]
 
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
