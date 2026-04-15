@@ -327,8 +327,13 @@ def evaluate_block_a_latent_new(
             for i in range(bs):
                 gen_loop = canonicalize_airfoil_loop(gen_xy_np_raw[i])
                 true_loop = canonicalize_airfoil_loop(true_xy_np_raw[i])
-                gen_xy_np.append(gen_loop if gen_loop is not None else gen_xy_np_raw[i])
-                true_xy_np.append(true_loop if true_loop is not None else true_xy_np_raw[i])
+                gen_candidate = gen_loop if gen_loop is not None else gen_xy_np_raw[i]
+                true_candidate = true_loop if true_loop is not None else true_xy_np_raw[i]
+                if gen_candidate.shape != true_candidate.shape:
+                    gen_candidate = gen_xy_np_raw[i]
+                    true_candidate = true_xy_np_raw[i]
+                gen_xy_np.append(gen_candidate)
+                true_xy_np.append(true_candidate)
             gen_xy_np = np.stack(gen_xy_np, axis=0).astype(np.float32)
             true_xy_np = np.stack(true_xy_np, axis=0).astype(np.float32)
 
