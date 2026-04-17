@@ -278,7 +278,15 @@ def sample_plot_image(model, epoch, sample_timestep_fcn, bae_model,
 
                     # clear the figure
                     plt.clf()
+                try:
+                    bae_model.change_auto_batch(True)
+                except Exception:
+                    pass
                 decoded_airfoil_noised = bae_model.decode_z(image_plt.to(device), z_ae_mode=True, denormalize_output=True, normalized_data=False)[0]
+                try:
+                    bae_model.change_auto_batch(False)
+                except Exception:
+                    pass
 
                 if not animation_mode:
                     ax[1, plot_id].axis('equal')
