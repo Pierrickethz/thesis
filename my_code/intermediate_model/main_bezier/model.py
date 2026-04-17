@@ -1,0 +1,663 @@
+from __future__ import annotations
+
+import json
+import platform
+import random
+import socket
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, Dataset
+
+try:
+    if __package__:
+        from .bezier_ae import BezierAutoencoder
+        from .data.airfoil_dataset import AirfoilDatasetInit, ShapeDataset
+        from .data.utils import scaler
+        from .ddm.ddms import DDM_AoAInit
+        from .ddm.samplers import BaselineSampler_AoA
+        from .ddm.unets import Unet_AoAInit
+        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
+        from .plotting.plotting_a import (
+            plot_bezier_autoencoder_reconstructions,
+            plot_bezier_chain_comparison_a_new,
+            plot_bezier_test_samples,
+            plot_true_vs_generated_airfoils_a_new,
+        )
+    else:
+        raise ImportError
+except Exception:
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from bezier_ae import BezierAutoencoder
+    from data.airfoil_dataset import AirfoilDatasetInit, ShapeDataset
+    from data.utils import scaler
+    from ddm.ddms import DDM_AoAInit
+    from ddm.samplers import BaselineSampler_AoA
+    from ddm.unets import Unet_AoAInit
+    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
+    from plotting.plotting_a import (
+        plot_bezier_autoencoder_reconstructions,
+        plot_bezier_chain_comparison_a_new,
+        plot_bezier_test_samples,
+        plot_true_vs_generated_airfoils_a_new,
+    )
+
+
+DATA_DIR = None
+OUTPUT_DIR = None
+CHECKPOINT_DIR = None
+DEVICE = "auto"
+
+TRAIN_FRACTION = 100.0
+SEED = 42
+BATCH_SIZE = 32
+FORWARD_PLOT_IDX = 222
+SAVE_DIFFUSION_PLOTS = True
+
+# Exact AE architecture from the working checkpoint.
+AE_N_CONTROL_POINTS = 32
+AE_N_DATA_POINTS = 192
+AE_CP_LAYERS = [384, 384, 384]
+AE_W_LAYERS = [384, 384, 384]
+AE_BATCH_SIZE = 8192
+AE_EPOCHS = 25000
+AE_REG_FAC = 0.0015
+AE_LR_INIT = 1e-3
+AE_USE_SCHEDULER = True
+AE_LR_SCHEDULE = "CosineAnnealingLR"
+AE_SCHED_MODE = "min"
+AE_SCHED_FACTOR = 0.5
+AE_SCHED_PATIENCE = 50
+AE_SCHED_T_MAX = 1000
+AE_SCHED_T_0 = 500
+AE_SCHED_T_MULT = 1
+AE_STAT_INTERVAL = 10
+AE_MODEL_SAVE_INTERVAL = 100
+AE_W_MIN = 0.10
+AE_W_MULTIPLIER = 2.0
+AE_X_SCALER = [0.25, 1.0]
+AE_Y_SCALER = [0.0, 5.0]
+
+# Exact DDM settings from ddm_baseline.json and the tested checkpoint payload.
+DDM_NAME = "ddm_baseline"
+DDM_WEIGHTS = (1.0, 0.25)
+DDM_APPLY_REG = False
+DDM_REG_FACTOR = 10.0
+DDM_REG_EXP = 20
+DDM_PUNISH_TAIL_CROSSING = False
+DDM_OPT_LR = 1e-3
+DDM_OPT_BETAS = (0.9, 0.99)
+DDM_OPT_EPS = 1e-8
+DDM_LR_SCHEDULER = "ReduceLROnPlateau"
+DDM_RLROP_MODE = "min"
+DDM_RLROP_FACTOR = 0.5
+DDM_RLROP_PATIENCE = 600
+DDM_COS_T_MAX = 10
+DDM_COSWR_T_0 = 2500
+DDM_COSWR_T_MULT = 1
+DDM_TRAIN_EPOCHS = 10000
+DDM_STATS_INTERVAL = 1
+DDM_BATCH_TRAIN = "full"
+DDM_BATCH_TEST = "full"
+
+UNET_CFG = {
+    "N_dim": 30,
+    "latent_channels": 4,
+    "down_channels": [32, 64, 128],
+    "middle_channel": 128,
+    "up_channels": [128, 64, 32],
+    "time_emb_dim": 64,
+    "upsampling_factor": 2,
+    "kernel_size": 3,
+    "c_dim": 4,
+    "c_dim_latent": 16,
+    "c_net_hidden_layers": [16, 16],
+    "c_net_activation": "GELU",
+    "c_net_last_activation": "GELU",
+    "time_net_activation": "GELU",
+    "time_net_last_activation": "GELU",
+    "block_activation": "GELU",
+    "padding_mode": "circular",
+    "block_norms": [True, True, True],
+    "embed_c": True,
+}
+
+SAMPLER_CFG = {
+    "T": 1000,
+    "start_x": 1e-4,
+    "end_x": 0.02,
+    "start_alpha": 1e-4,
+    "end_alpha": 0.2,
+}
+
+PARAMS_MEAN_STD = (
+    np.array([5.77706996e-01, 5.57857561e06, 8.45231447e-01, 6.74824893e-02], dtype=np.float32),
+    np.array([1.08413269e-01, 2.58187212e06, 2.02201674e-01, 2.32871706e-02], dtype=np.float32),
+)
+AOAS_MEAN_STD = (
+    float(2.4129385890973016),
+    float(1.479307173256286),
+)
+
+
+class Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for stream in self.streams:
+            stream.write(data)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+class AirfoilBezierEvalDataset(Dataset):
+    def __init__(
+        self,
+        init_airfoils_np: np.ndarray,
+        target_airfoils_np: np.ndarray,
+        conditions_scaled_np: np.ndarray,
+        alpha_scaled_np: np.ndarray,
+        alpha_true_np: np.ndarray,
+    ):
+        self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
+        self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
+        self.conditions_scaled_np = np.asarray(conditions_scaled_np, dtype=np.float32)
+        self.alpha_scaled_np = np.asarray(alpha_scaled_np, dtype=np.float32).reshape(-1, 1)
+        self.alpha_true_np = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
+
+    def __len__(self):
+        return int(self.conditions_scaled_np.shape[0])
+
+    def __getitem__(self, idx: int):
+        return (
+            torch.from_numpy(self.init_airfoils_np[idx].copy()),
+            torch.from_numpy(self.target_airfoils_np[idx].copy()),
+            torch.from_numpy(self.conditions_scaled_np[idx].copy()),
+            torch.from_numpy(self.alpha_scaled_np[idx].copy()),
+            torch.from_numpy(self.alpha_true_np[idx].copy()),
+        )
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_json(obj, path: Path) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
+
+def build_repro_metadata(device: str) -> dict:
+    meta = {
+        "torch_version": torch.__version__,
+        "numpy_version": np.__version__,
+        "pandas_version": pd.__version__,
+        "device": device,
+        "seed": SEED,
+        "python_version": sys.version,
+        "python_executable": sys.executable,
+        "platform": platform.platform(),
+        "hostname": socket.gethostname(),
+        "ae_config": {
+            "n_control_points": AE_N_CONTROL_POINTS,
+            "n_data_points": AE_N_DATA_POINTS,
+            "cp_layers": AE_CP_LAYERS,
+            "w_layers": AE_W_LAYERS,
+            "batch_size": AE_BATCH_SIZE,
+            "epochs": AE_EPOCHS,
+            "reg_fac": AE_REG_FAC,
+            "lr_init": AE_LR_INIT,
+            "lr_schedule": AE_LR_SCHEDULE,
+            "T_max": AE_SCHED_T_MAX,
+            "x_scaler": AE_X_SCALER,
+            "y_scaler": AE_Y_SCALER,
+        },
+        "ddm_config": {
+            "weights": DDM_WEIGHTS,
+            "train_epochs": DDM_TRAIN_EPOCHS,
+            "sampler_cfg": SAMPLER_CFG,
+            "unet_cfg": UNET_CFG,
+            "params_mean_std": [PARAMS_MEAN_STD[0].tolist(), PARAMS_MEAN_STD[1].tolist()],
+            "aoas_mean_std": list(AOAS_MEAN_STD),
+        },
+    }
+    if device == "cuda" and torch.cuda.is_available():
+        meta["cuda_device_name"] = torch.cuda.get_device_name(0)
+        meta["cuda_version"] = torch.version.cuda
+    return meta
+
+
+def subset_fraction(*arrays):
+    if TRAIN_FRACTION >= 100.0:
+        return arrays
+    n_total = len(arrays[0])
+    n_keep = max(1, int(round(n_total * (TRAIN_FRACTION / 100.0))))
+    return tuple(arr[:n_keep] for arr in arrays)
+
+
+def build_ae() -> BezierAutoencoder:
+    return BezierAutoencoder(
+        n_control_points=AE_N_CONTROL_POINTS,
+        n_data_points=AE_N_DATA_POINTS,
+        cp_layers=AE_CP_LAYERS,
+        w_layers=AE_W_LAYERS,
+        batch_size=1,
+        auto_batch=False,
+        w_multiplier=AE_W_MULTIPLIER,
+        w_min=AE_W_MIN,
+        unrestricted=False,
+        activation=nn.GELU(),
+        activation_cp=nn.GELU(),
+        activation_w=nn.GELU(),
+        learn_weights=True,
+        n_channels=2,
+        no_activ=False,
+        x_scaler=AE_X_SCALER,
+        y_scaler=AE_Y_SCALER,
+    )
+
+
+def build_unet() -> Unet_AoAInit:
+    return Unet_AoAInit(**UNET_CFG)
+
+
+def build_sampler() -> BaselineSampler_AoA:
+    return BaselineSampler_AoA(**SAMPLER_CFG)
+
+
+def normalize_xy(x_np: np.ndarray) -> np.ndarray:
+    x = np.asarray(x_np, dtype=np.float32).copy()
+    x[:, 0, :] = (x[:, 0, :] - AE_X_SCALER[0]) * AE_X_SCALER[1]
+    x[:, 1, :] = (x[:, 1, :] - AE_Y_SCALER[0]) * AE_Y_SCALER[1]
+    return x
+
+
+def encode_airfoils(bae_model: BezierAutoencoder, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
+    bae_model.eval()
+    encoded = []
+    with torch.no_grad():
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, len(x_np), batch_size):
+            end = min(start + batch_size, len(x_np))
+            x_batch = torch.from_numpy(normalize_xy(x_np[start:end])).to(device)
+            z_batch = bae_model.encode(x_batch, z_ae_mode=True, normalize_output=False)
+            encoded.append(z_batch.detach().cpu().numpy().astype(np.float32))
+        try:
+            bae_model.change_auto_batch(False)
+        except Exception:
+            pass
+    return np.concatenate(encoded, axis=0) if encoded else np.empty((0,), dtype=np.float32)
+
+
+def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str) -> None:
+    bezier_train = ShapeDataset(normalize_xy(train_np), device="cpu")
+    bezier_test = ShapeDataset(normalize_xy(test_np), device="cpu")
+    bae_model.train_bae(
+        bezier_train,
+        bezier_test,
+        device,
+        bae_stats=None,
+        save_autoencoder=False,
+        n_epochs=AE_EPOCHS,
+        batch_size=AE_BATCH_SIZE,
+        lr_init=AE_LR_INIT,
+        reg_fac=AE_REG_FAC,
+        use_scheduler=AE_USE_SCHEDULER,
+        lr_schedule=AE_LR_SCHEDULE,
+        mode=AE_SCHED_MODE,
+        factor=AE_SCHED_FACTOR,
+        patience=AE_SCHED_PATIENCE,
+        T_max=AE_SCHED_T_MAX,
+        T_0=AE_SCHED_T_0,
+        T_mult=AE_SCHED_T_MULT,
+        model_save_interval=AE_MODEL_SAVE_INTERVAL,
+        stat_interval=AE_STAT_INTERVAL,
+        animate_bezier=False,
+        bezier_save_name="main_bezier_autoencoder",
+        bae_stats_save_name="main_bezier_autoencoder_stats",
+        use_fourier_features=False,
+    )
+    bae_model.eval()
+
+
+def train_ddm(
+    bae_model: BezierAutoencoder,
+    init_train_np: np.ndarray,
+    target_train_np: np.ndarray,
+    c_train_np: np.ndarray,
+    alpha_train_np: np.ndarray,
+    init_test_np: np.ndarray,
+    target_test_np: np.ndarray,
+    c_test_np: np.ndarray,
+    alpha_test_np: np.ndarray,
+    device: str,
+):
+    latent_train = encode_airfoils(bae_model, target_train_np, device=device)
+    latent_init_train = encode_airfoils(bae_model, init_train_np, device=device)
+    latent_test = encode_airfoils(bae_model, target_test_np, device=device)
+    latent_init_test = encode_airfoils(bae_model, init_test_np, device=device)
+
+    dataset_train = AirfoilDatasetInit(
+        latent_train,
+        np.asarray(alpha_train_np, dtype=np.float32).reshape(-1),
+        np.asarray(c_train_np, dtype=np.float32),
+        latent_init_train,
+        inp_paras_mean_std=PARAMS_MEAN_STD,
+        aoas_opt_mean_std=AOAS_MEAN_STD,
+        device="cpu",
+        output_mode="conditional",
+    )
+    dataset_test = AirfoilDatasetInit(
+        latent_test,
+        np.asarray(alpha_test_np, dtype=np.float32).reshape(-1),
+        np.asarray(c_test_np, dtype=np.float32),
+        latent_init_test,
+        inp_paras_mean_std=PARAMS_MEAN_STD,
+        aoas_opt_mean_std=AOAS_MEAN_STD,
+        device="cpu",
+        output_mode="conditional",
+    )
+
+    unet = build_unet().to(device)
+    sampler = build_sampler()
+    ddm = DDM_AoAInit(
+        unet=unet,
+        sampler=sampler,
+        bae_model=bae_model,
+        params_mean_std=PARAMS_MEAN_STD,
+        aoas_mean_std=AOAS_MEAN_STD,
+        name=DDM_NAME,
+        weights=DDM_WEIGHTS,
+        apply_reg=DDM_APPLY_REG,
+        reg_factor=DDM_REG_FACTOR,
+        reg_exp=DDM_REG_EXP,
+        punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+        opt_lr=DDM_OPT_LR,
+        opt_betas=DDM_OPT_BETAS,
+        opt_eps=DDM_OPT_EPS,
+        lr_scheduler=DDM_LR_SCHEDULER,
+        ReduceLROnPlateau_mode=DDM_RLROP_MODE,
+        ReduceLROnPlateau_factor=DDM_RLROP_FACTOR,
+        ReduceLROnPlateau_patience=DDM_RLROP_PATIENCE,
+        CosineAnnealingLR_T_max=DDM_COS_T_MAX,
+        CosineAnnealingWarmRestarts_T_0=DDM_COSWR_T_0,
+        CosineAnnealingWarmRestarts_T_mult=DDM_COSWR_T_MULT,
+        checkpoint=None,
+        train_mode=True,
+    )
+    ddm.train(
+        dataset_train=dataset_train,
+        dataset_test=dataset_test,
+        device=device,
+        epochs=DDM_TRAIN_EPOCHS,
+        save=False,
+        save_intvl=1000,
+        save_dir=["model_data", "model_checkpoints"],
+        save_plots=False,
+        plot_intvl=500,
+        stats_intvl=DDM_STATS_INTERVAL,
+        batch_train=DDM_BATCH_TRAIN,
+        batch_test=DDM_BATCH_TEST,
+        plot_images=3,
+        plot_seed=0,
+    )
+    ddm.unet.eval()
+    return ddm.unet, ddm.sampler, ddm.stats
+
+
+def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 128):
+    bae_model.eval()
+    xy_mse_sum = 0.0
+    xy_mae_sum = 0.0
+    shape_mse_sum = 0.0
+    shape_mae_sum = 0.0
+    n_items = 0
+    xy_pairs = 0
+    shape_pairs = 0
+
+    with torch.no_grad():
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, len(x_np), batch_size):
+            end = min(start + batch_size, len(x_np))
+            x_batch = torch.from_numpy(np.asarray(x_np[start:end], dtype=np.float32).copy()).to(device)
+            z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
+            recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+
+            recon_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
+            true_np_raw = x_batch.detach().cpu().numpy().astype(np.float32)
+            recon_np = []
+            true_np = []
+            for i in range(recon_np_raw.shape[0]):
+                recon_loop = canonicalize_airfoil_loop(recon_np_raw[i])
+                true_loop = canonicalize_airfoil_loop(true_np_raw[i])
+                if recon_loop is None or true_loop is None:
+                    continue
+                recon_np.append(recon_loop)
+                true_np.append(true_loop)
+            if recon_np:
+                recon_np = np.stack(recon_np, axis=0).astype(np.float32)
+                true_np = np.stack(true_np, axis=0).astype(np.float32)
+                for j in range(recon_np.shape[0]):
+                    nn_dist = nearest_point_distance(true_np[j], recon_np[j])
+                    if nn_dist is not None:
+                        xy_mse_sum += nn_dist["mse"] * nn_dist["numel"]
+                        xy_mae_sum += nn_dist["mae"] * nn_dist["numel"]
+                        xy_pairs += nn_dist["numel"]
+                    shape_dist = shape_distance(recon_np[j], true_np[j])
+                    if shape_dist is not None:
+                        shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
+                        shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
+                        shape_pairs += shape_dist["numel"]
+            n_items += int(x_batch.shape[0])
+        try:
+            bae_model.change_auto_batch(False)
+        except Exception:
+            pass
+
+    return {
+        "xy_recon_mse": float(xy_mse_sum / xy_pairs) if xy_pairs > 0 else float("nan"),
+        "xy_recon_mae": float(xy_mae_sum / xy_pairs) if xy_pairs > 0 else float("nan"),
+        "shape_recon_mse": float(shape_mse_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
+        "shape_recon_mae": float(shape_mae_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
+        "n_test": int(n_items),
+    }
+
+
+def main(prepared):
+    script_path = Path(__file__).resolve()
+    local_root = script_path.parent
+    output_dir = ensure_dir(Path(OUTPUT_DIR) if OUTPUT_DIR else local_root / "outputs" / "frac100")
+    plot_dir = ensure_dir(output_dir / "plots")
+    bezier_test_plot_dir = ensure_dir(plot_dir / "bezier_test")
+    metrics_dir = ensure_dir(output_dir / "metrics")
+
+    log_path = output_dir / "run.log"
+    log_file = open(log_path, "w", encoding="utf-8")
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    sys.stdout = Tee(sys.__stdout__, log_file)
+    sys.stderr = Tee(sys.__stderr__, log_file)
+
+    try:
+        set_seed(SEED)
+        if DEVICE == "cpu":
+            device = "cpu"
+        elif DEVICE == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("Requested cuda for main_bezier, but CUDA is not available.")
+            device = "cuda"
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
+            prepared["init_airfoils_train_np"],
+            prepared["target_airfoils_train_np"],
+            prepared["c_train_np"],
+            prepared["alpha_train_np"],
+        )
+        init_airfoils_test_np = prepared["init_airfoils_test_np"]
+        target_airfoils_test_np = prepared["target_airfoils_test_np"]
+        c_test_np = prepared["c_test_np"]
+        alpha_test_np = prepared["alpha_test_np"]
+
+        bae_model = build_ae()
+        train_ae(bae_model, target_airfoils_train_np, target_airfoils_test_np, device=device)
+
+        unet, sampler, ddm_stats = train_ddm(
+            bae_model=bae_model,
+            init_train_np=init_airfoils_train_np,
+            target_train_np=target_airfoils_train_np,
+            c_train_np=c_train_np,
+            alpha_train_np=alpha_train_np,
+            init_test_np=init_airfoils_test_np,
+            target_test_np=target_airfoils_test_np,
+            c_test_np=c_test_np,
+            alpha_test_np=alpha_test_np,
+            device=device,
+        )
+
+        param_scaler = scaler(PARAMS_MEAN_STD)
+        alpha_scaler = scaler(AOAS_MEAN_STD)
+        c_test_scaled_np = param_scaler.transform(np.asarray(c_test_np, dtype=np.float32)).astype(np.float32)
+        alpha_test_scaled_np = alpha_scaler.transform(np.asarray(alpha_test_np, dtype=np.float32)).astype(np.float32)
+        alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
+
+        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
+        save_json(ae_test_metrics, metrics_dir / "bezier_ae_test_metrics_a_new.json")
+        save_json(
+            {
+                "trained_from_scratch": True,
+                "ae_epochs": AE_EPOCHS,
+                "ae_batch_size": AE_BATCH_SIZE,
+                "cp_layers": AE_CP_LAYERS,
+                "w_layers": AE_W_LAYERS,
+            },
+            metrics_dir / "bezier_ae_history_a_new.json",
+        )
+
+        test_dataset = AirfoilBezierEvalDataset(
+            init_airfoils_np=init_airfoils_test_np,
+            target_airfoils_np=target_airfoils_test_np,
+            conditions_scaled_np=c_test_scaled_np,
+            alpha_scaled_np=alpha_test_scaled_np,
+            alpha_true_np=alpha_test_true_np,
+        )
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+
+        history = {
+            "train_loss": ddm_stats["train_loss"].tolist() if isinstance(ddm_stats["train_loss"], np.ndarray) else list(ddm_stats["train_loss"]),
+            "test_loss": ddm_stats["test_loss"].tolist() if isinstance(ddm_stats["test_loss"], np.ndarray) else list(ddm_stats["test_loss"]),
+            "train_loss_epoch": ddm_stats["train_loss_epoch"].tolist() if isinstance(ddm_stats["train_loss_epoch"], np.ndarray) else list(ddm_stats["train_loss_epoch"]),
+            "test_loss_epoch": ddm_stats["test_loss_epoch"].tolist() if isinstance(ddm_stats["test_loss_epoch"], np.ndarray) else list(ddm_stats["test_loss_epoch"]),
+        }
+        pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
+        save_json(history, metrics_dir / "training_history_a_new.json")
+
+        test_metrics = test_evaluation_latent_new(
+            unet=unet,
+            sampler=sampler,
+            bae_model=bae_model,
+            test_loader=test_loader,
+            device=device,
+            weights=DDM_WEIGHTS,
+        )
+        save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
+
+        block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
+            unet=unet,
+            sampler=sampler,
+            bae_model=bae_model,
+            test_loader=test_loader,
+            device=device,
+            alpha_scaler=alpha_scaler,
+        )
+        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
+        save_json(block_a_metrics, metrics_dir / "bezier_generation_metrics_a_new.json")
+        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+
+        save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
+        save_json(
+            {
+                "trained_from_scratch": True,
+                "data_root": str(DATA_DIR) if DATA_DIR else None,
+                "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
+                "min_area_definition": "area_target * area_initial",
+                "aoa_target_column": "alpha",
+                "ae_match_source": "checkpoint architecture + supervisor settings",
+                "ddm_match_source": "checkpoint scaler values + ddm_baseline config",
+            },
+            output_dir / "run_summary.json",
+        )
+
+        if SAVE_DIFFUSION_PLOTS:
+            plot_bezier_autoencoder_reconstructions(
+                x_batch=target_airfoils_test_np,
+                bae_model=bae_model,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="bezier_ae_reconstructions_a_new.png",
+                seed=SEED,
+            )
+            plot_bezier_test_samples(
+                x_batch=target_airfoils_test_np,
+                plot_dir=bezier_test_plot_dir,
+                n_samples=5,
+                seed=SEED,
+                prefix="target_bezier_test_a_new",
+            )
+            plot_true_vs_generated_airfoils_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
+                c_scaled_test=c_test_scaled_np,
+                alpha_true_test=alpha_test_true_np.reshape(-1),
+                bae_model=bae_model,
+                sampler=sampler,
+                unet=unet,
+                alpha_scaler=alpha_scaler,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="true_vs_generated_bezier_airfoils_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 139, 119, 42],
+            )
+            plot_bezier_chain_comparison_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
+                c_scaled_test=c_test_scaled_np,
+                bae_model=bae_model,
+                sampler=sampler,
+                unet=unet,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="bezier_latent_chain_a_new.png",
+                idx=min(FORWARD_PLOT_IDX, len(init_airfoils_test_np) - 1),
+            )
+    finally:
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+        log_file.close()
