@@ -79,6 +79,7 @@ def train_test_loss_plot(
     test_csv_path,
     save_path,
     title="Train vs Test Loss",
+    y_max=0.1,
 ):
     train_df = pd.read_csv(train_csv_path)
     test_df = pd.read_csv(test_csv_path)
@@ -92,6 +93,7 @@ def train_test_loss_plot(
     ax.set_title(title)
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Loss")
+    ax.set_ylim(0.0, float(y_max))
     ax.grid(True, alpha=0.25)
     ax.legend()
     plt.tight_layout()
