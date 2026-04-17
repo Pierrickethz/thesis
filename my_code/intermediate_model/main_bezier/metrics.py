@@ -291,6 +291,10 @@ def evaluate_block_a_latent_new(
     shape_mse_sum = 0.0
     shape_mae_sum = 0.0
     xy_pair_count = 0
+    direct_xy_mse_sum = 0.0
+    direct_xy_mae_sum = 0.0
+    direct_xy_numel = None
+
     shape_pair_count = 0
     n_gen = 0
     latent_numel = None
@@ -334,6 +338,21 @@ def evaluate_block_a_latent_new(
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
             true_xy_np_raw = x_target_batch.detach().cpu().numpy().astype(np.float32)
+
+            if direct_xy_numel is None:
+                direct_xy_numel = int(np.prod(true_xy_np_raw.shape[1:]))
+
+            direct_xy_mse_sum += F.mse_loss(
+                gen_xy,
+                x_target_batch,
+                reduction="sum",
+            ).item()
+
+            direct_xy_mae_sum += F.l1_loss(
+                gen_xy,
+                x_target_batch,
+                reduction="sum",
+            ).item()
 
             gen_xy_np = []
             true_xy_np = []
@@ -417,6 +436,9 @@ def evaluate_block_a_latent_new(
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "latent_mse": float(latent_mse_sum / (n_gen * latent_numel)),
+        "direct_xy_mse": float(direct_xy_mse_sum / (n_gen * direct_xy_numel)),
+        "direct_xy_mae": float(direct_xy_mae_sum / (n_gen * direct_xy_numel)),
+        "direct_xy_rmse": float((direct_xy_mse_sum / (n_gen * direct_xy_numel)) ** 0.5),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),
         "aoa_true_mean": float(np.mean(alpha_true_all)),
