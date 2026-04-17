@@ -1,9 +1,0 @@
-{"time":"2026-04-03T08:32:03.517602107+02:00","level":"INFO","msg":"wandb-core"}
-{"time":"2026-04-03T08:32:03.518327288+02:00","level":"INFO","msg":"stream: starting","core version":"0.25.1"}
-{"time":"2026-04-03T08:32:03.807839134+02:00","level":"INFO","msg":"stream: created new stream","id":"lre6a3rm"}
-{"time":"2026-04-03T08:32:03.807916284+02:00","level":"INFO","msg":"handler: started"}
-{"time":"2026-04-03T08:32:03.809033066+02:00","level":"INFO","msg":"stream: started"}
-{"time":"2026-04-03T08:32:03.809067876+02:00","level":"INFO","msg":"sender: started"}
-{"time":"2026-04-03T08:32:03.809061526+02:00","level":"INFO","msg":"writer: started","stream_id":"lre6a3rm"}
-{"time":"2026-04-03T08:32:04.40821842+02:00","level":"INFO","msg":"filestream: sending request","total_files":1,"console_offset":0,"console_lines":1}
-{"time":"2026-04-03T08:32:04.637470171+02:00","level":"INFO","msg":"filestream: request sent","status":"200 OK"}
