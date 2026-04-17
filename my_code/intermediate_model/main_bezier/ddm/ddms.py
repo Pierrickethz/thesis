@@ -1,15 +1,27 @@
 """" 
     Contains the main class for the DDM model. 
 """
-import torch
-from torch import nn
-import torch.nn.functional as F
+import importlib.util
 import os
-import numpy as np
 import time
-import plotting
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
 from torch.utils.data import DataLoader
+
+import plotting
 from data.utils import scaler
+
+if not hasattr(plotting, "sample_plot_image"):
+    _PLOT_FILE = Path(__file__).resolve().parents[1] / "plotting.py"
+    _SPEC = importlib.util.spec_from_file_location("main_bezier_plotting_file", _PLOT_FILE)
+    _MODULE = importlib.util.module_from_spec(_SPEC)
+    assert _SPEC.loader is not None
+    _SPEC.loader.exec_module(_MODULE)
+    plotting = _MODULE
 
 class DDM_AoAInit:
     def __init__(
