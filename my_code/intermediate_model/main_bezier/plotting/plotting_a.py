@@ -54,12 +54,12 @@ def _normalize_xy(xy):
     return None
 
 
-def _plot_airfoil(ax, xy, color="black", linewidth=1.5):
+def _plot_airfoil(ax, xy, color="black", linewidth=1.5, canonicalize=True):
     pts = _normalize_xy(xy)
     if pts is None:
         ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
     else:
-        if canonicalize_airfoil_loop is not None and pts.shape[1] >= 8:
+        if canonicalize and canonicalize_airfoil_loop is not None and pts.shape[1] >= 8:
             canon = canonicalize_airfoil_loop(pts)
             if canon is not None:
                 pts = canon
@@ -92,7 +92,7 @@ def _plot_latent_heatmap(ax, latent, title="latent map"):
     vmax = float(np.max(np.abs(arr))) if arr.size > 0 else 1.0
     if vmax < 1e-8:
         vmax = 1.0
-    im = ax.imshow(arr, aspect="auto", cmap="coolwarm", vmin=-vmax, vmax=vmax)
+    im = ax.imshow(arr, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax)
     ax.set_title(title)
     ax.set_xticks([])
     ax.set_yticks([])
@@ -444,7 +444,7 @@ def plot_bezier_chain_comparison_a_new(
 
     for j, (title, xy, latent) in enumerate(columns):
         color = "black" if title in {"initial", "xy target"} else "#9467bd"
-        _plot_airfoil(ax[0, j], xy, color=color)
+        _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
         ax[0, j].set_title(title)
         _plot_latent_heatmap(ax[1, j], latent, title="latent map")
 
