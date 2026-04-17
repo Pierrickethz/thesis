@@ -268,7 +268,7 @@ class DDM_AoAInit:
             print(f'Learning rate: {self.optimizer.param_groups[0]["lr"]:.2e}')
     
     def _save_hook(self, epoch, epochs, save, save_intvl, save_dir, **kwargs):
-        if save and epoch % save_intvl == 0 or epoch == epochs-1:
+        if save and (epoch % save_intvl == 0 or epoch == epochs-1):
             print(f'Saving model at epoch {epoch}')
             self.save(save_dir, **kwargs)
     
