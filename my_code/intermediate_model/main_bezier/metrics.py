@@ -4,6 +4,41 @@ import torch
 import torch.nn.functional as F
 
 
+def _normalize_xy(points_xy):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    if pts.ndim != 2:
+        return None
+    if pts.shape[0] == 2:
+        return pts
+    if pts.shape[1] == 2:
+        return pts.T
+    return None
+
+
+def renorm_airfoil(points_xy):
+    pts = _normalize_xy(points_xy)
+    if pts is None:
+        return None
+
+    pts = np.asarray(pts, dtype=np.float32).copy()
+    if pts.shape[1] < 4 or not np.all(np.isfinite(pts)):
+        return None
+
+    x = pts[0]
+    y = pts[1]
+    x = x - np.min(x)
+    chord = max(float(np.max(x)), 1e-8)
+    x = x / chord
+    y = y / chord
+
+    te_y = 0.5 * (y[0] + y[-1])
+    y = y - te_y
+
+    pts[0] = x
+    pts[1] = y
+    return pts.astype(np.float32)
+
+
 def _close_loop(points_xy):
     pts = np.asarray(points_xy, dtype=np.float32)
     if pts.ndim != 2 or pts.shape[0] != 2 or pts.shape[1] < 4:
@@ -364,8 +399,10 @@ def evaluate_block_a_latent_new(
                 if gen_candidate.shape != true_candidate.shape:
                     gen_candidate = gen_xy_np_raw[i]
                     true_candidate = true_xy_np_raw[i]
-                gen_xy_np.append(gen_candidate)
-                true_xy_np.append(true_candidate)
+                gen_renorm = renorm_airfoil(gen_candidate)
+                true_renorm = renorm_airfoil(true_candidate)
+                gen_xy_np.append(gen_renorm if gen_renorm is not None else gen_candidate)
+                true_xy_np.append(true_renorm if true_renorm is not None else true_candidate)
             gen_xy_np = np.stack(gen_xy_np, axis=0).astype(np.float32)
             true_xy_np = np.stack(true_xy_np, axis=0).astype(np.float32)
 
