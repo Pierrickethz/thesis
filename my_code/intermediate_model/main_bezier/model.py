@@ -26,6 +26,7 @@ try:
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
             plot_bezier_test_samples,
+            train_test_loss_plot,
             plot_true_vs_generated_airfoils_a_new,
         )
     else:
@@ -45,6 +46,7 @@ except Exception:
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
         plot_bezier_test_samples,
+        train_test_loss_plot,
         plot_true_vs_generated_airfoils_a_new,
     )
 
@@ -53,6 +55,8 @@ DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
 DEVICE = "auto"
+LOADING_AE = True
+LOADING_DDM = True
 
 TRAIN_FRACTION = 100.0
 SEED = 42
@@ -76,7 +80,7 @@ AE_SCHED_PATIENCE = 50
 AE_SCHED_T_MAX = 1000
 AE_SCHED_T_0 = 500
 AE_SCHED_T_MULT = 1
-AE_STAT_INTERVAL = 10
+AE_STAT_INTERVAL = 1
 AE_MODEL_SAVE_INTERVAL = 100
 AE_W_MIN = 0.10
 AE_W_MULTIPLIER = 2.0
@@ -143,6 +147,14 @@ AOAS_MEAN_STD = (
     float(1.479307173256286),
 )
 
+LOCAL_ROOT = Path(__file__).resolve().parent
+AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
+DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
+AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
+AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
+DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
+DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
+
 
 class Tee:
     def __init__(self, *streams):
@@ -204,6 +216,19 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
+def save_loss_csv(path: Path, epochs, losses) -> None:
+    pd.DataFrame({
+        "epoch": list(epochs),
+        "loss": list(losses),
+    }).to_csv(path, index=False)
+
+
+def as_list(values):
+    if isinstance(values, np.ndarray):
+        return values.tolist()
+    return list(values)
+
+
 def build_repro_metadata(device: str) -> dict:
     meta = {
         "torch_version": torch.__version__,
@@ -228,6 +253,7 @@ def build_repro_metadata(device: str) -> dict:
             "T_max": AE_SCHED_T_MAX,
             "x_scaler": AE_X_SCALER,
             "y_scaler": AE_Y_SCALER,
+            "loading_ae": LOADING_AE,
         },
         "ddm_config": {
             "weights": DDM_WEIGHTS,
@@ -236,6 +262,7 @@ def build_repro_metadata(device: str) -> dict:
             "unet_cfg": UNET_CFG,
             "params_mean_std": [PARAMS_MEAN_STD[0].tolist(), PARAMS_MEAN_STD[1].tolist()],
             "aoas_mean_std": list(AOAS_MEAN_STD),
+            "loading_ddm": LOADING_DDM,
         },
     }
     if device == "cuda" and torch.cuda.is_available():
@@ -310,6 +337,7 @@ def encode_airfoils(bae_model: BezierAutoencoder, x_np: np.ndarray, device: str,
 
 
 def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str) -> None:
+    ensure_dir(Path("model_data") / "model_checkpoints")
     bezier_train = ShapeDataset(normalize_xy(train_np), device="cpu")
     bezier_test = ShapeDataset(normalize_xy(test_np), device="cpu")
     bae_model.train_bae(
@@ -317,7 +345,7 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
         bezier_test,
         device,
         bae_stats=None,
-        save_autoencoder=False,
+        save_autoencoder=True,
         n_epochs=AE_EPOCHS,
         batch_size=AE_BATCH_SIZE,
         lr_init=AE_LR_INIT,
@@ -338,6 +366,28 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
         use_fourier_features=False,
     )
     bae_model.eval()
+
+
+def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str):
+    ensure_dir(AE_CHECKPOINT_DIR)
+    if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
+        print(f"Loading AE checkpoint: {AE_STATE_PATH}")
+        bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
+        bae_model.to(device)
+        bae_model.eval()
+        ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
+        return bae_model, ae_stats, True
+
+    print("Training AE from scratch.")
+    train_ae(bae_model, train_np, test_np, device=device)
+    torch.save(bae_model.state_dict(), AE_STATE_PATH)
+    internal_stats_path = Path("model_data") / "model_checkpoints" / "main_bezier_autoencoder_stats"
+    if internal_stats_path.exists():
+        ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False)
+    else:
+        ae_stats = {"train_loss": [], "test_loss": [], "test_loss_mse": []}
+    torch.save(ae_stats, AE_STATS_PATH)
+    return bae_model, ae_stats, False
 
 
 def train_ddm(
@@ -423,6 +473,50 @@ def train_ddm(
     )
     ddm.unet.eval()
     return ddm.unet, ddm.sampler, ddm.stats
+
+
+def train_or_load_ddm(
+    bae_model: BezierAutoencoder,
+    init_train_np: np.ndarray,
+    target_train_np: np.ndarray,
+    c_train_np: np.ndarray,
+    alpha_train_np: np.ndarray,
+    init_test_np: np.ndarray,
+    target_test_np: np.ndarray,
+    c_test_np: np.ndarray,
+    alpha_test_np: np.ndarray,
+    device: str,
+    ae_loaded_from_checkpoint: bool,
+):
+    ensure_dir(DDM_CHECKPOINT_DIR)
+    if LOADING_DDM and ae_loaded_from_checkpoint and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
+        print(f"Loading DDM checkpoint: {DDM_STATE_PATH}")
+        unet = build_unet().to(device)
+        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device, weights_only=False))
+        unet.eval()
+        sampler = build_sampler()
+        ddm_stats = torch.load(DDM_STATS_PATH, map_location="cpu", weights_only=False)
+        return unet, sampler, ddm_stats, True
+
+    if LOADING_DDM and not ae_loaded_from_checkpoint:
+        print("Skipping DDM checkpoint load because AE was freshly trained and the latent space changed.")
+    else:
+        print("Training DDM from scratch.")
+    unet, sampler, ddm_stats = train_ddm(
+        bae_model=bae_model,
+        init_train_np=init_train_np,
+        target_train_np=target_train_np,
+        c_train_np=c_train_np,
+        alpha_train_np=alpha_train_np,
+        init_test_np=init_test_np,
+        target_test_np=target_test_np,
+        c_test_np=c_test_np,
+        alpha_test_np=alpha_test_np,
+        device=device,
+    )
+    torch.save(unet.state_dict(), DDM_STATE_PATH)
+    torch.save(ddm_stats, DDM_STATS_PATH)
+    return unet, sampler, ddm_stats, False
 
 
 def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 128):
@@ -524,9 +618,14 @@ def main(prepared):
         alpha_test_np = prepared["alpha_test_np"]
 
         bae_model = build_ae()
-        train_ae(bae_model, target_airfoils_train_np, target_airfoils_test_np, device=device)
+        bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(
+            bae_model,
+            target_airfoils_train_np,
+            target_airfoils_test_np,
+            device=device,
+        )
 
-        unet, sampler, ddm_stats = train_ddm(
+        unet, sampler, ddm_stats, ddm_loaded_from_checkpoint = train_or_load_ddm(
             bae_model=bae_model,
             init_train_np=init_airfoils_train_np,
             target_train_np=target_airfoils_train_np,
@@ -537,6 +636,7 @@ def main(prepared):
             c_test_np=c_test_np,
             alpha_test_np=alpha_test_np,
             device=device,
+            ae_loaded_from_checkpoint=ae_loaded_from_checkpoint,
         )
 
         param_scaler = scaler(PARAMS_MEAN_STD)
@@ -547,13 +647,28 @@ def main(prepared):
 
         ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
         save_json(ae_test_metrics, metrics_dir / "bezier_ae_test_metrics_a_new.json")
+        ae_train_loss = as_list(ae_stats.get("train_loss", []))
+        ae_test_loss = as_list(ae_stats.get("test_loss", []))
+        ae_test_epochs = list(range(len(ae_test_loss)))
+        ae_train_epochs = list(range(len(ae_train_loss)))
+        save_loss_csv(metrics_dir / "train_loss_ae.csv", ae_train_epochs, ae_train_loss)
+        save_loss_csv(metrics_dir / "test_loss_ae.csv", ae_test_epochs, ae_test_loss)
+        train_test_loss_plot(
+            metrics_dir / "train_loss_ae.csv",
+            metrics_dir / "test_loss_ae.csv",
+            metrics_dir / "train_test_loss_plot_ae.png",
+            title="AE Train vs Test Loss",
+        )
         save_json(
             {
-                "trained_from_scratch": True,
+                "trained_from_scratch": not ae_loaded_from_checkpoint,
                 "ae_epochs": AE_EPOCHS,
                 "ae_batch_size": AE_BATCH_SIZE,
                 "cp_layers": AE_CP_LAYERS,
                 "w_layers": AE_W_LAYERS,
+                "loaded_from_checkpoint": ae_loaded_from_checkpoint,
+                "train_loss_csv": "train_loss_ae.csv",
+                "test_loss_csv": "test_loss_ae.csv",
             },
             metrics_dir / "bezier_ae_history_a_new.json",
         )
@@ -573,6 +688,14 @@ def main(prepared):
             "train_loss_epoch": ddm_stats["train_loss_epoch"].tolist() if isinstance(ddm_stats["train_loss_epoch"], np.ndarray) else list(ddm_stats["train_loss_epoch"]),
             "test_loss_epoch": ddm_stats["test_loss_epoch"].tolist() if isinstance(ddm_stats["test_loss_epoch"], np.ndarray) else list(ddm_stats["test_loss_epoch"]),
         }
+        save_loss_csv(metrics_dir / "train_loss_ddm.csv", history["train_loss_epoch"], history["train_loss"])
+        save_loss_csv(metrics_dir / "test_loss_ddm.csv", history["test_loss_epoch"], history["test_loss"])
+        train_test_loss_plot(
+            metrics_dir / "train_loss_ddm.csv",
+            metrics_dir / "test_loss_ddm.csv",
+            metrics_dir / "train_test_loss_plot_ddm.png",
+            title="DDM Train vs Test Loss",
+        )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
 
@@ -601,7 +724,9 @@ def main(prepared):
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_json(
             {
-                "trained_from_scratch": True,
+                "trained_from_scratch": not (ae_loaded_from_checkpoint and ddm_loaded_from_checkpoint),
+                "ae_loaded_from_checkpoint": ae_loaded_from_checkpoint,
+                "ddm_loaded_from_checkpoint": ddm_loaded_from_checkpoint,
                 "data_root": str(DATA_DIR) if DATA_DIR else None,
                 "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
                 "min_area_definition": "area_target * area_initial",

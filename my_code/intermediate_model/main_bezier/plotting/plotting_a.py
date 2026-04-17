@@ -3,6 +3,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import pandas as pd
 
 try:
     if __package__:
@@ -71,6 +72,31 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.5):
 
 def _blank_axis(ax):
     ax.axis("off")
+
+
+def train_test_loss_plot(
+    train_csv_path,
+    test_csv_path,
+    save_path,
+    title="Train vs Test Loss",
+):
+    train_df = pd.read_csv(train_csv_path)
+    test_df = pd.read_csv(test_csv_path)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    if "epoch" in train_df.columns and "loss" in train_df.columns and len(train_df) > 0:
+        ax.plot(train_df["epoch"], train_df["loss"], label="train", color="#1f77b4", linewidth=1.6)
+    if "epoch" in test_df.columns and "loss" in test_df.columns and len(test_df) > 0:
+        ax.plot(test_df["epoch"], test_df["loss"], label="test", color="#d62728", linewidth=1.6)
+
+    ax.set_title(title)
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Loss")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
 
 
 def _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device):
