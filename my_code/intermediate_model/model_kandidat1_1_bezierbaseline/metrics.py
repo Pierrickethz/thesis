@@ -311,12 +311,24 @@ def evaluate_block_a_latent_new(
             init_latent = bae_model.encode(x_init_batch, z_ae_mode=True, scale_input=True)
             target_latent = bae_model.encode(x_target_batch, z_ae_mode=True, scale_input=True)
 
-            gen_latent, alpha_scaled_pred = sampler.sample(
-                unet,
-                x0_cond=init_latent,
-                c=c_scaled_batch,
-            )
             bs = x_target_batch.shape[0]
+            if hasattr(sampler, "sample"):
+                gen_latent, alpha_scaled_pred = sampler.sample(
+                    unet,
+                    x0_cond=init_latent,
+                    c=c_scaled_batch,
+                )
+            else:
+                noise_x = torch.randn_like(target_latent)
+                noise_alpha = torch.randn_like(alpha_true_batch)
+                gen_latent, alpha_scaled_pred = sampler.sample_airfoil(
+                    unet,
+                    noise_x,
+                    noise_alpha,
+                    c_scaled_batch,
+                    init_latent,
+                    T=sampler.T,
+                )
 
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
