@@ -22,7 +22,7 @@ try:
         from .ddm.ddms import DDM_AoAInit
         from .ddm.samplers import BaselineSampler_AoA
         from .ddm.unets import Unet_AoAInit
-        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
+        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, nearest_point_distance, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
@@ -44,7 +44,7 @@ except Exception:
     from ddm.ddms import DDM_AoAInit
     from ddm.samplers import BaselineSampler_AoA
     from ddm.unets import Unet_AoAInit
-    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, nearest_point_distance, shape_distance, test_evaluation_latent_new
+    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, nearest_point_distance, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
@@ -592,10 +592,6 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
             recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
 
-            xy_mse_sum += F.mse_loss(recon_xy, x_batch, reduction="sum").item()
-            xy_mae_sum += F.l1_loss(recon_xy, x_batch, reduction="sum").item()
-            xy_numel += int(np.prod(x_batch.shape))
-
             recon_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
             true_np_raw = x_batch.detach().cpu().numpy().astype(np.float32)
             recon_np = []
@@ -603,14 +599,23 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             for i in range(recon_np_raw.shape[0]):
                 recon_loop = canonicalize_airfoil_loop(recon_np_raw[i])
                 true_loop = canonicalize_airfoil_loop(true_np_raw[i])
-                if recon_loop is None or true_loop is None:
-                    continue
-                recon_np.append(recon_loop)
-                true_np.append(true_loop)
+                recon_candidate = recon_loop if recon_loop is not None else recon_np_raw[i]
+                true_candidate = true_loop if true_loop is not None else true_np_raw[i]
+                if recon_candidate.shape != true_candidate.shape:
+                    recon_candidate = recon_np_raw[i]
+                    true_candidate = true_np_raw[i]
+                recon_renorm = renorm_airfoil(recon_candidate)
+                true_renorm = renorm_airfoil(true_candidate)
+                recon_np.append(recon_renorm if recon_renorm is not None else recon_candidate)
+                true_np.append(true_renorm if true_renorm is not None else true_candidate)
             if recon_np:
                 recon_np = np.stack(recon_np, axis=0).astype(np.float32)
                 true_np = np.stack(true_np, axis=0).astype(np.float32)
                 for j in range(recon_np.shape[0]):
+                    diff = recon_np[j] - true_np[j]
+                    xy_mse_sum += float(np.sum(diff ** 2))
+                    xy_mae_sum += float(np.sum(np.abs(diff)))
+                    xy_numel += int(diff.size)
                     shape_dist = shape_distance(recon_np[j], true_np[j])
                     if shape_dist is not None:
                         shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
