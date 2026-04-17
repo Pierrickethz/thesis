@@ -676,6 +676,7 @@ def main(prepared):
     plot_dir = ensure_dir(output_dir / "plots")
     bezier_test_plot_dir = ensure_dir(plot_dir / "bezier_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
+    csv_dir = ensure_dir(metrics_dir / "csv")
 
     log_path = output_dir / "run.log"
     log_file = open(log_path, "w", encoding="utf-8")
@@ -735,44 +736,37 @@ def main(prepared):
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
         ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
-        save_json(ae_test_metrics, metrics_dir / "bezier_ae_test_metrics_a_new.json")
         ae_train_loss = as_list(ae_stats.get("train_loss", []))
         ae_test_loss = as_list(ae_stats.get("test_loss", []))
         ae_test_epochs = list(range(len(ae_test_loss)))
         ae_train_epochs = list(range(len(ae_train_loss)))
-        save_loss_csv(metrics_dir / "train_loss_ae.csv", ae_train_epochs, ae_train_loss)
-        save_loss_csv(metrics_dir / "test_loss_ae.csv", ae_test_epochs, ae_test_loss)
+        save_loss_csv(csv_dir / "train_loss_ae.csv", ae_train_epochs, ae_train_loss)
+        save_loss_csv(csv_dir / "test_loss_ae.csv", ae_test_epochs, ae_test_loss)
         train_test_loss_plot(
-            metrics_dir / "train_loss_ae.csv",
-            metrics_dir / "test_loss_ae.csv",
+            csv_dir / "train_loss_ae.csv",
+            csv_dir / "test_loss_ae.csv",
             metrics_dir / "train_test_loss_plot_ae.png",
             title="AE Train vs Test Loss",
             y_max=0.01,
         )
         smooth_train_loss_plot(
-            metrics_dir / "train_loss_ae.csv",
+            csv_dir / "train_loss_ae.csv",
             metrics_dir / "train_loss_plot_ae_smooth.png",
             title="AE Smoothed Train Loss",
             y_max=0.01,
             window=200,
         )
-        save_json(
-            plateau_summary(ae_train_epochs, ae_train_loss, smooth_window=200, future_window=200),
-            metrics_dir / "ae_plateau_summary.json",
-        )
-        save_json(
-            {
-                "trained_from_scratch": not ae_loaded_from_checkpoint,
-                "ae_epochs": AE_EPOCHS,
-                "ae_batch_size": AE_BATCH_SIZE,
-                "cp_layers": AE_CP_LAYERS,
-                "w_layers": AE_W_LAYERS,
-                "loaded_from_checkpoint": ae_loaded_from_checkpoint,
-                "train_loss_csv": "train_loss_ae.csv",
-                "test_loss_csv": "test_loss_ae.csv",
-            },
-            metrics_dir / "bezier_ae_history_a_new.json",
-        )
+        ae_plateau = plateau_summary(ae_train_epochs, ae_train_loss, smooth_window=200, future_window=200)
+        ae_history_meta = {
+            "trained_from_scratch": not ae_loaded_from_checkpoint,
+            "ae_epochs": AE_EPOCHS,
+            "ae_batch_size": AE_BATCH_SIZE,
+            "cp_layers": AE_CP_LAYERS,
+            "w_layers": AE_W_LAYERS,
+            "loaded_from_checkpoint": ae_loaded_from_checkpoint,
+            "train_loss_csv": "csv/train_loss_ae.csv",
+            "test_loss_csv": "csv/test_loss_ae.csv",
+        }
 
         test_dataset = AirfoilBezierEvalDataset(
             init_airfoils_np=init_airfoils_test_np,
@@ -789,33 +783,29 @@ def main(prepared):
             "train_loss_epoch": ddm_stats["train_loss_epoch"].tolist() if isinstance(ddm_stats["train_loss_epoch"], np.ndarray) else list(ddm_stats["train_loss_epoch"]),
             "test_loss_epoch": ddm_stats["test_loss_epoch"].tolist() if isinstance(ddm_stats["test_loss_epoch"], np.ndarray) else list(ddm_stats["test_loss_epoch"]),
         }
-        save_loss_csv(metrics_dir / "train_loss_ddm.csv", history["train_loss_epoch"], history["train_loss"])
-        save_loss_csv(metrics_dir / "test_loss_ddm.csv", history["test_loss_epoch"], history["test_loss"])
+        save_loss_csv(csv_dir / "train_loss_ddm.csv", history["train_loss_epoch"], history["train_loss"])
+        save_loss_csv(csv_dir / "test_loss_ddm.csv", history["test_loss_epoch"], history["test_loss"])
         train_test_loss_plot(
-            metrics_dir / "train_loss_ddm.csv",
-            metrics_dir / "test_loss_ddm.csv",
+            csv_dir / "train_loss_ddm.csv",
+            csv_dir / "test_loss_ddm.csv",
             metrics_dir / "train_test_loss_plot_ddm.png",
             title="DDM Train vs Test Loss",
         )
         train_loss_plot(
-            metrics_dir / "train_loss_ddm.csv",
+            csv_dir / "train_loss_ddm.csv",
             metrics_dir / "train_loss_plot_ddm.png",
             title="DDM Train Loss",
             y_max=0.1,
         )
         smooth_train_loss_plot(
-            metrics_dir / "train_loss_ddm.csv",
+            csv_dir / "train_loss_ddm.csv",
             metrics_dir / "train_loss_plot_ddm_smooth.png",
             title="DDM Smoothed Train Loss",
             y_max=0.1,
             window=200,
         )
-        save_json(
-            plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=200, future_window=200),
-            metrics_dir / "ddm_plateau_summary.json",
-        )
-        pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
-        save_json(history, metrics_dir / "training_history_a_new.json")
+        ddm_plateau = plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=200, future_window=200)
+        pd.DataFrame(history).to_csv(csv_dir / "training_history_a_new.csv", index=False)
 
         test_metrics = test_evaluation_latent_new(
             unet=unet,
@@ -828,8 +818,6 @@ def main(prepared):
         test_metrics["xy_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
         test_metrics["xy_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
-        save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
-
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
             unet=unet,
             sampler=sampler,
@@ -838,9 +826,7 @@ def main(prepared):
             device=device,
             alpha_scaler=alpha_scaler,
         )
-        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
-        save_json(block_a_metrics, metrics_dir / "bezier_generation_metrics_a_new.json")
-        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+        airfoil_stats_df.to_csv(csv_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
 
         ae_summary = {
             "xy_recon_mse": ae_test_metrics["xy_recon_mse"],
@@ -861,9 +847,30 @@ def main(prepared):
             "aoa_rmse": block_a_metrics["aoa_rmse"],
             "aoa_bias": block_a_metrics["aoa_bias"],
             "aoa_corr": block_a_metrics["aoa_corr"],
-            "plateau": plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=200, future_window=200),
+            "plateau": ddm_plateau,
         }
-        save_metrics_summary_csv(metrics_dir / "metrics_summary.csv", ae_summary, ddm_summary)
+        save_metrics_summary_csv(csv_dir / "metrics_summary.csv", ae_summary, ddm_summary)
+        save_json(
+            {
+                "AE": {
+                    "test_metrics": ae_test_metrics,
+                    "plateau": ae_plateau,
+                    "history": ae_history_meta,
+                },
+                "DDM": {
+                    "test_noise_metrics": test_metrics,
+                    "generation_metrics": block_a_metrics,
+                    "plateau": ddm_plateau,
+                    "history": {
+                        "train_loss_csv": "csv/train_loss_ddm.csv",
+                        "test_loss_csv": "csv/test_loss_ddm.csv",
+                        "training_history_csv": "csv/training_history_a_new.csv",
+                        "airfoil_statistics_per_sample_csv": "csv/block_a_airfoil_statistics_per_sample_a_new.csv",
+                    },
+                },
+            },
+            metrics_dir / "metrics_summary.json",
+        )
 
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_json(
