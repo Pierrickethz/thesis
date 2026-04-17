@@ -815,8 +815,8 @@ def main(prepared):
             device=device,
             weights=DDM_WEIGHTS,
         )
-        test_metrics["xy_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
-        test_metrics["xy_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
+        test_metrics["latent_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
+        test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
             unet=unet,
@@ -837,16 +837,32 @@ def main(prepared):
             "plateau": plateau_summary(ae_train_epochs, ae_train_loss, smooth_window=200, future_window=200),
         }
         ddm_summary = {
-            "xy_and_aoa_mse_loss": test_metrics["xy_and_aoa_mse_loss"],
-            "xy_mse_loss": test_metrics["xy_mse_loss"],
-            "aoa_mse_loss": test_metrics["aoa_mse_loss"],
-            "shape_mse": block_a_metrics["shape_mse"],
-            "shape_mae": block_a_metrics["shape_mae"],
-            "latent_mse": block_a_metrics["latent_mse"],
-            "aoa_mae": block_a_metrics["aoa_mae"],
-            "aoa_rmse": block_a_metrics["aoa_rmse"],
-            "aoa_bias": block_a_metrics["aoa_bias"],
-            "aoa_corr": block_a_metrics["aoa_corr"],
+            "target_xy_vs_recon_xy": {
+                "xy_mse": block_a_metrics["xy_mse"],
+                "xy_mae": block_a_metrics["xy_mae"],
+                "xy_rmse": block_a_metrics["xy_rmse"],
+                "shape_mse": block_a_metrics["shape_mse"],
+                "shape_mae": block_a_metrics["shape_mae"],
+            },
+            "latent_mse": {
+                "latent_and_aoa_mse_loss": test_metrics["latent_and_aoa_mse_loss"],
+                "latent_mse_loss": test_metrics["latent_mse_loss"],
+                "aoa_mse_loss": test_metrics["aoa_mse_loss"],
+            },
+            "aoa": {
+                "aoa_mae": block_a_metrics["aoa_mae"],
+                "aoa_rmse": block_a_metrics["aoa_rmse"],
+                "aoa_true_mean": block_a_metrics["aoa_true_mean"],
+                "aoa_true_std": block_a_metrics["aoa_true_std"],
+                "aoa_pred_mean": block_a_metrics["aoa_pred_mean"],
+                "aoa_pred_std": block_a_metrics["aoa_pred_std"],
+                "aoa_bias": block_a_metrics["aoa_bias"],
+                "aoa_corr": block_a_metrics["aoa_corr"],
+            },
+            "geometry": {
+                "contour_extraction_success_rate": block_a_metrics["contour_extraction_success_rate"],
+                "airfoil_statistics_generated_vs_true": block_a_metrics["airfoil_statistics_generated_vs_true"],
+            },
             "plateau": ddm_plateau,
         }
         save_metrics_summary_csv(csv_dir / "metrics_summary.csv", ae_summary, ddm_summary)
