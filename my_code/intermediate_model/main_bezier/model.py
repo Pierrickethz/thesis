@@ -27,7 +27,7 @@ try:
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
             plot_bezier_test_samples,
-            smooth_train_loss_plot,
+            smooth_train_test_loss_plot,
             train_loss_plot,
             train_test_loss_plot,
             plot_true_vs_generated_airfoils_a_new,
@@ -49,7 +49,7 @@ except Exception:
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
         plot_bezier_test_samples,
-        smooth_train_loss_plot,
+        smooth_train_test_loss_plot,
         train_loss_plot,
         train_test_loss_plot,
         plot_true_vs_generated_airfoils_a_new,
@@ -749,10 +749,11 @@ def main(prepared):
             title="AE Train vs Test Loss",
             y_max=0.01,
         )
-        smooth_train_loss_plot(
+        smooth_train_test_loss_plot(
             csv_dir / "train_loss_ae.csv",
-            metrics_dir / "train_loss_plot_ae_smooth.png",
-            title="AE Smoothed Train Loss",
+            csv_dir / "test_loss_ae.csv",
+            metrics_dir / "train_test_loss_plot_ae_smooth.png",
+            title="AE Smoothed Train vs Test Loss",
             y_max=0.01,
             window=200,
         )
@@ -797,10 +798,11 @@ def main(prepared):
             title="DDM Train Loss",
             y_max=0.1,
         )
-        smooth_train_loss_plot(
+        smooth_train_test_loss_plot(
             csv_dir / "train_loss_ddm.csv",
-            metrics_dir / "train_loss_plot_ddm_smooth.png",
-            title="DDM Smoothed Train Loss",
+            csv_dir / "test_loss_ddm.csv",
+            metrics_dir / "train_test_loss_plot_ddm_smooth.png",
+            title="DDM Smoothed Train vs Test Loss",
             y_max=0.1,
             window=200,
         )
