@@ -281,6 +281,32 @@ def plateau_summary(epochs, losses, smooth_window=200, future_window=200, thresh
     return summary
 
 
+def _flatten_metrics(section: str, data, prefix=""):
+    rows = []
+    if isinstance(data, dict):
+        for key, value in data.items():
+            next_prefix = f"{prefix}.{key}" if prefix else str(key)
+            rows.extend(_flatten_metrics(section, value, next_prefix))
+    elif isinstance(data, (list, tuple)):
+        for idx, value in enumerate(data):
+            next_prefix = f"{prefix}[{idx}]"
+            rows.extend(_flatten_metrics(section, value, next_prefix))
+    else:
+        rows.append({
+            "section": section,
+            "metric": prefix,
+            "value": data,
+        })
+    return rows
+
+
+def save_metrics_summary_csv(path: Path, ae_metrics: dict, ddm_metrics: dict) -> None:
+    rows = []
+    rows.extend(_flatten_metrics("AE", ae_metrics))
+    rows.extend(_flatten_metrics("DDM", ddm_metrics))
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+
 def build_repro_metadata(device: str) -> dict:
     meta = {
         "torch_version": torch.__version__,
@@ -588,12 +614,23 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             pass
         for start in range(0, len(x_np), batch_size):
             end = min(start + batch_size, len(x_np))
-            x_batch = torch.from_numpy(np.asarray(x_np[start:end], dtype=np.float32).copy()).to(device)
-            z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
-            recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+            x_batch_raw = np.asarray(x_np[start:end], dtype=np.float32).copy()
+            x_batch_norm = torch.from_numpy(normalize_xy(x_batch_raw)).to(device)
+            recon_xy_norm, _, _, _, _ = bae_model.forward(x_batch_norm)
 
-            recon_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
-            true_np_raw = x_batch.detach().cpu().numpy().astype(np.float32)
+            xy_mse_sum += F.mse_loss(recon_xy_norm, x_batch_norm, reduction="sum").item()
+            xy_mae_sum += F.l1_loss(recon_xy_norm, x_batch_norm, reduction="sum").item()
+            xy_numel += int(np.prod(x_batch_norm.shape))
+
+            recon_xy = recon_xy_norm.detach().cpu().numpy().astype(np.float32)
+            true_xy = x_batch_norm.detach().cpu().numpy().astype(np.float32)
+            recon_xy[:, 0, :] = recon_xy[:, 0, :] / AE_X_SCALER[1] + AE_X_SCALER[0]
+            recon_xy[:, 1, :] = recon_xy[:, 1, :] / AE_Y_SCALER[1] + AE_Y_SCALER[0]
+            true_xy[:, 0, :] = true_xy[:, 0, :] / AE_X_SCALER[1] + AE_X_SCALER[0]
+            true_xy[:, 1, :] = true_xy[:, 1, :] / AE_Y_SCALER[1] + AE_Y_SCALER[0]
+
+            recon_np_raw = recon_xy.astype(np.float32)
+            true_np_raw = true_xy.astype(np.float32)
             recon_np = []
             true_np = []
             for i in range(recon_np_raw.shape[0]):
@@ -612,16 +649,12 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
                 recon_np = np.stack(recon_np, axis=0).astype(np.float32)
                 true_np = np.stack(true_np, axis=0).astype(np.float32)
                 for j in range(recon_np.shape[0]):
-                    diff = recon_np[j] - true_np[j]
-                    xy_mse_sum += float(np.sum(diff ** 2))
-                    xy_mae_sum += float(np.sum(np.abs(diff)))
-                    xy_numel += int(diff.size)
                     shape_dist = shape_distance(recon_np[j], true_np[j])
                     if shape_dist is not None:
                         shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
                         shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
                         shape_pairs += shape_dist["numel"]
-            n_items += int(x_batch.shape[0])
+            n_items += int(x_batch_norm.shape[0])
         try:
             bae_model.change_auto_batch(False)
         except Exception:
@@ -792,6 +825,9 @@ def main(prepared):
             device=device,
             weights=DDM_WEIGHTS,
         )
+        test_metrics["xy_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
+        test_metrics["xy_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
+        test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
         save_json(test_metrics, metrics_dir / "test_noise_metrics_a_new.json")
 
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
@@ -805,6 +841,29 @@ def main(prepared):
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "bezier_generation_metrics_a_new.json")
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+
+        ae_summary = {
+            "xy_recon_mse": ae_test_metrics["xy_recon_mse"],
+            "xy_recon_mae": ae_test_metrics["xy_recon_mae"],
+            "shape_recon_mse": ae_test_metrics["shape_recon_mse"],
+            "shape_recon_mae": ae_test_metrics["shape_recon_mae"],
+            "n_test": ae_test_metrics["n_test"],
+            "plateau": plateau_summary(ae_train_epochs, ae_train_loss, smooth_window=200, future_window=200),
+        }
+        ddm_summary = {
+            "xy_and_aoa_mse_loss": test_metrics["xy_and_aoa_mse_loss"],
+            "xy_mse_loss": test_metrics["xy_mse_loss"],
+            "aoa_mse_loss": test_metrics["aoa_mse_loss"],
+            "shape_mse": block_a_metrics["shape_mse"],
+            "shape_mae": block_a_metrics["shape_mae"],
+            "latent_mse": block_a_metrics["latent_mse"],
+            "aoa_mae": block_a_metrics["aoa_mae"],
+            "aoa_rmse": block_a_metrics["aoa_rmse"],
+            "aoa_bias": block_a_metrics["aoa_bias"],
+            "aoa_corr": block_a_metrics["aoa_corr"],
+            "plateau": plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=200, future_window=200),
+        }
+        save_metrics_summary_csv(metrics_dir / "metrics_summary.csv", ae_summary, ddm_summary)
 
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_json(
