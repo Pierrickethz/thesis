@@ -658,6 +658,7 @@ def main(prepared):
             metrics_dir / "test_loss_ae.csv",
             metrics_dir / "train_test_loss_plot_ae.png",
             title="AE Train vs Test Loss",
+            y_max=0.01,
         )
         save_json(
             {
