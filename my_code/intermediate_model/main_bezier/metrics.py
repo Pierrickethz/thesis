@@ -202,6 +202,7 @@ def mean_stat(dict_list, key):
 def test_evaluation_latent_new(unet, sampler, bae_model, test_loader, device: str, weights):
     unet.eval()
     bae_model.eval()
+    bae_model.change_auto_batch(True)
     lossfn = None
     if hasattr(sampler, "lossfn_builder"):
         lossfn = sampler.lossfn_builder(weights=weights, apply_reg=False, punish_tail_crossing=False)

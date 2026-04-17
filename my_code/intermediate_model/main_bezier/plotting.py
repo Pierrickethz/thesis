@@ -12,6 +12,31 @@ try:
 except Exception:
     pass
 
+def upscale_airfoil(xy, factor=1.03):
+    pts = np.asarray(xy, dtype=np.float32).copy()
+
+    if pts.shape[0] == 2:
+        x = pts[0]
+        y = pts[1]
+    else:
+        x = pts[:, 0]
+        y = pts[:, 1]
+
+    cx = np.mean(x)
+    cy = np.mean(y)
+
+    x = cx + factor * (x - cx)
+    y = cy + factor * (y - cy)
+
+    if pts.shape[0] == 2:
+        pts[0] = x
+        pts[1] = y
+    else:
+        pts[:, 0] = x
+        pts[:, 1] = y
+
+    return pts
+
 def show_tensor_image(image,scale=(-0.11,0.14), noscale=False, cpw_mode=False, s=0.5, ax=None):
 
     # Take first image of batch

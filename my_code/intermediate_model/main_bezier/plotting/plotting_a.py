@@ -19,6 +19,30 @@ except Exception:
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
+def upscale_airfoil(xy, factor=1.03):
+    pts = np.asarray(xy, dtype=np.float32).copy()
+
+    if pts.shape[0] == 2:
+        x = pts[0]
+        y = pts[1]
+    else:
+        x = pts[:, 0]
+        y = pts[:, 1]
+
+    cx = np.mean(x)
+    cy = np.mean(y)
+
+    x = cx + factor * (x - cx)
+    y = cy + factor * (y - cy)
+
+    if pts.shape[0] == 2:
+        pts[0] = x
+        pts[1] = y
+    else:
+        pts[:, 0] = x
+        pts[:, 1] = y
+
+    return pts
 
 def _normalize_xy(xy):
     pts = np.asarray(xy, dtype=np.float32)
@@ -175,7 +199,9 @@ def plot_true_vs_generated_airfoils_a_new(
             ax[row, 0].set_title("initial")
             _plot_airfoil(ax[row, 1], np.asarray(target_airfoils_xy[idx], dtype=np.float32), color="black")
             ax[row, 1].set_title("target final")
-            _plot_airfoil(ax[row, 2], gen_xy[0].detach().cpu().numpy(), color="#9467bd")
+            gen_plot = gen_xy[0].detach().cpu().numpy()
+            gen_plot = upscale_airfoil(gen_plot, factor=1.03)
+            _plot_airfoil(ax[row, 2], gen_plot, color="#9467bd")
             ax[row, 2].set_title("generated final")
             ax[row, 2].text(
                 0.02,
