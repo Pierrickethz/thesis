@@ -27,6 +27,7 @@ try:
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
             plot_bezier_test_samples,
+            smooth_train_loss_plot,
             train_loss_plot,
             train_test_loss_plot,
             plot_true_vs_generated_airfoils_a_new,
@@ -48,6 +49,7 @@ except Exception:
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
         plot_bezier_test_samples,
+        smooth_train_loss_plot,
         train_loss_plot,
         train_test_loss_plot,
         plot_true_vs_generated_airfoils_a_new,
@@ -230,6 +232,53 @@ def as_list(values):
     if isinstance(values, np.ndarray):
         return values.tolist()
     return list(values)
+
+
+def moving_average(values, window: int):
+    vals = np.asarray(values, dtype=np.float64)
+    if vals.size == 0:
+        return vals
+    series = pd.Series(vals)
+    return series.rolling(window=int(window), min_periods=1).mean().to_numpy()
+
+
+def plateau_summary(epochs, losses, smooth_window=200, future_window=200, thresholds=(0.01, 0.005)):
+    epochs_arr = np.asarray(list(epochs), dtype=np.int64)
+    losses_arr = np.asarray(list(losses), dtype=np.float64)
+    if epochs_arr.size == 0 or losses_arr.size == 0:
+        return {
+            "smooth_window": int(smooth_window),
+            "future_window": int(future_window),
+            "best_epoch_smooth": None,
+            "best_loss_smooth": None,
+            "plateau_epoch_rel_1pct": None,
+            "plateau_epoch_rel_0p5pct": None,
+        }
+
+    smooth = moving_average(losses_arr, smooth_window)
+    best_idx = int(np.argmin(smooth))
+    summary = {
+        "smooth_window": int(smooth_window),
+        "future_window": int(future_window),
+        "best_epoch_smooth": int(epochs_arr[best_idx]),
+        "best_loss_smooth": float(smooth[best_idx]),
+    }
+
+    threshold_map = {
+        0.01: "plateau_epoch_rel_1pct",
+        0.005: "plateau_epoch_rel_0p5pct",
+    }
+    for thr in thresholds:
+        found_epoch = None
+        for i in range(max(0, len(smooth) - int(future_window))):
+            current = float(smooth[i])
+            future_min = float(np.min(smooth[i:i + int(future_window)]))
+            rel_improvement = 0.0 if current <= 1e-12 else (current - future_min) / current
+            if rel_improvement <= float(thr):
+                found_epoch = int(epochs_arr[i])
+                break
+        summary[threshold_map.get(float(thr), f"plateau_epoch_rel_{thr}")] = found_epoch
+    return summary
 
 
 def build_repro_metadata(device: str) -> dict:
@@ -662,6 +711,17 @@ def main(prepared):
             title="AE Train vs Test Loss",
             y_max=0.01,
         )
+        smooth_train_loss_plot(
+            metrics_dir / "train_loss_ae.csv",
+            metrics_dir / "train_loss_plot_ae_smooth.png",
+            title="AE Smoothed Train Loss",
+            y_max=0.01,
+            window=200,
+        )
+        save_json(
+            plateau_summary(ae_train_epochs, ae_train_loss, smooth_window=200, future_window=200),
+            metrics_dir / "ae_plateau_summary.json",
+        )
         save_json(
             {
                 "trained_from_scratch": not ae_loaded_from_checkpoint,
@@ -704,6 +764,17 @@ def main(prepared):
             metrics_dir / "train_loss_plot_ddm.png",
             title="DDM Train Loss",
             y_max=0.1,
+        )
+        smooth_train_loss_plot(
+            metrics_dir / "train_loss_ddm.csv",
+            metrics_dir / "train_loss_plot_ddm_smooth.png",
+            title="DDM Smoothed Train Loss",
+            y_max=0.1,
+            window=200,
+        )
+        save_json(
+            plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=200, future_window=200),
+            metrics_dir / "ddm_plateau_summary.json",
         )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
