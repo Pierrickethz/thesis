@@ -841,8 +841,6 @@ def main(prepared):
                 "xy_mse": block_a_metrics["xy_mse"],
                 "xy_mae": block_a_metrics["xy_mae"],
                 "xy_rmse": block_a_metrics["xy_rmse"],
-                "shape_mse": block_a_metrics["shape_mse"],
-                "shape_mae": block_a_metrics["shape_mae"],
             },
             "latent_mse": {
                 "latent_and_aoa_mse_loss": test_metrics["latent_and_aoa_mse_loss"],
