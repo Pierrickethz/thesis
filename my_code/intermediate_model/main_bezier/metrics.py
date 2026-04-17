@@ -189,25 +189,6 @@ def shape_distance(points_a, points_b, n_grid=200):
     }
 
 
-def nearest_point_distance(points_true, points_pred):
-    pts_true = np.asarray(points_true, dtype=np.float32)
-    pts_pred = np.asarray(points_pred, dtype=np.float32)
-    if pts_true.ndim != 2 or pts_pred.ndim != 2 or pts_true.shape[0] != 2 or pts_pred.shape[0] != 2:
-        return None
-    if pts_true.shape[1] < 4 or pts_pred.shape[1] < 4:
-        return None
-
-    a = pts_true.T
-    b = pts_pred.T
-    d2 = ((a[:, None, :] - b[None, :, :]) ** 2).sum(axis=2)
-    min_d2 = d2.min(axis=1)
-    return {
-        "mse": float(np.mean(min_d2)),
-        "mae": float(np.mean(np.sqrt(min_d2))),
-        "numel": int(min_d2.size),
-    }
-
-
 def airfoil_statistics(points_xy, le_x_threshold=0.10):
     split = split_upper_lower(points_xy)
     if split is None:
@@ -326,9 +307,6 @@ def evaluate_block_a_latent_new(
     shape_mse_sum = 0.0
     shape_mae_sum = 0.0
     xy_pair_count = 0
-    direct_xy_mse_sum = 0.0
-    direct_xy_mae_sum = 0.0
-    direct_xy_numel = None
 
     shape_pair_count = 0
     n_gen = 0
@@ -374,21 +352,6 @@ def evaluate_block_a_latent_new(
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
             true_xy_np_raw = x_target_batch.detach().cpu().numpy().astype(np.float32)
 
-            if direct_xy_numel is None:
-                direct_xy_numel = int(np.prod(true_xy_np_raw.shape[1:]))
-
-            direct_xy_mse_sum += F.mse_loss(
-                gen_xy,
-                x_target_batch,
-                reduction="sum",
-            ).item()
-
-            direct_xy_mae_sum += F.l1_loss(
-                gen_xy,
-                x_target_batch,
-                reduction="sum",
-            ).item()
-
             gen_xy_np = []
             true_xy_np = []
             for i in range(bs):
@@ -410,8 +373,6 @@ def evaluate_block_a_latent_new(
 
             if latent_numel is None:
                 latent_numel = int(target_latent[0].numel())
-            if xy_numel is None:
-                xy_numel = int(np.prod(true_xy_np.shape[1:]))
 
             latent_mse_sum += F.mse_loss(gen_latent, target_latent, reduction="sum").item()
             aoa_mae_sum += F.l1_loss(alpha_pred.view(-1, 1), alpha_true_batch, reduction="sum").item()
@@ -449,11 +410,10 @@ def evaluate_block_a_latent_new(
                     row.update({f"true_{k}": float(v) for k, v in stats_true.items()})
                 rows.append(row)
 
-                nn_dist = nearest_point_distance(pts_true, pts_gen)
-                if nn_dist is not None:
-                    xy_mse_sum += nn_dist["mse"] * nn_dist["numel"]
-                    xy_mae_sum += nn_dist["mae"] * nn_dist["numel"]
-                    xy_pair_count += nn_dist["numel"]
+                diff = pts_gen - pts_true
+                xy_mse_sum += float(np.sum(diff ** 2))
+                xy_mae_sum += float(np.sum(np.abs(diff)))
+                xy_pair_count += int(diff.size)
                 shape_dist = shape_distance(pts_gen, pts_true)
                 if shape_dist is not None:
                     shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
@@ -473,9 +433,6 @@ def evaluate_block_a_latent_new(
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "latent_mse": float(latent_mse_sum / (n_gen * latent_numel)),
-        "direct_xy_mse": float(direct_xy_mse_sum / (n_gen * direct_xy_numel)),
-        "direct_xy_mae": float(direct_xy_mae_sum / (n_gen * direct_xy_numel)),
-        "direct_xy_rmse": float((direct_xy_mse_sum / (n_gen * direct_xy_numel)) ** 0.5),
         "aoa_mae": float(aoa_mae_sum / n_gen),
         "aoa_rmse": float((aoa_rmse_sum / n_gen) ** 0.5),
         "aoa_true_mean": float(np.mean(alpha_true_all)),

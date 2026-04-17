@@ -22,7 +22,7 @@ try:
         from .ddm.ddms import DDM_AoAInit
         from .ddm.samplers import BaselineSampler_AoA
         from .ddm.unets import Unet_AoAInit
-        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, nearest_point_distance, shape_distance, test_evaluation_latent_new
+        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
@@ -44,7 +44,7 @@ except Exception:
     from ddm.ddms import DDM_AoAInit
     from ddm.samplers import BaselineSampler_AoA
     from ddm.unets import Unet_AoAInit
-    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, nearest_point_distance, shape_distance, test_evaluation_latent_new
+    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
