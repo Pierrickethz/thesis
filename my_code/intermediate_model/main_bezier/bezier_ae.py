@@ -20,39 +20,15 @@ import numpy as np
 _eps = 1e-7
 
 class BezierLayer(nn.Module):
-    r"""Produces the data points on the Bezier curve, together with coefficients 
-        for regularization purposes.
-
-    Args:
-        in_features: size of each input sample.
-        n_control_points: number of control points.
-        n_data_points: number of data points to be sampled from the Bezier curve.
-        unrestricted: Whether to include the first and last control points in the optimization
-               If True, the first and last control points are fixed to (0, 0) and (1, 0) respectively, 
-               and the remaining control points are optimized i.e n_control_points - 2
-        auto_batch: Whether to automatically batch the data based on the number of control points.
-
-    Shape:
-        - Input: 
-            - Input Intervals: `(N, DP-1)` where DP = n_data_points.
-            - Control Points: `(N, D, CP)` where D stands for the dimension of Euclidean space, 
-            and CP is the number of control points. For 2D applications, D = 2.
-            - Weights: `(N, 1, CP)` where CP is the number of control points. 
-        - Output:
-            - Data Points: `(N, D, DP)` where D is the dimension and DP is the number of data points.
-            - Parameter Variables: `(N, 1, DP)` where DP is the number of data points.
-            - Intervals: `(N, DP)` where DP is the number of data points.
-    """
 
     def __init__(self, n_control_points: int, n_data_points: int) -> None:
         super().__init__()
         self.n_control_points = n_control_points
         self.n_data_points = n_data_points
 
-
     def forward(self, input: Tensor, control_points: Tensor, weights: Tensor) -> Tensor:
         cp, w = self._check_consistency(control_points, weights) # [N, d, n_cp], [N, 1, n_cp]
-        bs, pv, intvls = self.generate_bernstein_polynomial(input) # [N, n_cp, n_dp]
+        bs, pv, intvls = self.gen_ploy(input) # [N, n_cp, n_dp]
         dp = (cp * w) @ bs / (w @ bs + _eps) # [N, d, n_dp]
         return dp, pv, intvls
     
@@ -62,7 +38,7 @@ class BezierLayer(nn.Module):
         assert weights.shape[1] == 1, 'There should be only one weight corresponding to each control point.'
         return control_points, weights
 
-    def generate_bernstein_polynomial(self, intvls: Tensor) -> Tensor:
+    def gen_ploy(self, intvls: Tensor) -> Tensor:
         pv = torch.cumsum(intvls, -1).clamp(0,1).unsqueeze(1) # [N, 1, n_dp]
         pw1 = torch.arange(0., self.n_control_points, device=intvls.device).view(1, -1, 1) # [1, n_cp, 1]
         pw2 = torch.flip(pw1, (1,)) # [1, n_cp, 1]
@@ -139,16 +115,10 @@ class BezierAutoencoder(nn.Module):
         self.register_buffer('base_intvls_batch', self.base_intvls_init, persistent=False)
         
         if not self.unrestricted:
-            # Note: Persistent=False means that the buffer will be deleted from the model's state_dict when calling model.state_dict().
-            # set the first and last control points to be the same:
             self.register_buffer('cp_loop_point', torch.tensor(trailing_point, requires_grad=False).view(1, 2, 1), persistent=False)
             self.register_buffer('cp_loop_point_batch', torch.tensor(trailing_point, requires_grad=False).view(1, 2, 1), persistent=False)
 
-        # kept the intvls parameter out of init in case we want to use it as a trainable parameter later
         self.bezier_decoder = BezierLayer(n_control_points=n_control_points, n_data_points=n_data_points)
-        # self.activation = nn.Tanh()
-        # self.activation_cp = nn.GELU()
-        # self.activation_w = nn.GELU()
 
         self.activation = activation
         self.activation_cp = activation_cp
@@ -157,13 +127,13 @@ class BezierAutoencoder(nn.Module):
             self.activation_cp = nn.PReLU(cp_layers[0])
 
         self.cp_encoder = nn.ModuleList([nn.Linear(n_channels*n_data_points, cp_layers[0]), self.activation_cp])
-        # Try a convolutional encoder
+        
         for i in range(len(cp_layers)-1):
             if activation_cp == nn.PReLU():
                 self.activation_cp = nn.PReLU(cp_layers[i+1])
             
             self.cp_encoder.extend([nn.Linear(cp_layers[i], cp_layers[i+1]), self.activation_cp])
-        # subtract 4 because the first and last control points are fixed 
+        
         if self.unrestricted:
             if no_activ:
                 self.cp_encoder.extend([nn.Linear(cp_layers[-1], 2*n_control_points)])
@@ -180,7 +150,7 @@ class BezierAutoencoder(nn.Module):
             if activation_w == nn.PReLU():
                 self.activation_w = nn.PReLU(w_layers[i+1])
             self.w_encoder.extend([nn.Linear(w_layers[i], w_layers[i+1]), self.activation_w])
-        # subtract 2 because the first and last weights are fixed
+        
         if self.unrestricted:
             self.w_encoder.extend([nn.Linear(w_layers[-1], n_control_points), nn.Sigmoid()])
             self.w_size = n_control_points
@@ -198,7 +168,6 @@ class BezierAutoencoder(nn.Module):
         self.auto_batch = auto_batch
 
     def cp_transform(self, cp_ae):
-        # Transforms the control points and weights from [-1, 1] to the desired range
         cp_ae = (cp_ae + 1) / 2
         cp_ae = cp_ae * torch.tensor([self.cpx_bound[1] - self.cpx_bound[0], self.cpy_bound[1] - self.cpy_bound[0]], device=cp_ae.device).view(1, 2, 1)
         cp_ae = cp_ae + torch.tensor([self.cpx_bound[0], self.cpy_bound[0]], device=cp_ae.device).view(1, 2, 1)
@@ -206,17 +175,8 @@ class BezierAutoencoder(nn.Module):
     
     
     def forward(self, x):
-        # x: [N, D, DP]; N is the batch size, D is the dimension, DP is the number of data points
-        # cp_ae: [N, D, CP-2]; CP is the number of control points, cp_ae is the control points after encoding (the first and last control points are fixed)
-        # w_ae: [N, 1, CP-2] ; w_ae is the weights after encoding (the first and last weights are fixed)
-        # cp: [N, D, CP]; cp is the control points after concatenating the first and last control points
-        # w: [N, 1, CP]; w is the weights after concatenating the first and last weights
-        # dp: [N, D, DP]
-
         cp, w = self.encode(x)
-
         dp, pv, intvls = self.decode(cp, w)
-
         return dp, pv, intvls, cp, w
     
     def decode(self, cp, w):
@@ -228,15 +188,10 @@ class BezierAutoencoder(nn.Module):
         return dp, pv, intvls
     
     def decode_z(self, z, z_ae_mode=False, normalized_data=False, denormalize_output=False):
-        # z: [N, D, CP]
-
         w = z[:, 0, :].unsqueeze(1)
         cp = z[:, 1:, :]
         if normalized_data:
-            # take [-1, 1] and decode to desired range
             cp = self.cp_transform(cp)
-            # w = ((w + 1) / 2)*self.w_multiplier
-            # back to [w_min, 1] from [-1, 1]
             w = ((w + 1) / 2)*(self.w_multiplier-self.w_min) + self.w_min
 
         if z_ae_mode and not self.unrestricted:
@@ -245,7 +200,6 @@ class BezierAutoencoder(nn.Module):
                 cp = torch.cat((cp_loop_point_b, cp, cp_loop_point_b), dim=2)
             else:
                 cp = torch.cat((self.cp_loop_point_batch, cp, self.cp_loop_point_batch), dim=2)
-            # w = nn.ConstantPad1d((1, 1), self.w_multiplier)(w)
             w = nn.ConstantPad1d((1, 1), 1.0)(w)
         
         dp, pv, intvls = self.decode(cp, w)
@@ -261,16 +215,13 @@ class BezierAutoencoder(nn.Module):
             x[:, 0, :] = (x[:, 0, :] - self.x_scaler[0]) * self.x_scaler[1]
             x[:, 1, :] = (x[:, 1, :] - self.y_scaler[0]) * self.y_scaler[1]
 
-        # flatten input points
         x = x.flatten(start_dim=1)
         if self.learn_weights:
             w = x
         else:
-            # weights are fixed
             w = torch.ones(x.shape[0], 1, self.w_size, device=x.device)
         cp = x
 
-        # control point encoder
         for layer in self.cp_encoder:
             cp = layer(cp)
         
@@ -288,18 +239,14 @@ class BezierAutoencoder(nn.Module):
                 else:
                     cp_out = torch.cat((self.cp_loop_point_batch, cp_out, self.cp_loop_point_batch), dim=2)
 
-        # extra linear feature layer
+
         if z_ae_mode:
             if normalize_output:
-                # [-1, 1] 
                 cp_ae = cp
                 cp = self.cp_transform(cp)
             else:
-                # custom range
                 cp = self.cp_transform(cp)
                 cp_ae = cp
-        # else:
-        #     cp = self.cp_transform(cp)
 
         if not self.unrestricted:
             if self.auto_batch:
@@ -309,7 +256,6 @@ class BezierAutoencoder(nn.Module):
                 cp = torch.cat((self.cp_loop_point_batch, cp, self.cp_loop_point_batch), dim=2)
         
         if self.learn_weights:
-            # weight encoder
             for layer in self.w_encoder:
                 w = layer(w)
 
@@ -320,33 +266,22 @@ class BezierAutoencoder(nn.Module):
         else:
             w = w.view(-1, 1, self.n_control_points-2)
 
-        # Lower bound for the weights
         w = torch.clamp(w, self.w_min, self.w_multiplier)
 
         if z_ae_mode:
             if normalize_output:
-                # Needs to be on [-1, 1] 
-                # w_ae = 2*(w/self.w_multiplier) - 1
                 w_ae = 2*(w-self.w_min)/(self.w_multiplier-self.w_min) - 1
             else:
                 w_ae = w
         
         if not self.unrestricted:
-            # pad the first and last weights to be 1 (the first and last control point weights are fixed)
-            # w = nn.ConstantPad1d((1, 1), self.w_multiplier)(w) 
             w = nn.ConstantPad1d((1, 1), 1.0)(w) 
 
         if z_ae_mode:
-            # w_ae (N, 1, CP-2)
-            # cp_ae (N, 2, CP-2)
-            # z_ae = (N, 3, CP-2)
             z_ae = torch.cat([w_ae, cp_ae], dim=1) 
             return z_ae
         
         elif return_z:
-            # w (N, 1, CP)
-            # cp (N, 2, CP)
-            # z = (N, 3, CP)
             if normalize_output:
                 w_out = 2*(w-self.w_min)/(self.w_multiplier-self.w_min) - 1
                 z = torch.cat([w_out, cp_out], dim=1)
@@ -366,7 +301,6 @@ class BezierAutoencoder(nn.Module):
                   bezier_save_name='bezier_ae', bae_stats_save_name='bezier_ae_stats', use_fourier_features=False,
                   ):
 
-        #  Create the animation folder with the bezier_save_name if it does not exist
         if not os.path.exists(os.path.join('results','videos',bezier_save_name)):
             os.makedirs(os.path.join('results','videos',bezier_save_name))
 
@@ -393,13 +327,10 @@ class BezierAutoencoder(nn.Module):
         # MSE loss without regularization
         loss_mse = torch.nn.MSELoss()
 
-        # Define the data loader
         train_loader = torch.utils.data.DataLoader(bezier_train, batch_size=batch_size, shuffle=True)
 
-        # Define the optimizer
         optimizer = torch.optim.Adam(self.parameters(), lr=lr_init, amsgrad=True)
 
-        # Create the learning rate scheduler
         if use_scheduler:
             if lr_schedule == 'ReduceLROnPlateau':
                 try:
@@ -434,10 +365,9 @@ class BezierAutoencoder(nn.Module):
                 if x.shape[0] != self.batch_size:
                     self.change_batch_size(x.shape[0])
 
-                # Zero the gradients
                 optimizer.zero_grad()
                 
-                # Forward pass
+                #forward pass
                 if use_fourier_features:
                     y, pv, intvls, cp, w = self.forward(x_fourier)
                 else:
@@ -565,8 +495,6 @@ def norm_train_test_val(data_train, data_test, data_val, x_scaler=[0.0, 1.0], y_
     return data_train, data_test, data_val
 
 def fourier_transform_train_test_val(device, mapping_size=8, fourier_scale=10, airfoils_train=None, airfoils_test=None, airfoils_val=None):
-    # Utility function to transform the airfoils to fourier space
-    # Initialize the fourier feature transform
     fourier_transform = GaussianFourierFeatureTransform(num_input_channels=2,mapping_size=mapping_size,scale=fourier_scale)
     airfoils_train_fourier = fourier_transform(torch.from_numpy(airfoils_train).float().to(device))
     airfoils_test_fourier = fourier_transform(torch.from_numpy(airfoils_test).float().to(device))
@@ -579,8 +507,6 @@ def fourier_transform_train_test_val(device, mapping_size=8, fourier_scale=10, a
     return airfoils_train_fourier, airfoils_test_fourier, airfoils_val_fourier
                     
 def load_model(model_name, model_folder=['model_data','model_checkpoints'], device='cpu'):
-
-    # If it is a string, convert to list
     if isinstance(model_folder, str):
         model_folder = [model_folder]
 
@@ -592,33 +518,12 @@ def load_model(model_name, model_folder=['model_data','model_checkpoints'], devi
     return model
 
 def load_stats(stats_name, stats_folder=['model_data','model_checkpoints']):
-
-    # If it is a string, convert to list
     if isinstance(stats_folder, str):
         stats_folder = [stats_folder]
 
     load_path = os.path.join(*stats_folder, stats_name)
     stats = torch.load(load_path)
     return stats
-
-# def load_train_test_val_pkl(load_name,load_folder='processed_data', output_torch=False, device='cpu'):
-#     # Loads from the processed_data
-    
-#     # If it is a string, convert to list
-#     if isinstance(load_folder, str):
-#         load_folder = ['processed_data',load_folder]
-    
-#     load_path = os.path.join(*load_folder,load_name)
-
-#     with open(load_path, 'rb') as f:
-#         data_train, data_test, data_val = pd.read_pickle(f)
-    
-#     if output_torch:
-#         data_train = torch.tensor(data_train).float().to(device)
-#         data_test = torch.tensor(data_test).float().to(device)
-#         data_val = torch.tensor(data_val).float().to(device)
-    
-#     return data_train, data_test, data_val
 
 def save_encoded_train_test_val_pkl(encoded_airfoils_train, encoded_airfoils_test, encoded_airfoils_val, save_name, save_folder=['processed_data','biased']):
     
@@ -641,9 +546,6 @@ def weights_init(m):
 
 def loss_reg_fn(y, x, cp, w, reg_fac = 0.001):
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
-    # w_loss = torch.mean(w[:, :, 1:-1])
-    # cp_loss = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
-    # end_loss = torch.pairwise_distance(cp[:, :, 0], cp[:, :, -1]).mean()
     return F.mse_loss(y, x) + reg_fac*mean_reg
 
 def save_model_stats(epoch, current_loss, test_loss, test_loss_mse, train_loss, stats_save_path):
@@ -656,18 +558,14 @@ def save_model_stats(epoch, current_loss, test_loss, test_loss_mse, train_loss, 
         }, stats_save_path)
 
 def encode_train_test_val(bae, device, airfoils_train, airfoils_test, airfoils_val, output_torch=False):
-    # Encode the airfoils using the trained autoencoder
     bae.eval()
     bae.to(device)
     bae.change_auto_batch(True)
     encoded_airfoils_train = bae.encode(airfoils_train, z_ae_mode=True, scale_input=True)
     encoded_airfoils_test = bae.encode(airfoils_test, z_ae_mode=True, scale_input=True)
     encoded_airfoils_val = bae.encode(airfoils_val, z_ae_mode=True, scale_input=True)
-    # -----------------------------------------------------------
 
-    # Save the encoded data
     if not output_torch:
-        # Convert to numpy
         encoded_airfoils_train = encoded_airfoils_train.detach().cpu().numpy()
         encoded_airfoils_test = encoded_airfoils_test.detach().cpu().numpy()
         encoded_airfoils_val = encoded_airfoils_val.detach().cpu().numpy()
@@ -675,16 +573,6 @@ def encode_train_test_val(bae, device, airfoils_train, airfoils_test, airfoils_v
     return encoded_airfoils_train, encoded_airfoils_test, encoded_airfoils_val
 
 class GaussianFourierFeatureTransform(torch.nn.Module):
-    """
-    An implementation of Gaussian Fourier feature mapping.
-
-    "Fourier Features Let Networks Learn High Frequency Functions in Low Dimensional Domains":
-       https://arxiv.org/abs/2006.10739
-       https://people.eecs.berkeley.edu/~bmild/fourfeat/index.html
-
-    Given an input of size [batches, num_input_channels, width],
-     returns a tensor of size [batches, mapping_size*2, width].
-    """
 
     def __init__(self, num_input_channels, mapping_size=8, scale=10):
         super().__init__()

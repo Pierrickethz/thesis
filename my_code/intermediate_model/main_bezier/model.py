@@ -60,7 +60,6 @@ BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
-# Exact AE architecture from the working checkpoint.
 AE_N_CONTROL_POINTS = 32
 AE_N_DATA_POINTS = 192
 AE_CP_LAYERS = [384, 384, 384]
@@ -84,7 +83,6 @@ AE_W_MULTIPLIER = 2.0
 AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 
-# Exact DDM settings from ddm_baseline.json and the tested checkpoint payload.
 DDM_NAME = "ddm_baseline"
 DDM_WEIGHTS = (1.0, 0.25)
 DDM_APPLY_REG = False
