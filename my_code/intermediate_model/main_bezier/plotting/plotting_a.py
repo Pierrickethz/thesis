@@ -74,6 +74,33 @@ def _blank_axis(ax):
     ax.axis("off")
 
 
+def _latent_to_2d(latent):
+    arr = np.asarray(latent, dtype=np.float32)
+    if arr.ndim == 3 and arr.shape[0] == 1:
+        arr = arr[0]
+    elif arr.ndim == 3:
+        arr = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
+    elif arr.ndim == 1:
+        arr = arr[None, :]
+    elif arr.ndim == 0:
+        arr = arr.reshape(1, 1)
+    return arr
+
+
+def _plot_latent_heatmap(ax, latent, title="latent map"):
+    arr = _latent_to_2d(latent)
+    vmax = float(np.max(np.abs(arr))) if arr.size > 0 else 1.0
+    if vmax < 1e-8:
+        vmax = 1.0
+    im = ax.imshow(arr, aspect="auto", cmap="coolwarm", vmin=-vmax, vmax=vmax)
+    ax.set_title(title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    return im
+
+
 def train_test_loss_plot(
     train_csv_path,
     test_csv_path,
@@ -358,7 +385,13 @@ def plot_bezier_chain_comparison_a_new(
             noisy_xy, _, _ = bae_model.decode_z(
                 noisy_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
             )
-        forward_items.append((f"forward t={int(step)}", renorm_airfoil(noisy_xy[0].detach().cpu().numpy())))
+        forward_items.append(
+            (
+                f"forward t={int(step)}",
+                renorm_airfoil(noisy_xy[0].detach().cpu().numpy()),
+                noisy_latent[0].detach().cpu().numpy(),
+            )
+        )
 
     with torch.no_grad():
         final_latent, _, reverse_snapshots = _sample_reverse_chain(
@@ -380,33 +413,40 @@ def plot_bezier_chain_comparison_a_new(
             xy, _, _ = bae_model.decode_z(
                 snap["x"], z_ae_mode=True, denormalize_output=True, normalized_data=False
             )
-        backward_items.append((f"backward t={int(step)}", renorm_airfoil(xy[0].detach().cpu().numpy())))
+        backward_items.append(
+            (
+                f"backward t={int(step)}",
+                renorm_airfoil(xy[0].detach().cpu().numpy()),
+                snap["x"][0].detach().cpu().numpy(),
+            )
+        )
 
     with torch.no_grad():
         final_decoded_xy, _, _ = bae_model.decode_z(
             final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
-    columns = [("initial", init_xy[0].detach().cpu().numpy())]
-    columns.append(("bezier encoded initial", init_recon_xy[0].detach().cpu().numpy()))
+    init_xy_plot = renorm_airfoil(init_xy[0].detach().cpu().numpy())
+    target_xy_plot = renorm_airfoil(target_xy[0].detach().cpu().numpy())
+    init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
+
+    columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
+    columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy())))
-    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy())))
+    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
+    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
+    columns.append(("xy target", target_xy_plot, target_latent[0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))
     if len(columns) == 1:
         ax = np.asarray([[ax[0]], [ax[1]]])
 
-    for j, (title, xy) in enumerate(columns):
-        color = "black" if title == "initial" else "#9467bd"
+    for j, (title, xy, latent) in enumerate(columns):
+        color = "black" if title in {"initial", "xy target"} else "#9467bd"
         _plot_airfoil(ax[0, j], xy, color=color)
         ax[0, j].set_title(title)
-        _blank_axis(ax[1, j])
-
-    target_col = len(columns) - 1
-    _plot_airfoil(ax[1, target_col], target_xy[0].detach().cpu().numpy(), color="black")
-    ax[1, target_col].set_title("xy target")
+        _plot_latent_heatmap(ax[1, j], latent, title="latent map")
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
