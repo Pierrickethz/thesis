@@ -19,6 +19,29 @@ except Exception:
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
+
+def renorm_airfoil(xy):
+    pts = _normalize_xy(xy)
+    if pts is None:
+        return xy
+
+    pts = np.asarray(pts, dtype=np.float32).copy()
+    x = pts[0]
+    y = pts[1]
+
+    x = x - np.min(x)
+    chord = max(float(np.max(x)), 1e-8)
+    x = x / chord
+    y = y / chord
+
+    te_y = 0.5 * (y[0] + y[-1])
+    y = y - te_y
+
+    pts[0] = x
+    pts[1] = y
+    return pts
+
+
 def _normalize_xy(xy):
     pts = np.asarray(xy, dtype=np.float32)
     if pts.ndim != 2:
@@ -174,7 +197,7 @@ def plot_true_vs_generated_airfoils_a_new(
             ax[row, 0].set_title("initial")
             _plot_airfoil(ax[row, 1], np.asarray(target_airfoils_xy[idx], dtype=np.float32), color="black")
             ax[row, 1].set_title("target final")
-            _plot_airfoil(ax[row, 2], gen_xy[0].detach().cpu().numpy(), color="#9467bd")
+            _plot_airfoil(ax[row, 2], renorm_airfoil(gen_xy[0].detach().cpu().numpy()), color="#9467bd")
             ax[row, 2].set_title("generated final")
             ax[row, 2].text(
                 0.02,
@@ -226,7 +249,7 @@ def plot_bezier_chain_comparison_a_new(
             noisy_xy, _, _ = bae_model.decode_z(
                 noisy_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
             )
-        forward_items.append((f"forward t={int(step)}", noisy_xy[0].detach().cpu().numpy()))
+        forward_items.append((f"forward t={int(step)}", renorm_airfoil(noisy_xy[0].detach().cpu().numpy())))
 
     with torch.no_grad():
         final_latent, _, reverse_snapshots = _sample_reverse_chain(
@@ -248,7 +271,7 @@ def plot_bezier_chain_comparison_a_new(
             xy, _, _ = bae_model.decode_z(
                 snap["x"], z_ae_mode=True, denormalize_output=True, normalized_data=False
             )
-        backward_items.append((f"backward t={int(step)}", xy[0].detach().cpu().numpy()))
+        backward_items.append((f"backward t={int(step)}", renorm_airfoil(xy[0].detach().cpu().numpy())))
 
     with torch.no_grad():
         final_decoded_xy, _, _ = bae_model.decode_z(
@@ -259,8 +282,8 @@ def plot_bezier_chain_comparison_a_new(
     columns.append(("bezier encoded initial", init_recon_xy[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", final_decoded_xy[0].detach().cpu().numpy()))
-    columns.append(("xy reconstruction", final_decoded_xy[0].detach().cpu().numpy()))
+    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy())))
+    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy())))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))
     if len(columns) == 1:
