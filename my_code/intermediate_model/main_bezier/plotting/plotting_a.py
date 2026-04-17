@@ -101,6 +101,29 @@ def train_test_loss_plot(
     plt.close(fig)
 
 
+def train_loss_plot(
+    train_csv_path,
+    save_path,
+    title="Train Loss",
+    y_max=0.1,
+):
+    train_df = pd.read_csv(train_csv_path)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    if "epoch" in train_df.columns and "loss" in train_df.columns and len(train_df) > 0:
+        ax.plot(train_df["epoch"], train_df["loss"], label="train", color="#1f77b4", linewidth=1.6)
+
+    ax.set_title(title)
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Loss")
+    ax.set_ylim(0.0, float(y_max))
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
+
+
 def _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device):
     x = torch.randn_like(init_latent)
     alpha = torch.randn(init_latent.shape[0], 1, device=device)

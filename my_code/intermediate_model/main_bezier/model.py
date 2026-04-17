@@ -26,6 +26,7 @@ try:
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
             plot_bezier_test_samples,
+            train_loss_plot,
             train_test_loss_plot,
             plot_true_vs_generated_airfoils_a_new,
         )
@@ -46,6 +47,7 @@ except Exception:
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
         plot_bezier_test_samples,
+        train_loss_plot,
         train_test_loss_plot,
         plot_true_vs_generated_airfoils_a_new,
     )
@@ -526,7 +528,7 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
     shape_mse_sum = 0.0
     shape_mae_sum = 0.0
     n_items = 0
-    xy_pairs = 0
+    xy_numel = 0
     shape_pairs = 0
 
     with torch.no_grad():
@@ -539,6 +541,10 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             x_batch = torch.from_numpy(np.asarray(x_np[start:end], dtype=np.float32).copy()).to(device)
             z = bae_model.encode(x_batch, z_ae_mode=True, scale_input=True)
             recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+
+            xy_mse_sum += F.mse_loss(recon_xy, x_batch, reduction="sum").item()
+            xy_mae_sum += F.l1_loss(recon_xy, x_batch, reduction="sum").item()
+            xy_numel += int(np.prod(x_batch.shape))
 
             recon_np_raw = recon_xy.detach().cpu().numpy().astype(np.float32)
             true_np_raw = x_batch.detach().cpu().numpy().astype(np.float32)
@@ -555,11 +561,6 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
                 recon_np = np.stack(recon_np, axis=0).astype(np.float32)
                 true_np = np.stack(true_np, axis=0).astype(np.float32)
                 for j in range(recon_np.shape[0]):
-                    nn_dist = nearest_point_distance(true_np[j], recon_np[j])
-                    if nn_dist is not None:
-                        xy_mse_sum += nn_dist["mse"] * nn_dist["numel"]
-                        xy_mae_sum += nn_dist["mae"] * nn_dist["numel"]
-                        xy_pairs += nn_dist["numel"]
                     shape_dist = shape_distance(recon_np[j], true_np[j])
                     if shape_dist is not None:
                         shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
@@ -572,8 +573,8 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             pass
 
     return {
-        "xy_recon_mse": float(xy_mse_sum / xy_pairs) if xy_pairs > 0 else float("nan"),
-        "xy_recon_mae": float(xy_mae_sum / xy_pairs) if xy_pairs > 0 else float("nan"),
+        "xy_recon_mse": float(xy_mse_sum / xy_numel) if xy_numel > 0 else float("nan"),
+        "xy_recon_mae": float(xy_mae_sum / xy_numel) if xy_numel > 0 else float("nan"),
         "shape_recon_mse": float(shape_mse_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
         "shape_recon_mae": float(shape_mae_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
         "n_test": int(n_items),
@@ -696,6 +697,12 @@ def main(prepared):
             metrics_dir / "test_loss_ddm.csv",
             metrics_dir / "train_test_loss_plot_ddm.png",
             title="DDM Train vs Test Loss",
+        )
+        train_loss_plot(
+            metrics_dir / "train_loss_ddm.csv",
+            metrics_dir / "train_loss_plot_ddm.png",
+            title="DDM Train Loss",
+            y_max=0.1,
         )
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
