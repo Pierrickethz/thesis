@@ -7,14 +7,15 @@ import pandas as pd
 
 try:
     if __package__:
-        from ..metrics import canonicalize_airfoil_loop
+        from ..metrics import canonicalize_airfoil_loop, split_upper_lower
     else:
         raise ImportError
 except Exception:
     try:
-        from metrics import canonicalize_airfoil_loop
+        from metrics import canonicalize_airfoil_loop, split_upper_lower
     except Exception:
         canonicalize_airfoil_loop = None
+        split_upper_lower = None
 
 
 AIRFOIL_XLIM = (-0.02, 1.02)
@@ -79,6 +80,33 @@ def _blank_axis(ax):
     ax.axis("off")
 
 
+def _plot_airfoil_profile(ax, xy, color="black", linewidth=1.5):
+    pts = _normalize_xy(xy)
+    if pts is None:
+        ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
+    else:
+        used_profile = False
+        if split_upper_lower is not None and pts.shape[1] >= 20:
+            split = split_upper_lower(pts, n_grid=200)
+            if split is not None:
+                x_grid, y_upper, y_lower = split
+                x_min = float(np.min(x_grid))
+                x_max = float(np.max(x_grid))
+                x_range = max(x_max - x_min, 1e-8)
+                te_y = 0.5 * (float(y_upper[-1]) + float(y_lower[-1]))
+                x_plot = (x_grid - x_min) / x_range
+                y_upper_plot = (y_upper - te_y) / x_range
+                y_lower_plot = (y_lower - te_y) / x_range
+                ax.plot(x_plot, y_upper_plot, color=color, linewidth=linewidth)
+                ax.plot(x_plot, y_lower_plot, color=color, linewidth=linewidth)
+                used_profile = True
+        if not used_profile:
+            ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal")
+    ax.axis("off")
+
 def scale_airfoil_max(xy):
     pts = _normalize_xy(xy)
     if pts is None:
@@ -89,14 +117,11 @@ def scale_airfoil_max(xy):
 
     x_min = float(np.min(x))
     x_max = float(np.max(x))
-    y_min = float(np.min(y))
-    y_max = float(np.max(y))
-
     x_range = max(x_max - x_min, 1e-8)
-    y_range = max(y_max - y_min, 1e-8)
+    te_y = 0.5 * (float(y[0]) + float(y[-1]))
 
     pts[0] = (x - x_min) / x_range
-    pts[1] = ((y - y_min) / y_range) - 0.5
+    pts[1] = (y - te_y) / x_range
     return pts
 
 
@@ -470,7 +495,10 @@ def plot_bezier_chain_comparison_a_new(
 
     for j, (title, xy, latent) in enumerate(columns):
         color = "black" if title in {"initial", "xy target"} else "#9467bd"
-        _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
+        if title in {"initial", "xy target"}:
+            _plot_airfoil_profile(ax[0, j], xy, color=color)
+        else:
+            _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
         ax[0, j].set_title(title)
         _plot_latent_heatmap(ax[1, j], latent, title="latent map")
 
