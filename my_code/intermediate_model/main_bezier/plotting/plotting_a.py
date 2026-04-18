@@ -7,15 +7,14 @@ import pandas as pd
 
 try:
     if __package__:
-        from ..metrics import canonicalize_airfoil_loop, split_upper_lower
+        from ..metrics import canonicalize_airfoil_loop
     else:
         raise ImportError
 except Exception:
     try:
-        from metrics import canonicalize_airfoil_loop, split_upper_lower
+        from metrics import canonicalize_airfoil_loop
     except Exception:
         canonicalize_airfoil_loop = None
-        split_upper_lower = None
 
 
 AIRFOIL_XLIM = (-0.02, 1.02)
@@ -85,22 +84,45 @@ def _plot_airfoil_profile(ax, xy, color="black", linewidth=1.5):
     if pts is None:
         ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
     else:
-        used_profile = False
-        if split_upper_lower is not None and pts.shape[1] >= 20:
-            split = split_upper_lower(pts, n_grid=200)
-            if split is not None:
-                x_grid, y_upper, y_lower = split
-                x_min = float(np.min(x_grid))
-                x_max = float(np.max(x_grid))
-                x_range = max(x_max - x_min, 1e-8)
-                te_y = 0.5 * (float(y_upper[-1]) + float(y_lower[-1]))
-                x_plot = (x_grid - x_min) / x_range
-                y_upper_plot = (y_upper - te_y) / x_range
-                y_lower_plot = (y_lower - te_y) / x_range
-                ax.plot(x_plot, y_upper_plot, color=color, linewidth=linewidth)
-                ax.plot(x_plot, y_lower_plot, color=color, linewidth=linewidth)
-                used_profile = True
-        if not used_profile:
+        pts = np.asarray(pts, dtype=np.float32)
+        x = pts[0]
+        y = pts[1]
+        order = np.argsort(x)
+        x = x[order]
+        y = y[order]
+
+        x_unique = []
+        y_upper = []
+        y_lower = []
+        tol = 1e-3
+        i = 0
+        n = len(x)
+        while i < n:
+            j = i + 1
+            while j < n and abs(x[j] - x[i]) < tol:
+                j += 1
+            xs = x[i:j]
+            ys = y[i:j]
+            x_unique.append(float(np.mean(xs)))
+            y_upper.append(float(np.max(ys)))
+            y_lower.append(float(np.min(ys)))
+            i = j
+
+        x_unique = np.asarray(x_unique, dtype=np.float32)
+        y_upper = np.asarray(y_upper, dtype=np.float32)
+        y_lower = np.asarray(y_lower, dtype=np.float32)
+
+        if len(x_unique) >= 2:
+            x_min = float(np.min(x_unique))
+            x_max = float(np.max(x_unique))
+            x_range = max(x_max - x_min, 1e-8)
+            te_y = 0.5 * (float(y_upper[-1]) + float(y_lower[-1]))
+            x_plot = (x_unique - x_min) / x_range
+            y_upper_plot = (y_upper - te_y) / x_range
+            y_lower_plot = (y_lower - te_y) / x_range
+            ax.plot(x_plot, y_upper_plot, color=color, linewidth=linewidth)
+            ax.plot(x_plot, y_lower_plot, color=color, linewidth=linewidth)
+        else:
             ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
