@@ -79,6 +79,22 @@ def _blank_axis(ax):
     ax.axis("off")
 
 
+def scale_airfoil_max(xy):
+    pts = _normalize_xy(xy)
+    if pts is None:
+        return xy
+    pts = np.asarray(pts, dtype=np.float32).copy()
+    x = pts[0]
+    y = pts[1]
+
+    x_max = max(float(np.max(np.abs(x))), 1e-8)
+    y_max = max(float(np.max(np.abs(y))), 1e-8)
+
+    pts[0] = x / x_max
+    pts[1] = y / y_max
+    return pts
+
+
 def _latent_to_2d(latent):
     arr = np.asarray(latent, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
@@ -431,8 +447,8 @@ def plot_bezier_chain_comparison_a_new(
             final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
-    init_xy_plot = renorm_airfoil(init_xy[0].detach().cpu().numpy())
-    target_xy_plot = renorm_airfoil(target_xy[0].detach().cpu().numpy())
+    init_xy_plot = scale_airfoil_max(init_xy[0].detach().cpu().numpy())
+    target_xy_plot = scale_airfoil_max(target_xy[0].detach().cpu().numpy())
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
     columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
