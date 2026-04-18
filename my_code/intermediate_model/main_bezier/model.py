@@ -98,6 +98,8 @@ DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
 DDM_PUNISH_TAIL_CROSSING = False
+DDM_LOSS_TYPE = "mse"
+DDM_HUBER_DELTA = 1.0
 DDM_OPT_LR = 1e-3
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
@@ -334,8 +336,10 @@ def build_repro_metadata(device: str) -> dict:
             "loading_ae": LOADING_AE,
         },
         "ddm_config": {
-            "weights": DDM_WEIGHTS,
-            "train_epochs": DDM_TRAIN_EPOCHS,
+        "weights": DDM_WEIGHTS,
+        "loss_type": DDM_LOSS_TYPE,
+        "huber_delta": DDM_HUBER_DELTA,
+        "train_epochs": DDM_TRAIN_EPOCHS,
             "sampler_cfg": SAMPLER_CFG,
             "unet_cfg": UNET_CFG,
             "params_mean_std": [PARAMS_MEAN_STD[0].tolist(), PARAMS_MEAN_STD[1].tolist()],
@@ -520,6 +524,8 @@ def train_ddm(
         reg_factor=DDM_REG_FACTOR,
         reg_exp=DDM_REG_EXP,
         punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+        loss_type=DDM_LOSS_TYPE,
+        huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
         opt_betas=DDM_OPT_BETAS,
         opt_eps=DDM_OPT_EPS,
@@ -816,6 +822,12 @@ def main(prepared):
             test_loader=test_loader,
             device=device,
             weights=DDM_WEIGHTS,
+            apply_reg=DDM_APPLY_REG,
+            reg_factor=DDM_REG_FACTOR,
+            reg_exp=DDM_REG_EXP,
+            punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+            loss_type=DDM_LOSS_TYPE,
+            huber_delta=DDM_HUBER_DELTA,
         )
         test_metrics["latent_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])

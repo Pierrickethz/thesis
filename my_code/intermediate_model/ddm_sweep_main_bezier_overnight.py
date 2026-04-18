@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import random
+import shutil
+from pathlib import Path
+
+import pandas as pd
+
+try:
+    if __package__:
+        from .main_bezier import model as bezier_model
+        from .main_bezier import pipeline as bezier_pipeline
+    else:
+        raise ImportError
+except Exception:
+    import sys
+
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from main_bezier import model as bezier_model
+    from main_bezier import pipeline as bezier_pipeline
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SWEEP_NAME = "ddm_main_bezier_overnight"
+
+BASE_CONFIG = {
+    "aoa_weight": 0.25,
+    "lr": 1.0e-3,
+    "end_x": 0.02,
+    "end_alpha": 0.20,
+    "apply_reg": False,
+    "reg_factor": 2.5,
+    "loss_type": "mse",
+    "huber_delta": 0.5,
+    "epochs": 4500,
+    "train_seed": 42,
+}
+
+AOA_WEIGHT_OPTIONS = [0.10, 0.20, 0.35, 0.50, 0.70]
+LR_OPTIONS = [5.0e-4, 7.0e-4, 1.0e-3, 1.4e-3, 1.8e-3]
+END_X_OPTIONS = [0.010, 0.020, 0.030, 0.040]
+END_ALPHA_OPTIONS = [0.10, 0.16, 0.22, 0.30, 0.40]
+APPLY_REG_OPTIONS = [False, True]
+REG_FACTOR_OPTIONS = [2.5, 10.0]
+LOSS_TYPE_OPTIONS = ["mse", "huber"]
+HUBER_DELTA_OPTIONS = [0.5, 1.0]
+SEED_OPTIONS = [42, 123, 777]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Focused overnight DDM sweep for main_bezier.")
+    parser.add_argument("--count", type=int, default=18, help="Number of configs to run.")
+    parser.add_argument("--seed", type=int, default=42, help="Master seed for config subset selection.")
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Execution device.")
+    parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output folder name under main_bezier/outputs/ddm_sweeps.")
+    parser.add_argument("--epochs", type=int, default=4500, help="DDM epochs for every run in the sweep.")
+    parser.add_argument("--train-fraction", type=float, default=100.0, help="Training fraction to use.")
+    return parser.parse_args()
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_json(obj, path: Path) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
+
+def build_run_tag(config: dict) -> str:
+    lr = f"{config['lr']:.5f}".replace(".", "p")
+    end_x = f"{config['end_x']:.3f}".replace(".", "p")
+    end_alpha = f"{config['end_alpha']:.2f}".replace(".", "p")
+    aoa_weight = f"{config['aoa_weight']:.2f}".replace(".", "p")
+    reg = "reg" if config["apply_reg"] else "noreg"
+    loss = config["loss_type"]
+    huber = f"_hd{str(config['huber_delta']).replace('.', 'p')}" if config["loss_type"] == "huber" else ""
+    return (
+        f"aw{aoa_weight}"
+        f"_lr{lr}"
+        f"_ex{end_x}"
+        f"_ea{end_alpha}"
+        f"_{reg}"
+        f"_{loss}{huber}"
+        f"_ep{config['epochs']}"
+        f"_seed{config['train_seed']}"
+    )
+
+
+def build_configs(epochs: int) -> list[dict]:
+    configs = []
+    for aoa_weight, lr, end_x, end_alpha, apply_reg, reg_factor, loss_type, huber_delta, train_seed in itertools.product(
+        AOA_WEIGHT_OPTIONS,
+        LR_OPTIONS,
+        END_X_OPTIONS,
+        END_ALPHA_OPTIONS,
+        APPLY_REG_OPTIONS,
+        REG_FACTOR_OPTIONS,
+        LOSS_TYPE_OPTIONS,
+        HUBER_DELTA_OPTIONS,
+        SEED_OPTIONS,
+    ):
+        if not apply_reg and reg_factor != REG_FACTOR_OPTIONS[0]:
+            continue
+        if loss_type == "mse" and huber_delta != HUBER_DELTA_OPTIONS[0]:
+            continue
+        config = {
+            "aoa_weight": float(aoa_weight),
+            "lr": float(lr),
+            "end_x": float(end_x),
+            "end_alpha": float(end_alpha),
+            "apply_reg": bool(apply_reg),
+            "reg_factor": float(reg_factor),
+            "loss_type": str(loss_type),
+            "huber_delta": float(huber_delta),
+            "epochs": int(epochs),
+            "train_seed": int(train_seed),
+        }
+        config["run_tag"] = build_run_tag(config)
+        configs.append(config)
+    return configs
+
+
+def score_config(config: dict) -> tuple[float, ...]:
+    return (
+        abs(config["aoa_weight"] - BASE_CONFIG["aoa_weight"]),
+        abs(config["lr"] - BASE_CONFIG["lr"]),
+        abs(config["end_x"] - BASE_CONFIG["end_x"]),
+        abs(config["end_alpha"] - BASE_CONFIG["end_alpha"]),
+        0.0 if config["apply_reg"] == BASE_CONFIG["apply_reg"] else 1.0,
+        abs(config["reg_factor"] - BASE_CONFIG["reg_factor"]) if config["apply_reg"] else 0.0,
+        0.0 if config["loss_type"] == BASE_CONFIG["loss_type"] else 1.0,
+        abs(config["huber_delta"] - BASE_CONFIG["huber_delta"]) if config["loss_type"] == "huber" else 0.0,
+        abs(config["epochs"] - BASE_CONFIG["epochs"]),
+        abs(config["train_seed"] - BASE_CONFIG["train_seed"]),
+    )
+
+
+def select_configs(configs: list[dict], count: int, seed: int) -> list[dict]:
+    configs = sorted(configs, key=lambda cfg: (score_config(cfg), cfg["run_tag"]))
+    if count >= len(configs):
+        return configs
+
+    head_count = min(max(6, count // 2), count)
+    selected = list(configs[:head_count])
+    remaining = configs[head_count:]
+    rng = random.Random(seed)
+    rng.shuffle(remaining)
+    selected.extend(remaining[: max(0, count - len(selected))])
+    return selected
+
+
+def reset_model_globals() -> None:
+    bezier_model.LOADING_AE = True
+    bezier_model.LOADING_DDM = False
+    bezier_model.DEVICE = "auto"
+    bezier_model.TRAIN_FRACTION = 100.0
+    bezier_model.BATCH_SIZE = bezier_pipeline.batch_size
+    bezier_model.SAVE_DIFFUSION_PLOTS = False
+    bezier_model.AE_EPOCHS = 1000
+    bezier_model.DDM_WEIGHTS = (1.0, 0.25)
+    bezier_model.DDM_APPLY_REG = False
+    bezier_model.DDM_REG_FACTOR = 2.5
+    bezier_model.DDM_LOSS_TYPE = "mse"
+    bezier_model.DDM_HUBER_DELTA = 0.5
+    bezier_model.DDM_OPT_LR = 1.0e-3
+    bezier_model.DDM_TRAIN_EPOCHS = 4500
+    sampler_cfg = dict(bezier_model.SAMPLER_CFG)
+    sampler_cfg["end_x"] = 0.02
+    sampler_cfg["end_alpha"] = 0.20
+    bezier_model.SAMPLER_CFG = sampler_cfg
+
+
+def configure_run_globals(config: dict, run_root: Path, device: str, train_fraction: float) -> tuple[Path, Path]:
+    reset_model_globals()
+    bezier_model.SEED = int(config["train_seed"])
+    bezier_model.DEVICE = device
+    bezier_model.TRAIN_FRACTION = float(train_fraction)
+    bezier_model.DDM_WEIGHTS = (1.0, float(config["aoa_weight"]))
+    bezier_model.DDM_APPLY_REG = bool(config["apply_reg"])
+    bezier_model.DDM_REG_FACTOR = float(config["reg_factor"])
+    bezier_model.DDM_LOSS_TYPE = str(config["loss_type"])
+    bezier_model.DDM_HUBER_DELTA = float(config["huber_delta"])
+    bezier_model.DDM_OPT_LR = float(config["lr"])
+    bezier_model.DDM_TRAIN_EPOCHS = int(config["epochs"])
+    sampler_cfg = dict(bezier_model.SAMPLER_CFG)
+    sampler_cfg["end_x"] = float(config["end_x"])
+    sampler_cfg["end_alpha"] = float(config["end_alpha"])
+    bezier_model.SAMPLER_CFG = sampler_cfg
+
+    output_dir = ensure_dir(run_root / "frac100")
+    checkpoint_dir = ensure_dir(run_root / "checkpoints")
+    bezier_model.OUTPUT_DIR = str(output_dir)
+    bezier_model.DDM_CHECKPOINT_DIR = checkpoint_dir
+    bezier_model.DDM_STATE_PATH = checkpoint_dir / "ddm_unet_state_dict.pt"
+    bezier_model.DDM_STATS_PATH = checkpoint_dir / "ddm_stats.pt"
+    return output_dir, checkpoint_dir
+
+
+def extract_result_row(metrics_summary: dict, config: dict, run_root: Path) -> dict:
+    ddm_noise = metrics_summary["DDM"]["test_noise_metrics"]
+    ddm_gen = metrics_summary["DDM"]["generation_metrics"]
+    return {
+        "run_tag": config["run_tag"],
+        "run_root": str(run_root),
+        "aoa_weight": config["aoa_weight"],
+        "lr": config["lr"],
+        "end_x": config["end_x"],
+        "end_alpha": config["end_alpha"],
+        "apply_reg": config["apply_reg"],
+        "reg_factor": config["reg_factor"],
+        "loss_type": config["loss_type"],
+        "huber_delta": config["huber_delta"],
+        "epochs": config["epochs"],
+        "train_seed": config["train_seed"],
+        "latent_and_aoa_mse_loss": ddm_noise["latent_and_aoa_mse_loss"],
+        "latent_mse_loss": ddm_noise["latent_mse_loss"],
+        "aoa_mse_loss": ddm_noise["aoa_mse_loss"],
+        "xy_mse": ddm_gen["xy_mse"],
+        "xy_mae": ddm_gen["xy_mae"],
+        "xy_rmse": ddm_gen["xy_rmse"],
+        "aoa_mae": ddm_gen["aoa_mae"],
+        "aoa_rmse": ddm_gen["aoa_rmse"],
+        "aoa_bias": ddm_gen["aoa_bias"],
+        "aoa_corr": ddm_gen["aoa_corr"],
+        "contour_extraction_success_rate": ddm_gen["contour_extraction_success_rate"],
+    }
+
+
+def sort_results(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    return df.sort_values(
+        by=[
+            "xy_mse",
+            "aoa_mae",
+            "latent_and_aoa_mse_loss",
+            "aoa_rmse",
+        ],
+        ascending=[True, True, True, True],
+    ).reset_index(drop=True)
+
+
+def snapshot_sources(snapshot_root: Path) -> None:
+    ensure_dir(snapshot_root)
+    sources = [
+        Path(__file__),
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "model.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "metrics.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "pipeline.py",
+    ]
+    for source in sources:
+        if source.exists():
+            shutil.copy2(source, snapshot_root / source.name)
+
+
+def main() -> None:
+    args = parse_args()
+    prepared = bezier_pipeline.prepare_data_a()
+
+    sweep_root = ensure_dir(
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "outputs" / "ddm_sweeps" / args.sweep_name
+    )
+    snapshot_sources(sweep_root / "source_snapshot")
+
+    all_configs = build_configs(args.epochs)
+    selected_configs = select_configs(all_configs, args.count, args.seed)
+    save_json(
+        {
+            "count": int(args.count),
+            "device": args.device,
+            "master_seed": int(args.seed),
+            "train_fraction": float(args.train_fraction),
+            "base_config": BASE_CONFIG,
+            "aoa_weight_options": AOA_WEIGHT_OPTIONS,
+            "lr_options": LR_OPTIONS,
+            "end_x_options": END_X_OPTIONS,
+            "end_alpha_options": END_ALPHA_OPTIONS,
+            "apply_reg_options": APPLY_REG_OPTIONS,
+            "reg_factor_options": REG_FACTOR_OPTIONS,
+            "loss_type_options": LOSS_TYPE_OPTIONS,
+            "huber_delta_options": HUBER_DELTA_OPTIONS,
+            "seed_options": SEED_OPTIONS,
+            "selected_configs": selected_configs,
+            "selection_note": (
+                "Configs are chosen around the current strong main_bezier baseline, "
+                "with emphasis on DDM noise schedules, AoA weighting, optimizer scale, seed, and loss variant."
+            ),
+        },
+        sweep_root / "sweep_config.json",
+    )
+
+    rows = []
+    for idx, config in enumerate(selected_configs, start=1):
+        print(f"\n[{idx}/{len(selected_configs)}] Running {config['run_tag']}", flush=True)
+        run_root = ensure_dir(sweep_root / config["run_tag"])
+        output_dir, checkpoint_dir = configure_run_globals(config, run_root, args.device, args.train_fraction)
+        save_json(config, run_root / "run_config.json")
+
+        try:
+            bezier_model.main(prepared)
+            metrics_summary_path = output_dir / "metrics" / "metrics_summary.json"
+            if not metrics_summary_path.exists():
+                raise FileNotFoundError(f"Missing metrics summary: {metrics_summary_path}")
+            with open(metrics_summary_path, "r", encoding="utf-8") as f:
+                metrics_summary = json.load(f)
+            row = extract_result_row(metrics_summary, config, run_root)
+            row["status"] = "ok"
+            rows.append(row)
+        except Exception as exc:
+            rows.append(
+                {
+                    "run_tag": config["run_tag"],
+                    "run_root": str(run_root),
+                    "aoa_weight": config["aoa_weight"],
+                    "lr": config["lr"],
+                    "end_alpha": config["end_alpha"],
+                    "epochs": config["epochs"],
+                    "train_seed": config["train_seed"],
+                    "status": f"failed: {type(exc).__name__}: {exc}",
+                }
+            )
+
+        results_df = sort_results(pd.DataFrame(rows))
+        results_df.to_csv(sweep_root / "results_summary.csv", index=False)
+        save_json(rows, sweep_root / "results_summary.json")
+
+    print("\nSweep finished.", flush=True)
+    print(f"Results: {sweep_root / 'results_summary.csv'}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

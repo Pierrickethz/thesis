@@ -215,13 +215,34 @@ def mean_stat(dict_list, key):
     return float(np.mean(vals)) if vals else float("nan")
 
 
-def test_evaluation_latent_new(unet, sampler, bae_model, test_loader, device: str, weights):
+def test_evaluation_latent_new(
+    unet,
+    sampler,
+    bae_model,
+    test_loader,
+    device: str,
+    weights,
+    apply_reg=False,
+    reg_factor=0.1,
+    reg_exp=20,
+    punish_tail_crossing=False,
+    loss_type="mse",
+    huber_delta=1.0,
+):
     unet.eval()
     bae_model.eval()
     bae_model.change_auto_batch(True)
     lossfn = None
     if hasattr(sampler, "lossfn_builder"):
-        lossfn = sampler.lossfn_builder(weights=weights, apply_reg=False, punish_tail_crossing=False)
+        lossfn = sampler.lossfn_builder(
+            weights=weights,
+            apply_reg=apply_reg,
+            reg_factor=reg_factor,
+            reg_exp=reg_exp,
+            punish_tail_crossing=punish_tail_crossing,
+            loss_type=loss_type,
+            huber_delta=huber_delta,
+        )
 
     test_total = 0.0
     test_x = 0.0

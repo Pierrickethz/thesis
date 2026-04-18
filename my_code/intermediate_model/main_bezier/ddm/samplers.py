@@ -242,13 +242,27 @@ class BaselineSampler_AoA():
         self.schedule_AoA = schedule_AoA
         self.T = T
 
-    def lossfn_builder(self, weights = [1.0, 1.0], apply_reg=False, reg_factor=0.1, reg_exp=20, punish_tail_crossing=False):
+    def lossfn_builder(
+        self,
+        weights = [1.0, 1.0],
+        apply_reg=False,
+        reg_factor=0.1,
+        reg_exp=20,
+        punish_tail_crossing=False,
+        loss_type="mse",
+        huber_delta=1.0,
+    ):
         """
         Returns the loss function for the diffusion model.
         weights: (x_weight, alpha_weight); list of weights for the loss function components
         reg_factor: regularization factor; imposes a penalty on poor decoded latent space representations
         reg_exp: time step decay factor for the regularization term (higher values means the term is applied less strongly to later (further from x0) time steps)
         """
+
+        def base_loss(pred, target):
+            if loss_type == "huber":
+                return F.huber_loss(pred, target, delta=huber_delta)
+            return F.mse_loss(pred, target)
 
         def lossfn(
                 x_noisy, x_noise, x_noise_pred, 
@@ -311,13 +325,13 @@ class BaselineSampler_AoA():
 
             if return_components:
                 # Return the individual components of the loss function
-                loss_x = F.mse_loss(x_noise_pred, x_noise)
-                loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+                loss_x = base_loss(x_noise_pred, x_noise)
+                loss_alpha = base_loss(alpha_noise_pred, alpha_noise)
                 mean_reg = reg_factor*mean_reg
                 total_loss = weights[0]*loss_x + weights[1]*loss_alpha + mean_reg 
                 return total_loss, loss_x, loss_alpha, mean_reg
             else:
-                total_loss = weights[0]*F.mse_loss(x_noise_pred, x_noise) + weights[1]*F.mse_loss(alpha_noise_pred, alpha_noise) + reg_factor*mean_reg
+                total_loss = weights[0]*base_loss(x_noise_pred, x_noise) + weights[1]*base_loss(alpha_noise_pred, alpha_noise) + reg_factor*mean_reg
                 return total_loss
         
         return lossfn

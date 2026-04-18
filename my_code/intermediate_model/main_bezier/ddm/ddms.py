@@ -30,6 +30,7 @@ class DDM_AoAInit:
         name: str=None,
         weights: tuple=(1, 1),
         apply_reg: bool=False, reg_factor: float=1e-3, reg_exp: float=2, punish_tail_crossing: bool=False,
+        loss_type: str='mse', huber_delta: float=1.0,
         opt_lr: float=1e-3, opt_betas: tuple=(0.5, 0.99), opt_eps: float=1e-8,
         lr_scheduler: str='None', 
         ReduceLROnPlateau_mode: str='min', ReduceLROnPlateau_factor: float=0.1, ReduceLROnPlateau_patience: int=10,
@@ -50,6 +51,8 @@ class DDM_AoAInit:
         self.reg_factor = reg_factor
         self.reg_exp = reg_exp
         self.punish_tail_crossing = punish_tail_crossing
+        self.loss_type = loss_type
+        self.huber_delta = huber_delta
         self.elapsed_time = 0
 
         self.stats = self.init_stats()
@@ -166,6 +169,11 @@ class DDM_AoAInit:
             alpha_noise, alpha_noise_pred, t, 
             return_components=False,
                 ):
+
+        def base_loss(pred, target):
+            if self.loss_type == 'huber':
+                return F.huber_loss(pred, target, delta=self.huber_delta)
+            return F.mse_loss(pred, target)
         
         if self.apply_reg or self.punish_tail_crossing:
             x_denoised = self.sampler.schedule_x.diffusion_step_sample(x_noise_pred, x_noisy, t, x_noisy.device)
@@ -185,13 +193,13 @@ class DDM_AoAInit:
 
         if return_components:
             # Return the individual components of the loss function
-            loss_x = F.mse_loss(x_noise_pred, x_noise)
-            loss_alpha = F.mse_loss(alpha_noise_pred, alpha_noise)
+            loss_x = base_loss(x_noise_pred, x_noise)
+            loss_alpha = base_loss(alpha_noise_pred, alpha_noise)
             mean_reg = self.reg_factor*mean_reg
             total_loss = self.weights[0]*loss_x + self.weights[1]*loss_alpha + mean_reg 
             return total_loss, loss_x, loss_alpha, mean_reg
         else:
-            total_loss = self.weights[0]*F.mse_loss(x_noise_pred, x_noise) + self.weights[1]*F.mse_loss(alpha_noise_pred, alpha_noise) + self.reg_factor*mean_reg
+            total_loss = self.weights[0]*base_loss(x_noise_pred, x_noise) + self.weights[1]*base_loss(alpha_noise_pred, alpha_noise) + self.reg_factor*mean_reg
             return total_loss
 
     def loss(self, batch_noised, return_components, **kwargs):
