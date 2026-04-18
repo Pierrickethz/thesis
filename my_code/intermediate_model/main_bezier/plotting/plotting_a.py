@@ -7,38 +7,22 @@ import pandas as pd
 
 try:
     if __package__:
-        from ..metrics import canonicalize_airfoil_loop, split_upper_lower
+        from ..metrics import canonicalize_airfoil_loop
     else:
         raise ImportError
 except Exception:
     try:
-        from metrics import canonicalize_airfoil_loop, split_upper_lower
+        from metrics import canonicalize_airfoil_loop
     except Exception:
         canonicalize_airfoil_loop = None
-        split_upper_lower = None
 
 
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
 
-def _display_airfoil_curve(xy):
-    pts = _normalize_xy(xy)
-    if pts is None:
-        return xy
-
-    if split_upper_lower is not None:
-        split = split_upper_lower(pts, n_grid=200)
-        if split is not None:
-            x_grid, y_upper, y_lower = split
-            upper = np.vstack([x_grid, y_upper]).astype(np.float32)
-            lower = np.vstack([x_grid[::-1], y_lower[::-1]]).astype(np.float32)
-            return np.concatenate([upper, lower[:, 1:]], axis=1).astype(np.float32)
-    return pts
-
-
 def renorm_airfoil(xy):
-    pts = _normalize_xy(_display_airfoil_curve(xy))
+    pts = _normalize_xy(xy)
     if pts is None:
         return xy
 
