@@ -27,6 +27,11 @@ def renorm_airfoil(xy):
         return xy
 
     pts = np.asarray(pts, dtype=np.float32).copy()
+    if canonicalize_airfoil_loop is not None and pts.shape[1] >= 8:
+        canon = canonicalize_airfoil_loop(pts)
+        if canon is not None:
+            pts = np.asarray(canon, dtype=np.float32).copy()
+
     x = pts[0]
     y = pts[1]
 
