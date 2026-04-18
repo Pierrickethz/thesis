@@ -70,11 +70,23 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.5, canonicalize=True):
     ax.axis("off")
 
 
+def _plot_xy_like_sdf(ax, xy, color="black", linewidth=1.8):
+    pts = _normalize_xy(xy)
+    ax.axis("equal")
+    ax.axis("off")
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+    if pts is None:
+        ax.text(0.5, 0.5, "n/a", transform=ax.transAxes, ha="center", va="center")
+        return
+    ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
+
+
 def _blank_axis(ax):
     ax.axis("off")
 
 
-def shrink_and_shift_airfoil(xy, y_scale=0.34, y_shift=-0.14, x_scale=1.0, x_shift=0.0):
+def shrink_and_shift_airfoil(xy, y_scale=0.12, y_shift=-0.21, x_scale=1.0, x_shift=0.0):
     pts = _normalize_xy(xy)
     if pts is None:
         return xy
@@ -436,8 +448,8 @@ def plot_bezier_chain_comparison_a_new(
             final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
-    init_xy_plot = shrink_and_shift_airfoil(renorm_airfoil(init_xy[0].detach().cpu().numpy()))
-    target_xy_plot = shrink_and_shift_airfoil(renorm_airfoil(target_xy[0].detach().cpu().numpy()))
+    init_xy_plot = init_xy[0].detach().cpu().numpy()
+    target_xy_plot = target_xy[0].detach().cpu().numpy()
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
     columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
@@ -454,7 +466,10 @@ def plot_bezier_chain_comparison_a_new(
 
     for j, (title, xy, latent) in enumerate(columns):
         color = "black" if title in {"initial", "xy target"} else "#9467bd"
-        _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
+        if title in {"initial", "xy target"}:
+            _plot_xy_like_sdf(ax[0, j], xy, color=color)
+        else:
+            _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
         ax[0, j].set_title(title)
         _plot_latent_heatmap(ax[1, j], latent, title="latent map")
 
