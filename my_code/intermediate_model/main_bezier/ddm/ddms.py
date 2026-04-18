@@ -177,7 +177,22 @@ class DDM_AoAInit:
         
         if self.apply_reg or self.punish_tail_crossing:
             x_denoised = self.sampler.schedule_x.diffusion_step_sample(x_noise_pred, x_noisy, t, x_noisy.device)
-            x_decoded = self.bae_model.decode_z(x_denoised, z_ae_mode=True, denormalize_output=True,normalized_data=False)[0]
+            try:
+                self.bae_model.change_auto_batch(True)
+            except Exception:
+                pass
+            try:
+                x_decoded = self.bae_model.decode_z(
+                    x_denoised,
+                    z_ae_mode=True,
+                    denormalize_output=True,
+                    normalized_data=False,
+                )[0]
+            finally:
+                try:
+                    self.bae_model.change_auto_batch(False)
+                except Exception:
+                    pass
 
         if self.apply_reg:
             mean_reg = (torch.norm((x_decoded[:, 1:, 1:] - x_decoded[:, 1:, :-1]), dim=1)*torch.exp(-self.reg_exp*(t.unsqueeze(-1)/self.T))).mean()
