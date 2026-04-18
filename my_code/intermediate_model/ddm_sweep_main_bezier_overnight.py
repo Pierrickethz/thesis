@@ -286,6 +286,30 @@ def sort_results(df: pd.DataFrame) -> pd.DataFrame:
     ).reset_index(drop=True)
 
 
+def load_existing_rows(sweep_root: Path) -> list[dict]:
+    results_json = sweep_root / "results_summary.json"
+    if not results_json.exists():
+        return []
+    try:
+        with open(results_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def completed_run_tags(rows: list[dict]) -> set[str]:
+    done = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        run_tag = row.get("run_tag")
+        status = str(row.get("status", ""))
+        if run_tag and status == "ok":
+            done.add(run_tag)
+    return done
+
+
 def snapshot_sources(snapshot_root: Path) -> list[str]:
     ensure_dir(snapshot_root)
     sources = [
@@ -418,9 +442,18 @@ def main() -> None:
         sweep_root / "sweep_config.json",
     )
 
-    rows = []
-    for idx, config in enumerate(selected_configs, start=1):
-        print(f"\n[{idx}/{len(selected_configs)}] Running {config['run_tag']}", flush=True)
+    rows = load_existing_rows(sweep_root)
+    done_tags = completed_run_tags(rows)
+    pending_configs = [cfg for cfg in selected_configs if cfg["run_tag"] not in done_tags]
+
+    print(
+        f"Found {len(done_tags)} completed runs in {sweep_root.name}; "
+        f"{len(pending_configs)} configs remaining.",
+        flush=True,
+    )
+
+    for idx, config in enumerate(pending_configs, start=1):
+        print(f"\n[{idx}/{len(pending_configs)}] Running {config['run_tag']}", flush=True)
         run_root = ensure_dir(sweep_root / config["run_tag"])
         output_dir, checkpoint_dir = configure_run_globals(config, run_root, args.device, args.train_fraction)
         save_json(config, run_root / "run_config.json")
@@ -439,22 +472,28 @@ def main() -> None:
             row["run_reproducibility_json"] = str(run_root / "run_reproducibility.json")
             row["git_commit"] = run_repro["git_commit"]
             row["status"] = "ok"
+            rows = [r for r in rows if not (isinstance(r, dict) and r.get("run_tag") == config["run_tag"])]
             rows.append(row)
             maybe_log_wandb(wandb_run, row, run_repro)
             maybe_log_wandb_artifacts(wandb_run, run_root, run_repro)
         except Exception as exc:
-            rows.append(
-                {
-                    "run_tag": config["run_tag"],
-                    "run_root": str(run_root),
-                    "aoa_weight": config["aoa_weight"],
-                    "lr": config["lr"],
-                    "end_alpha": config["end_alpha"],
-                    "epochs": config["epochs"],
-                    "train_seed": config["train_seed"],
-                    "status": f"failed: {type(exc).__name__}: {exc}",
-                }
-            )
+            failure_row = {
+                "run_tag": config["run_tag"],
+                "run_root": str(run_root),
+                "aoa_weight": config["aoa_weight"],
+                "lr": config["lr"],
+                "end_x": config["end_x"],
+                "end_alpha": config["end_alpha"],
+                "apply_reg": config["apply_reg"],
+                "reg_factor": config["reg_factor"],
+                "loss_type": config["loss_type"],
+                "huber_delta": config["huber_delta"],
+                "epochs": config["epochs"],
+                "train_seed": config["train_seed"],
+                "status": f"failed: {type(exc).__name__}: {exc}",
+            }
+            rows = [r for r in rows if not (isinstance(r, dict) and r.get("run_tag") == config["run_tag"])]
+            rows.append(failure_row)
             if wandb_run is not None:
                 wandb_run.summary["error"] = str(exc)
         finally:
