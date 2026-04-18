@@ -74,7 +74,7 @@ def _blank_axis(ax):
     ax.axis("off")
 
 
-def shrink_and_shift_airfoil(xy, y_scale=0.16, y_shift=-0.026, x_scale=1.0, x_shift=0.0):
+def shrink_and_shift_airfoil(xy, y_scale=0.16, y_shift=-0.020, x_scale=1.0, x_shift=0.0):
     pts = _normalize_xy(xy)
     if pts is None:
         return xy
