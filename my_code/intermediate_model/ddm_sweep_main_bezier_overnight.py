@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import random
 import shutil
+import subprocess
 from pathlib import Path
 
 import pandas as pd
+
+try:
+    import wandb
+except Exception:
+    wandb = None
 
 try:
     if __package__:
@@ -60,6 +67,10 @@ def parse_args():
     parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output folder name under main_bezier/outputs/ddm_sweeps.")
     parser.add_argument("--epochs", type=int, default=4500, help="DDM epochs for every run in the sweep.")
     parser.add_argument("--train-fraction", type=float, default=100.0, help="Training fraction to use.")
+    parser.add_argument("--wandb-project", default="main_bezier_ddm_sweep", help="W&B project name.")
+    parser.add_argument("--wandb-group", default=None, help="Optional W&B group. Defaults to sweep-name.")
+    parser.add_argument("--wandb-entity", default=None, help="Optional W&B entity.")
+    parser.add_argument("--disable-wandb", action="store_true", help="Disable W&B logging even if installed.")
     return parser.parse_args()
 
 
@@ -71,6 +82,30 @@ def ensure_dir(path: Path) -> Path:
 def save_json(obj, path: Path) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2)
+
+
+def sha256_file(path: Path) -> str | None:
+    if not path.exists() or not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def current_git_commit() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return None
+    return result.stdout.strip() or None
 
 
 def build_run_tag(config: dict) -> str:
@@ -230,6 +265,10 @@ def extract_result_row(metrics_summary: dict, config: dict, run_root: Path) -> d
         "aoa_bias": ddm_gen["aoa_bias"],
         "aoa_corr": ddm_gen["aoa_corr"],
         "contour_extraction_success_rate": ddm_gen["contour_extraction_success_rate"],
+        "ddm_checkpoint_path": str(bezier_model.DDM_STATE_PATH),
+        "ddm_checkpoint_sha256": sha256_file(bezier_model.DDM_STATE_PATH),
+        "ddm_stats_path": str(bezier_model.DDM_STATS_PATH),
+        "ddm_stats_sha256": sha256_file(bezier_model.DDM_STATS_PATH),
     }
 
 
@@ -247,17 +286,100 @@ def sort_results(df: pd.DataFrame) -> pd.DataFrame:
     ).reset_index(drop=True)
 
 
-def snapshot_sources(snapshot_root: Path) -> None:
+def snapshot_sources(snapshot_root: Path) -> list[str]:
     ensure_dir(snapshot_root)
     sources = [
         Path(__file__),
         REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "model.py",
         REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "metrics.py",
         REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "pipeline.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "plotting" / "plotting_a.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "ddm" / "ddms.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "ddm" / "samplers.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "ddm" / "unets.py",
     ]
+    copied = []
     for source in sources:
         if source.exists():
             shutil.copy2(source, snapshot_root / source.name)
+            copied.append(source.name)
+    return copied
+
+
+def collect_run_repro(config: dict, run_root: Path, output_dir: Path, source_snapshot_files: list[str]) -> dict:
+    return {
+        "git_commit": current_git_commit(),
+        "config": dict(config),
+        "run_root": str(run_root),
+        "output_dir": str(output_dir),
+        "ae_checkpoint": {
+            "path": str(bezier_model.AE_STATE_PATH),
+            "exists": bezier_model.AE_STATE_PATH.exists(),
+            "sha256": sha256_file(bezier_model.AE_STATE_PATH),
+        },
+        "ae_stats": {
+            "path": str(bezier_model.AE_STATS_PATH),
+            "exists": bezier_model.AE_STATS_PATH.exists(),
+            "sha256": sha256_file(bezier_model.AE_STATS_PATH),
+        },
+        "ddm_checkpoint": {
+            "path": str(bezier_model.DDM_STATE_PATH),
+            "exists": bezier_model.DDM_STATE_PATH.exists(),
+            "sha256": sha256_file(bezier_model.DDM_STATE_PATH),
+        },
+        "ddm_stats": {
+            "path": str(bezier_model.DDM_STATS_PATH),
+            "exists": bezier_model.DDM_STATS_PATH.exists(),
+            "sha256": sha256_file(bezier_model.DDM_STATS_PATH),
+        },
+        "source_snapshot_files": source_snapshot_files,
+        "main_bezier_reproducibility_json": str(output_dir / "reproducibility.json"),
+        "main_bezier_metrics_summary_json": str(output_dir / "metrics" / "metrics_summary.json"),
+    }
+
+
+def maybe_init_wandb(args, config: dict):
+    if args.disable_wandb or wandb is None:
+        return None
+    return wandb.init(
+        project=args.wandb_project,
+        entity=args.wandb_entity,
+        group=args.wandb_group or args.sweep_name,
+        job_type="ddm_sweep",
+        name=config["run_tag"],
+        config=dict(config),
+        reinit=True,
+    )
+
+
+def maybe_log_wandb(run, row: dict, run_repro: dict) -> None:
+    if run is None or wandb is None:
+        return
+    wandb.log(row)
+    for key, value in row.items():
+        if isinstance(value, (int, float, str, bool)) or value is None:
+            run.summary[key] = value
+    run.summary["git_commit"] = run_repro.get("git_commit")
+    run.summary["ae_checkpoint_sha256"] = run_repro["ae_checkpoint"]["sha256"]
+    run.summary["ddm_checkpoint_sha256"] = run_repro["ddm_checkpoint"]["sha256"]
+    run.summary["run_reproducibility_json"] = str(Path(run_repro["run_root"]) / "run_reproducibility.json")
+
+
+def maybe_log_wandb_artifacts(run, run_root: Path, run_repro: dict) -> None:
+    if run is None or wandb is None:
+        return
+    artifact = wandb.Artifact(f"{run.name}_artifacts", type="main_bezier_ddm_run")
+    for key in ("ae_checkpoint", "ae_stats", "ddm_checkpoint", "ddm_stats"):
+        path = Path(run_repro[key]["path"])
+        if path.exists():
+            artifact.add_file(str(path), name=f"{key}/{path.name}")
+    repro_json = run_root / "run_reproducibility.json"
+    if repro_json.exists():
+        artifact.add_file(str(repro_json), name="run_reproducibility.json")
+    metrics_json = Path(run_repro["main_bezier_metrics_summary_json"])
+    if metrics_json.exists():
+        artifact.add_file(str(metrics_json), name="metrics_summary.json")
+    run.log_artifact(artifact)
 
 
 def main() -> None:
@@ -267,7 +389,7 @@ def main() -> None:
     sweep_root = ensure_dir(
         REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "outputs" / "ddm_sweeps" / args.sweep_name
     )
-    snapshot_sources(sweep_root / "source_snapshot")
+    source_snapshot_files = snapshot_sources(sweep_root / "source_snapshot")
 
     all_configs = build_configs(args.epochs)
     selected_configs = select_configs(all_configs, args.count, args.seed)
@@ -302,6 +424,7 @@ def main() -> None:
         run_root = ensure_dir(sweep_root / config["run_tag"])
         output_dir, checkpoint_dir = configure_run_globals(config, run_root, args.device, args.train_fraction)
         save_json(config, run_root / "run_config.json")
+        wandb_run = maybe_init_wandb(args, config)
 
         try:
             bezier_model.main(prepared)
@@ -310,9 +433,15 @@ def main() -> None:
                 raise FileNotFoundError(f"Missing metrics summary: {metrics_summary_path}")
             with open(metrics_summary_path, "r", encoding="utf-8") as f:
                 metrics_summary = json.load(f)
+            run_repro = collect_run_repro(config, run_root, output_dir, source_snapshot_files)
+            save_json(run_repro, run_root / "run_reproducibility.json")
             row = extract_result_row(metrics_summary, config, run_root)
+            row["run_reproducibility_json"] = str(run_root / "run_reproducibility.json")
+            row["git_commit"] = run_repro["git_commit"]
             row["status"] = "ok"
             rows.append(row)
+            maybe_log_wandb(wandb_run, row, run_repro)
+            maybe_log_wandb_artifacts(wandb_run, run_root, run_repro)
         except Exception as exc:
             rows.append(
                 {
@@ -326,6 +455,11 @@ def main() -> None:
                     "status": f"failed: {type(exc).__name__}: {exc}",
                 }
             )
+            if wandb_run is not None:
+                wandb_run.summary["error"] = str(exc)
+        finally:
+            if wandb_run is not None:
+                wandb_run.finish()
 
         results_df = sort_results(pd.DataFrame(rows))
         results_df.to_csv(sweep_root / "results_summary.csv", index=False)
