@@ -147,6 +147,16 @@ def scale_airfoil_max(xy):
     return pts
 
 
+def shrink_and_shift_airfoil(xy, y_scale=0.45, y_shift=-0.08, x_scale=0.88, x_shift=0.06):
+    pts = _normalize_xy(xy)
+    if pts is None:
+        return xy
+    pts = np.asarray(pts, dtype=np.float32).copy()
+    pts[0] = pts[0] * float(x_scale) + float(x_shift)
+    pts[1] = pts[1] * float(y_scale) + float(y_shift)
+    return pts
+
+
 def _latent_to_2d(latent):
     arr = np.asarray(latent, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
@@ -499,8 +509,8 @@ def plot_bezier_chain_comparison_a_new(
             final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
-    init_xy_plot = scale_airfoil_max(init_xy[0].detach().cpu().numpy())
-    target_xy_plot = scale_airfoil_max(target_xy[0].detach().cpu().numpy())
+    init_xy_plot = shrink_and_shift_airfoil(scale_airfoil_max(init_xy[0].detach().cpu().numpy()))
+    target_xy_plot = shrink_and_shift_airfoil(scale_airfoil_max(target_xy[0].detach().cpu().numpy()))
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
     columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
