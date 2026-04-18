@@ -945,7 +945,7 @@ def main(prepared):
                 plot_dir=bezier_test_plot_dir,
                 device=device,
                 filename="bezier_latent_chain_a_new.png",
-                idx=min(FORWARD_PLOT_IDX, len(init_airfoils_test_np) - 1),
+                idx=min(108, len(init_airfoils_test_np) - 1),
             )
     finally:
         sys.stdout = old_stdout

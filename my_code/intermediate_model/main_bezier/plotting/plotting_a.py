@@ -371,8 +371,8 @@ def plot_bezier_chain_comparison_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 200, 500, 999),
-    backward_steps=(999, 500, 200, 0),
+    forward_steps=(0, 10, 500, 999),
+    backward_steps=(999, 500, 10, 0),
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
     init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
