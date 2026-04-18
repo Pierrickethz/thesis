@@ -87,11 +87,16 @@ def scale_airfoil_max(xy):
     x = pts[0]
     y = pts[1]
 
-    x_max = max(float(np.max(np.abs(x))), 1e-8)
-    y_max = max(float(np.max(np.abs(y))), 1e-8)
+    x_min = float(np.min(x))
+    x_max = float(np.max(x))
+    y_min = float(np.min(y))
+    y_max = float(np.max(y))
 
-    pts[0] = x / x_max
-    pts[1] = y / y_max
+    x_range = max(x_max - x_min, 1e-8)
+    y_range = max(y_max - y_min, 1e-8)
+
+    pts[0] = (x - x_min) / x_range
+    pts[1] = ((y - y_min) / y_range) - 0.5
     return pts
 
 
