@@ -27,11 +27,6 @@ def renorm_airfoil(xy):
         return xy
 
     pts = np.asarray(pts, dtype=np.float32).copy()
-    if canonicalize_airfoil_loop is not None and pts.shape[1] >= 8:
-        canon = canonicalize_airfoil_loop(pts)
-        if canon is not None:
-            pts = np.asarray(canon, dtype=np.float32).copy()
-
     x = pts[0]
     y = pts[1]
 
@@ -79,75 +74,7 @@ def _blank_axis(ax):
     ax.axis("off")
 
 
-def _plot_airfoil_profile(ax, xy, color="black", linewidth=1.5):
-    pts = _normalize_xy(xy)
-    if pts is None:
-        ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
-    else:
-        pts = np.asarray(pts, dtype=np.float32)
-        x = pts[0]
-        y = pts[1]
-        order = np.argsort(x)
-        x = x[order]
-        y = y[order]
-
-        x_unique = []
-        y_upper = []
-        y_lower = []
-        tol = 1e-3
-        i = 0
-        n = len(x)
-        while i < n:
-            j = i + 1
-            while j < n and abs(x[j] - x[i]) < tol:
-                j += 1
-            xs = x[i:j]
-            ys = y[i:j]
-            x_unique.append(float(np.mean(xs)))
-            y_upper.append(float(np.max(ys)))
-            y_lower.append(float(np.min(ys)))
-            i = j
-
-        x_unique = np.asarray(x_unique, dtype=np.float32)
-        y_upper = np.asarray(y_upper, dtype=np.float32)
-        y_lower = np.asarray(y_lower, dtype=np.float32)
-
-        if len(x_unique) >= 2:
-            x_min = float(np.min(x_unique))
-            x_max = float(np.max(x_unique))
-            x_range = max(x_max - x_min, 1e-8)
-            te_y = 0.5 * (float(y_upper[-1]) + float(y_lower[-1]))
-            x_plot = (x_unique - x_min) / x_range
-            y_upper_plot = (y_upper - te_y) / x_range
-            y_lower_plot = (y_lower - te_y) / x_range
-            ax.plot(x_plot, y_upper_plot, color=color, linewidth=linewidth)
-            ax.plot(x_plot, y_lower_plot, color=color, linewidth=linewidth)
-        else:
-            ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
-    ax.set_xlim(*AIRFOIL_XLIM)
-    ax.set_ylim(*AIRFOIL_YLIM)
-    ax.set_aspect("equal")
-    ax.axis("off")
-
-def scale_airfoil_max(xy):
-    pts = _normalize_xy(xy)
-    if pts is None:
-        return xy
-    pts = np.asarray(pts, dtype=np.float32).copy()
-    x = pts[0]
-    y = pts[1]
-
-    x_min = float(np.min(x))
-    x_max = float(np.max(x))
-    x_range = max(x_max - x_min, 1e-8)
-    te_y = 0.5 * (float(y[0]) + float(y[-1]))
-
-    pts[0] = (x - x_min) / x_range
-    pts[1] = (y - te_y) / x_range
-    return pts
-
-
-def shrink_and_shift_airfoil(xy, y_scale=0.45, y_shift=-0.08, x_scale=0.88, x_shift=0.06):
+def shrink_and_shift_airfoil(xy, y_scale=0.45, y_shift=-0.104, x_scale=0.88, x_shift=0.06):
     pts = _normalize_xy(xy)
     if pts is None:
         return xy
@@ -509,8 +436,8 @@ def plot_bezier_chain_comparison_a_new(
             final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
-    init_xy_plot = shrink_and_shift_airfoil(scale_airfoil_max(init_xy[0].detach().cpu().numpy()))
-    target_xy_plot = shrink_and_shift_airfoil(scale_airfoil_max(target_xy[0].detach().cpu().numpy()))
+    init_xy_plot = shrink_and_shift_airfoil(renorm_airfoil(init_xy[0].detach().cpu().numpy()))
+    target_xy_plot = shrink_and_shift_airfoil(renorm_airfoil(target_xy[0].detach().cpu().numpy()))
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
     columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
@@ -527,10 +454,7 @@ def plot_bezier_chain_comparison_a_new(
 
     for j, (title, xy, latent) in enumerate(columns):
         color = "black" if title in {"initial", "xy target"} else "#9467bd"
-        if title in {"initial", "xy target"}:
-            _plot_airfoil_profile(ax[0, j], xy, color=color)
-        else:
-            _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
+        _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
         ax[0, j].set_title(title)
         _plot_latent_heatmap(ax[1, j], latent, title="latent map")
 
