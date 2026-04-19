@@ -98,8 +98,6 @@ DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
 DDM_PUNISH_TAIL_CROSSING = False
-DDM_GEOM_REG_WEIGHT = 0.01
-DDM_LOWER_SURFACE_WEIGHT = 1.10
 DDM_LOSS_TYPE = "mse"
 DDM_HUBER_DELTA = 1.0
 DDM_OPT_LR = 1e-3
@@ -526,8 +524,6 @@ def train_ddm(
         reg_factor=DDM_REG_FACTOR,
         reg_exp=DDM_REG_EXP,
         punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
-        geom_reg_weight=DDM_GEOM_REG_WEIGHT,
-        lower_surface_weight=DDM_LOWER_SURFACE_WEIGHT,
         loss_type=DDM_LOSS_TYPE,
         huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
