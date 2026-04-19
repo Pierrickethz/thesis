@@ -30,6 +30,7 @@ class DDM_AoAInit:
         name: str=None,
         weights: tuple=(1, 1),
         apply_reg: bool=False, reg_factor: float=1e-3, reg_exp: float=2, punish_tail_crossing: bool=False,
+        geom_reg_weight: float=0.0, lower_surface_weight: float=1.0,
         loss_type: str='mse', huber_delta: float=1.0,
         opt_lr: float=1e-3, opt_betas: tuple=(0.5, 0.99), opt_eps: float=1e-8,
         lr_scheduler: str='None', 
@@ -51,6 +52,8 @@ class DDM_AoAInit:
         self.reg_factor = reg_factor
         self.reg_exp = reg_exp
         self.punish_tail_crossing = punish_tail_crossing
+        self.geom_reg_weight = geom_reg_weight
+        self.lower_surface_weight = lower_surface_weight
         self.loss_type = loss_type
         self.huber_delta = huber_delta
         self.elapsed_time = 0
@@ -165,7 +168,7 @@ class DDM_AoAInit:
         print(f'Loaded model from {checkpoint}')
 
     def _loss_DDM(self,
-            x_noisy, x_noise, x_noise_pred, 
+            x_clean, x_noisy, x_noise, x_noise_pred,
             alpha_noise, alpha_noise_pred, t, 
             return_components=False,
                 ):
@@ -175,7 +178,7 @@ class DDM_AoAInit:
                 return F.huber_loss(pred, target, delta=self.huber_delta)
             return F.mse_loss(pred, target)
         
-        if self.apply_reg or self.punish_tail_crossing:
+        if self.apply_reg or self.punish_tail_crossing or self.geom_reg_weight > 0:
             x_denoised = self.sampler.schedule_x.diffusion_step_sample(x_noise_pred, x_noisy, t, x_noisy.device)
             try:
                 self.bae_model.change_auto_batch(True)
@@ -188,6 +191,13 @@ class DDM_AoAInit:
                     denormalize_output=True,
                     normalized_data=False,
                 )[0]
+                if self.geom_reg_weight > 0:
+                    target_decoded = self.bae_model.decode_z(
+                        x_clean,
+                        z_ae_mode=True,
+                        denormalize_output=True,
+                        normalized_data=False,
+                    )[0]
             finally:
                 try:
                     self.bae_model.change_auto_batch(False)
@@ -198,6 +208,17 @@ class DDM_AoAInit:
             mean_reg = (torch.norm((x_decoded[:, 1:, 1:] - x_decoded[:, 1:, :-1]), dim=1)*torch.exp(-self.reg_exp*(t.unsqueeze(-1)/self.T))).mean()
         else:
             mean_reg = torch.tensor(0.0).to(x_noisy.device)
+
+        if self.geom_reg_weight > 0:
+            target_y = target_decoded[:, 1, :]
+            y_mid = 0.5 * (target_y.max(dim=1, keepdim=True).values + target_y.min(dim=1, keepdim=True).values)
+            point_weights = torch.where(
+                target_y <= y_mid,
+                torch.full_like(target_y, self.lower_surface_weight),
+                torch.ones_like(target_y),
+            ).unsqueeze(1)
+            geom_reg = (((x_decoded - target_decoded) ** 2) * point_weights).mean()
+            mean_reg = mean_reg + self.geom_reg_weight * geom_reg
         
         if self.punish_tail_crossing:
             y_diff = x_decoded[:, 1, 1:int(x_decoded.shape[2]/8)] - torch.flip(x_decoded, [2])[:, 1, 1:int(x_decoded.shape[2]/8)]
@@ -218,9 +239,9 @@ class DDM_AoAInit:
             return total_loss
 
     def loss(self, batch_noised, return_components, **kwargs):
-        x_noisy, x_noise, alpha_noisy, alpha_noise, param_train_b, airfoil_init_train_b, t = batch_noised
+        x_clean, x_noisy, x_noise, alpha_noisy, alpha_noise, param_train_b, airfoil_init_train_b, t = batch_noised
         x_noise_pred, alpha_noise_pred = self.unet(x_noisy, alpha_noisy, param_train_b, airfoil_init_train_b, t)
-        return self._loss_DDM(x_noisy, x_noise, x_noise_pred, alpha_noise, alpha_noise_pred, t, return_components=return_components)
+        return self._loss_DDM(x_clean, x_noisy, x_noise, x_noise_pred, alpha_noise, alpha_noise_pred, t, return_components=return_components)
 
     def t_gen(self, batch_size, device):
         return torch.randint(0, self.sampler.T, (batch_size,), device=device).long()
@@ -241,7 +262,7 @@ class DDM_AoAInit:
         # Get the noise and the noisy input
         x_noisy, x_noise = self.sampler.schedule_x.forward_diffusion_sample(airfoil_train_b, t, device)
         alpha_noisy, alpha_noise = self.sampler.schedule_AoA.forward_diffusion_sample(aoa_train_b, t, device)
-        return x_noisy, x_noise, alpha_noisy, alpha_noise, param_train_b, airfoil_init_train_b, t
+        return airfoil_train_b, x_noisy, x_noise, alpha_noisy, alpha_noise, param_train_b, airfoil_init_train_b, t
     
     def _update_DDM(self, epoch, batch, device, bae, **kwargs):
         start_time = time.time()
