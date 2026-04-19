@@ -61,7 +61,7 @@ OUTPUT_DIR = None
 CHECKPOINT_DIR = None
 DEVICE = "auto"
 LOADING_AE = True
-LOADING_DDM = True
+LOADING_DDM = False
 
 TRAIN_FRACTION = 100.0
 SEED = 42
@@ -93,7 +93,7 @@ AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 
 DDM_NAME = "ddm_baseline"
-DDM_WEIGHTS = (1.0, 0.25)
+DDM_WEIGHTS = (1.0, 0.20)
 DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
@@ -142,7 +142,7 @@ SAMPLER_CFG = {
     "start_x": 1e-4,
     "end_x": 0.02,
     "start_alpha": 1e-4,
-    "end_alpha": 0.2,
+    "end_alpha": 0.22,
 }
 
 PARAMS_MEAN_STD = (
