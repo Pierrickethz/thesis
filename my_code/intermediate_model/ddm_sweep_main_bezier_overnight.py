@@ -275,6 +275,14 @@ def extract_result_row(metrics_summary: dict, config: dict, run_root: Path) -> d
 def sort_results(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
+    for col in [
+        "xy_mse",
+        "aoa_mae",
+        "latent_and_aoa_mse_loss",
+        "aoa_rmse",
+    ]:
+        if col not in df.columns:
+            df[col] = np.nan
     return df.sort_values(
         by=[
             "xy_mse",

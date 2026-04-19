@@ -63,7 +63,7 @@ BASE_CONFIG = {
     "huber_delta": 0.5,
     "epochs": 4500,
     "train_seed": 123,
-    "geom_reg_weight": 1.0e-4,
+    "geom_reg_weight": 1.0e-5,
     "lower_surface_weight": 1.02,
 }
 
@@ -85,7 +85,7 @@ def parse_args():
 
 def build_run_tag(config: dict) -> str:
     lower = f"{config['lower_surface_weight']:.2f}".replace(".", "p")
-    return f"lsw_{lower}_geom1e4_huber_ea026_seed123_ep{config['epochs']}"
+    return f"lsw_{lower}_geom1e5_huber_ea026_seed123_ep{config['epochs']}"
 
 
 def build_configs(epochs: int) -> list[dict]:
@@ -115,7 +115,7 @@ def reset_model_globals() -> None:
     bezier_model.DDM_HUBER_DELTA = 0.5
     bezier_model.DDM_OPT_LR = 1.0e-3
     bezier_model.DDM_TRAIN_EPOCHS = 4500
-    bezier_model.DDM_GEOM_REG_WEIGHT = 1.0e-4
+    bezier_model.DDM_GEOM_REG_WEIGHT = 1.0e-5
     bezier_model.DDM_LOWER_SURFACE_WEIGHT = 1.02
     sampler_cfg = dict(bezier_model.SAMPLER_CFG)
     sampler_cfg["end_x"] = 0.02
@@ -153,7 +153,7 @@ def main() -> None:
             "selected_configs": selected_configs,
             "selection_note": (
                 "Nine-run lower-surface-only sweep around the current best mini-sweep candidate. "
-                "Only lower_surface_weight varies; a tiny fixed geom_reg_weight=1e-4 is used to make it effective."
+                "Only lower_surface_weight varies; a tiny fixed geom_reg_weight=1e-5 is used to make it effective."
             ),
         },
         sweep_root / "sweep_config.json",
