@@ -64,7 +64,7 @@ LOADING_AE = True
 LOADING_DDM = False
 
 TRAIN_FRACTION = 100.0
-SEED = 42
+SEED = 123
 BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
@@ -98,8 +98,10 @@ DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
 DDM_PUNISH_TAIL_CROSSING = False
-DDM_LOSS_TYPE = "mse"
-DDM_HUBER_DELTA = 1.0
+DDM_GEOM_REG_WEIGHT = 0.0
+DDM_LOWER_SURFACE_WEIGHT = 1.0
+DDM_LOSS_TYPE = "huber"
+DDM_HUBER_DELTA = 0.5
 DDM_OPT_LR = 1e-3
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
@@ -142,7 +144,7 @@ SAMPLER_CFG = {
     "start_x": 1e-4,
     "end_x": 0.02,
     "start_alpha": 1e-4,
-    "end_alpha": 0.22,
+    "end_alpha": 0.26,
 }
 
 PARAMS_MEAN_STD = (
@@ -524,6 +526,8 @@ def train_ddm(
         reg_factor=DDM_REG_FACTOR,
         reg_exp=DDM_REG_EXP,
         punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+        geom_reg_weight=DDM_GEOM_REG_WEIGHT,
+        lower_surface_weight=DDM_LOWER_SURFACE_WEIGHT,
         loss_type=DDM_LOSS_TYPE,
         huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
