@@ -19,7 +19,7 @@ except Exception:
     import model
 
 
-fractions = [100]
+FRACTION = 100
 repo_root = Path(__file__).resolve().parents[3]
 local_root = Path(__file__).resolve().parent
 
@@ -185,17 +185,17 @@ def prepare_data_b():
     }
 
 
-def main():
+def main(fraction: int = FRACTION):
     prepared_b = prepare_data_b()
-    for fraction in fractions:
-        print(f"\nRunning Bezier Model B fraction {fraction}%")
-        model.DATA_DIR = str(data_dir_b)
-        model.TRAIN_FRACTION = fraction
-        model.OUTPUT_DIR = str(output_root_b / f"frac{fraction}")
-        model.SEED = seed
-        model.BATCH_SIZE = batch_size
-        model.main(prepared_b)
-        print(f"Bezier Model B output: {Path(model.OUTPUT_DIR)}")
+    fraction = 100
+    print(f"\nRunning Bezier Model B fraction {fraction}%")
+    model.DATA_DIR = str(data_dir_b)
+    model.TRAIN_FRACTION = fraction
+    model.OUTPUT_DIR = str(output_root_b / "frac100")
+    model.SEED = seed
+    model.BATCH_SIZE = batch_size
+    model.main(prepared_b)
+    print(f"Bezier Model B output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":
