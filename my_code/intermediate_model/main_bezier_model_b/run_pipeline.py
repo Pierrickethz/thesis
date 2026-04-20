@@ -6,14 +6,16 @@ try:
     else:
         raise ImportError
 except Exception:
+    import importlib.util
     import sys
 
     _THIS_DIR = Path(__file__).resolve().parent
     _PARENT = _THIS_DIR.parent
-    for path in (_THIS_DIR, _PARENT):
-        if str(path) not in sys.path:
-            sys.path.insert(0, str(path))
-    import pipeline
+    if str(_PARENT) not in sys.path:
+        sys.path.insert(0, str(_PARENT))
+    spec = importlib.util.spec_from_file_location("main_bezier_model_b_pipeline", _THIS_DIR / "pipeline.py")
+    pipeline = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pipeline)
 
 
 def main():
