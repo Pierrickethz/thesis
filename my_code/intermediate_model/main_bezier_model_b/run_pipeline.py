@@ -17,7 +17,7 @@ except Exception:
 
 
 def main():
-    pipeline.main(fraction=100)
+    pipeline.main()
 
 
 if __name__ == "__main__":
