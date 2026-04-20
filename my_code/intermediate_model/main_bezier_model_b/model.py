@@ -329,9 +329,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
-    c_curr = normalize_conditions(trajectory["case_conditions_np"])
-    c_final = normalize_conditions(trajectory["case_final_conditions_np"])
-    steps = np.asarray(trajectory["case_inference_steps_np"], dtype=np.int64)
+    condition_paths = trajectory["case_rollout_conditions_list"]
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -344,10 +342,13 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     with torch.no_grad():
         for i in range(len(z_curr)):
             z = torch.from_numpy(z_curr[i : i + 1]).to(device).float()
-            c = torch.from_numpy(np.concatenate([c_curr[i : i + 1], c_final[i : i + 1]], axis=1)).to(device).float()
-            n_steps = int(min(MAX_INFERENCE_STEPS, max(1, steps[i])))
+            c_path = normalize_conditions(np.asarray(condition_paths[i], dtype=np.float32))
+            n_steps = int(min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)))
             alpha_pred = torch.zeros((1, 1), device=device)
-            for _ in range(n_steps):
+            for step_idx in range(n_steps):
+                c = torch.from_numpy(
+                    np.concatenate([c_path[step_idx : step_idx + 1], c_path[step_idx + 1 : step_idx + 2]], axis=1)
+                ).to(device).float()
                 noise_delta = torch.randn(z.shape, generator=rng, device=device)
                 alpha_noise = torch.randn((1, 1), generator=rng, device=device)
                 delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z, T=sampler.T)

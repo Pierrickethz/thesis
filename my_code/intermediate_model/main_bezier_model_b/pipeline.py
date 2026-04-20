@@ -89,6 +89,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     case_first_next_idx = []
     case_final_idx = []
     case_inference_steps = []
+    case_rollout_row_indices = []
     case_nums = []
 
     for case_num, case_df in df_split.groupby("case_num", sort=True):
@@ -118,10 +119,18 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         if start_slice not in slice_to_row or first_next_slice not in slice_to_row or final_slice not in slice_to_row:
             continue
 
+        rollout_slices = [slice_num for slice_num in range(start_slice, final_slice + 1, step_compression) if slice_num in slice_to_row]
+        if not rollout_slices or rollout_slices[-1] != final_slice:
+            rollout_slices.append(final_slice)
+        rollout_rows = [slice_to_row[slice_num] for slice_num in rollout_slices]
+        if len(rollout_rows) < 2:
+            continue
+
         case_start_idx.append(slice_to_row[start_slice])
         case_first_next_idx.append(slice_to_row[first_next_slice])
         case_final_idx.append(slice_to_row[final_slice])
-        case_inference_steps.append(max(1, int(np.ceil((final_slice - start_slice) / float(step_compression)))))
+        case_inference_steps.append(len(rollout_rows) - 1)
+        case_rollout_row_indices.append(rollout_rows)
         case_nums.append(int(case_num))
 
     if len(pair_curr_idx) == 0:
@@ -144,6 +153,12 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         "case_final_conditions_np": _conditions_for_rows(df_split, case_final_idx, area_by_case),
         "case_alpha_np": df_split.loc[case_start_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "case_final_alpha_np": df_split.loc[case_final_idx, ["alpha"]].to_numpy(dtype=np.float32),
+        "case_rollout_conditions_list": [
+            _conditions_for_rows(df_split, row_indices, area_by_case) for row_indices in case_rollout_row_indices
+        ],
+        "case_rollout_alpha_list": [
+            df_split.loc[row_indices, ["alpha"]].to_numpy(dtype=np.float32) for row_indices in case_rollout_row_indices
+        ],
         "case_inference_steps_np": np.asarray(case_inference_steps, dtype=np.int64),
         "case_nums_np": np.asarray(case_nums, dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),
