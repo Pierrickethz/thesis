@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import importlib
 import platform
 import random
 import socket
@@ -65,6 +66,7 @@ LOADING_DDM = True
 
 TRAIN_FRACTION = 100.0
 SEED = 123
+GENERATION_METRIC_SEED = 42
 BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
@@ -205,6 +207,25 @@ class AirfoilBezierEvalDataset(Dataset):
             torch.from_numpy(self.alpha_scaled_np[idx].copy()),
             torch.from_numpy(self.alpha_true_np[idx].copy()),
         )
+
+
+def get_model_b_test_case_nums():
+    parent_dir = LOCAL_ROOT.parent
+    if str(parent_dir) not in sys.path:
+        sys.path.insert(0, str(parent_dir))
+    pipeline_b = importlib.import_module("main_bezier_model_b.pipeline")
+    prepared_b = pipeline_b.prepare_data_b()
+    return np.asarray(prepared_b["test_trajectory"]["case_nums_np"], dtype=np.int64)
+
+
+def common_model_b_test_indices(case_nums_test_np):
+    case_nums_a = np.asarray(case_nums_test_np, dtype=np.int64)
+    case_nums_b = get_model_b_test_case_nums()
+    common_cases = np.asarray(sorted(set(case_nums_a.tolist()).intersection(set(case_nums_b.tolist()))), dtype=np.int64)
+    if len(common_cases) == 0:
+        raise RuntimeError("No common test case_num values found between main_bezier and main_bezier_model_b.")
+    indices = np.asarray([int(np.where(case_nums_a == case_num)[0][0]) for case_num in common_cases], dtype=np.int64)
+    return indices, common_cases
 
 
 def set_seed(seed: int) -> None:
@@ -787,7 +808,30 @@ def main(prepared):
             alpha_true_np=alpha_test_true_np,
         )
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
-        generation_test_loader = DataLoader(test_dataset, batch_size=len(test_dataset), shuffle=False, drop_last=False)
+
+        case_nums_test_np = prepared.get("case_nums_test_np")
+        if case_nums_test_np is None:
+            generation_case_indices = np.arange(len(test_dataset), dtype=np.int64)
+            generation_case_nums = None
+        else:
+            generation_case_indices, generation_case_nums = common_model_b_test_indices(case_nums_test_np)
+            print(
+                f"Generation metrics use {len(generation_case_indices)} common Model-B test cases "
+                f"out of {len(test_dataset)} Model-A test cases."
+            )
+        generation_test_dataset = AirfoilBezierEvalDataset(
+            init_airfoils_np=init_airfoils_test_np[generation_case_indices],
+            target_airfoils_np=target_airfoils_test_np[generation_case_indices],
+            conditions_scaled_np=c_test_scaled_np[generation_case_indices],
+            alpha_scaled_np=alpha_test_scaled_np[generation_case_indices],
+            alpha_true_np=alpha_test_true_np[generation_case_indices],
+        )
+        generation_test_loader = DataLoader(
+            generation_test_dataset,
+            batch_size=len(generation_test_dataset),
+            shuffle=False,
+            drop_last=False,
+        )
 
         history = {
             "train_loss": ddm_stats["train_loss"].tolist() if isinstance(ddm_stats["train_loss"], np.ndarray) else list(ddm_stats["train_loss"]),
@@ -837,7 +881,7 @@ def main(prepared):
         test_metrics["latent_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
-        set_seed(SEED)
+        set_seed(GENERATION_METRIC_SEED)
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
             unet=unet,
             sampler=sampler,
@@ -845,8 +889,12 @@ def main(prepared):
             test_loader=generation_test_loader,
             device=device,
             alpha_scaler=alpha_scaler,
-            case_nums_np=prepared.get("case_nums_test_np"),
+            case_nums_np=generation_case_nums,
         )
+        block_a_metrics["sample_source"] = "common case_num intersection with main_bezier_model_b test_trajectory"
+        block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)
+        block_a_metrics["model_a_total_test_cases"] = int(len(test_dataset))
+        block_a_metrics["model_b_common_test_cases"] = int(len(generation_test_dataset))
         airfoil_stats_df.to_csv(csv_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(
             csv_dir / "block_a_xy_mse_outliers_a_new.csv",
