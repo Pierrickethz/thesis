@@ -39,7 +39,7 @@ OUTPUT_DIR = None
 DEVICE = "auto"
 
 LOADING_AE = True
-LOADING_DDM = False
+LOADING_DDM = True
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
@@ -432,18 +432,6 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
     ax.axis("off")
 
 
-def shrink_and_shift_airfoil(xy, y_scale=0.16, y_shift=-0.013, x_scale=1.0, x_shift=0.0):
-    pts = np.asarray(xy, dtype=np.float32)
-    if pts.ndim == 2 and pts.shape[1] == 2:
-        pts = pts.T
-    if pts.ndim != 2 or pts.shape[0] != 2:
-        return xy
-    pts = pts.copy()
-    pts[0] = pts[0] * float(x_scale) + float(x_shift)
-    pts[1] = pts[1] * float(y_scale) + float(y_shift)
-    return pts
-
-
 def _latent_to_2d(latent):
     arr = np.asarray(latent, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
@@ -603,7 +591,7 @@ def plot_model_b_step_chain(
         row_title = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx]) if "pair_slice_curr_np" in trajectory else int(step_idx)
         next_title = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx]) if "pair_slice_next_np" in trajectory else row_title + STEP_COMPRESSION
         columns = [
-            (f"x_{row_title} current", shrink_and_shift_airfoil(renorm_airfoil(curr_xy_np[0])), z_curr[0].detach().cpu().numpy(), "black"),
+            (f"x_{row_title} current", renorm_airfoil(curr_xy_np[0]), z_curr[0].detach().cpu().numpy(), "black"),
             ("encoded", renorm_airfoil(curr_recon[0].detach().cpu().numpy()), delta_true_norm[0].detach().cpu().numpy(), "#9467bd"),
         ]
         columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in forward_items])
@@ -611,7 +599,7 @@ def plot_model_b_step_chain(
         columns.extend(
             [
                 (f"generated x_{next_title}", renorm_airfoil(generated_xy[0]), delta_generated_norm[0].detach().cpu().numpy(), "#9467bd"),
-                (f"target x_{next_title}", shrink_and_shift_airfoil(renorm_airfoil(next_xy_np[0])), delta_true_norm[0].detach().cpu().numpy(), "black"),
+                (f"target x_{next_title}", renorm_airfoil(next_xy_np[0]), delta_true_norm[0].detach().cpu().numpy(), "black"),
             ]
         )
 
