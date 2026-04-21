@@ -141,6 +141,9 @@ def prepare_data_a():
         "min_area_train_np": train_pairs["min_area_np"],
         "min_area_val_np": val_pairs["min_area_np"],
         "min_area_test_np": test_pairs["min_area_np"],
+        "case_nums_train_np": train_pairs["pair_case_nums"],
+        "case_nums_val_np": val_pairs["pair_case_nums"],
+        "case_nums_test_np": test_pairs["pair_case_nums"],
     }
 
 
