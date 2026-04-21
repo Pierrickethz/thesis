@@ -249,9 +249,17 @@ def one_step_xy_reconstruction_loss(bae_model, z_pred_next: torch.Tensor, z_targ
         idx = torch.randperm(z_pred_next.shape[0], device=z_pred_next.device)[:ONE_STEP_XY_RECON_MAX_BATCH]
         z_pred_next = z_pred_next.index_select(0, idx)
         z_target_next = z_target_next.index_select(0, idx)
-    pred_xy, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-    with torch.no_grad():
-        target_xy, _, _ = bae_model.decode_z(z_target_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    try:
+        pred_xy, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        with torch.no_grad():
+            target_xy, _, _ = bae_model.decode_z(z_target_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
     return F.mse_loss(normalize_xy_tensor(pred_xy), normalize_xy_tensor(target_xy))
 
 
