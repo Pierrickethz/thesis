@@ -320,6 +320,11 @@ def evaluate_block_a_latent_new(
 ):
     unet.eval()
     bae_model.eval()
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    try:
+        bae_model.change_auto_batch(True)
+    except Exception:
+        pass
 
     latent_mse_sum = 0.0
     aoa_mae_sum = 0.0
@@ -443,6 +448,11 @@ def evaluate_block_a_latent_new(
             xy_mae_sum += float(np.sum(np.abs(batch_xy_diff)))
             xy_pair_count += int(batch_xy_diff.size)
             n_gen += bs
+
+    try:
+        bae_model.change_auto_batch(old_auto_batch)
+    except Exception:
+        pass
 
     alpha_true_all = np.concatenate(all_alpha_true, axis=0)
     alpha_pred_all = np.concatenate(all_alpha_pred, axis=0)
