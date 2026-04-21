@@ -836,6 +836,7 @@ def main(prepared):
         test_metrics["latent_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
+        set_seed(SEED)
         block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
             unet=unet,
             sampler=sampler,
@@ -856,6 +857,7 @@ def main(prepared):
         }
         ddm_summary = {
             "target_xy_vs_recon_xy": {
+                "metric_definition": "direct renorm_airfoil(generated_raw) vs renorm_airfoil(target_raw), same point order",
                 "xy_mse": block_a_metrics["xy_mse"],
                 "xy_mae": block_a_metrics["xy_mae"],
                 "xy_rmse": block_a_metrics["xy_rmse"],
