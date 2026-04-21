@@ -23,7 +23,7 @@ try:
         from .ddm.ddms import DDM_AoAInit
         from .ddm.samplers import BaselineSampler_AoA
         from .ddm.unets import Unet_AoAInit
-        from .metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, shape_distance, test_evaluation_latent_new
+        from .metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_chain_comparison_a_new,
@@ -45,7 +45,7 @@ except Exception:
     from ddm.ddms import DDM_AoAInit
     from ddm.samplers import BaselineSampler_AoA
     from ddm.unets import Unet_AoAInit
-    from metrics import canonicalize_airfoil_loop, evaluate_block_a_latent_new, renorm_airfoil, shape_distance, test_evaluation_latent_new
+    from metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_chain_comparison_a_new,
@@ -226,6 +226,145 @@ def common_model_b_test_indices(case_nums_test_np):
         raise RuntimeError("No common test case_num values found between main_bezier and main_bezier_model_b.")
     indices = np.asarray([int(np.where(case_nums_a == case_num)[0][0]) for case_num in common_cases], dtype=np.int64)
     return indices, common_cases
+
+
+def evaluate_generation_like_compare_script(
+    bae_model,
+    unet,
+    sampler,
+    init_xy_np,
+    target_xy_np,
+    c_np,
+    alpha_true_np,
+    device: str,
+    case_nums_np=None,
+):
+    """Use the exact Model-A generation path from compare_main_bezier_a_b_cases.py."""
+    param_scaler = scaler(PARAMS_MEAN_STD)
+    alpha_scaler = scaler(AOAS_MEAN_STD)
+    c_scaled = param_scaler.transform(np.asarray(c_np, dtype=np.float32)).astype(np.float32)
+
+    unet.eval()
+    bae_model.eval()
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        bae_model.change_auto_batch(True)
+        init_t = torch.from_numpy(np.asarray(init_xy_np, dtype=np.float32)).to(device)
+        target_t = torch.from_numpy(np.asarray(target_xy_np, dtype=np.float32)).to(device)
+        c_t = torch.from_numpy(c_scaled).to(device)
+        alpha_t = torch.from_numpy(np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)).to(device)
+        init_latent = bae_model.encode(init_t, z_ae_mode=True, scale_input=True)
+        target_latent = bae_model.encode(target_t, z_ae_mode=True, scale_input=True)
+        noise_x = torch.randn_like(target_latent)
+        noise_alpha = torch.randn_like(alpha_t)
+        gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent, T=sampler.T)
+        gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        bae_model.change_auto_batch(old_auto_batch)
+        alpha_pred = alpha_scaler.inverse_transform(alpha_scaled)
+
+    gen_xy_np = gen_xy.detach().cpu().numpy().astype(np.float32)
+    gen_latent_np = gen_latent.detach().cpu().numpy().astype(np.float32)
+    target_latent_np = target_latent.detach().cpu().numpy().astype(np.float32)
+    alpha_pred_np = alpha_pred.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
+    alpha_true_arr = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
+
+    gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy_np], dtype=np.float32)
+    target_xy_r = np.asarray([renorm_airfoil(x) for x in np.asarray(target_xy_np, dtype=np.float32)], dtype=np.float32)
+    diff = gen_xy_r - target_xy_r
+    sample_xy_mse = np.mean(diff ** 2, axis=(1, 2))
+    sample_xy_mae = np.mean(np.abs(diff), axis=(1, 2))
+
+    geom_gen_list = []
+    geom_true_list = []
+    rows = []
+    shape_mse_sum = 0.0
+    shape_mae_sum = 0.0
+    shape_pair_count = 0
+    contour_ok = 0
+    case_nums_arr = None if case_nums_np is None else np.asarray(case_nums_np)
+    for i in range(len(gen_xy_r)):
+        stats_gen = airfoil_statistics(gen_xy_r[i])
+        stats_true = airfoil_statistics(target_xy_r[i])
+        if stats_gen is not None:
+            contour_ok += 1
+            geom_gen_list.append(stats_gen)
+        if stats_true is not None:
+            geom_true_list.append(stats_true)
+        shape_dist = shape_distance(gen_xy_r[i], target_xy_r[i])
+        if shape_dist is not None:
+            shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
+            shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
+            shape_pair_count += shape_dist["numel"]
+
+        row = {
+            "sample_index": int(i),
+            "case_num": int(case_nums_arr[i]) if case_nums_arr is not None and i < len(case_nums_arr) else None,
+            "xy_mse": float(sample_xy_mse[i]),
+            "xy_mae": float(sample_xy_mae[i]),
+            "aoa_true": float(alpha_true_arr[i, 0]),
+            "aoa_pred": float(alpha_pred_np[i, 0]),
+            "latent_l2": float(np.mean((gen_latent_np[i] - target_latent_np[i]) ** 2)),
+            "geom_gen_ok": stats_gen is not None,
+            "geom_true_ok": stats_true is not None,
+            "contour_extraction_ok": stats_gen is not None,
+        }
+        if stats_gen is not None:
+            row.update({f"gen_{k}": float(v) for k, v in stats_gen.items()})
+        if stats_true is not None:
+            row.update({f"true_{k}": float(v) for k, v in stats_true.items()})
+        rows.append(row)
+
+    worst_xy_idx = int(np.nanargmax(sample_xy_mse)) if len(sample_xy_mse) else None
+    alpha_err = alpha_pred_np - alpha_true_arr
+    metrics = {
+        "metric_definition": "exact compare_main_bezier_a_b_cases.py Model-A path; direct renorm_airfoil generated vs target",
+        "generated_samples": int(len(gen_xy_r)),
+        "xy_mse": float(np.mean(diff ** 2)),
+        "xy_mae": float(np.mean(np.abs(diff))),
+        "xy_rmse": float(np.sqrt(np.mean(diff ** 2))),
+        "xy_mse_sample_mean": float(np.nanmean(sample_xy_mse)),
+        "xy_mse_sample_median": float(np.nanmedian(sample_xy_mse)),
+        "xy_mse_sample_p90": float(np.nanpercentile(sample_xy_mse, 90)),
+        "xy_mse_sample_p95": float(np.nanpercentile(sample_xy_mse, 95)),
+        "xy_mse_sample_max": float(np.nanmax(sample_xy_mse)),
+        "xy_mae_sample_mean": float(np.nanmean(sample_xy_mae)),
+        "xy_mae_sample_median": float(np.nanmedian(sample_xy_mae)),
+        "xy_worst_sample_index": worst_xy_idx,
+        "xy_worst_case_num": int(case_nums_arr[worst_xy_idx]) if case_nums_arr is not None and worst_xy_idx is not None else None,
+        "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "latent_mse": float(np.mean((gen_latent_np - target_latent_np) ** 2)),
+        "aoa_mae": float(np.mean(np.abs(alpha_err))),
+        "aoa_rmse": float(np.sqrt(np.mean(alpha_err ** 2))),
+        "aoa_true_mean": float(np.mean(alpha_true_arr)),
+        "aoa_true_std": float(np.std(alpha_true_arr)),
+        "aoa_pred_mean": float(np.mean(alpha_pred_np)),
+        "aoa_pred_std": float(np.std(alpha_pred_np)),
+        "aoa_bias": float(np.mean(alpha_err)),
+        "aoa_corr": float(np.corrcoef(alpha_true_arr.reshape(-1), alpha_pred_np.reshape(-1))[0, 1]) if len(alpha_true_arr) > 1 else float("nan"),
+        "contour_extraction_success_rate": float(contour_ok / len(gen_xy_r)) if len(gen_xy_r) else float("nan"),
+        "airfoil_statistics_generated_vs_true": {
+            "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
+            "max_thickness_true": mean_stat(geom_true_list, "max_thickness"),
+            "mean_thickness_generated": mean_stat(geom_gen_list, "mean_thickness"),
+            "mean_thickness_true": mean_stat(geom_true_list, "mean_thickness"),
+            "x_max_thickness_generated": mean_stat(geom_gen_list, "x_max_thickness"),
+            "x_max_thickness_true": mean_stat(geom_true_list, "x_max_thickness"),
+            "max_camber_abs_generated": mean_stat(geom_gen_list, "max_camber_abs"),
+            "max_camber_abs_true": mean_stat(geom_true_list, "max_camber_abs"),
+            "mean_camber_generated": mean_stat(geom_gen_list, "mean_camber"),
+            "mean_camber_true": mean_stat(geom_true_list, "mean_camber"),
+            "x_max_camber_abs_generated": mean_stat(geom_gen_list, "x_max_camber_abs"),
+            "x_max_camber_abs_true": mean_stat(geom_true_list, "x_max_camber_abs"),
+            "le_thickness_mean_generated": mean_stat(geom_gen_list, "le_thickness_mean"),
+            "le_thickness_mean_true": mean_stat(geom_true_list, "le_thickness_mean"),
+            "le_thickness_max_generated": mean_stat(geom_gen_list, "le_thickness_max"),
+            "le_thickness_max_true": mean_stat(geom_true_list, "le_thickness_max"),
+            "le_camber_mean_generated": mean_stat(geom_gen_list, "le_camber_mean"),
+            "le_camber_mean_true": mean_stat(geom_true_list, "le_camber_mean"),
+        },
+    }
+    return metrics, pd.DataFrame(rows)
 
 
 def set_seed(seed: int) -> None:
@@ -819,20 +958,6 @@ def main(prepared):
                 f"Generation metrics use {len(generation_case_indices)} common Model-B test cases "
                 f"out of {len(test_dataset)} Model-A test cases."
             )
-        generation_test_dataset = AirfoilBezierEvalDataset(
-            init_airfoils_np=init_airfoils_test_np[generation_case_indices],
-            target_airfoils_np=target_airfoils_test_np[generation_case_indices],
-            conditions_scaled_np=c_test_scaled_np[generation_case_indices],
-            alpha_scaled_np=alpha_test_scaled_np[generation_case_indices],
-            alpha_true_np=alpha_test_true_np[generation_case_indices],
-        )
-        generation_test_loader = DataLoader(
-            generation_test_dataset,
-            batch_size=len(generation_test_dataset),
-            shuffle=False,
-            drop_last=False,
-        )
-
         history = {
             "train_loss": ddm_stats["train_loss"].tolist() if isinstance(ddm_stats["train_loss"], np.ndarray) else list(ddm_stats["train_loss"]),
             "test_loss": ddm_stats["test_loss"].tolist() if isinstance(ddm_stats["test_loss"], np.ndarray) else list(ddm_stats["test_loss"]),
@@ -882,19 +1007,21 @@ def main(prepared):
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
         set_seed(GENERATION_METRIC_SEED)
-        block_a_metrics, airfoil_stats_df = evaluate_block_a_latent_new(
+        block_a_metrics, airfoil_stats_df = evaluate_generation_like_compare_script(
+            bae_model=bae_model,
             unet=unet,
             sampler=sampler,
-            bae_model=bae_model,
-            test_loader=generation_test_loader,
+            init_xy_np=init_airfoils_test_np[generation_case_indices],
+            target_xy_np=target_airfoils_test_np[generation_case_indices],
+            c_np=c_test_np[generation_case_indices],
+            alpha_true_np=alpha_test_np[generation_case_indices],
             device=device,
-            alpha_scaler=alpha_scaler,
             case_nums_np=generation_case_nums,
         )
         block_a_metrics["sample_source"] = "common case_num intersection with main_bezier_model_b test_trajectory"
         block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)
         block_a_metrics["model_a_total_test_cases"] = int(len(test_dataset))
-        block_a_metrics["model_b_common_test_cases"] = int(len(generation_test_dataset))
+        block_a_metrics["model_b_common_test_cases"] = int(len(generation_case_indices))
         airfoil_stats_df.to_csv(csv_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(
             csv_dir / "block_a_xy_mse_outliers_a_new.csv",

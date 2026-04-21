@@ -167,6 +167,7 @@ def main():
     target_a = subset_by_indices(prepared_a["target_airfoils_test_np"], idx_a)
     c_a = subset_by_indices(prepared_a["c_test_np"], idx_a)
     alpha_a = subset_by_indices(prepared_a["alpha_test_np"], idx_a)
+    model_a.set_seed(model_a.GENERATION_METRIC_SEED)
     gen_a_xy, gen_a_latent, target_a_latent, alpha_a_pred = generate_model_a(
         bae, unet_a, sampler_a, init_a, target_a, c_a, alpha_a, device
     )
