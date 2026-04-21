@@ -317,7 +317,7 @@ def evaluate_generation_like_compare_script(
     worst_xy_idx = int(np.nanargmax(sample_xy_mse)) if len(sample_xy_mse) else None
     alpha_err = alpha_pred_np - alpha_true_arr
     metrics = {
-        "metric_definition": "exact compare_main_bezier_a_b_cases.py Model-A path; direct renorm_airfoil generated vs target",
+        "metric_definition": "model a",
         "generated_samples": int(len(gen_xy_r)),
         "xy_mse": float(np.mean(diff ** 2)),
         "xy_mae": float(np.mean(np.abs(diff))),
