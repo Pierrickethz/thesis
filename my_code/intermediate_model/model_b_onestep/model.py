@@ -482,6 +482,116 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     return metrics
 
 
+def evaluate_one_step_transitions(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    csv_dir: Path,
+    step_indices=(0, 5, 10, 11),
+):
+    ensure_dir(csv_dir)
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_slice_next = np.asarray(trajectory.get("pair_slice_next_np", []), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(pair_slice_curr))), dtype=np.int64)
+    if len(pair_slice_curr) == 0:
+        return {"steps": [], "csv": None}
+
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean = norm_stats["alpha_mean"]
+    alpha_scale = norm_stats["alpha_scale"]
+
+    rows = []
+    summaries = []
+    unet.eval()
+    bae_model.eval()
+    for step_idx in step_indices:
+        pair_indices = np.where(pair_slice_curr == int(step_idx))[0]
+        if len(pair_indices) == 0:
+            summaries.append(
+                {
+                    "step_curr": int(step_idx),
+                    "step_next": int(step_idx + STEP_COMPRESSION),
+                    "n_pairs": 0,
+                }
+            )
+            continue
+
+        curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
+        next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
+        z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+        z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+        c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_indices])
+        c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_indices])
+        c_np = np.concatenate([c_curr, c_next], axis=1)
+
+        set_seed(SEED + int(step_idx))
+        with torch.no_grad():
+            z_curr = torch.from_numpy(z_curr_np).to(device).float()
+            c = torch.from_numpy(c_np).to(device).float()
+            noise_delta = torch.randn_like(z_curr)
+            alpha_noise = torch.randn((len(pair_indices), 1), device=device)
+            delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
+            z_gen = z_curr + delta_raw
+
+        gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
+        gen_xy = decode_latents(bae_model, gen_latents, device=device)
+        gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
+        target_xy_r = np.asarray([renorm_airfoil(x) for x in next_xy_np], dtype=np.float32)
+        alpha_pred = denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
+        alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
+
+        xy_diff = gen_xy_r - target_xy_r
+        latent_diff = gen_latents - z_next_np
+        xy_mse_per = np.mean(xy_diff**2, axis=(1, 2))
+        xy_mae_per = np.mean(np.abs(xy_diff), axis=(1, 2))
+        latent_mse_per = np.mean(latent_diff**2, axis=tuple(range(1, latent_diff.ndim)))
+        aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
+
+        step_next_values = pair_slice_next[pair_indices] if len(pair_slice_next) else np.full(len(pair_indices), int(step_idx + STEP_COMPRESSION))
+        for local_i, pair_idx in enumerate(pair_indices):
+            rows.append(
+                {
+                    "step_curr": int(pair_slice_curr[pair_idx]),
+                    "step_next": int(step_next_values[local_i]),
+                    "case_num": int(pair_case_nums[pair_idx]),
+                    "pair_index": int(pair_idx),
+                    "xy_mse": float(xy_mse_per[local_i]),
+                    "xy_mae": float(xy_mae_per[local_i]),
+                    "latent_mse": float(latent_mse_per[local_i]),
+                    "aoa_error": float(aoa_err_per[local_i]),
+                    "aoa_abs_error": float(abs(aoa_err_per[local_i])),
+                    "aoa_true": float(alpha_true[local_i, 0]),
+                    "aoa_pred": float(alpha_pred[local_i, 0]),
+                }
+            )
+
+        summaries.append(
+            {
+                "step_curr": int(step_idx),
+                "step_next": int(step_next_values[0]),
+                "n_pairs": int(len(pair_indices)),
+                "xy_mse_mean": float(np.mean(xy_mse_per)),
+                "xy_mse_median": float(np.median(xy_mse_per)),
+                "xy_mse_p90": float(np.percentile(xy_mse_per, 90)),
+                "xy_mae_mean": float(np.mean(xy_mae_per)),
+                "latent_mse_mean": float(np.mean(latent_mse_per)),
+                "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
+                "aoa_bias": float(np.mean(aoa_err_per)),
+                "worst_case_num": int(pair_case_nums[pair_indices[int(np.argmax(xy_mse_per))]]),
+                "worst_xy_mse": float(np.max(xy_mse_per)),
+            }
+        )
+
+    csv_path = csv_dir / "one_step_transition_metrics.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    return {"steps": summaries, "csv": f"csv/{csv_path.name}"}
+
+
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
@@ -771,6 +881,16 @@ def main(prepared):
     plot_model_b_loss_history(history, plot_dir)
 
     test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    one_step_metrics = evaluate_one_step_transitions(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        csv_dir=csv_dir,
+        step_indices=(0, 5, 10, 11),
+    )
     set_seed(SEED)
     plot_model_b_step_chain(
         bae_model=bae_model,
@@ -801,6 +921,7 @@ def main(prepared):
             "loaded_from_checkpoint": bool(loaded_ddm),
             "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
             "generation_metrics": test_metrics,
+            "one_step_transition_metrics": one_step_metrics,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
