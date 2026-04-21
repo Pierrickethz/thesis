@@ -377,15 +377,10 @@ def evaluate_block_a_latent_new(
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
             true_xy_np_raw = x_target_batch.detach().cpu().numpy().astype(np.float32)
 
-            gen_xy_np = []
-            true_xy_np = []
-            for i in range(bs):
-                gen_renorm_direct = renorm_airfoil(gen_xy_np_raw[i])
-                true_renorm_direct = renorm_airfoil(true_xy_np_raw[i])
-                gen_xy_np.append(gen_renorm_direct if gen_renorm_direct is not None else gen_xy_np_raw[i])
-                true_xy_np.append(true_renorm_direct if true_renorm_direct is not None else true_xy_np_raw[i])
-            gen_xy_np = np.stack(gen_xy_np, axis=0).astype(np.float32)
-            true_xy_np = np.stack(true_xy_np, axis=0).astype(np.float32)
+            # Keep this exactly aligned with main_bezier_model_b.evaluate_generation.
+            gen_xy_np = np.asarray([renorm_airfoil(x) for x in gen_xy_np_raw], dtype=np.float32)
+            true_xy_np = np.asarray([renorm_airfoil(x) for x in true_xy_np_raw], dtype=np.float32)
+            batch_xy_diff = gen_xy_np - true_xy_np
 
             alpha_pred = alpha_scaler.inverse_transform(alpha_scaled_pred)
 
@@ -414,7 +409,7 @@ def evaluate_block_a_latent_new(
                     geom_true_list.append(stats_true)
 
                 sample_index = n_gen + i
-                diff = pts_gen - pts_true
+                diff = batch_xy_diff[i]
                 sample_xy_mse = float(np.mean(diff ** 2))
                 sample_xy_mae = float(np.mean(np.abs(diff)))
                 xy_mse_per_sample.append(sample_xy_mse)
@@ -438,15 +433,15 @@ def evaluate_block_a_latent_new(
                     row.update({f"true_{k}": float(v) for k, v in stats_true.items()})
                 rows.append(row)
 
-                xy_mse_sum += float(np.sum(diff ** 2))
-                xy_mae_sum += float(np.sum(np.abs(diff)))
-                xy_pair_count += int(diff.size)
                 shape_dist = shape_distance(pts_gen, pts_true)
                 if shape_dist is not None:
                     shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
                     shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
                     shape_pair_count += shape_dist["numel"]
 
+            xy_mse_sum += float(np.sum(batch_xy_diff ** 2))
+            xy_mae_sum += float(np.sum(np.abs(batch_xy_diff)))
+            xy_pair_count += int(batch_xy_diff.size)
             n_gen += bs
 
     alpha_true_all = np.concatenate(all_alpha_true, axis=0)
