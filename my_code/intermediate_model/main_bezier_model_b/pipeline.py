@@ -190,14 +190,14 @@ def prepare_data_b():
 def main(fraction: int = FRACTION):
     prepared_b = prepare_data_b()
     fraction = 100
-    print(f"\nRunning Bezier Model B fraction {fraction}%")
+    print(f"\nRunning model_b fraction {fraction}%")
     model.DATA_DIR = str(data_dir_b)
     model.TRAIN_FRACTION = fraction
     model.OUTPUT_DIR = str(output_root_b / "frac100")
     model.SEED = seed
     model.BATCH_SIZE = batch_size
     model.main(prepared_b)
-    print(f"Bezier Model B output: {Path(model.OUTPUT_DIR)}")
+    print(f"model_b output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ fractions = [100]
 def main():
     prepared_a = pipeline.prepare_data_a()
     for fraction in fractions:
-        print(f"\nRunning isolated main_bezier fraction {fraction}%")
+        print(f"\nRunning model_a fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.DEVICE = "auto"
         model.TRAIN_FRACTION = fraction
@@ -26,7 +26,7 @@ def main():
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
         model.main(prepared_a)
-        print(f"Isolated main_bezier output: {Path(model.OUTPUT_DIR)}")
+        print(f"model_a output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":

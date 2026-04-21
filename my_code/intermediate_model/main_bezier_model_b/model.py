@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import shutil
 import sys
 from pathlib import Path
 
@@ -76,8 +77,13 @@ UNET_CFG.update(
 
 LOCAL_ROOT = Path(__file__).resolve().parent
 MAIN_BEZIER_ROOT = LOCAL_ROOT.parent / "main_bezier"
-AE_STATE_PATH = MAIN_BEZIER_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-AE_STATS_PATH = MAIN_BEZIER_ROOT / "checkpoint_ae" / "ae_stats.pt"
+MODEL_ALIAS = "model_b"
+SHARED_AE_SOURCE_ALIAS = "model_a"
+AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
+AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
+AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
+MODEL_A_AE_STATE_PATH = MAIN_BEZIER_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+MODEL_A_AE_STATS_PATH = MAIN_BEZIER_ROOT / "checkpoint_ae" / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_stats.pt"
@@ -184,9 +190,20 @@ def base_loss(pred, target):
 
 def build_ae(device: str):
     ae = bezier_a.build_ae().to(device)
+    ensure_dir(AE_CHECKPOINT_DIR)
+    if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
+        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
+        shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
+        if MODEL_A_AE_STATS_PATH.exists():
+            shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
+    if not LOADING_AE:
+        raise RuntimeError("Model B currently reuses the trained Bezier AE. Please keep LOADING_AE = True.")
     if not AE_STATE_PATH.exists():
-        raise FileNotFoundError(f"Bezier AE checkpoint missing: {AE_STATE_PATH}")
-    print(f"Loading shared Bezier AE checkpoint: {AE_STATE_PATH}")
+        raise FileNotFoundError(
+            f"Bezier AE checkpoint missing: {AE_STATE_PATH}. "
+            f"Expected local {MODEL_ALIAS} checkpoint or source {MODEL_A_AE_STATE_PATH}."
+        )
+    print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
     ae.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
     ae.eval()
     return ae
@@ -710,11 +727,15 @@ def main(prepared):
     )
     summary = {
         "AE": {
+            "model": MODEL_ALIAS,
+            "shared_from": SHARED_AE_SOURCE_ALIAS,
             "shared_main_bezier_ae": True,
             "checkpoint": str(AE_STATE_PATH),
-            "loaded_from_checkpoint": True,
+            "source_checkpoint": str(MODEL_A_AE_STATE_PATH),
+            "loaded_from_checkpoint": bool(LOADING_AE),
         },
         "DDM_Model_B": {
+            "model": MODEL_ALIAS,
             "step_compression": STEP_COMPRESSION,
             "epochs": DDM_TRAIN_EPOCHS,
             "sampler": SAMPLER_CFG,
