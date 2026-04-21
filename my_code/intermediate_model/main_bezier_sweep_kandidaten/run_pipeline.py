@@ -5,8 +5,8 @@ from pathlib import Path
 
 if __package__:
     from .candidates import TOP_CANDIDATES
-    from ..main_bezier import model as base_model
-    from ..main_bezier import pipeline as base_pipeline
+    from ..model_a import model as base_model
+    from ..model_a import pipeline as base_pipeline
 else:
     import sys
 
@@ -14,8 +14,8 @@ else:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    from main_bezier import model as base_model
-    from main_bezier import pipeline as base_pipeline
+    from model_a import model as base_model
+    from model_a import pipeline as base_pipeline
     from main_bezier_sweep_kandidaten.candidates import TOP_CANDIDATES
 
 

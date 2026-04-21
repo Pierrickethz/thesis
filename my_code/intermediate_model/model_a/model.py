@@ -159,12 +159,25 @@ AOAS_MEAN_STD = (
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
+LEGACY_LOCAL_ROOT = LOCAL_ROOT.parent / "main_bezier"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
+LEGACY_AE_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+LEGACY_AE_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_stats.pt"
+LEGACY_DDM_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_unet_state_dict.pt"
+LEGACY_DDM_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_stats.pt"
+
+
+def existing_checkpoint_pair(primary_state: Path, primary_stats: Path, legacy_state: Path, legacy_stats: Path):
+    if primary_state.exists() and primary_stats.exists():
+        return primary_state, primary_stats
+    if legacy_state.exists() and legacy_stats.exists():
+        return legacy_state, legacy_stats
+    return primary_state, primary_stats
 
 
 class Tee:
@@ -213,7 +226,7 @@ def get_model_b_test_case_nums():
     parent_dir = LOCAL_ROOT.parent
     if str(parent_dir) not in sys.path:
         sys.path.insert(0, str(parent_dir))
-    pipeline_b = importlib.import_module("main_bezier_model_b.pipeline")
+    pipeline_b = importlib.import_module("model_b.pipeline")
     prepared_b = pipeline_b.prepare_data_b()
     return np.asarray(prepared_b["test_trajectory"]["case_nums_np"], dtype=np.int64)
 
@@ -223,7 +236,7 @@ def common_model_b_test_indices(case_nums_test_np):
     case_nums_b = get_model_b_test_case_nums()
     common_cases = np.asarray(sorted(set(case_nums_a.tolist()).intersection(set(case_nums_b.tolist()))), dtype=np.int64)
     if len(common_cases) == 0:
-        raise RuntimeError("No common test case_num values found between main_bezier and main_bezier_model_b.")
+        raise RuntimeError("No common test case_num values found between model_a and model_b.")
     indices = np.asarray([int(np.where(case_nums_a == case_num)[0][0]) for case_num in common_cases], dtype=np.int64)
     return indices, common_cases
 
@@ -614,12 +627,15 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
 
 def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
-    if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
-        print(f"Loading AE checkpoint: {AE_STATE_PATH}")
-        bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
+    load_state_path, load_stats_path = existing_checkpoint_pair(
+        AE_STATE_PATH, AE_STATS_PATH, LEGACY_AE_STATE_PATH, LEGACY_AE_STATS_PATH
+    )
+    if LOADING_AE and load_state_path.exists() and load_stats_path.exists():
+        print(f"Loading AE checkpoint: {load_state_path}")
+        bae_model.load_state_dict(torch.load(load_state_path, map_location=device, weights_only=False))
         bae_model.to(device)
         bae_model.eval()
-        ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
+        ae_stats = torch.load(load_stats_path, map_location="cpu", weights_only=False)
         return bae_model, ae_stats, True
 
     print("Training AE from scratch.")
@@ -737,13 +753,16 @@ def train_or_load_ddm(
     ae_loaded_from_checkpoint: bool,
 ):
     ensure_dir(DDM_CHECKPOINT_DIR)
-    if LOADING_DDM and ae_loaded_from_checkpoint and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
-        print(f"Loading DDM checkpoint: {DDM_STATE_PATH}")
+    load_state_path, load_stats_path = existing_checkpoint_pair(
+        DDM_STATE_PATH, DDM_STATS_PATH, LEGACY_DDM_STATE_PATH, LEGACY_DDM_STATS_PATH
+    )
+    if LOADING_DDM and ae_loaded_from_checkpoint and load_state_path.exists() and load_stats_path.exists():
+        print(f"Loading DDM checkpoint: {load_state_path}")
         unet = build_unet().to(device)
-        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device, weights_only=False))
+        unet.load_state_dict(torch.load(load_state_path, map_location=device, weights_only=False))
         unet.eval()
         sampler = build_sampler()
-        ddm_stats = torch.load(DDM_STATS_PATH, map_location="cpu", weights_only=False)
+        ddm_stats = torch.load(load_stats_path, map_location="cpu", weights_only=False)
         return unet, sampler, ddm_stats, True
 
     if LOADING_DDM and not ae_loaded_from_checkpoint:
@@ -861,7 +880,7 @@ def main(prepared):
             device = "cpu"
         elif DEVICE == "cuda":
             if not torch.cuda.is_available():
-                raise RuntimeError("Requested cuda for main_bezier, but CUDA is not available.")
+                raise RuntimeError("Requested cuda for model_a, but CUDA is not available.")
             device = "cuda"
         else:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1018,7 +1037,7 @@ def main(prepared):
             device=device,
             case_nums_np=generation_case_nums,
         )
-        block_a_metrics["sample_source"] = "common case_num intersection with main_bezier_model_b test_trajectory"
+        block_a_metrics["sample_source"] = "common case_num intersection with model_b test_trajectory"
         block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)
         block_a_metrics["model_a_total_test_cases"] = int(len(test_dataset))
         block_a_metrics["model_b_common_test_cases"] = int(len(generation_case_indices))

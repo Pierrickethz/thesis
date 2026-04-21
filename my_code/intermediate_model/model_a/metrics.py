@@ -382,7 +382,7 @@ def evaluate_block_a_latent_new(
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
             true_xy_np_raw = x_target_batch.detach().cpu().numpy().astype(np.float32)
 
-            # Keep this exactly aligned with main_bezier_model_b.evaluate_generation.
+            # Keep this exactly aligned with model_b.evaluate_generation.
             gen_xy_np = np.asarray([renorm_airfoil(x) for x in gen_xy_np_raw], dtype=np.float32)
             true_xy_np = np.asarray([renorm_airfoil(x) for x in true_xy_np_raw], dtype=np.float32)
             batch_xy_diff = gen_xy_np - true_xy_np

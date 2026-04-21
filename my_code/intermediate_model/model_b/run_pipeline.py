@@ -13,7 +13,7 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    spec = importlib.util.spec_from_file_location("main_bezier_model_b_pipeline", _THIS_DIR / "pipeline.py")
+    spec = importlib.util.spec_from_file_location("model_b_pipeline", _THIS_DIR / "pipeline.py")
     pipeline = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pipeline)
 

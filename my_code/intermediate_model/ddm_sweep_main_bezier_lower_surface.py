@@ -22,8 +22,8 @@ try:
             sort_results,
             collect_run_repro,
         )
-        from .main_bezier import model as bezier_model
-        from .main_bezier import pipeline as bezier_pipeline
+        from .model_a import model as bezier_model
+        from .model_a import pipeline as bezier_pipeline
     else:
         raise ImportError
 except Exception:
@@ -46,8 +46,8 @@ except Exception:
         sort_results,
         collect_run_repro,
     )
-    from main_bezier import model as bezier_model
-    from main_bezier import pipeline as bezier_pipeline
+    from model_a import model as bezier_model
+    from model_a import pipeline as bezier_pipeline
 
 
 SWEEP_NAME = "ddm_main_bezier_lower_surface"
@@ -139,7 +139,7 @@ def main() -> None:
     prepared = bezier_pipeline.prepare_data_a()
 
     sweep_root = ensure_dir(
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "outputs" / "ddm_sweeps" / args.sweep_name
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "outputs" / "ddm_sweeps" / args.sweep_name
     )
     source_snapshot_files = snapshot_sources(sweep_root / "source_snapshot")
     selected_configs = build_configs(args.epochs)

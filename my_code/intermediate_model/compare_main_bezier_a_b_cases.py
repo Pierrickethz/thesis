@@ -13,14 +13,14 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from main_bezier import model as model_a
-from main_bezier import pipeline as pipeline_a
-from main_bezier.metrics import renorm_airfoil
-from main_bezier_model_b import model as model_b
-from main_bezier_model_b import pipeline as pipeline_b
+from model_a import model as model_a
+from model_a import pipeline as pipeline_a
+from model_a.metrics import renorm_airfoil
+from model_b import model as model_b
+from model_b import pipeline as pipeline_b
 
 
-OUTPUT_DIR = THIS_DIR / "main_bezier_model_comparison" / "outputs"
+OUTPUT_DIR = THIS_DIR / "model_a_model_b_comparison" / "outputs"
 
 
 def resolve_device() -> str:

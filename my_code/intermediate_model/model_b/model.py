@@ -17,10 +17,10 @@ from torch.utils.data import DataLoader, Dataset
 
 try:
     if __package__:
-        from ..main_bezier import model as bezier_a
-        from ..main_bezier.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-        from ..main_bezier.ddm.unets import Unet_AoAInit
-        from ..main_bezier.metrics import renorm_airfoil
+        from ..model_a import model as bezier_a
+        from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
+        from ..model_a.ddm.unets import Unet_AoAInit
+        from ..model_a.metrics import renorm_airfoil
     else:
         raise ImportError
 except Exception:
@@ -28,10 +28,10 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    from main_bezier import model as bezier_a
-    from main_bezier.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-    from main_bezier.ddm.unets import Unet_AoAInit
-    from main_bezier.metrics import renorm_airfoil
+    from model_a import model as bezier_a
+    from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
+    from model_a.ddm.unets import Unet_AoAInit
+    from model_a.metrics import renorm_airfoil
 
 
 DATA_DIR = None
@@ -76,17 +76,34 @@ UNET_CFG.update(
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
-MAIN_BEZIER_ROOT = LOCAL_ROOT.parent / "main_bezier"
+MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a"
+LEGACY_MODEL_A_ROOT = LOCAL_ROOT.parent / "main_bezier"
+LEGACY_LOCAL_ROOT = LOCAL_ROOT.parent / "main_bezier_model_b"
 MODEL_ALIAS = "model_b"
 SHARED_AE_SOURCE_ALIAS = "model_a"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
-MODEL_A_AE_STATE_PATH = MAIN_BEZIER_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-MODEL_A_AE_STATS_PATH = MAIN_BEZIER_ROOT / "checkpoint_ae" / "ae_stats.pt"
+MODEL_A_AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+MODEL_A_AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
+LEGACY_MODEL_A_AE_STATE_PATH = LEGACY_MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+LEGACY_MODEL_A_AE_STATS_PATH = LEGACY_MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
+LEGACY_AE_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+LEGACY_AE_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_stats.pt"
+LEGACY_DDM_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_model_b_unet_state_dict.pt"
+LEGACY_DDM_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_model_b_stats.pt"
+
+
+def existing_checkpoint_pair(primary_state: Path, primary_stats: Path, *legacy_pairs):
+    if primary_state.exists() and primary_stats.exists():
+        return primary_state, primary_stats
+    for legacy_state, legacy_stats in legacy_pairs:
+        if legacy_state.exists() and legacy_stats.exists():
+            return legacy_state, legacy_stats
+    return primary_state, primary_stats
 
 
 class BezierStepLatentDataset(Dataset):
@@ -191,20 +208,31 @@ def base_loss(pred, target):
 def build_ae(device: str):
     ae = bezier_a.build_ae().to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
-    if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
-        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
-        shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
-        if MODEL_A_AE_STATS_PATH.exists():
-            shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
+    source_ae_state_path, source_ae_stats_path = existing_checkpoint_pair(
+        MODEL_A_AE_STATE_PATH,
+        MODEL_A_AE_STATS_PATH,
+        (LEGACY_MODEL_A_AE_STATE_PATH, LEGACY_MODEL_A_AE_STATS_PATH),
+    )
+    local_ae_state_path, _ = existing_checkpoint_pair(
+        AE_STATE_PATH,
+        AE_STATS_PATH,
+        (LEGACY_AE_STATE_PATH, LEGACY_AE_STATS_PATH),
+    )
+    if LOADING_AE and not AE_STATE_PATH.exists() and source_ae_state_path.exists():
+        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {source_ae_state_path}")
+        shutil.copy2(source_ae_state_path, AE_STATE_PATH)
+        if source_ae_stats_path.exists():
+            shutil.copy2(source_ae_stats_path, AE_STATS_PATH)
+        local_ae_state_path = AE_STATE_PATH
     if not LOADING_AE:
         raise RuntimeError("Model B currently reuses the trained Bezier AE. Please keep LOADING_AE = True.")
-    if not AE_STATE_PATH.exists():
+    if not local_ae_state_path.exists():
         raise FileNotFoundError(
             f"Bezier AE checkpoint missing: {AE_STATE_PATH}. "
-            f"Expected local {MODEL_ALIAS} checkpoint or source {MODEL_A_AE_STATE_PATH}."
+            f"Expected local {MODEL_ALIAS} checkpoint or source {source_ae_state_path}."
         )
-    print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
-    ae.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
+    print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {local_ae_state_path}")
+    ae.load_state_dict(torch.load(local_ae_state_path, map_location=device))
     ae.eval()
     return ae
 
@@ -266,10 +294,15 @@ def make_loader(split, shuffle: bool, batch_size: int):
 
 def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
-    if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
-        print(f"Loading Bezier Model B DDM checkpoint: {DDM_STATE_PATH}")
-        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
-        stats = torch.load(DDM_STATS_PATH, map_location=device)
+    load_state_path, load_stats_path = existing_checkpoint_pair(
+        DDM_STATE_PATH,
+        DDM_STATS_PATH,
+        (LEGACY_DDM_STATE_PATH, LEGACY_DDM_STATS_PATH),
+    )
+    if LOADING_DDM and load_state_path.exists() and load_stats_path.exists():
+        print(f"Loading Bezier Model B DDM checkpoint: {load_state_path}")
+        unet.load_state_dict(torch.load(load_state_path, map_location=device))
+        stats = torch.load(load_stats_path, map_location=device)
         return unet, stats.get("history", {"train_total": [], "val_total": []}), True
 
     print("Training Bezier Model B DDM from scratch.")
@@ -355,36 +388,55 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
-    condition_paths = trajectory["case_rollout_conditions_list"]
+    condition_paths = [
+        normalize_conditions(np.asarray(c_path, dtype=np.float32))
+        for c_path in trajectory["case_rollout_conditions_list"]
+    ]
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean = norm_stats["alpha_mean"]
     alpha_scale = norm_stats["alpha_scale"]
 
-    final_latents = []
-    final_alpha_norm = []
+    z = torch.from_numpy(z_curr).to(device).float()
+    alpha_pred_all = torch.zeros((len(z_curr), 1), device=device)
+    n_steps_per_case = np.asarray(
+        [min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths],
+        dtype=np.int64,
+    )
+    max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
+
     unet.eval()
     with torch.no_grad():
-        for i in range(len(z_curr)):
-            z = torch.from_numpy(z_curr[i : i + 1]).to(device).float()
-            c_path = normalize_conditions(np.asarray(condition_paths[i], dtype=np.float32))
-            n_steps = int(min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)))
-            alpha_pred = torch.zeros((1, 1), device=device)
-            for step_idx in range(n_steps):
-                c = torch.from_numpy(
-                    np.concatenate([c_path[step_idx : step_idx + 1], c_path[step_idx + 1 : step_idx + 2]], axis=1)
-                ).to(device).float()
-                noise_delta = torch.randn(z.shape, generator=rng, device=device)
-                alpha_noise = torch.randn((1, 1), generator=rng, device=device)
-                delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z, T=sampler.T)
-                delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
-                z = z + delta_raw
-            final_latents.append(z.detach().cpu().numpy()[0])
-            final_alpha_norm.append(alpha_pred.detach().cpu().numpy()[0])
+        for step_idx in range(max_steps):
+            active_idx = np.nonzero(n_steps_per_case > step_idx)[0]
+            if len(active_idx) == 0:
+                continue
+            c_batch = np.concatenate(
+                [
+                    np.concatenate(
+                        [
+                            condition_paths[int(i)][step_idx : step_idx + 1],
+                            condition_paths[int(i)][step_idx + 1 : step_idx + 2],
+                        ],
+                        axis=1,
+                    )
+                    for i in active_idx
+                ],
+                axis=0,
+            )
+            active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
+            z_active = z.index_select(0, active_tensor_idx)
+            c = torch.from_numpy(c_batch).to(device).float()
+            noise_delta = torch.randn(z_active.shape, generator=rng, device=device)
+            alpha_noise = torch.randn((len(active_idx), 1), generator=rng, device=device)
+            delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
+            delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
+            z[active_tensor_idx] = z_active + delta_raw
+            alpha_pred_all[active_tensor_idx] = alpha_pred
 
-    gen_latents = np.asarray(final_latents, dtype=np.float32)
-    gen_alpha = denormalize_alpha(np.asarray(final_alpha_norm, dtype=np.float32), alpha_mean, alpha_scale)
+    gen_latents = z.detach().cpu().numpy().astype(np.float32)
+    gen_alpha = denormalize_alpha(alpha_pred_all.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
     return gen_xy, gen_latents, gen_alpha
 
@@ -599,7 +651,7 @@ def plot_model_b_step_chain(
         columns.extend(
             [
                 (f"generated x_{next_title}", renorm_airfoil(generated_xy[0]), delta_generated_norm[0].detach().cpu().numpy(), "#9467bd"),
-                (f"target x_{next_title}", renorm_airfoil(next_xy_np[0]), delta_true_norm[0].detach().cpu().numpy(), "black"),
+                (f"target next x_{next_title}", renorm_airfoil(next_xy_np[0]), delta_true_norm[0].detach().cpu().numpy(), "black"),
             ]
         )
 
@@ -717,7 +769,7 @@ def main(prepared):
         "AE": {
             "model": MODEL_ALIAS,
             "shared_from": SHARED_AE_SOURCE_ALIAS,
-            "shared_main_bezier_ae": True,
+            "shared_model_a_ae": True,
             "checkpoint": str(AE_STATE_PATH),
             "source_checkpoint": str(MODEL_A_AE_STATE_PATH),
             "loaded_from_checkpoint": bool(LOADING_AE),

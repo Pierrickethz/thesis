@@ -18,8 +18,8 @@ except Exception:
 
 try:
     if __package__:
-        from .main_bezier import model as bezier_model
-        from .main_bezier import pipeline as bezier_pipeline
+        from .model_a import model as bezier_model
+        from .model_a import pipeline as bezier_pipeline
     else:
         raise ImportError
 except Exception:
@@ -28,8 +28,8 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
-    from main_bezier import model as bezier_model
-    from main_bezier import pipeline as bezier_pipeline
+    from model_a import model as bezier_model
+    from model_a import pipeline as bezier_pipeline
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +64,7 @@ def parse_args():
     parser.add_argument("--count", type=int, default=18, help="Number of configs to run.")
     parser.add_argument("--seed", type=int, default=42, help="Master seed for config subset selection.")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Execution device.")
-    parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output folder name under main_bezier/outputs/ddm_sweeps.")
+    parser.add_argument("--sweep-name", default=SWEEP_NAME, help="Output folder name under model_a/outputs/ddm_sweeps.")
     parser.add_argument("--epochs", type=int, default=4500, help="DDM epochs for every run in the sweep.")
     parser.add_argument("--train-fraction", type=float, default=100.0, help="Training fraction to use.")
     parser.add_argument("--wandb-project", default="main_bezier_ddm_sweep", help="W&B project name.")
@@ -322,13 +322,13 @@ def snapshot_sources(snapshot_root: Path) -> list[str]:
     ensure_dir(snapshot_root)
     sources = [
         Path(__file__),
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "model.py",
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "metrics.py",
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "pipeline.py",
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "plotting" / "plotting_a.py",
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "ddm" / "ddms.py",
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "ddm" / "samplers.py",
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "ddm" / "unets.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "model.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "metrics.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "pipeline.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "plotting" / "plotting_a.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "ddm" / "ddms.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "ddm" / "samplers.py",
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "ddm" / "unets.py",
     ]
     copied = []
     for source in sources:
@@ -419,7 +419,7 @@ def main() -> None:
     prepared = bezier_pipeline.prepare_data_a()
 
     sweep_root = ensure_dir(
-        REPO_ROOT / "my_code" / "intermediate_model" / "main_bezier" / "outputs" / "ddm_sweeps" / args.sweep_name
+        REPO_ROOT / "my_code" / "intermediate_model" / "model_a" / "outputs" / "ddm_sweeps" / args.sweep_name
     )
     source_snapshot_files = snapshot_sources(sweep_root / "source_snapshot")
 
