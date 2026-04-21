@@ -532,7 +532,7 @@ def plot_model_b_step_chain(
     device: str,
     plot_dir: Path,
     filename: str = "bezier_model_b_step_chain.png",
-    step_indices=(1, 5),
+    step_indices=(0, 5),
     forward_steps=(0, 10, 50, 149),
     backward_steps=(149, 50, 10, 0),
 ):
