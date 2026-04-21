@@ -196,12 +196,19 @@ def encode_airfoils(bae_model, x_np: np.ndarray, device: str, batch_size: int = 
 
 def decode_latents(bae_model, z_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
     decoded = []
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
     with torch.no_grad():
-        for start in range(0, len(z_np), batch_size):
-            end = min(start + batch_size, len(z_np))
-            z = torch.from_numpy(np.asarray(z_np[start:end], dtype=np.float32)).to(device)
-            xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            decoded.append(xy.detach().cpu().numpy())
+        try:
+            for start in range(0, len(z_np), batch_size):
+                end = min(start + batch_size, len(z_np))
+                z = torch.from_numpy(np.asarray(z_np[start:end], dtype=np.float32)).to(device)
+                xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                decoded.append(xy.detach().cpu().numpy())
+        finally:
+            if hasattr(bae_model, "change_auto_batch"):
+                bae_model.change_auto_batch(old_auto_batch)
     return np.concatenate(decoded, axis=0).astype(np.float32)
 
 
