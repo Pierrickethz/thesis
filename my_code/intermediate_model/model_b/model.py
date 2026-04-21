@@ -77,8 +77,6 @@ UNET_CFG.update(
 
 LOCAL_ROOT = Path(__file__).resolve().parent
 MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a"
-LEGACY_MODEL_A_ROOT = LOCAL_ROOT.parent / "main_bezier"
-LEGACY_LOCAL_ROOT = LOCAL_ROOT.parent / "main_bezier_model_b"
 MODEL_ALIAS = "model_b"
 SHARED_AE_SOURCE_ALIAS = "model_a"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
@@ -86,24 +84,9 @@ AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 MODEL_A_AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
 MODEL_A_AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
-LEGACY_MODEL_A_AE_STATE_PATH = LEGACY_MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-LEGACY_MODEL_A_AE_STATS_PATH = LEGACY_MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
-LEGACY_AE_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-LEGACY_AE_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_stats.pt"
-LEGACY_DDM_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_model_b_unet_state_dict.pt"
-LEGACY_DDM_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_model_b_stats.pt"
-
-
-def existing_checkpoint_pair(primary_state: Path, primary_stats: Path, *legacy_pairs):
-    if primary_state.exists() and primary_stats.exists():
-        return primary_state, primary_stats
-    for legacy_state, legacy_stats in legacy_pairs:
-        if legacy_state.exists() and legacy_stats.exists():
-            return legacy_state, legacy_stats
-    return primary_state, primary_stats
 
 
 class BezierStepLatentDataset(Dataset):
@@ -208,31 +191,20 @@ def base_loss(pred, target):
 def build_ae(device: str):
     ae = bezier_a.build_ae().to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
-    source_ae_state_path, source_ae_stats_path = existing_checkpoint_pair(
-        MODEL_A_AE_STATE_PATH,
-        MODEL_A_AE_STATS_PATH,
-        (LEGACY_MODEL_A_AE_STATE_PATH, LEGACY_MODEL_A_AE_STATS_PATH),
-    )
-    local_ae_state_path, _ = existing_checkpoint_pair(
-        AE_STATE_PATH,
-        AE_STATS_PATH,
-        (LEGACY_AE_STATE_PATH, LEGACY_AE_STATS_PATH),
-    )
-    if LOADING_AE and not AE_STATE_PATH.exists() and source_ae_state_path.exists():
-        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {source_ae_state_path}")
-        shutil.copy2(source_ae_state_path, AE_STATE_PATH)
-        if source_ae_stats_path.exists():
-            shutil.copy2(source_ae_stats_path, AE_STATS_PATH)
-        local_ae_state_path = AE_STATE_PATH
+    if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
+        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
+        shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
+        if MODEL_A_AE_STATS_PATH.exists():
+            shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
     if not LOADING_AE:
         raise RuntimeError("Model B currently reuses the trained Bezier AE. Please keep LOADING_AE = True.")
-    if not local_ae_state_path.exists():
+    if not AE_STATE_PATH.exists():
         raise FileNotFoundError(
             f"Bezier AE checkpoint missing: {AE_STATE_PATH}. "
-            f"Expected local {MODEL_ALIAS} checkpoint or source {source_ae_state_path}."
+            f"Expected local {MODEL_ALIAS} checkpoint or source {MODEL_A_AE_STATE_PATH}."
         )
-    print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {local_ae_state_path}")
-    ae.load_state_dict(torch.load(local_ae_state_path, map_location=device))
+    print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
+    ae.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
     ae.eval()
     return ae
 
@@ -294,15 +266,10 @@ def make_loader(split, shuffle: bool, batch_size: int):
 
 def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
-    load_state_path, load_stats_path = existing_checkpoint_pair(
-        DDM_STATE_PATH,
-        DDM_STATS_PATH,
-        (LEGACY_DDM_STATE_PATH, LEGACY_DDM_STATS_PATH),
-    )
-    if LOADING_DDM and load_state_path.exists() and load_stats_path.exists():
-        print(f"Loading Bezier Model B DDM checkpoint: {load_state_path}")
-        unet.load_state_dict(torch.load(load_state_path, map_location=device))
-        stats = torch.load(load_stats_path, map_location=device)
+    if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
+        print(f"Loading Bezier Model B DDM checkpoint: {DDM_STATE_PATH}")
+        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
+        stats = torch.load(DDM_STATS_PATH, map_location=device)
         return unet, stats.get("history", {"train_total": [], "val_total": []}), True
 
     print("Training Bezier Model B DDM from scratch.")

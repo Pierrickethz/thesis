@@ -159,25 +159,12 @@ AOAS_MEAN_STD = (
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
-LEGACY_LOCAL_ROOT = LOCAL_ROOT.parent / "main_bezier"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
-LEGACY_AE_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-LEGACY_AE_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ae" / "ae_stats.pt"
-LEGACY_DDM_STATE_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_unet_state_dict.pt"
-LEGACY_DDM_STATS_PATH = LEGACY_LOCAL_ROOT / "checkpoint_ddm" / "ddm_stats.pt"
-
-
-def existing_checkpoint_pair(primary_state: Path, primary_stats: Path, legacy_state: Path, legacy_stats: Path):
-    if primary_state.exists() and primary_stats.exists():
-        return primary_state, primary_stats
-    if legacy_state.exists() and legacy_stats.exists():
-        return legacy_state, legacy_stats
-    return primary_state, primary_stats
 
 
 class Tee:
@@ -627,15 +614,12 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
 
 def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
-    load_state_path, load_stats_path = existing_checkpoint_pair(
-        AE_STATE_PATH, AE_STATS_PATH, LEGACY_AE_STATE_PATH, LEGACY_AE_STATS_PATH
-    )
-    if LOADING_AE and load_state_path.exists() and load_stats_path.exists():
-        print(f"Loading AE checkpoint: {load_state_path}")
-        bae_model.load_state_dict(torch.load(load_state_path, map_location=device, weights_only=False))
+    if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
+        print(f"Loading AE checkpoint: {AE_STATE_PATH}")
+        bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
         bae_model.to(device)
         bae_model.eval()
-        ae_stats = torch.load(load_stats_path, map_location="cpu", weights_only=False)
+        ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
         return bae_model, ae_stats, True
 
     print("Training AE from scratch.")
@@ -753,16 +737,13 @@ def train_or_load_ddm(
     ae_loaded_from_checkpoint: bool,
 ):
     ensure_dir(DDM_CHECKPOINT_DIR)
-    load_state_path, load_stats_path = existing_checkpoint_pair(
-        DDM_STATE_PATH, DDM_STATS_PATH, LEGACY_DDM_STATE_PATH, LEGACY_DDM_STATS_PATH
-    )
-    if LOADING_DDM and ae_loaded_from_checkpoint and load_state_path.exists() and load_stats_path.exists():
-        print(f"Loading DDM checkpoint: {load_state_path}")
+    if LOADING_DDM and ae_loaded_from_checkpoint and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
+        print(f"Loading DDM checkpoint: {DDM_STATE_PATH}")
         unet = build_unet().to(device)
-        unet.load_state_dict(torch.load(load_state_path, map_location=device, weights_only=False))
+        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device, weights_only=False))
         unet.eval()
         sampler = build_sampler()
-        ddm_stats = torch.load(load_stats_path, map_location="cpu", weights_only=False)
+        ddm_stats = torch.load(DDM_STATS_PATH, map_location="cpu", weights_only=False)
         return unet, sampler, ddm_stats, True
 
     if LOADING_DDM and not ae_loaded_from_checkpoint:
