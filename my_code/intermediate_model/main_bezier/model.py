@@ -787,6 +787,7 @@ def main(prepared):
             alpha_true_np=alpha_test_true_np,
         )
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+        generation_test_loader = DataLoader(test_dataset, batch_size=len(test_dataset), shuffle=False, drop_last=False)
 
         history = {
             "train_loss": ddm_stats["train_loss"].tolist() if isinstance(ddm_stats["train_loss"], np.ndarray) else list(ddm_stats["train_loss"]),
@@ -841,11 +842,16 @@ def main(prepared):
             unet=unet,
             sampler=sampler,
             bae_model=bae_model,
-            test_loader=test_loader,
+            test_loader=generation_test_loader,
             device=device,
             alpha_scaler=alpha_scaler,
+            case_nums_np=prepared.get("case_nums_test_np"),
         )
         airfoil_stats_df.to_csv(csv_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
+        airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(
+            csv_dir / "block_a_xy_mse_outliers_a_new.csv",
+            index=False,
+        )
 
         ae_summary = {
             "xy_recon_mse": ae_test_metrics["xy_recon_mse"],

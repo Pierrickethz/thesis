@@ -316,6 +316,7 @@ def evaluate_block_a_latent_new(
     test_loader,
     device: str,
     alpha_scaler,
+    case_nums_np=None,
 ):
     unet.eval()
     bae_model.eval()
@@ -337,8 +338,11 @@ def evaluate_block_a_latent_new(
     geom_gen_list = []
     geom_true_list = []
     rows = []
+    xy_mse_per_sample = []
+    xy_mae_per_sample = []
     all_alpha_true = []
     all_alpha_pred = []
+    case_nums_arr = None if case_nums_np is None else np.asarray(case_nums_np)
 
     with torch.no_grad():
         for x_init_batch, x_target_batch, c_scaled_batch, _, alpha_true_batch in test_loader:
@@ -409,8 +413,18 @@ def evaluate_block_a_latent_new(
                 if stats_true is not None:
                     geom_true_list.append(stats_true)
 
+                sample_index = n_gen + i
+                diff = pts_gen - pts_true
+                sample_xy_mse = float(np.mean(diff ** 2))
+                sample_xy_mae = float(np.mean(np.abs(diff)))
+                xy_mse_per_sample.append(sample_xy_mse)
+                xy_mae_per_sample.append(sample_xy_mae)
+
                 row = {
-                    "sample_index": n_gen + i,
+                    "sample_index": sample_index,
+                    "case_num": int(case_nums_arr[sample_index]) if case_nums_arr is not None and sample_index < len(case_nums_arr) else None,
+                    "xy_mse": sample_xy_mse,
+                    "xy_mae": sample_xy_mae,
                     "aoa_true": float(alpha_true_np[i]),
                     "aoa_pred": float(alpha_final_np[i]),
                     "latent_l2": float(np.mean((gen_latent_np[i] - target_latent_np[i]) ** 2)),
@@ -424,7 +438,6 @@ def evaluate_block_a_latent_new(
                     row.update({f"true_{k}": float(v) for k, v in stats_true.items()})
                 rows.append(row)
 
-                diff = pts_gen - pts_true
                 xy_mse_sum += float(np.sum(diff ** 2))
                 xy_mae_sum += float(np.sum(np.abs(diff)))
                 xy_pair_count += int(diff.size)
@@ -439,11 +452,24 @@ def evaluate_block_a_latent_new(
     alpha_true_all = np.concatenate(all_alpha_true, axis=0)
     alpha_pred_all = np.concatenate(all_alpha_pred, axis=0)
     alpha_corr = float(np.corrcoef(alpha_true_all, alpha_pred_all)[0, 1]) if n_gen > 1 else float("nan")
+    xy_mse_arr = np.asarray(xy_mse_per_sample, dtype=np.float64)
+    xy_mae_arr = np.asarray(xy_mae_per_sample, dtype=np.float64)
+    worst_xy_idx = int(np.nanargmax(xy_mse_arr)) if xy_mse_arr.size else None
     metrics = {
+        "metric_definition": "direct renorm_airfoil(generated_raw) vs renorm_airfoil(target_raw), same point order",
         "generated_samples": int(n_gen),
         "xy_mse": float(xy_mse_sum / xy_pair_count) if xy_pair_count > 0 else float("nan"),
         "xy_mae": float(xy_mae_sum / xy_pair_count) if xy_pair_count > 0 else float("nan"),
         "xy_rmse": float((xy_mse_sum / xy_pair_count) ** 0.5) if xy_pair_count > 0 else float("nan"),
+        "xy_mse_sample_mean": float(np.nanmean(xy_mse_arr)) if xy_mse_arr.size else float("nan"),
+        "xy_mse_sample_median": float(np.nanmedian(xy_mse_arr)) if xy_mse_arr.size else float("nan"),
+        "xy_mse_sample_p90": float(np.nanpercentile(xy_mse_arr, 90)) if xy_mse_arr.size else float("nan"),
+        "xy_mse_sample_p95": float(np.nanpercentile(xy_mse_arr, 95)) if xy_mse_arr.size else float("nan"),
+        "xy_mse_sample_max": float(np.nanmax(xy_mse_arr)) if xy_mse_arr.size else float("nan"),
+        "xy_mae_sample_mean": float(np.nanmean(xy_mae_arr)) if xy_mae_arr.size else float("nan"),
+        "xy_mae_sample_median": float(np.nanmedian(xy_mae_arr)) if xy_mae_arr.size else float("nan"),
+        "xy_worst_sample_index": worst_xy_idx,
+        "xy_worst_case_num": int(case_nums_arr[worst_xy_idx]) if case_nums_arr is not None and worst_xy_idx is not None and worst_xy_idx < len(case_nums_arr) else None,
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "latent_mse": float(latent_mse_sum / (n_gen * latent_numel)),
