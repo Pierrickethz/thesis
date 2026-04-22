@@ -39,7 +39,7 @@ OUTPUT_DIR = None
 DEVICE = "auto"
 
 LOADING_AE = True
-LOADING_DDM = True
+LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
@@ -49,6 +49,7 @@ MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
 ONE_STEP_XY_RECON_LOSS_WEIGHT = 5.0
+ONE_STEP_DO_NO_HARM_LOSS_WEIGHT = 10.0
 ONE_STEP_XY_RECON_MAX_BATCH = 512
 MIN_TRAIN_STEP_NORM = 0.0
 
@@ -242,11 +243,18 @@ def normalize_xy_tensor(xy: torch.Tensor) -> torch.Tensor:
     return xy_norm
 
 
-def one_step_xy_reconstruction_loss(bae_model, z_pred_next: torch.Tensor, z_target_next: torch.Tensor) -> torch.Tensor:
-    if ONE_STEP_XY_RECON_LOSS_WEIGHT <= 0.0:
-        return z_pred_next.new_tensor(0.0)
+def one_step_xy_losses(
+    bae_model,
+    z_curr: torch.Tensor,
+    z_pred_next: torch.Tensor,
+    z_target_next: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if ONE_STEP_XY_RECON_LOSS_WEIGHT <= 0.0 and ONE_STEP_DO_NO_HARM_LOSS_WEIGHT <= 0.0:
+        zero = z_pred_next.new_tensor(0.0)
+        return zero, zero
     if z_pred_next.shape[0] > ONE_STEP_XY_RECON_MAX_BATCH:
         idx = torch.randperm(z_pred_next.shape[0], device=z_pred_next.device)[:ONE_STEP_XY_RECON_MAX_BATCH]
+        z_curr = z_curr.index_select(0, idx)
         z_pred_next = z_pred_next.index_select(0, idx)
         z_target_next = z_target_next.index_select(0, idx)
 
@@ -256,11 +264,20 @@ def one_step_xy_reconstruction_loss(bae_model, z_pred_next: torch.Tensor, z_targ
     try:
         pred_xy, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
         with torch.no_grad():
+            curr_xy, _, _ = bae_model.decode_z(z_curr, z_ae_mode=True, denormalize_output=True, normalized_data=False)
             target_xy, _, _ = bae_model.decode_z(z_target_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
     finally:
         if hasattr(bae_model, "change_auto_batch"):
             bae_model.change_auto_batch(old_auto_batch)
-    return F.mse_loss(normalize_xy_tensor(pred_xy), normalize_xy_tensor(target_xy))
+
+    pred_xy_norm = normalize_xy_tensor(pred_xy)
+    target_xy_norm = normalize_xy_tensor(target_xy)
+    curr_xy_norm = normalize_xy_tensor(curr_xy)
+    pred_mse_per = torch.mean((pred_xy_norm - target_xy_norm) ** 2, dim=(1, 2))
+    baseline_mse_per = torch.mean((curr_xy_norm - target_xy_norm) ** 2, dim=(1, 2))
+    xy_recon_loss = torch.mean(pred_mse_per)
+    do_no_harm_loss = torch.mean(F.relu(pred_mse_per - baseline_mse_per))
+    return xy_recon_loss, do_no_harm_loss
 
 
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
@@ -318,17 +335,19 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_alpha": [],
         "train_delta_recon": [],
         "train_xy_recon": [],
+        "train_do_no_harm": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
         "val_delta_recon": [],
         "val_xy_recon": [],
+        "val_do_no_harm": [],
     }
 
     def run_epoch(loader, training: bool):
         unet.train(training)
         bae_model.eval()
-        totals = np.zeros(5, dtype=np.float64)
+        totals = np.zeros(6, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -351,12 +370,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
                 loss_delta_recon = F.mse_loss(delta_pred, delta)
                 z_pred_next = z_curr + denormalize_delta(torch.clamp(delta_pred, -1.0, 1.0), delta_mean, delta_scale)
-                loss_xy_recon = one_step_xy_reconstruction_loss(bae_model, z_pred_next, z_next)
+                loss_xy_recon, loss_do_no_harm = one_step_xy_losses(bae_model, z_curr, z_pred_next, z_next)
                 total = (
                     loss_noise
                     + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                     + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
                     + ONE_STEP_XY_RECON_LOSS_WEIGHT * loss_xy_recon
+                    + ONE_STEP_DO_NO_HARM_LOSS_WEIGHT * loss_do_no_harm
                 )
 
                 if training:
@@ -372,6 +392,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         loss_alpha.item(),
                         loss_delta_recon.item(),
                         loss_xy_recon.item(),
+                        loss_do_no_harm.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -383,15 +404,21 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         train_vals = run_epoch(train_loader, training=True)
         val_vals = run_epoch(val_loader, training=False)
         history["epoch"].append(epoch)
-        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_xy_recon"), train_vals):
+        for key, value in zip(
+            ("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_xy_recon", "train_do_no_harm"),
+            train_vals,
+        ):
             history[key].append(float(value))
-        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_xy_recon"), val_vals):
+        for key, value in zip(
+            ("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_xy_recon", "val_do_no_harm"),
+            val_vals,
+        ):
             history[key].append(float(value))
         if epoch == 1 or epoch % 100 == 0 or epoch == DDM_TRAIN_EPOCHS:
             print(
                 f"Epoch {epoch}, train={train_vals[0]:.6f}, val={val_vals[0]:.6f}, "
                 f"noise={val_vals[1]:.6f}, alpha={val_vals[2]:.6f}, "
-                f"delta={val_vals[3]:.6f}, xy={val_vals[4]:.6f}"
+                f"delta={val_vals[3]:.6f}, xy={val_vals[4]:.6f}, harm={val_vals[5]:.6f}"
             )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b_onestep.csv", index=False)
@@ -1182,6 +1209,8 @@ def main(prepared):
             "step_compression": STEP_COMPRESSION,
             "epochs": DDM_TRAIN_EPOCHS,
             "one_step_xy_recon_loss_weight": ONE_STEP_XY_RECON_LOSS_WEIGHT,
+            "one_step_do_no_harm_loss_weight": ONE_STEP_DO_NO_HARM_LOSS_WEIGHT,
+            "do_no_harm_definition": "mean relu(pred_next_xy_mse - current_to_target_next_xy_mse), using AE-normalized decoded xy",
             "one_step_xy_recon_max_batch": ONE_STEP_XY_RECON_MAX_BATCH,
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
