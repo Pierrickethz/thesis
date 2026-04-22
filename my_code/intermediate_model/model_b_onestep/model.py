@@ -44,7 +44,7 @@ TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
 
-STEP_COMPRESSION = 1
+STEP_COMPRESSION = 3
 MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
@@ -87,8 +87,8 @@ AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 MODEL_A_AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
 MODEL_A_AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
-DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_unet_state_dict.pt"
-DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_stats.pt"
+DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_step3_unet_state_dict.pt"
+DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_step3_stats.pt"
 
 
 class BezierStepLatentDataset(Dataset):
@@ -466,13 +466,20 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
     target_xy_r = np.asarray([renorm_airfoil(x) for x in target_xy], dtype=np.float32)
     diff = gen_xy_r - target_xy_r
+    rollout_xy_mse = float(np.mean(diff**2))
+    rollout_xy_mae = float(np.mean(np.abs(diff)))
+    rollout_xy_rmse = float(np.sqrt(rollout_xy_mse))
     alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
 
     metrics = {
+        "metric_definition": "full iterative rollout generated final vs target final, renorm_airfoil same point order",
         "generated_cases": int(len(gen_xy_r)),
-        "xy_mse": float(np.mean(diff**2)),
-        "xy_mae": float(np.mean(np.abs(diff))),
-        "xy_rmse": float(np.sqrt(np.mean(diff**2))),
+        "rollout_xy_mse": rollout_xy_mse,
+        "rollout_xy_mae": rollout_xy_mae,
+        "rollout_xy_rmse": rollout_xy_rmse,
+        "xy_mse": rollout_xy_mse,
+        "xy_mae": rollout_xy_mae,
+        "xy_rmse": rollout_xy_rmse,
         "latent_mse": float(np.mean((gen_latents - target_latents) ** 2)),
         "aoa_mae": float(np.mean(np.abs(gen_alpha - alpha_true))),
         "aoa_rmse": float(np.sqrt(np.mean((gen_alpha - alpha_true) ** 2))),
@@ -490,7 +497,7 @@ def evaluate_one_step_transitions(
     norm_stats,
     device: str,
     csv_dir: Path,
-    step_indices=(0, 5, 10, 11),
+    step_indices=(0, 3, 6, 9),
 ):
     ensure_dir(csv_dir)
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
@@ -691,7 +698,7 @@ def plot_model_b_step_chain(
     device: str,
     plot_dir: Path,
     filename: str = "bezier_model_b_onestep_chain.png",
-    step_indices=(0, 5, 10, 11),
+    step_indices=(0, 3, 6, 9),
     forward_steps=(0, 10, 50, 149),
     backward_steps=(149, 50, 10, 0),
 ):
@@ -889,7 +896,7 @@ def main(prepared):
         norm_stats=norm_stats,
         device=device,
         csv_dir=csv_dir,
-        step_indices=(0, 5, 10, 11),
+        step_indices=(0, 3, 6, 9),
     )
     set_seed(SEED)
     plot_model_b_step_chain(
