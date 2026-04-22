@@ -39,7 +39,7 @@ OUTPUT_DIR = None
 DEVICE = "auto"
 
 LOADING_AE = True
-LOADING_DDM = False
+LOADING_DDM = True
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
@@ -518,16 +518,43 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
+    curr_xy_r = np.asarray([renorm_airfoil(x) for x in curr_xy_np], dtype=np.float32)
     gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
     target_xy_r = np.asarray([renorm_airfoil(x) for x in next_xy_np], dtype=np.float32)
     alpha_pred = denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
     alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
 
     xy_diff = gen_xy_r - target_xy_r
+    xy_baseline_diff = curr_xy_r - target_xy_r
     latent_diff = gen_latents - z_next_np
+    true_delta_norm = normalize_delta(
+        torch.from_numpy(z_next_np).to(device).float() - torch.from_numpy(z_curr_np).to(device).float(),
+        delta_mean,
+        delta_scale,
+    ).detach().cpu().numpy().astype(np.float32)
+    pred_delta_norm = delta_norm.detach().cpu().numpy().astype(np.float32)
+    delta_error_norm = pred_delta_norm - true_delta_norm
+    true_delta_raw = z_next_np - z_curr_np
+    pred_delta_raw = gen_latents - z_curr_np
+
     xy_mse_per = np.mean(xy_diff**2, axis=(1, 2))
     xy_mae_per = np.mean(np.abs(xy_diff), axis=(1, 2))
+    xy_baseline_mse_per = np.mean(xy_baseline_diff**2, axis=(1, 2))
+    xy_improvement_per = xy_baseline_mse_per - xy_mse_per
+    xy_improvement_ratio_per = xy_improvement_per / np.maximum(xy_baseline_mse_per, 1e-12)
     latent_mse_per = np.mean(latent_diff**2, axis=tuple(range(1, latent_diff.ndim)))
+    delta_norm_mse_per = np.mean(delta_error_norm**2, axis=tuple(range(1, delta_error_norm.ndim)))
+    true_delta_norm_l2_per = np.sqrt(np.sum(true_delta_norm**2, axis=tuple(range(1, true_delta_norm.ndim))))
+    pred_delta_norm_l2_per = np.sqrt(np.sum(pred_delta_norm**2, axis=tuple(range(1, pred_delta_norm.ndim))))
+    delta_norm_l2_ratio_per = pred_delta_norm_l2_per / np.maximum(true_delta_norm_l2_per, 1e-12)
+    true_delta_raw_l2_per = np.sqrt(np.sum(true_delta_raw**2, axis=tuple(range(1, true_delta_raw.ndim))))
+    pred_delta_raw_l2_per = np.sqrt(np.sum(pred_delta_raw**2, axis=tuple(range(1, pred_delta_raw.ndim))))
+    delta_raw_l2_ratio_per = pred_delta_raw_l2_per / np.maximum(true_delta_raw_l2_per, 1e-12)
+    true_flat = true_delta_norm.reshape(len(pair_indices), -1)
+    pred_flat = pred_delta_norm.reshape(len(pair_indices), -1)
+    delta_cosine_per = np.sum(true_flat * pred_flat, axis=1) / (
+        np.maximum(np.linalg.norm(true_flat, axis=1) * np.linalg.norm(pred_flat, axis=1), 1e-12)
+    )
     aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
 
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", np.zeros(len(trajectory["pair_curr_airfoils_np"]))), dtype=np.int64)
@@ -544,7 +571,18 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "pair_index": int(pair_idx),
                 "xy_mse": float(xy_mse_per[local_i]),
                 "xy_mae": float(xy_mae_per[local_i]),
+                "xy_baseline_mse": float(xy_baseline_mse_per[local_i]),
+                "xy_improvement": float(xy_improvement_per[local_i]),
+                "xy_improvement_ratio": float(xy_improvement_ratio_per[local_i]),
                 "latent_mse": float(latent_mse_per[local_i]),
+                "delta_norm_mse": float(delta_norm_mse_per[local_i]),
+                "true_delta_norm_l2": float(true_delta_norm_l2_per[local_i]),
+                "pred_delta_norm_l2": float(pred_delta_norm_l2_per[local_i]),
+                "delta_norm_l2_ratio": float(delta_norm_l2_ratio_per[local_i]),
+                "true_delta_raw_l2": float(true_delta_raw_l2_per[local_i]),
+                "pred_delta_raw_l2": float(pred_delta_raw_l2_per[local_i]),
+                "delta_raw_l2_ratio": float(delta_raw_l2_ratio_per[local_i]),
+                "delta_cosine": float(delta_cosine_per[local_i]),
                 "aoa_error": float(aoa_err_per[local_i]),
                 "aoa_abs_error": float(abs(aoa_err_per[local_i])),
                 "aoa_true": float(alpha_true[local_i, 0]),
@@ -555,15 +593,105 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     arrays = {
         "gen_latents": gen_latents,
         "gen_xy": gen_xy_r,
+        "curr_xy": curr_xy_r,
         "target_xy": target_xy_r,
+        "z_curr": z_curr_np,
+        "z_next": z_next_np,
+        "delta_true_norm": true_delta_norm,
+        "delta_pred_norm": pred_delta_norm,
+        "delta_error_norm": delta_error_norm,
         "alpha_pred": alpha_pred,
         "alpha_true": alpha_true,
         "xy_mse_per": xy_mse_per,
         "xy_mae_per": xy_mae_per,
+        "xy_baseline_mse_per": xy_baseline_mse_per,
+        "xy_improvement_ratio_per": xy_improvement_ratio_per,
         "latent_mse_per": latent_mse_per,
+        "delta_norm_mse_per": delta_norm_mse_per,
+        "delta_norm_l2_ratio_per": delta_norm_l2_ratio_per,
+        "delta_raw_l2_ratio_per": delta_raw_l2_ratio_per,
+        "delta_cosine_per": delta_cosine_per,
         "aoa_err_per": aoa_err_per,
     }
     return rows, arrays
+
+
+def plot_case_step_debug(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    case_num: int,
+    step_indices=(0, 3, 6, 9),
+    filename: str | None = None,
+):
+    ensure_dir(plot_dir)
+    filename = filename or f"case{int(case_num)}_step_debug.png"
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
+    row_payloads = []
+    for step_idx in step_indices:
+        pair_indices = np.where((pair_slice_curr == int(step_idx)) & (pair_case_nums == int(case_num)))[0]
+        if len(pair_indices) == 0:
+            continue
+        pair_idx = int(pair_indices[0])
+        set_seed(SEED + int(case_num) + int(step_idx))
+        rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
+
+        curr_xy = renorm_airfoil(trajectory["pair_curr_airfoils_np"][pair_idx])
+        target_xy = arrays["target_xy"][0]
+        gen_xy = arrays["gen_xy"][0]
+        true_delta = arrays["delta_true_norm"][0]
+        pred_delta = arrays["delta_pred_norm"][0]
+        delta_error = arrays["delta_error_norm"][0]
+        row_payloads.append((rows[0], curr_xy, target_xy, gen_xy, true_delta, pred_delta, delta_error))
+
+    if not row_payloads:
+        return None
+
+    col_titles = ["current", "target next", "generated next", "true delta", "pred delta", "delta error"]
+    fig, ax = plt.subplots(len(row_payloads), len(col_titles), figsize=(18, 2.7 * len(row_payloads)))
+    if len(row_payloads) == 1:
+        ax = np.asarray([ax])
+
+    for row_idx, (row, curr_xy, target_xy, gen_xy, true_delta, pred_delta, delta_error) in enumerate(row_payloads):
+        row_label = (
+            f"x_{int(row['step_curr'])}->x_{int(row['step_next'])} | "
+            f"xy={row['xy_mse']:.2e}, base={row['xy_baseline_mse']:.2e}, "
+            f"impr={100.0 * row['xy_improvement_ratio']:.1f}%, "
+            f"dcos={row['delta_cosine']:.2f}, dmag={row['delta_norm_l2_ratio']:.2f}, "
+            f"aoa_err={row['aoa_error']:.2f}"
+        )
+        airfoil_items = [
+            (curr_xy, "black"),
+            (target_xy, "black"),
+            (gen_xy, "#9467bd"),
+        ]
+        for col_idx, (xy, color) in enumerate(airfoil_items):
+            _plot_airfoil(ax[row_idx, col_idx], xy, color=color, linewidth=1.6)
+            ax[row_idx, col_idx].set_title(col_titles[col_idx])
+        heatmaps = [true_delta, pred_delta, delta_error]
+        for heat_idx, heat in enumerate(heatmaps, start=3):
+            _plot_latent_heatmap(ax[row_idx, heat_idx], heat, title=col_titles[heat_idx])
+        ax[row_idx, 0].text(
+            -0.02,
+            1.18,
+            row_label,
+            transform=ax[row_idx, 0].transAxes,
+            ha="left",
+            va="bottom",
+            fontsize=9,
+            color="black",
+        )
+
+    plt.tight_layout()
+    out_path = plot_dir / filename
+    plt.savefig(out_path, dpi=220)
+    plt.close(fig)
+    return str(out_path)
 
 
 def evaluate_one_step_transitions(
@@ -604,7 +732,13 @@ def evaluate_one_step_transitions(
         rows.extend(step_rows)
         xy_mse_per = arrays["xy_mse_per"]
         xy_mae_per = arrays["xy_mae_per"]
+        xy_baseline_mse_per = arrays["xy_baseline_mse_per"]
+        xy_improvement_ratio_per = arrays["xy_improvement_ratio_per"]
         latent_mse_per = arrays["latent_mse_per"]
+        delta_norm_mse_per = arrays["delta_norm_mse_per"]
+        delta_norm_l2_ratio_per = arrays["delta_norm_l2_ratio_per"]
+        delta_raw_l2_ratio_per = arrays["delta_raw_l2_ratio_per"]
+        delta_cosine_per = arrays["delta_cosine_per"]
         aoa_err_per = arrays["aoa_err_per"]
         step_next_values = pair_slice_next[pair_indices] if len(pair_slice_next) else np.full(len(pair_indices), int(step_idx + STEP_COMPRESSION))
 
@@ -617,7 +751,13 @@ def evaluate_one_step_transitions(
                 "xy_mse_median": float(np.median(xy_mse_per)),
                 "xy_mse_p90": float(np.percentile(xy_mse_per, 90)),
                 "xy_mae_mean": float(np.mean(xy_mae_per)),
+                "xy_baseline_mse_mean": float(np.mean(xy_baseline_mse_per)),
+                "xy_improvement_ratio_mean": float(np.mean(xy_improvement_ratio_per)),
                 "latent_mse_mean": float(np.mean(latent_mse_per)),
+                "delta_norm_mse_mean": float(np.mean(delta_norm_mse_per)),
+                "delta_norm_l2_ratio_mean": float(np.mean(delta_norm_l2_ratio_per)),
+                "delta_raw_l2_ratio_mean": float(np.mean(delta_raw_l2_ratio_per)),
+                "delta_cosine_mean": float(np.mean(delta_cosine_per)),
                 "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
                 "aoa_bias": float(np.mean(aoa_err_per)),
                 "worst_case_num": int(pair_case_nums[pair_indices[int(np.argmax(xy_mse_per))]]),
@@ -994,6 +1134,18 @@ def main(prepared):
         case_num=333,
         step_indices=(0, 3, 6, 9),
     )
+    case333_debug_plot = plot_case_step_debug(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        plot_dir=plot_dir,
+        case_num=333,
+        step_indices=(0, 3, 6, 9),
+        filename="case333_step_debug.png",
+    )
     plot_model_b_step_chain(
         bae_model=bae_model,
         unet=unet,
@@ -1038,6 +1190,7 @@ def main(prepared):
             "generation_metrics": test_metrics,
             "one_step_transition_metrics": one_step_metrics,
             "case333_step_metrics_csv": case333_step_csv,
+            "case333_step_debug_plot": str(Path(case333_debug_plot).relative_to(output_dir)) if case333_debug_plot else None,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
