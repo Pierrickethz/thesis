@@ -681,9 +681,13 @@ def _sample_delta_chain_snapshots(unet, sampler, c, z_curr, requested_steps, dev
     return delta, alpha, snapshots
 
 
-def _find_pair_index_for_step(trajectory, step_idx: int):
+def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = None):
     slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
-    hits = np.where(slice_curr == int(step_idx))[0]
+    mask = slice_curr == int(step_idx)
+    if case_num is not None and "pair_case_nums_np" in trajectory:
+        case_nums = np.asarray(trajectory["pair_case_nums_np"], dtype=np.int64)
+        mask = mask & (case_nums == int(case_num))
+    hits = np.where(mask)[0]
     if len(hits):
         return int(hits[0])
     return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
@@ -699,6 +703,7 @@ def plot_model_b_step_chain(
     plot_dir: Path,
     filename: str = "bezier_model_b_onestep_chain.png",
     step_indices=(0, 3, 6, 9),
+    case_num: int | None = None,
     forward_steps=(0, 10, 50, 149),
     backward_steps=(149, 50, 10, 0),
 ):
@@ -720,7 +725,7 @@ def plot_model_b_step_chain(
     unet.eval()
     bae_model.eval()
     for row_idx, step_idx in enumerate(step_indices):
-        pair_idx = _find_pair_index_for_step(trajectory, step_idx)
+        pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
         curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
         next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
         c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_idx:pair_idx + 1])
@@ -907,6 +912,18 @@ def main(prepared):
         norm_stats=norm_stats,
         device=device,
         plot_dir=plot_dir,
+    )
+    plot_model_b_step_chain(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        plot_dir=plot_dir,
+        filename="bezier_model_b_onestep_case333_chain.png",
+        step_indices=(0, 3, 6, 9),
+        case_num=333,
     )
     summary = {
         "AE": {
