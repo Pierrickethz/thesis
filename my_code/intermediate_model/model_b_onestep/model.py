@@ -489,6 +489,83 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     return metrics
 
 
+def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices):
+    pair_indices = np.asarray(pair_indices, dtype=np.int64)
+    if len(pair_indices) == 0:
+        return [], {}
+
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean = norm_stats["alpha_mean"]
+    alpha_scale = norm_stats["alpha_scale"]
+
+    curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
+    next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
+    z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+    z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+    c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_indices])
+    c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_indices])
+    c_np = np.concatenate([c_curr, c_next], axis=1)
+
+    with torch.no_grad():
+        z_curr = torch.from_numpy(z_curr_np).to(device).float()
+        c = torch.from_numpy(c_np).to(device).float()
+        noise_delta = torch.randn_like(z_curr)
+        alpha_noise = torch.randn((len(pair_indices), 1), device=device)
+        delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
+        z_gen = z_curr + delta_raw
+
+    gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
+    gen_xy = decode_latents(bae_model, gen_latents, device=device)
+    gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
+    target_xy_r = np.asarray([renorm_airfoil(x) for x in next_xy_np], dtype=np.float32)
+    alpha_pred = denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
+    alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
+
+    xy_diff = gen_xy_r - target_xy_r
+    latent_diff = gen_latents - z_next_np
+    xy_mse_per = np.mean(xy_diff**2, axis=(1, 2))
+    xy_mae_per = np.mean(np.abs(xy_diff), axis=(1, 2))
+    latent_mse_per = np.mean(latent_diff**2, axis=tuple(range(1, latent_diff.ndim)))
+    aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
+
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", np.zeros(len(trajectory["pair_curr_airfoils_np"]))), dtype=np.int64)
+    pair_slice_next = np.asarray(trajectory.get("pair_slice_next_np", pair_slice_curr + STEP_COMPRESSION), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(pair_slice_curr))), dtype=np.int64)
+
+    rows = []
+    for local_i, pair_idx in enumerate(pair_indices):
+        rows.append(
+            {
+                "step_curr": int(pair_slice_curr[pair_idx]),
+                "step_next": int(pair_slice_next[pair_idx]),
+                "case_num": int(pair_case_nums[pair_idx]),
+                "pair_index": int(pair_idx),
+                "xy_mse": float(xy_mse_per[local_i]),
+                "xy_mae": float(xy_mae_per[local_i]),
+                "latent_mse": float(latent_mse_per[local_i]),
+                "aoa_error": float(aoa_err_per[local_i]),
+                "aoa_abs_error": float(abs(aoa_err_per[local_i])),
+                "aoa_true": float(alpha_true[local_i, 0]),
+                "aoa_pred": float(alpha_pred[local_i, 0]),
+            }
+        )
+
+    arrays = {
+        "gen_latents": gen_latents,
+        "gen_xy": gen_xy_r,
+        "target_xy": target_xy_r,
+        "alpha_pred": alpha_pred,
+        "alpha_true": alpha_true,
+        "xy_mse_per": xy_mse_per,
+        "xy_mae_per": xy_mae_per,
+        "latent_mse_per": latent_mse_per,
+        "aoa_err_per": aoa_err_per,
+    }
+    return rows, arrays
+
+
 def evaluate_one_step_transitions(
     bae_model,
     unet,
@@ -506,11 +583,6 @@ def evaluate_one_step_transitions(
     if len(pair_slice_curr) == 0:
         return {"steps": [], "csv": None}
 
-    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    alpha_mean = norm_stats["alpha_mean"]
-    alpha_scale = norm_stats["alpha_scale"]
-
     rows = []
     summaries = []
     unet.eval()
@@ -527,55 +599,14 @@ def evaluate_one_step_transitions(
             )
             continue
 
-        curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
-        next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
-        z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
-        z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-        c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_indices])
-        c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_indices])
-        c_np = np.concatenate([c_curr, c_next], axis=1)
-
         set_seed(SEED + int(step_idx))
-        with torch.no_grad():
-            z_curr = torch.from_numpy(z_curr_np).to(device).float()
-            c = torch.from_numpy(c_np).to(device).float()
-            noise_delta = torch.randn_like(z_curr)
-            alpha_noise = torch.randn((len(pair_indices), 1), device=device)
-            delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
-            delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
-            z_gen = z_curr + delta_raw
-
-        gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
-        gen_xy = decode_latents(bae_model, gen_latents, device=device)
-        gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
-        target_xy_r = np.asarray([renorm_airfoil(x) for x in next_xy_np], dtype=np.float32)
-        alpha_pred = denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
-        alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
-
-        xy_diff = gen_xy_r - target_xy_r
-        latent_diff = gen_latents - z_next_np
-        xy_mse_per = np.mean(xy_diff**2, axis=(1, 2))
-        xy_mae_per = np.mean(np.abs(xy_diff), axis=(1, 2))
-        latent_mse_per = np.mean(latent_diff**2, axis=tuple(range(1, latent_diff.ndim)))
-        aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
-
+        step_rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, pair_indices)
+        rows.extend(step_rows)
+        xy_mse_per = arrays["xy_mse_per"]
+        xy_mae_per = arrays["xy_mae_per"]
+        latent_mse_per = arrays["latent_mse_per"]
+        aoa_err_per = arrays["aoa_err_per"]
         step_next_values = pair_slice_next[pair_indices] if len(pair_slice_next) else np.full(len(pair_indices), int(step_idx + STEP_COMPRESSION))
-        for local_i, pair_idx in enumerate(pair_indices):
-            rows.append(
-                {
-                    "step_curr": int(pair_slice_curr[pair_idx]),
-                    "step_next": int(step_next_values[local_i]),
-                    "case_num": int(pair_case_nums[pair_idx]),
-                    "pair_index": int(pair_idx),
-                    "xy_mse": float(xy_mse_per[local_i]),
-                    "xy_mae": float(xy_mae_per[local_i]),
-                    "latent_mse": float(latent_mse_per[local_i]),
-                    "aoa_error": float(aoa_err_per[local_i]),
-                    "aoa_abs_error": float(abs(aoa_err_per[local_i])),
-                    "aoa_true": float(alpha_true[local_i, 0]),
-                    "aoa_pred": float(alpha_pred[local_i, 0]),
-                }
-            )
 
         summaries.append(
             {
@@ -693,6 +724,33 @@ def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = 
     return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
 
 
+def export_case_step_metrics(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    csv_dir: Path,
+    case_num: int,
+    step_indices=(0, 3, 6, 9),
+):
+    ensure_dir(csv_dir)
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
+    rows = []
+    for step_idx in step_indices:
+        pair_indices = np.where((pair_slice_curr == int(step_idx)) & (pair_case_nums == int(case_num)))[0]
+        if len(pair_indices) == 0:
+            continue
+        set_seed(SEED + int(case_num) + int(step_idx))
+        step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, pair_indices[:1])
+        rows.extend(step_rows)
+    csv_path = csv_dir / f"case{int(case_num)}_step_metrics.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    return rows, f"csv/{csv_path.name}"
+
+
 def plot_model_b_step_chain(
     bae_model,
     unet,
@@ -704,6 +762,7 @@ def plot_model_b_step_chain(
     filename: str = "bezier_model_b_onestep_chain.png",
     step_indices=(0, 3, 6, 9),
     case_num: int | None = None,
+    step_metric_rows=None,
     forward_steps=(0, 10, 50, 149),
     backward_steps=(149, 50, 10, 0),
 ):
@@ -724,6 +783,9 @@ def plot_model_b_step_chain(
 
     unet.eval()
     bae_model.eval()
+    metrics_by_pair = {}
+    if step_metric_rows:
+        metrics_by_pair = {int(row["pair_index"]): row for row in step_metric_rows}
     for row_idx, step_idx in enumerate(step_indices):
         pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
         curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
@@ -799,6 +861,23 @@ def plot_model_b_step_chain(
             _plot_airfoil(ax[airfoil_row, col_idx], xy, color=color)
             ax[airfoil_row, col_idx].set_title(title)
             _plot_latent_heatmap(ax[heatmap_row, col_idx], heatmap, title="gradient map")
+        if pair_idx in metrics_by_pair:
+            row_metrics = metrics_by_pair[pair_idx]
+            ax[airfoil_row, 0].text(
+                0.0,
+                1.22,
+                (
+                    f"case {int(row_metrics['case_num'])} | "
+                    f"xy_mse={row_metrics['xy_mse']:.2e} | "
+                    f"latent_mse={row_metrics['latent_mse']:.2e} | "
+                    f"aoa_err={row_metrics['aoa_error']:.2f}"
+                ),
+                transform=ax[airfoil_row, 0].transAxes,
+                ha="left",
+                va="bottom",
+                fontsize=8,
+                color="black",
+            )
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
@@ -904,6 +983,17 @@ def main(prepared):
         step_indices=(0, 3, 6, 9),
     )
     set_seed(SEED)
+    case333_step_rows, case333_step_csv = export_case_step_metrics(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        csv_dir=csv_dir,
+        case_num=333,
+        step_indices=(0, 3, 6, 9),
+    )
     plot_model_b_step_chain(
         bae_model=bae_model,
         unet=unet,
@@ -924,6 +1014,7 @@ def main(prepared):
         filename="bezier_model_b_onestep_case333_chain.png",
         step_indices=(0, 3, 6, 9),
         case_num=333,
+        step_metric_rows=case333_step_rows,
     )
     summary = {
         "AE": {
@@ -946,6 +1037,7 @@ def main(prepared):
             "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
             "generation_metrics": test_metrics,
             "one_step_transition_metrics": one_step_metrics,
+            "case333_step_metrics_csv": case333_step_csv,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
