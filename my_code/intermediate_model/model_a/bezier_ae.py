@@ -2,10 +2,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import os
-try:
-    import pandas as pd
-except Exception:
-    pd = None
 from torch import Tensor
 try:
     from IPython import display
@@ -27,25 +23,18 @@ class BezierLayer(nn.Module):
         self.n_data_points = n_data_points
 
     def forward(self, input: Tensor, control_points: Tensor, weights: Tensor) -> Tensor:
-        cp, w = self._check_consistency(control_points, weights) # [N, d, n_cp], [N, 1, n_cp]
-        bs, pv, intvls = self.gen_ploy(input) # [N, n_cp, n_dp]
-        dp = (cp * w) @ bs / (w @ bs + _eps) # [N, d, n_dp]
+        bs, pv, intvls = self.gen_ploy(input)
+        dp = (control_points * weights) @ bs / (weights @ bs + _eps)
         return dp, pv, intvls
-    
-    def _check_consistency(self, control_points: Tensor, weights: Tensor) -> Tensor:
-        assert control_points.shape[-1] == self.n_control_points, 'The number of control points is not consistent.'
-        assert weights.shape[-1] == self.n_control_points, 'The number of weights is not consistent.'
-        assert weights.shape[1] == 1, 'There should be only one weight corresponding to each control point.'
-        return control_points, weights
 
     def gen_ploy(self, intvls: Tensor) -> Tensor:
-        pv = torch.cumsum(intvls, -1).clamp(0,1).unsqueeze(1) # [N, 1, n_dp]
-        pw1 = torch.arange(0., self.n_control_points, device=intvls.device).view(1, -1, 1) # [1, n_cp, 1]
-        pw2 = torch.flip(pw1, (1,)) # [1, n_cp, 1]
+        pv = torch.cumsum(intvls, -1).clamp(0,1).unsqueeze(1) 
+        pw1 = torch.arange(0., self.n_control_points, device=intvls.device).view(1, -1, 1) 
+        pw2 = torch.flip(pw1, (1,))
         lbs = pw1 * torch.log(pv+_eps) + pw2 * torch.log(1-pv+_eps) \
             + torch.lgamma(torch.tensor(self.n_control_points, device=intvls.device)+_eps).view(1, -1, 1) \
-            - torch.lgamma(pw1+1+_eps) - torch.lgamma(pw2+1+_eps) # [N, n_cp, n_dp]
-        bs = torch.exp(lbs) # [N, n_cp, n_dp]
+            - torch.lgamma(pw1+1+_eps) - torch.lgamma(pw2+1+_eps) 
+        bs = torch.exp(lbs) 
         return bs, pv, intvls
 
     def extra_repr(self) -> str:
@@ -55,33 +44,7 @@ class BezierLayer(nn.Module):
     
 
 class BezierAutoencoder(nn.Module):
-    r"""Produces the data points on the Bezier curve, together with coefficients 
-        for regularization purposes. Fixes the first and last control points 
-        (and weights) to be the same.
-
-    Args:
-        n_control_points: number of control points.
-        n_data_points: number of data points to be sampled from the Bezier curve.
-        cp_layers: size of hidden layers in the control point encoder.
-        w_layers: size of hidden layers in the weight encoder.
-        f_layers: size of hidden layers in the feature encoder.
-        
-
-    Shape:
-        -Encoder Input: 
-            - Input Coordinates: `(N, D, DP)` where D stands for the dimension of Euclidean space, 
-            and DP is the number of data points. For 2D applications, D = 2.
-        - Decoder Input/Encoder Output: 
-            - Input Features: `(N, H)` where H = in_features.
-            - Control Points: `(N, D, CP)` where D stands for the dimension of Euclidean space, 
-            and CP is the number of control points. For 2D applications, D = 2.
-            - Weights: `(N, 1, CP)` where CP is the number of control points. 
-        - Decoder Output:
-            - Data Points: `(N, D, DP)` where D is the dimension and DP is the number of data points.
-            - Parameter Variables: `(N, 1, DP)` where DP is the number of data points.
-            - Intervals: `(N, DP)` where DP is the number of data points.
-    """
-
+    
     def __init__(self, n_control_points: int, n_data_points: int, cp_layers: list = [64,32], w_layers: list = [64, 32], batch_size=1, 
                  auto_batch=False, w_multiplier=2, w_min=0.1, cpx_bound=[-0.75, 1.00], cpy_bound=[-0.75, 0.75], unrestricted=False,
                  activation = nn.Tanh(), activation_cp = nn.GELU(), activation_w = nn.GELU(), learn_weights=True, n_channels=2,
@@ -94,7 +57,7 @@ class BezierAutoencoder(nn.Module):
         self.auto_batch = auto_batch
         self.batch_size = batch_size
         self.unrestricted = unrestricted
-        # Note: cp range must include the point [0, 1]
+        
         self.cpx_bound = cpx_bound
         self.cpy_bound = cpy_bound
         self.w_multiplier = w_multiplier
@@ -173,7 +136,6 @@ class BezierAutoencoder(nn.Module):
         cp_ae = cp_ae + torch.tensor([self.cpx_bound[0], self.cpy_bound[0]], device=cp_ae.device).view(1, 2, 1)
         return cp_ae
     
-    
     def forward(self, x):
         cp, w = self.encode(x)
         dp, pv, intvls = self.decode(cp, w)
@@ -209,22 +171,27 @@ class BezierAutoencoder(nn.Module):
 
         return dp, pv, intvls
     
-    def encode(self, x, return_z=False, z_ae_mode=False, normalize_output=False, scale_input=False):
-
+    def encode(self, x, return_z=False, z_ae_mode=False, normalize_output=False, scale_input=False): #takes x
+        #normize input    
         if scale_input:
             x[:, 0, :] = (x[:, 0, :] - self.x_scaler[0]) * self.x_scaler[1]
             x[:, 1, :] = (x[:, 1, :] - self.y_scaler[0]) * self.y_scaler[1]
 
-        x = x.flatten(start_dim=1)
+        x = x.flatten(start_dim=1) #[B, 2, 192] -> [B, 384]
+
+        #MLP for control points
         if self.learn_weights:
             w = x
         else:
             w = torch.ones(x.shape[0], 1, self.w_size, device=x.device)
         cp = x
 
+        #linear -> gelu -> linear -> gelu -> linear -> gelu -> linear -> tanh    
+        #[B, 384]->[B, 384]->[B, 384]->[B, 384]->         ...         -> [B, 62]
         for layer in self.cp_encoder:
             cp = layer(cp)
         
+        #[B, 62] -> [B, 2, 32] (if unrestricted) or [B, 2, 30] (if restricted)
         if self.unrestricted:
             cp = cp.view(-1, 2, self.n_control_points)
         else:
@@ -239,7 +206,7 @@ class BezierAutoencoder(nn.Module):
                 else:
                     cp_out = torch.cat((self.cp_loop_point_batch, cp_out, self.cp_loop_point_batch), dim=2)
 
-
+        #transform control points from [-1, 1] (result form tanh) to actual bounds
         if z_ae_mode:
             if normalize_output:
                 cp_ae = cp
@@ -255,6 +222,7 @@ class BezierAutoencoder(nn.Module):
             else:
                 cp = torch.cat((self.cp_loop_point_batch, cp, self.cp_loop_point_batch), dim=2)
         
+        #MLP for weights
         if self.learn_weights:
             for layer in self.w_encoder:
                 w = layer(w)
@@ -290,13 +258,12 @@ class BezierAutoencoder(nn.Module):
             
             return z
         else:
-            return cp, w
+            return cp, w #return control points and weights
 
     def train_bae(self, bezier_train, bezier_test, device, 
                   bae_stats=None, save_autoencoder=True,
                   n_epochs=1000, batch_size=32, lr_init=0.001, 
-                  reg_fac=0.001, use_scheduler=True, lr_schedule='ReduceLROnPlateau', 
-                  mode='min', factor=0.1, patience=10, T_max=10, T_0=10, T_mult=2, 
+                  reg_fac=0.001, use_scheduler=True, T_max=10,
                   model_save_interval=100, stat_interval=10, animate_bezier=False, 
                   bezier_save_name='bezier_ae', bae_stats_save_name='bezier_ae_stats', use_fourier_features=False,
                   ):
@@ -304,9 +271,9 @@ class BezierAutoencoder(nn.Module):
         if not os.path.exists(os.path.join('results','videos',bezier_save_name)):
             os.makedirs(os.path.join('results','videos',bezier_save_name))
 
-        animate_path = os.path.join('results','videos',bezier_save_name,'bezier') # Path to save the animation
-        bae_save_path = os.path.join('model_data','model_checkpoints',bezier_save_name) # Path to save the model
-        bae_stats_save_path = os.path.join('model_data','model_checkpoints',bae_stats_save_name) # Path to save the autoencoder stats
+        animate_path = os.path.join('results','videos',bezier_save_name,'bezier') 
+        bae_save_path = os.path.join('model_data','model_checkpoints',bezier_save_name) 
+        bae_stats_save_path = os.path.join('model_data','model_checkpoints',bae_stats_save_name) 
 
         if bae_stats is not None:
             epoch_start = bae_stats['epoch']
@@ -332,28 +299,18 @@ class BezierAutoencoder(nn.Module):
         optimizer = torch.optim.Adam(self.parameters(), lr=lr_init, amsgrad=True)
 
         if use_scheduler:
-            if lr_schedule == 'ReduceLROnPlateau':
-                try:
-                    lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode=mode, factor=factor, patience=patience, verbose=True)
-                except TypeError:
-                    lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode=mode, factor=factor, patience=patience)
-            elif lr_schedule == 'CosineAnnealingLR':
-                try:
-                    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=T_max, verbose=True)
-                except TypeError:
-                    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=T_max)
-            elif lr_schedule == 'CosineAnnealingWarmRestarts':
-                try:
-                    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=T_0, T_mult=T_mult, verbose=True)
-                except TypeError:
-                    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=T_0, T_mult=T_mult)
-            else:
-                raise ValueError('Invalid learning rate scheduler')
+            try:
+                lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=T_max, verbose=True)
+            except TypeError:
+                lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=T_max)
 
         self.train()
+        #training loop 
         for epoch in range(epoch_start, n_epochs+epoch_start+1):
-            for batch in train_loader:
+            for batch in train_loader: #take a batch of data
 
+                #take the batch and make a fourier feature and x 
+                #fourier has more form features then x
                 if use_fourier_features:
                     x, x_fourier = batch
                     x = x.to(device)
@@ -367,7 +324,7 @@ class BezierAutoencoder(nn.Module):
 
                 optimizer.zero_grad()
                 
-                #forward pass
+                #forward pass - with the fourier 
                 if use_fourier_features:
                     y, pv, intvls, cp, w = self.forward(x_fourier)
                 else:
@@ -383,25 +340,7 @@ class BezierAutoencoder(nn.Module):
                 optimizer.step()
 
             if use_scheduler:
-                if lr_schedule == 'ReduceLROnPlateau':
-                # Calculate the test loss
-                    with torch.no_grad():
-                        self.change_auto_batch(True)
-                        self.eval()
-                        if use_fourier_features:
-                            test_vals, test_inp = bezier_test[:]
-                        else:
-                            test_vals = bezier_test[:]
-                            test_inp = test_vals
-                        test_vals = test_vals.to(device)
-                        test_inp = test_inp.to(device)
-                        y0, pv0, intvls0, cp0, w0 = self.forward(test_inp)
-                        loss_test = loss_reg_fn(y0, test_vals, cp0, w0, reg_fac=reg_fac)
-                        self.change_auto_batch(False)
-                        self.train()
-                    lr_scheduler.step(loss_test)
-                else:
-                    lr_scheduler.step()
+                lr_scheduler.step()
 
 
             if epoch % stat_interval == 0:
@@ -441,21 +380,18 @@ class BezierAutoencoder(nn.Module):
                     y_plot, pv, intvls, cp_plot, w_plot = self.forward(x_input)
                     self.change_auto_batch(False)
                 
+                #plotting the results
                 x_plot = x_plot.cpu().detach().numpy()
                 y_plot = y_plot.cpu().detach().numpy()
                 cp_plot = cp_plot.cpu().detach().numpy()
                 w_plot = w_plot.cpu().detach().numpy()
-
                 print('cp shape:', cp_plot.shape)
                 plt.clf()
                 display.clear_output(wait=True)
-                # Change the size of the figure displayed
                 plt.rcParams['figure.figsize'] = [10, 8]
                 plt.xlim(-0.5, 1.25)
                 plt.ylim(-0.5, 0.5)
-
-                subtitle = ' Epoch: ' + str(epoch) + ', Train Loss: ' + f'{train_loss[-1]:.2e}' + ', Test Loss: ' + f'{test_loss[-1]:.2e}' +\
-                            ', Test MSE: ' + f'{test_loss_mse[-1]:.2e}' + ', LR: ' + f'{optimizer.param_groups[0]["lr"]:.2e}'
+                subtitle = ' Epoch: ' + str(epoch) + ', Train Loss: ' + f'{train_loss[-1]:.2e}' + ', Test Loss: ' + f'{test_loss[-1]:.2e}' + ', Test MSE: ' + f'{test_loss_mse[-1]:.2e}' + ', LR: ' + f'{optimizer.param_groups[0]["lr"]:.2e}'
                 plt.title(subtitle, fontsize=12)
                 plt.suptitle(f'Bezier Autoencoder', fontsize=12, fontweight='bold')
                 plt.plot(y_plot[0,0,:], y_plot[0,1,:], 'r.')
@@ -480,73 +416,9 @@ class BezierAutoencoder(nn.Module):
             current_loss = test_loss[-1]
             save_model_stats(epoch, current_loss, test_loss, test_loss_mse, train_loss, bae_stats_save_path)
 
-
-def norm_data(data, x_scaler=[0.0, 1.0], y_scaler=[0.0, 1.0]):
-    data[:,0,:] = (data[:,0,:] - x_scaler[0]) * x_scaler[1]
-    data[:,1,:] = (data[:,1,:] - y_scaler[0]) * y_scaler[1]
-    
-    return data
-
-def norm_train_test_val(data_train, data_test, data_val, x_scaler=[0.0, 1.0], y_scaler=[0.0, 1.0]):
-    data_train = norm_data(data_train, x_scaler, y_scaler)
-    data_test = norm_data(data_test, x_scaler, y_scaler)
-    data_val = norm_data(data_val, x_scaler, y_scaler)
-    
-    return data_train, data_test, data_val
-
-def fourier_transform_train_test_val(device, mapping_size=8, fourier_scale=10, airfoils_train=None, airfoils_test=None, airfoils_val=None):
-    fourier_transform = GaussianFourierFeatureTransform(num_input_channels=2,mapping_size=mapping_size,scale=fourier_scale)
-    airfoils_train_fourier = fourier_transform(torch.from_numpy(airfoils_train).float().to(device))
-    airfoils_test_fourier = fourier_transform(torch.from_numpy(airfoils_test).float().to(device))
-    airfoils_val_fourier = fourier_transform(torch.from_numpy(airfoils_val).float().to(device))
-
-    airfoils_train_fourier = airfoils_train_fourier.cpu().detach().numpy()
-    airfoils_test_fourier = airfoils_test_fourier.cpu().detach().numpy()
-    airfoils_val_fourier = airfoils_val_fourier.cpu().detach().numpy()
-
-    return airfoils_train_fourier, airfoils_test_fourier, airfoils_val_fourier
-                    
-def load_model(model_name, model_folder=['model_data','model_checkpoints'], device='cpu'):
-    if isinstance(model_folder, str):
-        model_folder = [model_folder]
-
-    load_path = os.path.join(*model_folder, model_name)
-    model = torch.load(load_path).to(device)
-    print('Loaded model from', load_path)
-    model.eval()
-    model.change_auto_batch(True)
-    return model
-
-def load_stats(stats_name, stats_folder=['model_data','model_checkpoints']):
-    if isinstance(stats_folder, str):
-        stats_folder = [stats_folder]
-
-    load_path = os.path.join(*stats_folder, stats_name)
-    stats = torch.load(load_path)
-    return stats
-
-def save_encoded_train_test_val_pkl(encoded_airfoils_train, encoded_airfoils_test, encoded_airfoils_val, save_name, save_folder=['processed_data','biased']):
-    
-    # If it is a string, convert to list
-    if isinstance(save_folder, str):
-        save_folder = ['processed_data',save_folder] 
-    
-    # Saves to the processed_data
-    save_path = os.path.join(*save_folder,save_name)
-
-    print('Saving to', save_path)
-
-    with open(save_path, 'wb') as f:
-        pd.to_pickle([encoded_airfoils_train, encoded_airfoils_test, encoded_airfoils_val], f)
-
-def weights_init(m):
-    if isinstance(m, nn.Linear):
-        nn.init.xavier_uniform_(m.weight)
-        nn.init.zeros_(m.bias)
-
 def loss_reg_fn(y, x, cp, w, reg_fac = 0.001):
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
-    return F.mse_loss(y, x) + reg_fac*mean_reg
+    return F.mse_loss(y, x) + reg_fac*mean_reg #regularization to encourage smoothness in control points
 
 def save_model_stats(epoch, current_loss, test_loss, test_loss_mse, train_loss, stats_save_path):
     torch.save({
@@ -556,48 +428,3 @@ def save_model_stats(epoch, current_loss, test_loss, test_loss_mse, train_loss, 
         'train_loss': train_loss,
         'test_loss_mse': test_loss_mse,
         }, stats_save_path)
-
-def encode_train_test_val(bae, device, airfoils_train, airfoils_test, airfoils_val, output_torch=False):
-    bae.eval()
-    bae.to(device)
-    bae.change_auto_batch(True)
-    encoded_airfoils_train = bae.encode(airfoils_train, z_ae_mode=True, scale_input=True)
-    encoded_airfoils_test = bae.encode(airfoils_test, z_ae_mode=True, scale_input=True)
-    encoded_airfoils_val = bae.encode(airfoils_val, z_ae_mode=True, scale_input=True)
-
-    if not output_torch:
-        encoded_airfoils_train = encoded_airfoils_train.detach().cpu().numpy()
-        encoded_airfoils_test = encoded_airfoils_test.detach().cpu().numpy()
-        encoded_airfoils_val = encoded_airfoils_val.detach().cpu().numpy()
-    
-    return encoded_airfoils_train, encoded_airfoils_test, encoded_airfoils_val
-
-class GaussianFourierFeatureTransform(torch.nn.Module):
-
-    def __init__(self, num_input_channels, mapping_size=8, scale=10):
-        super().__init__()
-
-        self._num_input_channels = num_input_channels
-        self._mapping_size = mapping_size
-        self._B = torch.randn((num_input_channels, mapping_size)) * scale
-
-    def forward(self, x):
-
-        batches, channels, width = x.shape
-
-        assert channels == self._num_input_channels,\
-            "Expected input to have {} channels (got {} channels)".format(self._num_input_channels, channels)
-
-        # Make shape compatible for matmul with _B.
-        # From [B, C, W] to [(B*W), C].
-        x = x.permute(0, 2, 1).reshape(batches * width, channels)
-
-        x = x @ self._B.to(x.device)
-
-        # From [(B*W), C] to [B, W, C]
-        x = x.view(batches, width, self._mapping_size)
-        # From [B, W, C] to [B, C, W]
-        x = x.permute(0, 2, 1)
-
-        x = 2 * torch.pi * x
-        return torch.cat([torch.sin(x), torch.cos(x)], dim=1)

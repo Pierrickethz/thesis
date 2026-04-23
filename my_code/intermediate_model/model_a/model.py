@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import json
 import importlib
 import platform
@@ -7,7 +6,6 @@ import random
 import socket
 import sys
 from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import torch
@@ -71,29 +69,25 @@ BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
-AE_N_CONTROL_POINTS = 32
-AE_N_DATA_POINTS = 192
+#AE hyperparameters
+AE_N_CONTROL_POINTS = 32 #amount of controlpoints in bezier latent
+AE_N_DATA_POINTS = 192 #amount points in airfoils (true data)
 AE_CP_LAYERS = [384, 384, 384]
 AE_W_LAYERS = [384, 384, 384]
 AE_BATCH_SIZE = 8192
-AE_EPOCHS = 1000
-AE_REG_FAC = 0.0015
-AE_LR_INIT = 1e-3
+AE_EPOCHS = 1000 #training epoches 
+AE_REG_FAC = 0.0015 #regularization on 
+AE_LR_INIT = 1e-3 #initial learning rate for AE training
 AE_USE_SCHEDULER = True
-AE_LR_SCHEDULE = "CosineAnnealingLR"
-AE_SCHED_MODE = "min"
-AE_SCHED_FACTOR = 0.5
-AE_SCHED_PATIENCE = 50
 AE_SCHED_T_MAX = 1000
-AE_SCHED_T_0 = 500
-AE_SCHED_T_MULT = 1
 AE_STAT_INTERVAL = 1
 AE_MODEL_SAVE_INTERVAL = 100
-AE_W_MIN = 0.10
-AE_W_MULTIPLIER = 2.0
+AE_W_MIN = 0.10 #minimum weight
+AE_W_MULTIPLIER = 2.0 
 AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 
+#DDM hyperparameters
 DDM_NAME = "ddm_baseline"
 DDM_WEIGHTS = (1.0, 0.20)
 DDM_APPLY_REG = False
@@ -119,6 +113,7 @@ DDM_STATS_INTERVAL = 1
 DDM_BATCH_TRAIN = "full"
 DDM_BATCH_TEST = "full"
 
+#UNET hyperparameters
 UNET_CFG = {
     "N_dim": 30,
     "latent_channels": 4,
@@ -141,6 +136,7 @@ UNET_CFG = {
     "embed_c": True,
 }
 
+#Sampler hyperparameters
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
@@ -166,7 +162,6 @@ AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
 
-
 class Tee:
     def __init__(self, *streams):
         self.streams = streams
@@ -179,7 +174,6 @@ class Tee:
     def flush(self):
         for stream in self.streams:
             stream.flush()
-
 
 class AirfoilBezierEvalDataset(Dataset):
     def __init__(
@@ -218,7 +212,7 @@ def get_model_b_test_case_nums():
     return np.asarray(prepared_b["test_trajectory"]["case_nums_np"], dtype=np.int64)
 
 
-def common_model_b_test_indices(case_nums_test_np):
+def common_model_a_b_test_indices(case_nums_test_np):
     case_nums_a = np.asarray(case_nums_test_np, dtype=np.int64)
     case_nums_b = get_model_b_test_case_nums()
     common_cases = np.asarray(sorted(set(case_nums_a.tolist()).intersection(set(case_nums_b.tolist()))), dtype=np.int64)
@@ -228,18 +222,7 @@ def common_model_b_test_indices(case_nums_test_np):
     return indices, common_cases
 
 
-def evaluate_generation_like_compare_script(
-    bae_model,
-    unet,
-    sampler,
-    init_xy_np,
-    target_xy_np,
-    c_np,
-    alpha_true_np,
-    device: str,
-    case_nums_np=None,
-):
-    """Use the exact Model-A generation path from compare_main_bezier_a_b_cases.py."""
+def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alpha_true_np,device: str,case_nums_np=None,):
     param_scaler = scaler(PARAMS_MEAN_STD)
     alpha_scaler = scaler(AOAS_MEAN_STD)
     c_scaled = param_scaler.transform(np.asarray(c_np, dtype=np.float32)).astype(np.float32)
@@ -385,6 +368,27 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
+def _format_metric_float(value: float):
+    if not np.isfinite(value):
+        return value
+    abs_value = abs(float(value))
+    if abs_value != 0.0 and abs_value < 1e-3:
+        return f"{float(value):.6e}"
+    return value
+
+
+def format_metrics_for_readability(obj):
+    if isinstance(obj, dict):
+        return {key: format_metrics_for_readability(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [format_metrics_for_readability(value) for value in obj]
+    if isinstance(obj, tuple):
+        return [format_metrics_for_readability(value) for value in obj]
+    if isinstance(obj, (float, np.floating)):
+        return _format_metric_float(float(obj))
+    return obj
+
+
 def save_loss_csv(path: Path, epochs, losses) -> None:
     pd.DataFrame({
         "epoch": list(epochs),
@@ -468,7 +472,12 @@ def save_metrics_summary_csv(path: Path, ae_metrics: dict, ddm_metrics: dict) ->
     rows = []
     rows.extend(_flatten_metrics("AE", ae_metrics))
     rows.extend(_flatten_metrics("DDM", ddm_metrics))
-    pd.DataFrame(rows).to_csv(path, index=False)
+    df = pd.DataFrame(rows)
+    if "value" in df.columns:
+        df["value"] = df["value"].apply(
+            lambda v: _format_metric_float(float(v)) if isinstance(v, (float, np.floating)) else v
+        )
+    df.to_csv(path, index=False)
 
 
 def build_repro_metadata(device: str) -> dict:
@@ -491,7 +500,6 @@ def build_repro_metadata(device: str) -> dict:
             "epochs": AE_EPOCHS,
             "reg_fac": AE_REG_FAC,
             "lr_init": AE_LR_INIT,
-            "lr_schedule": AE_LR_SCHEDULE,
             "T_max": AE_SCHED_T_MAX,
             "x_scaler": AE_X_SCALER,
             "y_scaler": AE_Y_SCALER,
@@ -514,7 +522,7 @@ def build_repro_metadata(device: str) -> dict:
         meta["cuda_version"] = torch.version.cuda
     return meta
 
-
+#returns only the fraction of the training data
 def subset_fraction(*arrays):
     if TRAIN_FRACTION >= 100.0:
         return arrays
@@ -559,7 +567,7 @@ def normalize_xy(x_np: np.ndarray) -> np.ndarray:
     x[:, 1, :] = (x[:, 1, :] - AE_Y_SCALER[0]) * AE_Y_SCALER[1]
     return x
 
-
+#xy -> latent
 def encode_airfoils(bae_model: BezierAutoencoder, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
     bae_model.eval()
     encoded = []
@@ -579,7 +587,7 @@ def encode_airfoils(bae_model: BezierAutoencoder, x_np: np.ndarray, device: str,
             pass
     return np.concatenate(encoded, axis=0) if encoded else np.empty((0,), dtype=np.float32)
 
-
+#train the AE when not loading.
 def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str) -> None:
     ensure_dir(Path("model_data") / "model_checkpoints")
     bezier_train = ShapeDataset(normalize_xy(train_np), device="cpu")
@@ -595,13 +603,7 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
         lr_init=AE_LR_INIT,
         reg_fac=AE_REG_FAC,
         use_scheduler=AE_USE_SCHEDULER,
-        lr_schedule=AE_LR_SCHEDULE,
-        mode=AE_SCHED_MODE,
-        factor=AE_SCHED_FACTOR,
-        patience=AE_SCHED_PATIENCE,
         T_max=AE_SCHED_T_MAX,
-        T_0=AE_SCHED_T_0,
-        T_mult=AE_SCHED_T_MULT,
         model_save_interval=AE_MODEL_SAVE_INTERVAL,
         stat_interval=AE_STAT_INTERVAL,
         animate_bezier=False,
@@ -611,9 +613,10 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
     )
     bae_model.eval()
 
-
+#train / load AE 
 def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
+    #take checkpoint if exist
     if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
         print(f"Loading AE checkpoint: {AE_STATE_PATH}")
         bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
@@ -621,7 +624,8 @@ def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np
         bae_model.eval()
         ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
         return bae_model, ae_stats, True
-
+    
+    #or train fresh
     print("Training AE from scratch.")
     train_ae(bae_model, train_np, test_np, device=device)
     torch.save(bae_model.state_dict(), AE_STATE_PATH)
@@ -633,7 +637,7 @@ def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np
     torch.save(ae_stats, AE_STATS_PATH)
     return bae_model, ae_stats, False
 
-
+# train when not loading 
 def train_ddm(
     bae_model: BezierAutoencoder,
     init_train_np: np.ndarray,
@@ -722,7 +726,7 @@ def train_ddm(
     ddm.unet.eval()
     return ddm.unet, ddm.sampler, ddm.stats
 
-
+#Train / Load DDM 
 def train_or_load_ddm(
     bae_model: BezierAutoencoder,
     init_train_np: np.ndarray,
@@ -737,6 +741,7 @@ def train_or_load_ddm(
     ae_loaded_from_checkpoint: bool,
 ):
     ensure_dir(DDM_CHECKPOINT_DIR)
+    #load form checkpoint
     if LOADING_DDM and ae_loaded_from_checkpoint and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
         print(f"Loading DDM checkpoint: {DDM_STATE_PATH}")
         unet = build_unet().to(device)
@@ -745,11 +750,12 @@ def train_or_load_ddm(
         sampler = build_sampler()
         ddm_stats = torch.load(DDM_STATS_PATH, map_location="cpu", weights_only=False)
         return unet, sampler, ddm_stats, True
-
+    #no checkpoint available or not loading #train fresh 
     if LOADING_DDM and not ae_loaded_from_checkpoint:
         print("Skipping DDM checkpoint load because AE was freshly trained and the latent space changed.")
     else:
         print("Training DDM from scratch.")
+    #fresh training    
     unet, sampler, ddm_stats = train_ddm(
         bae_model=bae_model,
         init_train_np=init_train_np,
@@ -766,7 +772,7 @@ def train_or_load_ddm(
     torch.save(ddm_stats, DDM_STATS_PATH)
     return unet, sampler, ddm_stats, False
 
-
+#evaluation of the AE 
 def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 128):
     bae_model.eval()
     xy_mse_sum = 0.0
@@ -840,6 +846,8 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
 
 
 def main(prepared):
+
+    #directory
     script_path = Path(__file__).resolve()
     local_root = script_path.parent
     output_dir = ensure_dir(Path(OUTPUT_DIR) if OUTPUT_DIR else local_root / "outputs" / "frac100")
@@ -847,7 +855,7 @@ def main(prepared):
     bezier_test_plot_dir = ensure_dir(plot_dir / "bezier_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
     csv_dir = ensure_dir(metrics_dir / "csv")
-
+    #logging
     log_path = output_dir / "run.log"
     log_file = open(log_path, "w", encoding="utf-8")
     old_stdout = sys.stdout
@@ -866,17 +874,21 @@ def main(prepared):
         else:
             device = "cuda" if torch.cuda.is_available() else "cpu"
 
+        #only train with the fraction
         init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
             prepared["init_airfoils_train_np"],
             prepared["target_airfoils_train_np"],
             prepared["c_train_np"],
             prepared["alpha_train_np"],
         )
+
+        #use the full test set for evaluation
         init_airfoils_test_np = prepared["init_airfoils_test_np"]
         target_airfoils_test_np = prepared["target_airfoils_test_np"]
         c_test_np = prepared["c_test_np"]
         alpha_test_np = prepared["alpha_test_np"]
 
+        #autoencoder gets trained or loaded
         bae_model = build_ae()
         bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(
             bae_model,
@@ -885,6 +897,7 @@ def main(prepared):
             device=device,
         )
 
+        #ddm gets trained or loaded
         unet, sampler, ddm_stats, ddm_loaded_from_checkpoint = train_or_load_ddm(
             bae_model=bae_model,
             init_train_np=init_airfoils_train_np,
@@ -899,12 +912,14 @@ def main(prepared):
             ae_loaded_from_checkpoint=ae_loaded_from_checkpoint,
         )
 
+        #scale the conditions for the test set
         param_scaler = scaler(PARAMS_MEAN_STD)
         alpha_scaler = scaler(AOAS_MEAN_STD)
         c_test_scaled_np = param_scaler.transform(np.asarray(c_test_np, dtype=np.float32)).astype(np.float32)
         alpha_test_scaled_np = alpha_scaler.transform(np.asarray(alpha_test_np, dtype=np.float32)).astype(np.float32)
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
+        #test the AE reconstructions and save metrics and plots
         ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
         ae_train_loss = as_list(ae_stats.get("train_loss", []))
         ae_test_loss = as_list(ae_stats.get("test_loss", []))
@@ -912,6 +927,7 @@ def main(prepared):
         ae_train_epochs = list(range(len(ae_train_loss)))
         save_loss_csv(csv_dir / "train_loss_ae.csv", ae_train_epochs, ae_train_loss)
         save_loss_csv(csv_dir / "test_loss_ae.csv", ae_test_epochs, ae_test_loss)
+
         train_test_loss_plot(
             csv_dir / "train_loss_ae.csv",
             csv_dir / "test_loss_ae.csv",
@@ -927,7 +943,9 @@ def main(prepared):
             y_max=0.01,
             window=200,
         )
+
         ae_plateau = plateau_summary(ae_train_epochs, ae_train_loss, smooth_window=200, future_window=200)
+
         ae_history_meta = {
             "trained_from_scratch": not ae_loaded_from_checkpoint,
             "ae_epochs": AE_EPOCHS,
@@ -939,6 +957,7 @@ def main(prepared):
             "test_loss_csv": "csv/test_loss_ae.csv",
         }
 
+        #test the DDM and save metrics and plots
         test_dataset = AirfoilBezierEvalDataset(
             init_airfoils_np=init_airfoils_test_np,
             target_airfoils_np=target_airfoils_test_np,
@@ -949,15 +968,19 @@ def main(prepared):
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
         case_nums_test_np = prepared.get("case_nums_test_np")
-        if case_nums_test_np is None:
-            generation_case_indices = np.arange(len(test_dataset), dtype=np.int64)
-            generation_case_nums = None
-        else:
-            generation_case_indices, generation_case_nums = common_model_b_test_indices(case_nums_test_np)
+        generation_case_indices = np.arange(len(test_dataset), dtype=np.int64) #which cases
+        generation_case_nums = None #amount of cases
+        generation_sample_source = "full model_a test set"
+        #only take the one model b will as well to compare fairly. 
+        if case_nums_test_np is not None:
+            generation_case_indices, generation_case_nums = common_model_a_b_test_indices(case_nums_test_np)
+            generation_sample_source = "common case_num intersection with model_b test_trajectory"
             print(
                 f"Generation metrics use {len(generation_case_indices)} common Model-B test cases "
                 f"out of {len(test_dataset)} Model-A test cases."
             )
+
+        #Evaluation metrics and plotting for DDM ----------------------------------------------------------------------------------------------    
         history = {
             "train_loss": ddm_stats["train_loss"].tolist() if isinstance(ddm_stats["train_loss"], np.ndarray) else list(ddm_stats["train_loss"]),
             "test_loss": ddm_stats["test_loss"].tolist() if isinstance(ddm_stats["test_loss"], np.ndarray) else list(ddm_stats["test_loss"]),
@@ -1007,7 +1030,7 @@ def main(prepared):
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
         set_seed(GENERATION_METRIC_SEED)
-        block_a_metrics, airfoil_stats_df = evaluate_generation_like_compare_script(
+        block_a_metrics, airfoil_stats_df = evaluate_generation(
             bae_model=bae_model,
             unet=unet,
             sampler=sampler,
@@ -1018,10 +1041,12 @@ def main(prepared):
             device=device,
             case_nums_np=generation_case_nums,
         )
-        block_a_metrics["sample_source"] = "common case_num intersection with model_b test_trajectory"
+        block_a_metrics["sample_source"] = generation_sample_source
         block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)
         block_a_metrics["model_a_total_test_cases"] = int(len(test_dataset))
-        block_a_metrics["model_b_common_test_cases"] = int(len(generation_case_indices))
+        block_a_metrics["model_b_common_test_cases"] = (
+            int(len(generation_case_indices)) if generation_case_nums is not None else None
+        )
         airfoil_stats_df.to_csv(csv_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(
             csv_dir / "block_a_xy_mse_outliers_a_new.csv",
@@ -1065,26 +1090,28 @@ def main(prepared):
             "plateau": ddm_plateau,
         }
         save_metrics_summary_csv(csv_dir / "metrics_summary.csv", ae_summary, ddm_summary)
-        save_json(
-            {
-                "AE": {
-                    "test_metrics": ae_test_metrics,
-                    "plateau": ae_plateau,
-                    "history": ae_history_meta,
-                },
-                "DDM": {
-                    "test_noise_metrics": test_metrics,
-                    "generation_metrics": block_a_metrics,
-                    "plateau": ddm_plateau,
-                    "history": {
-                        "train_loss_csv": "csv/train_loss_ddm.csv",
-                        "test_loss_csv": "csv/test_loss_ddm.csv",
-                        "training_history_csv": "csv/training_history_a_new.csv",
-                        "airfoil_statistics_per_sample_csv": "csv/block_a_airfoil_statistics_per_sample_a_new.csv",
-                    },
+        metrics_summary = {
+            "AE": {
+                "test_metrics": ae_test_metrics,
+                "plateau": ae_plateau,
+                "history": ae_history_meta,
+            },
+            "DDM": {
+                "test_noise_metrics": test_metrics,
+                "generation_metrics": block_a_metrics,
+                "plateau": ddm_plateau,
+                "history": {
+                    "train_loss_csv": "csv/train_loss_ddm.csv",
+                    "test_loss_csv": "csv/test_loss_ddm.csv",
+                    "training_history_csv": "csv/training_history_a_new.csv",
+                    "airfoil_statistics_per_sample_csv": "csv/block_a_airfoil_statistics_per_sample_a_new.csv",
                 },
             },
-            metrics_dir / "metrics_summary.json",
+        }
+        save_json(metrics_summary, metrics_dir / "metrics_summary.json")
+        save_json(
+            format_metrics_for_readability(metrics_summary),
+            metrics_dir / "metrics_summary_readable.json",
         )
 
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
