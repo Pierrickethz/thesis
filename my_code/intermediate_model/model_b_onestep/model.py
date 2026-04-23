@@ -1078,98 +1078,104 @@ def plot_model_b_step_chain(
     metrics_by_pair = {}
     if step_metric_rows:
         metrics_by_pair = {int(row["pair_index"]): row for row in step_metric_rows}
-    for row_idx, step_idx in enumerate(step_indices):
-        pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
-        curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-        next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-        c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_idx:pair_idx + 1])
-        c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1])
-        c = torch.from_numpy(np.concatenate([c_curr, c_next], axis=1)).to(device).float()
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    try:
+        for row_idx, step_idx in enumerate(step_indices):
+            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
+            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_idx:pair_idx + 1])
+            c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1])
+            c = torch.from_numpy(np.concatenate([c_curr, c_next], axis=1)).to(device).float()
 
-        with torch.no_grad():
-            curr_xy = torch.from_numpy(curr_xy_np).to(device)
-            next_xy = torch.from_numpy(next_xy_np).to(device)
-            z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
-            z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
-            curr_recon, _, _ = bae_model.decode_z(z_curr, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
-
-        forward_items = []
-        for t_value in forward_steps:
-            t_i = min(max(int(t_value), 0), sampler.T - 1)
-            t = torch.tensor([t_i], device=device, dtype=torch.long)
             with torch.no_grad():
-                noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t, device=device)
-                noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
-            noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
-            forward_items.append(
-                (f"forward t={int(t_value)}", renorm_airfoil(noisy_xy[0]), noisy_delta[0].detach().cpu().numpy())
-            )
+                curr_xy = torch.from_numpy(curr_xy_np).to(device)
+                next_xy = torch.from_numpy(next_xy_np).to(device)
+                z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
+                z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+                curr_recon, _, _ = bae_model.decode_z(z_curr, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
 
-        with torch.no_grad():
-            delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
-                unet=unet,
-                sampler=sampler,
-                c=c,
-                z_curr=z_curr,
-                requested_steps=backward_steps,
-                device=device,
-            )
-            z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
+            with torch.no_grad():
+                forward_items = []
+                for t_value in forward_steps:
+                    t_i = min(max(int(t_value), 0), sampler.T - 1)
+                    t = torch.tensor([t_i], device=device, dtype=torch.long)
+                    noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t, device=device)
+                    noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
+                    noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
+                    forward_items.append(
+                        (f"forward t={int(t_value)}", renorm_airfoil(noisy_xy[0]), noisy_delta[0].detach().cpu().numpy())
+                    )
 
-        backward_items = []
-        for t_value in backward_steps:
-            t_i = min(max(int(t_value), 0), sampler.T - 1)
-            snap = reverse_snapshots.get(t_i)
-            if snap is None:
-                continue
-            delta_snap = snap["delta"]
-            z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
-            snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
-            backward_items.append(
-                (f"reverse t={int(t_value)}", renorm_airfoil(snap_xy[0]), delta_snap[0].detach().cpu().numpy())
-            )
+                delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
+                    unet=unet,
+                    sampler=sampler,
+                    c=c,
+                    z_curr=z_curr,
+                    requested_steps=backward_steps,
+                    device=device,
+                )
+                z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
 
-        generated_xy = decode_latents(bae_model, z_generated.detach().cpu().numpy(), device=device)
-        delta_generated_norm = normalize_delta(z_generated - z_curr, delta_mean_t, delta_scale_t)
-        row_title = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx]) if "pair_slice_curr_np" in trajectory else int(step_idx)
-        next_title = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx]) if "pair_slice_next_np" in trajectory else row_title + STEP_COMPRESSION
-        columns = [
-            (f"x_{row_title} current", renorm_airfoil(curr_xy_np[0]), z_curr[0].detach().cpu().numpy(), "black"),
-            ("encoded", renorm_airfoil(curr_recon[0].detach().cpu().numpy()), delta_true_norm[0].detach().cpu().numpy(), "#9467bd"),
-        ]
-        columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in forward_items])
-        columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in backward_items])
-        columns.extend(
-            [
-                (f"generated x_{next_title}", renorm_airfoil(generated_xy[0]), delta_generated_norm[0].detach().cpu().numpy(), "#9467bd"),
-                (f"target next x_{next_title}", renorm_airfoil(next_xy_np[0]), delta_true_norm[0].detach().cpu().numpy(), "black"),
+                backward_items = []
+                for t_value in backward_steps:
+                    t_i = min(max(int(t_value), 0), sampler.T - 1)
+                    snap = reverse_snapshots.get(t_i)
+                    if snap is None:
+                        continue
+                    delta_snap = snap["delta"]
+                    z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
+                    snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
+                    backward_items.append(
+                        (f"reverse t={int(t_value)}", renorm_airfoil(snap_xy[0]), delta_snap[0].detach().cpu().numpy())
+                    )
+
+                generated_xy = decode_latents(bae_model, z_generated.detach().cpu().numpy(), device=device)
+                delta_generated_norm = normalize_delta(z_generated - z_curr, delta_mean_t, delta_scale_t)
+            row_title = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx]) if "pair_slice_curr_np" in trajectory else int(step_idx)
+            next_title = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx]) if "pair_slice_next_np" in trajectory else row_title + STEP_COMPRESSION
+            columns = [
+                (f"x_{row_title} current", renorm_airfoil(curr_xy_np[0]), z_curr[0].detach().cpu().numpy(), "black"),
+                ("encoded", renorm_airfoil(curr_recon[0].detach().cpu().numpy()), delta_true_norm[0].detach().cpu().numpy(), "#9467bd"),
             ]
-        )
-
-        airfoil_row = 2 * row_idx
-        heatmap_row = airfoil_row + 1
-        for col_idx, (title, xy, heatmap, color) in enumerate(columns):
-            _plot_airfoil(ax[airfoil_row, col_idx], xy, color=color)
-            ax[airfoil_row, col_idx].set_title(title)
-            _plot_latent_heatmap(ax[heatmap_row, col_idx], heatmap, title="gradient map")
-        if pair_idx in metrics_by_pair:
-            row_metrics = metrics_by_pair[pair_idx]
-            ax[airfoil_row, 0].text(
-                0.0,
-                1.22,
-                (
-                    f"case {int(row_metrics['case_num'])} | "
-                    f"xy_mse={row_metrics['xy_mse']:.2e} | "
-                    f"latent_mse={row_metrics['latent_mse']:.2e} | "
-                    f"aoa_err={row_metrics['aoa_error']:.2f}"
-                ),
-                transform=ax[airfoil_row, 0].transAxes,
-                ha="left",
-                va="bottom",
-                fontsize=8,
-                color="black",
+            columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in forward_items])
+            columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in backward_items])
+            columns.extend(
+                [
+                    (f"generated x_{next_title}", renorm_airfoil(generated_xy[0]), delta_generated_norm[0].detach().cpu().numpy(), "#9467bd"),
+                    (f"target next x_{next_title}", renorm_airfoil(next_xy_np[0]), delta_true_norm[0].detach().cpu().numpy(), "black"),
+                ]
             )
+
+            airfoil_row = 2 * row_idx
+            heatmap_row = airfoil_row + 1
+            for col_idx, (title, xy, heatmap, color) in enumerate(columns):
+                _plot_airfoil(ax[airfoil_row, col_idx], xy, color=color)
+                ax[airfoil_row, col_idx].set_title(title)
+                _plot_latent_heatmap(ax[heatmap_row, col_idx], heatmap, title="gradient map")
+            if pair_idx in metrics_by_pair:
+                row_metrics = metrics_by_pair[pair_idx]
+                ax[airfoil_row, 0].text(
+                    0.0,
+                    1.22,
+                    (
+                        f"case {int(row_metrics['case_num'])} | "
+                        f"xy_mse={row_metrics['xy_mse']:.2e} | "
+                        f"latent_mse={row_metrics['latent_mse']:.2e} | "
+                        f"aoa_err={row_metrics['aoa_error']:.2f}"
+                    ),
+                    transform=ax[airfoil_row, 0].transAxes,
+                    ha="left",
+                    va="bottom",
+                    fontsize=8,
+                    color="black",
+                )
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
