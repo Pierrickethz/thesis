@@ -1,0 +1,3 @@
+Loading AE checkpoint: /cluster/home/pdeboer/thesis/my_code/intermediate_model/main_bezier/checkpoint_ae/ae_state_dict.pt
+Training DDM from scratch.
+Average time: 507.9491882324219
