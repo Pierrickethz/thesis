@@ -59,8 +59,8 @@ DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
 DEVICE = "auto"
-LOADING_AE = True
-LOADING_DDM = True
+LOADING_AE = False
+LOADING_DDM = False
 
 TRAIN_FRACTION = 100.0
 SEED = 123
@@ -70,7 +70,7 @@ FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
 #AE hyperparameters
-AE_N_CONTROL_POINTS = 32 #amount of controlpoints in bezier latent
+AE_N_CONTROL_POINTS = 36 #amount of controlpoints in bezier latent
 AE_N_DATA_POINTS = 192 #amount points in airfoils (true data)
 AE_CP_LAYERS = [384, 384, 384]
 AE_W_LAYERS = [384, 384, 384]
@@ -115,7 +115,7 @@ DDM_BATCH_TEST = "full"
 
 #UNET hyperparameters
 UNET_CFG = {
-    "N_dim": 30,
+    "N_dim": AE_N_CONTROL_POINTS - 2,
     "latent_channels": 4,
     "down_channels": [32, 64, 128],
     "middle_channel": 128,
