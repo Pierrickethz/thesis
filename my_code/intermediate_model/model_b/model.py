@@ -44,6 +44,21 @@ TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
 
+AE_N_CONTROL_POINTS = 36
+AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
+AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
+AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
+AE_BATCH_SIZE = bezier_a.AE_BATCH_SIZE
+AE_EPOCHS = bezier_a.AE_EPOCHS
+AE_REG_FAC = bezier_a.AE_REG_FAC
+AE_LR_INIT = bezier_a.AE_LR_INIT
+AE_USE_SCHEDULER = bezier_a.AE_USE_SCHEDULER
+AE_SCHED_T_MAX = bezier_a.AE_SCHED_T_MAX
+AE_STAT_INTERVAL = bezier_a.AE_STAT_INTERVAL
+AE_MODEL_SAVE_INTERVAL = bezier_a.AE_MODEL_SAVE_INTERVAL
+AE_W_MIN = bezier_a.AE_W_MIN
+AE_W_MULTIPLIER = bezier_a.AE_W_MULTIPLIER
+
 STEP_COMPRESSION = 1
 MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
@@ -71,7 +86,7 @@ UNET_CFG.update(
     {
         "c_dim": 8,
         "latent_channels": 4,
-        "N_dim": 30,
+        "N_dim": AE_N_CONTROL_POINTS - 2,
     }
 )
 
@@ -189,7 +204,18 @@ def base_loss(pred, target):
 
 
 def build_ae(device: str):
-    ae = bezier_a.build_ae().to(device)
+    ae = bezier_a.BAE(
+        n_control_points=AE_N_CONTROL_POINTS,
+        n_data_points=AE_N_DATA_POINTS,
+        cp_layers=AE_CP_LAYERS,
+        w_layers=AE_W_LAYERS,
+        batch_size=AE_BATCH_SIZE,
+        auto_batch=True,
+        w_multiplier=AE_W_MULTIPLIER,
+        w_min=AE_W_MIN,
+        x_scaler=bezier_a.AE_X_SCALER,
+        y_scaler=bezier_a.AE_Y_SCALER,
+    ).to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
         print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
