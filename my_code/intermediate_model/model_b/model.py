@@ -645,12 +645,17 @@ def plot_model_b_step_chain(
         c = torch.from_numpy(np.concatenate([c_curr, c_next], axis=1)).to(device).float()
 
         with torch.no_grad():
+            old_auto_batch = getattr(bae_model, "auto_batch", False)
+            if hasattr(bae_model, "change_auto_batch"):
+                bae_model.change_auto_batch(True)
             curr_xy = torch.from_numpy(curr_xy_np).to(device)
             next_xy = torch.from_numpy(next_xy_np).to(device)
             z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
             z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
             curr_recon, _, _ = bae_model.decode_z(z_curr, z_ae_mode=True, denormalize_output=True, normalized_data=False)
             delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
+            if hasattr(bae_model, "change_auto_batch"):
+                bae_model.change_auto_batch(old_auto_batch)
 
         forward_items = []
         for t_value in forward_steps:
