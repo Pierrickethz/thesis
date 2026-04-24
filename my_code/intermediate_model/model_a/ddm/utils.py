@@ -1,11 +1,7 @@
 from torch import nn
 
 def convert_str_to_activ(activ_str: str):
-    """ Converts a string to a PyTorch activation function.
-    @activ_str: string, the name of the activation function.
-    @return: PyTorch activation function.
-    """
-    activ_str = activ_str.upper()  # Convert to uppercase for case-insensitive comparison
+    activ_str = activ_str.upper() 
     
     if activ_str == 'RELU':
         return nn.ReLU()

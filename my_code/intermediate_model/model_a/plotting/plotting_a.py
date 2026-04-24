@@ -70,9 +70,6 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.5, canonicalize=True):
     ax.axis("off")
 
 
-def _blank_axis(ax):
-    ax.axis("off")
-
 
 def shrink_and_shift_airfoil(xy, y_scale=0.16, y_shift=-0.013, x_scale=1.0, x_shift=0.0):
     pts = _normalize_xy(xy)
@@ -161,31 +158,6 @@ def train_loss_plot(
     plt.close(fig)
 
 
-def smooth_train_loss_plot(
-    train_csv_path,
-    save_path,
-    title="Smoothed Train Loss",
-    y_max=0.1,
-    window=200,
-):
-    train_df = pd.read_csv(train_csv_path)
-    if "epoch" not in train_df.columns or "loss" not in train_df.columns or len(train_df) == 0:
-        return
-
-    smooth = train_df["loss"].rolling(window=int(window), min_periods=1).mean()
-
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.plot(train_df["epoch"], smooth, label=f"train smooth ({int(window)})", color="#1f77b4", linewidth=1.8)
-    ax.set_title(title)
-    ax.set_xlabel("Epoch")
-    ax.set_ylabel("Loss")
-    ax.set_ylim(0.0, float(y_max))
-    ax.grid(True, alpha=0.25)
-    ax.legend()
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=200)
-    plt.close(fig)
-
 
 def smooth_train_test_loss_plot(
     train_csv_path,
@@ -218,17 +190,6 @@ def smooth_train_test_loss_plot(
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
 
-
-def _sample_with_snapshots(unet, sampler, c_scaled, init_latent, steps, device):
-    x = torch.randn_like(init_latent)
-    alpha = torch.randn(init_latent.shape[0], 1, device=device)
-    snapshots = {}
-    for i in range(sampler.T - 1, -1, -1):
-        t = torch.full((init_latent.shape[0],), i, device=device, dtype=torch.long)
-        x, alpha = sampler.sample_timestep(unet, x, alpha, c_scaled, init_latent, t)
-        if i in steps:
-            snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}
-    return x, alpha, snapshots
 
 
 def _sample_reverse_chain(unet, sampler, c_scaled, init_latent, steps, device):

@@ -15,12 +15,12 @@ from torch.utils.data import DataLoader, Dataset
 
 try:
     if __package__:
-        from .bezier_ae import BezierAutoencoder
+        from .bezier_ae import BAE
         from .data.airfoil_dataset import AirfoilDatasetInit, ShapeDataset
         from .data.utils import scaler
-        from .ddm.ddms import DDM_AoAInit
+        from .ddm.ddms import DDM
         from .ddm.samplers import BaselineSampler_AoA
-        from .ddm.unets import Unet_AoAInit
+        from .ddm.unets import UNET
         from .metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
@@ -37,12 +37,12 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
-    from bezier_ae import BezierAutoencoder
+    from bezier_ae import BAE
     from data.airfoil_dataset import AirfoilDatasetInit, ShapeDataset
     from data.utils import scaler
-    from ddm.ddms import DDM_AoAInit
+    from ddm.ddms import DDM
     from ddm.samplers import BaselineSampler_AoA
-    from ddm.unets import Unet_AoAInit
+    from ddm.unets import UNET
     from metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
@@ -105,9 +105,6 @@ DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
 DDM_RLROP_PATIENCE = 600
-DDM_COS_T_MAX = 10
-DDM_COSWR_T_0 = 2500
-DDM_COSWR_T_MULT = 1
 DDM_TRAIN_EPOCHS = 4500
 DDM_STATS_INTERVAL = 1
 DDM_BATCH_TRAIN = "full"
@@ -531,8 +528,8 @@ def subset_fraction(*arrays):
     return tuple(arr[:n_keep] for arr in arrays)
 
 
-def build_ae() -> BezierAutoencoder:
-    return BezierAutoencoder(
+def build_ae() -> BAE:
+    return BAE(
         n_control_points=AE_N_CONTROL_POINTS,
         n_data_points=AE_N_DATA_POINTS,
         cp_layers=AE_CP_LAYERS,
@@ -553,8 +550,8 @@ def build_ae() -> BezierAutoencoder:
     )
 
 
-def build_unet() -> Unet_AoAInit:
-    return Unet_AoAInit(**UNET_CFG)
+def build_unet() -> UNET:
+    return UNET(**UNET_CFG)
 
 
 def build_sampler() -> BaselineSampler_AoA:
@@ -568,7 +565,7 @@ def normalize_xy(x_np: np.ndarray) -> np.ndarray:
     return x
 
 #xy -> latent
-def encode_airfoils(bae_model: BezierAutoencoder, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
+def encode_airfoils(bae_model: BAE, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
     bae_model.eval()
     encoded = []
     with torch.no_grad():
@@ -588,7 +585,7 @@ def encode_airfoils(bae_model: BezierAutoencoder, x_np: np.ndarray, device: str,
     return np.concatenate(encoded, axis=0) if encoded else np.empty((0,), dtype=np.float32)
 
 #train the AE when not loading.
-def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str) -> None:
+def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str) -> None:
     ensure_dir(Path("model_data") / "model_checkpoints")
     bezier_train = ShapeDataset(normalize_xy(train_np), device="cpu")
     bezier_test = ShapeDataset(normalize_xy(test_np), device="cpu")
@@ -614,7 +611,7 @@ def train_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.nda
     bae_model.eval()
 
 #train / load AE 
-def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np: np.ndarray, device: str):
+def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
     #take checkpoint if exist
     if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
@@ -639,7 +636,7 @@ def train_or_load_ae(bae_model: BezierAutoencoder, train_np: np.ndarray, test_np
 
 # train when not loading 
 def train_ddm(
-    bae_model: BezierAutoencoder,
+    bae_model: BAE,
     init_train_np: np.ndarray,
     target_train_np: np.ndarray,
     c_train_np: np.ndarray,
@@ -678,7 +675,7 @@ def train_ddm(
 
     unet = build_unet().to(device)
     sampler = build_sampler()
-    ddm = DDM_AoAInit(
+    ddm = DDM(
         unet=unet,
         sampler=sampler,
         bae_model=bae_model,
@@ -701,9 +698,6 @@ def train_ddm(
         ReduceLROnPlateau_mode=DDM_RLROP_MODE,
         ReduceLROnPlateau_factor=DDM_RLROP_FACTOR,
         ReduceLROnPlateau_patience=DDM_RLROP_PATIENCE,
-        CosineAnnealingLR_T_max=DDM_COS_T_MAX,
-        CosineAnnealingWarmRestarts_T_0=DDM_COSWR_T_0,
-        CosineAnnealingWarmRestarts_T_mult=DDM_COSWR_T_MULT,
         checkpoint=None,
         train_mode=True,
     )
@@ -728,7 +722,7 @@ def train_ddm(
 
 #Train / Load DDM 
 def train_or_load_ddm(
-    bae_model: BezierAutoencoder,
+    bae_model: BAE,
     init_train_np: np.ndarray,
     target_train_np: np.ndarray,
     c_train_np: np.ndarray,

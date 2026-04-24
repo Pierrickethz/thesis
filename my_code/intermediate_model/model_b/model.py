@@ -19,7 +19,7 @@ try:
     if __package__:
         from ..model_a import model as bezier_a
         from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-        from ..model_a.ddm.unets import Unet_AoAInit
+        from ..model_a.ddm.unets import UNET
         from ..model_a.metrics import renorm_airfoil
     else:
         raise ImportError
@@ -30,7 +30,7 @@ except Exception:
         sys.path.insert(0, str(_PARENT))
     from model_a import model as bezier_a
     from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-    from model_a.ddm.unets import Unet_AoAInit
+    from model_a.ddm.unets import UNET
     from model_a.metrics import renorm_airfoil
 
 
@@ -716,7 +716,7 @@ def main(prepared):
     train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train)
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val)
 
-    unet = Unet_AoAInit(**UNET_CFG).to(device)
+    unet = UNET(**UNET_CFG).to(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
     unet, history, loaded_ddm = train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
