@@ -38,8 +38,8 @@ DATA_DIR = None
 OUTPUT_DIR = None
 DEVICE = "auto"
 
-LOADING_AE = True
-LOADING_DDM = True
+LOADING_AE = False
+LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
@@ -217,22 +217,79 @@ def build_ae(device: str):
         y_scaler=bezier_a.AE_Y_SCALER,
     ).to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
+    ae.eval()
+    return ae
+
+
+def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -> None:
+    bezier_train = torch.tensor(bezier_a.normalize_xy(train_np), dtype=torch.float32)
+    bezier_val = torch.tensor(bezier_a.normalize_xy(val_np), dtype=torch.float32)
+    bae_model.train_bae(
+        bezier_train,
+        bezier_val,
+        device,
+        bae_stats=None,
+        save_autoencoder=True,
+        n_epochs=AE_EPOCHS,
+        batch_size=AE_BATCH_SIZE,
+        lr_init=AE_LR_INIT,
+        reg_fac=AE_REG_FAC,
+        use_scheduler=AE_USE_SCHEDULER,
+        T_max=AE_SCHED_T_MAX,
+        model_save_interval=AE_MODEL_SAVE_INTERVAL,
+        stat_interval=AE_STAT_INTERVAL,
+        animate_bezier=False,
+        bezier_save_name="model_b_bezier_autoencoder",
+        bae_stats_save_name="model_b_bezier_autoencoder_stats",
+        use_fourier_features=False,
+    )
+    bae_model.eval()
+
+
+def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
+    ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
         print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
         shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
         if MODEL_A_AE_STATS_PATH.exists():
             shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
-    if not LOADING_AE:
-        raise RuntimeError("Model B currently reuses the trained Bezier AE. Please keep LOADING_AE = True.")
-    if not AE_STATE_PATH.exists():
+
+    if LOADING_AE and not AE_STATE_PATH.exists():
         raise FileNotFoundError(
             f"Bezier AE checkpoint missing: {AE_STATE_PATH}. "
             f"Expected local {MODEL_ALIAS} checkpoint or source {MODEL_A_AE_STATE_PATH}."
         )
-    print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
-    ae.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
-    ae.eval()
-    return ae
+
+    if LOADING_AE:
+        print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
+        bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
+        ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False) if AE_STATS_PATH.exists() else {}
+    else:
+        train_airfoils = np.concatenate(
+            [
+                np.asarray(train_traj["pair_curr_airfoils_np"], dtype=np.float32),
+                np.asarray(train_traj["pair_next_airfoils_np"], dtype=np.float32),
+            ],
+            axis=0,
+        )
+        val_airfoils = np.concatenate(
+            [
+                np.asarray(val_traj["pair_curr_airfoils_np"], dtype=np.float32),
+                np.asarray(val_traj["pair_next_airfoils_np"], dtype=np.float32),
+            ],
+            axis=0,
+        )
+        print("Training Bezier Model B AE from scratch.")
+        train_ae(bae_model, train_airfoils, val_airfoils, device=device)
+        torch.save(bae_model.state_dict(), AE_STATE_PATH)
+        internal_stats_path = Path("model_data") / "model_checkpoints" / "model_b_bezier_autoencoder_stats"
+        ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False) if internal_stats_path.exists() else {}
+        torch.save(ae_stats, AE_STATS_PATH)
+
+    for param in bae_model.parameters():
+        param.requires_grad_(False)
+    bae_model.eval()
+    return bae_model, ae_stats, bool(LOADING_AE)
 
 
 def encode_airfoils(bae_model, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
@@ -703,10 +760,11 @@ def main(prepared):
     csv_dir = ensure_dir(output_dir / "metrics" / "csv")
     plot_dir = ensure_dir(output_dir / "plots")
 
-    bae_model = build_ae(device)
     train_traj = prepared["train_trajectory"]
     val_traj = prepared["val_trajectory"]
     test_traj = prepared["test_trajectory"]
+    bae_model = build_ae(device)
+    bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_traj, val_traj, device)
 
     n_train = max(1, int(len(train_traj["pair_curr_airfoils_np"]) * float(TRAIN_FRACTION) / 100.0))
     for key in list(train_traj.keys()):
@@ -765,7 +823,8 @@ def main(prepared):
             "shared_model_a_ae": True,
             "checkpoint": str(AE_STATE_PATH),
             "source_checkpoint": str(MODEL_A_AE_STATE_PATH),
-            "loaded_from_checkpoint": bool(LOADING_AE),
+            "loaded_from_checkpoint": ae_loaded_from_checkpoint,
+            "stats": ae_stats,
         },
         "DDM_Model_B": {
             "model": MODEL_ALIAS,
