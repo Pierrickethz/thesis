@@ -104,6 +104,7 @@ def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3, n_grid=200):
     if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
         return None
 
+    # Sort points by x-coordinate.
     idx = np.argsort(x)
     x = x[idx]
     y = y[idx]
@@ -113,12 +114,14 @@ def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3, n_grid=200):
     y_lower = []
     i = 0
     n = len(x)
+    # Group points with similar x-coordinates and compute upper and lower y for each group.
     while i < n:
         j = i + 1
         while j < n and abs(x[j] - x[i]) < tol:
             j += 1
         xs = x[i:j]
         ys = y[i:j]
+        #for each x we take the max upper and min lower
         x_unique.append(xs.mean())
         y_upper.append(np.max(ys))
         y_lower.append(np.min(ys))
@@ -140,7 +143,7 @@ def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3, n_grid=200):
     y_lower_grid = np.interp(x_grid, x_unique, y_lower).astype(np.float32)
     return x_grid, y_upper_grid, y_lower_grid
 
-
+#closed contur with same starting point, upper side first, and resampled to n_points
 def canonicalize_airfoil_loop(points_xy, n_points=399):
     pts = _close_loop(points_xy)
     if pts is None:
@@ -382,7 +385,6 @@ def evaluate_block_a_latent_new(
             gen_xy_np_raw = gen_xy.detach().cpu().numpy().astype(np.float32)
             true_xy_np_raw = x_target_batch.detach().cpu().numpy().astype(np.float32)
 
-            # Keep this exactly aligned with model_b.evaluate_generation.
             gen_xy_np = np.asarray([renorm_airfoil(x) for x in gen_xy_np_raw], dtype=np.float32)
             true_xy_np = np.asarray([renorm_airfoil(x) for x in true_xy_np_raw], dtype=np.float32)
             batch_xy_diff = gen_xy_np - true_xy_np

@@ -874,7 +874,7 @@ def main(prepared):
         else:
             device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        #only train with the fraction
+        #only train with the fraction (100, 75, 50, 25)%
         init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
             prepared["init_airfoils_train_np"],
             prepared["target_airfoils_train_np"],
