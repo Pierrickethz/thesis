@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import time
 from pathlib import Path
@@ -9,13 +10,18 @@ from torch.utils.data import DataLoader
 
 try:
     if __package__:
-        from ..plotting import sample_plot_image
         from ..data.utils import scaler
     else:
         raise ImportError
 except Exception:
-    from plotting import sample_plot_image
     from data.utils import scaler
+
+_plot_file = Path(__file__).resolve().parents[1] / "plotting.py"
+_plot_spec = importlib.util.spec_from_file_location("model_a_plotting_file", _plot_file)
+_plot_mod = importlib.util.module_from_spec(_plot_spec)
+assert _plot_spec.loader is not None
+_plot_spec.loader.exec_module(_plot_mod)
+sample_plot_image = _plot_mod.sample_plot_image
 
 
 class DDM:
