@@ -263,8 +263,8 @@ def build_ae(device: str):
 
 
 def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -> None:
-    bezier_train = bezier_a.ShapeDataset(bezier_a.normalize_xy(train_np), device="cpu")
-    bezier_val = bezier_a.ShapeDataset(bezier_a.normalize_xy(val_np), device="cpu")
+    bezier_train = torch.tensor(bezier_a.normalize_xy(train_np), dtype=torch.float32)
+    bezier_val = torch.tensor(bezier_a.normalize_xy(val_np), dtype=torch.float32)
     bae_model.train_bae(
         bezier_train,
         bezier_val,

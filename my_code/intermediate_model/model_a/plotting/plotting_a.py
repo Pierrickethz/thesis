@@ -270,7 +270,7 @@ def plot_true_vs_generated_airfoils_a_new(
     bae_model,
     sampler,
     unet,
-    alpha_scaler,
+    alpha_stats,
     plot_dir,
     device: str,
     filename: str,
@@ -298,7 +298,8 @@ def plot_true_vs_generated_airfoils_a_new(
             noise_alpha = torch.randn(1, 1, device=device)
             gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent, T=sampler.T)
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            alpha_pred = alpha_scaler.inverse_transform(alpha_scaled)
+            alpha_mean, alpha_std = alpha_stats
+            alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
 
             _plot_airfoil(ax[row, 0], np.asarray(init_airfoils_xy[idx], dtype=np.float32), color="black")
             ax[row, 0].set_title("initial")

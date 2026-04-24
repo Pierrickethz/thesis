@@ -8,20 +8,24 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader
 
-try:
-    if __package__:
-        from ..data.utils import scaler
-    else:
-        raise ImportError
-except Exception:
-    from data.utils import scaler
-
 _plot_file = Path(__file__).resolve().parents[1] / "plotting.py"
 _plot_spec = importlib.util.spec_from_file_location("model_a_plotting_file", _plot_file)
 _plot_mod = importlib.util.module_from_spec(_plot_spec)
 assert _plot_spec.loader is not None
 _plot_spec.loader.exec_module(_plot_mod)
 sample_plot_image = _plot_mod.sample_plot_image
+
+
+def denormalize_array(x, mean_std):
+    mean, std = mean_std
+    return x * np.asarray(std, dtype=np.float32) + np.asarray(mean, dtype=np.float32)
+
+
+def denormalize_tensor(x, mean_std):
+    mean, std = mean_std
+    mean_t = torch.as_tensor(mean, dtype=torch.float32, device=x.device)
+    std_t = torch.as_tensor(std, dtype=torch.float32, device=x.device)
+    return x * std_t + mean_t
 
 
 class DDM:
@@ -87,7 +91,7 @@ class DDM:
             self.load(checkpoint, train_mode)
 
         if self.params_mean_std is None:
-            self._setup_scalers(params_mean_std, aoas_mean_std)
+            self._setup_stats(params_mean_std, aoas_mean_std)
 
     def _init_stats(self):
         return {
@@ -125,27 +129,15 @@ class DDM:
 
         raise ValueError("Invalid learning rate scheduler")
 
-    def _setup_scalers(self, params_mean_std, aoas_mean_std):
+    def _setup_stats(self, params_mean_std, aoas_mean_std):
         if params_mean_std is None:
             params_mean_std = (0, 1)
             print("Warning: Using the default (0,1) mean and std for the parameters. Make sure this is what you want.")
         if aoas_mean_std is None:
             aoas_mean_std = (0, 1)
             print("Warning: Using the default (0,1) mean and std for the AoA. Make sure this is what you want.")
-
-        if isinstance(params_mean_std, scaler):
-            self.scaler_params = params_mean_std
-            self.params_mean_std = (params_mean_std.mean, params_mean_std.std)
-        else:
-            self.scaler_params = scaler(params_mean_std)
-            self.params_mean_std = params_mean_std
-
-        if isinstance(aoas_mean_std, scaler):
-            self.scaler_aoas = aoas_mean_std
-            self.aoas_mean_std = (aoas_mean_std.mean, aoas_mean_std.std)
-        else:
-            self.scaler_aoas = scaler(aoas_mean_std)
-            self.aoas_mean_std = aoas_mean_std
+        self.params_mean_std = params_mean_std
+        self.aoas_mean_std = aoas_mean_std
 
     #returns huber or mse loss. 
     def _base_loss(self, pred, target):
@@ -251,7 +243,7 @@ class DDM:
             with torch.no_grad():
                 cond = batch[2][idx].unsqueeze(0).to(device).float()
                 x_init = batch[3][idx].unsqueeze(0).to(device)
-                cond_raw = self.scaler_params.inverse_transform(cond.cpu().numpy())
+                cond_raw = denormalize_array(cond.cpu().numpy(), self.params_mean_std)
                 print(
                     f"Parameters: Mach = {cond_raw[0,0]:.2f}, Re = {cond_raw[0,1]:.2f}, "
                     f"Cl = {cond_raw[0,2]:.2f}, Area = {cond_raw[0,3]:.2f}"
@@ -268,7 +260,7 @@ class DDM:
                     save_path=save_path_plots,
                     c=cond,
                     device=device,
-                    alpha_mean_std=(self.scaler_aoas.mean, self.scaler_aoas.std),
+                    alpha_mean_std=self.aoas_mean_std,
                     airfoil_init=x_init,
                     xlim_dec=[-0.005, 1.005],
                     ylim_dec=[-0.125, 0.125],
@@ -309,10 +301,8 @@ class DDM:
         try:
             self.params_mean_std = ckp["params_mean_std"]
             self.aoas_mean_std = ckp["aoas_mean_std"]
-            self.scaler_params = scaler(self.params_mean_std)
-            self.scaler_aoas = scaler(self.aoas_mean_std)
         except Exception:
-            print("Warning: Could not load the mean and std scalers from the checkpoint. Make sure to set them manually.")
+            print("Warning: Could not load the mean and std values from the checkpoint. Make sure to set them manually.")
         print(f"Loaded model from {checkpoint}")
 
     #-----------------------training of the ddm model---------------------------------------------------------------------------------------------
@@ -460,6 +450,6 @@ class DDM:
                 denormalize_output=True,
                 normalized_data=False,
             )[0]
-            gen_alpha = self.scaler_aoas.inverse_transform(gen_alpha)
+            gen_alpha = denormalize_tensor(gen_alpha, self.aoas_mean_std)
 
         return gen_airfoil, gen_alpha

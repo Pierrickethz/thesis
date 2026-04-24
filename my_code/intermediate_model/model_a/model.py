@@ -11,13 +11,11 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, TensorDataset
 
 try:
     if __package__:
         from .bezier_ae import BAE
-        from .data.airfoil_dataset import AirfoilDatasetInit, ShapeDataset
-        from .data.utils import scaler
         from .ddm.ddms import DDM
         from .ddm.samplers import BaselineSampler_AoA
         from .ddm.unets import UNET
@@ -38,8 +36,6 @@ except Exception:
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
     from bezier_ae import BAE
-    from data.airfoil_dataset import AirfoilDatasetInit, ShapeDataset
-    from data.utils import scaler
     from ddm.ddms import DDM
     from ddm.samplers import BaselineSampler_AoA
     from ddm.unets import UNET
@@ -172,32 +168,17 @@ class Tee:
         for stream in self.streams:
             stream.flush()
 
-class AirfoilBezierEvalDataset(Dataset):
-    def __init__(
-        self,
-        init_airfoils_np: np.ndarray,
-        target_airfoils_np: np.ndarray,
-        conditions_scaled_np: np.ndarray,
-        alpha_scaled_np: np.ndarray,
-        alpha_true_np: np.ndarray,
-    ):
-        self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
-        self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
-        self.conditions_scaled_np = np.asarray(conditions_scaled_np, dtype=np.float32)
-        self.alpha_scaled_np = np.asarray(alpha_scaled_np, dtype=np.float32).reshape(-1, 1)
-        self.alpha_true_np = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
+def normalize_with_stats(x, mean_std) -> np.ndarray:
+    mean, std = mean_std
+    arr = np.asarray(x, dtype=np.float32)
+    return ((arr - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)).astype(np.float32)
 
-    def __len__(self):
-        return int(self.conditions_scaled_np.shape[0])
 
-    def __getitem__(self, idx: int):
-        return (
-            torch.from_numpy(self.init_airfoils_np[idx].copy()),
-            torch.from_numpy(self.target_airfoils_np[idx].copy()),
-            torch.from_numpy(self.conditions_scaled_np[idx].copy()),
-            torch.from_numpy(self.alpha_scaled_np[idx].copy()),
-            torch.from_numpy(self.alpha_true_np[idx].copy()),
-        )
+def denormalize_tensor_with_stats(x: torch.Tensor, mean_std) -> torch.Tensor:
+    mean, std = mean_std
+    mean_t = torch.as_tensor(mean, dtype=torch.float32, device=x.device)
+    std_t = torch.as_tensor(std, dtype=torch.float32, device=x.device)
+    return x * std_t + mean_t
 
 
 def get_model_b_test_case_nums():
@@ -220,9 +201,7 @@ def common_model_a_b_test_indices(case_nums_test_np):
 
 
 def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alpha_true_np,device: str,case_nums_np=None,):
-    param_scaler = scaler(PARAMS_MEAN_STD)
-    alpha_scaler = scaler(AOAS_MEAN_STD)
-    c_scaled = param_scaler.transform(np.asarray(c_np, dtype=np.float32)).astype(np.float32)
+    c_scaled = normalize_with_stats(c_np, PARAMS_MEAN_STD)
 
     unet.eval()
     bae_model.eval()
@@ -240,7 +219,7 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent, T=sampler.T)
         gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
         bae_model.change_auto_batch(old_auto_batch)
-        alpha_pred = alpha_scaler.inverse_transform(alpha_scaled)
+        alpha_pred = denormalize_tensor_with_stats(alpha_scaled, AOAS_MEAN_STD)
 
     gen_xy_np = gen_xy.detach().cpu().numpy().astype(np.float32)
     gen_latent_np = gen_latent.detach().cpu().numpy().astype(np.float32)
@@ -587,8 +566,8 @@ def encode_airfoils(bae_model: BAE, x_np: np.ndarray, device: str, batch_size: i
 #train the AE when not loading.
 def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str) -> None:
     ensure_dir(Path("model_data") / "model_checkpoints")
-    bezier_train = ShapeDataset(normalize_xy(train_np), device="cpu")
-    bezier_test = ShapeDataset(normalize_xy(test_np), device="cpu")
+    bezier_train = torch.tensor(normalize_xy(train_np), dtype=torch.float32)
+    bezier_test = torch.tensor(normalize_xy(test_np), dtype=torch.float32)
     bae_model.train_bae(
         bezier_train,
         bezier_test,
@@ -652,25 +631,17 @@ def train_ddm(
     latent_test = encode_airfoils(bae_model, target_test_np, device=device)
     latent_init_test = encode_airfoils(bae_model, init_test_np, device=device)
 
-    dataset_train = AirfoilDatasetInit(
-        latent_train,
-        np.asarray(alpha_train_np, dtype=np.float32).reshape(-1),
-        np.asarray(c_train_np, dtype=np.float32),
-        latent_init_train,
-        inp_paras_mean_std=PARAMS_MEAN_STD,
-        aoas_opt_mean_std=AOAS_MEAN_STD,
-        device="cpu",
-        output_mode="conditional",
+    dataset_train = TensorDataset(
+        torch.from_numpy(latent_train.astype(np.float32)),
+        torch.from_numpy(normalize_with_stats(np.asarray(alpha_train_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
+        torch.from_numpy(normalize_with_stats(np.asarray(c_train_np, dtype=np.float32), PARAMS_MEAN_STD)),
+        torch.from_numpy(latent_init_train.astype(np.float32)),
     )
-    dataset_test = AirfoilDatasetInit(
-        latent_test,
-        np.asarray(alpha_test_np, dtype=np.float32).reshape(-1),
-        np.asarray(c_test_np, dtype=np.float32),
-        latent_init_test,
-        inp_paras_mean_std=PARAMS_MEAN_STD,
-        aoas_opt_mean_std=AOAS_MEAN_STD,
-        device="cpu",
-        output_mode="conditional",
+    dataset_test = TensorDataset(
+        torch.from_numpy(latent_test.astype(np.float32)),
+        torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
+        torch.from_numpy(normalize_with_stats(np.asarray(c_test_np, dtype=np.float32), PARAMS_MEAN_STD)),
+        torch.from_numpy(latent_init_test.astype(np.float32)),
     )
 
     unet = build_unet().to(device)
@@ -907,10 +878,8 @@ def main(prepared):
         )
 
         #scale the conditions for the test set
-        param_scaler = scaler(PARAMS_MEAN_STD)
-        alpha_scaler = scaler(AOAS_MEAN_STD)
-        c_test_scaled_np = param_scaler.transform(np.asarray(c_test_np, dtype=np.float32)).astype(np.float32)
-        alpha_test_scaled_np = alpha_scaler.transform(np.asarray(alpha_test_np, dtype=np.float32)).astype(np.float32)
+        c_test_scaled_np = normalize_with_stats(np.asarray(c_test_np, dtype=np.float32), PARAMS_MEAN_STD)
+        alpha_test_scaled_np = normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32), AOAS_MEAN_STD)
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
         #test the AE reconstructions and save metrics and plots
@@ -952,12 +921,12 @@ def main(prepared):
         }
 
         #test the DDM and save metrics and plots
-        test_dataset = AirfoilBezierEvalDataset(
-            init_airfoils_np=init_airfoils_test_np,
-            target_airfoils_np=target_airfoils_test_np,
-            conditions_scaled_np=c_test_scaled_np,
-            alpha_scaled_np=alpha_test_scaled_np,
-            alpha_true_np=alpha_test_true_np,
+        test_dataset = TensorDataset(
+            torch.from_numpy(np.asarray(init_airfoils_test_np, dtype=np.float32)),
+            torch.from_numpy(np.asarray(target_airfoils_test_np, dtype=np.float32)),
+            torch.from_numpy(np.asarray(c_test_scaled_np, dtype=np.float32)),
+            torch.from_numpy(np.asarray(alpha_test_scaled_np, dtype=np.float32).reshape(-1, 1)),
+            torch.from_numpy(np.asarray(alpha_test_true_np, dtype=np.float32).reshape(-1, 1)),
         )
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
@@ -1119,7 +1088,7 @@ def main(prepared):
                 "min_area_definition": "area_target * area_initial",
                 "aoa_target_column": "alpha",
                 "ae_match_source": "checkpoint architecture + supervisor settings",
-                "ddm_match_source": "checkpoint scaler values + ddm_baseline config",
+                "ddm_match_source": "checkpoint normalization values + ddm_baseline config",
             },
             output_dir / "run_summary.json",
         )
@@ -1148,7 +1117,7 @@ def main(prepared):
                 bae_model=bae_model,
                 sampler=sampler,
                 unet=unet,
-                alpha_scaler=alpha_scaler,
+                alpha_stats=AOAS_MEAN_STD,
                 plot_dir=bezier_test_plot_dir,
                 device=device,
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
