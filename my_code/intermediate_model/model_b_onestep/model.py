@@ -44,7 +44,7 @@ TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
 
-AE_N_CONTROL_POINTS = 48
+AE_N_CONTROL_POINTS = 36
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
 AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
@@ -65,6 +65,8 @@ DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
 ONE_STEP_XY_RECON_LOSS_WEIGHT = 5.0
 ONE_STEP_DO_NO_HARM_LOSS_WEIGHT = 100.0
+DELTA_DIRECTION_LOSS_WEIGHT = 1.0
+DELTA_NORM_LOSS_WEIGHT = 1.0
 DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT = 0.05
 DELTA_MAGNITUDE_MAX_RATIO = 1.25
 SMALL_STEP_DELTA_RECON_LOSS_WEIGHT = 2.0
@@ -394,6 +396,19 @@ def delta_magnitude_guard_loss(delta_pred: torch.Tensor, delta_true: torch.Tenso
     return torch.mean((excess / torch.clamp(true_l2 + 0.05, min=0.05)) ** 2)
 
 
+def delta_direction_norm_losses(delta_pred: torch.Tensor, delta_true: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    pred_flat = delta_pred.flatten(1)
+    true_flat = delta_true.flatten(1)
+    pred_norm = torch.linalg.vector_norm(pred_flat, dim=1)
+    true_norm = torch.linalg.vector_norm(true_flat, dim=1)
+    pred_dir = pred_flat / torch.clamp(pred_norm.unsqueeze(1), min=1e-6)
+    true_dir = true_flat / torch.clamp(true_norm.unsqueeze(1), min=1e-6)
+    cosine = torch.sum(pred_dir * true_dir, dim=1).clamp(-1.0, 1.0)
+    direction_loss = torch.mean(1.0 - cosine)
+    norm_loss = F.huber_loss(torch.log1p(pred_norm), torch.log1p(true_norm), delta=0.25)
+    return direction_loss, norm_loss
+
+
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
     z_curr = encode_airfoils(bae_model, trajectory["pair_curr_airfoils_np"], device=device, batch_size=batch_size)
     z_next = encode_airfoils(bae_model, trajectory["pair_next_airfoils_np"], device=device, batch_size=batch_size)
@@ -448,6 +463,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_noise": [],
         "train_alpha": [],
         "train_delta_recon": [],
+        "train_delta_direction": [],
+        "train_delta_norm": [],
         "train_xy_recon": [],
         "train_do_no_harm": [],
         "train_delta_magnitude_guard": [],
@@ -455,6 +472,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_noise": [],
         "val_alpha": [],
         "val_delta_recon": [],
+        "val_delta_direction": [],
+        "val_delta_norm": [],
         "val_xy_recon": [],
         "val_do_no_harm": [],
         "val_delta_magnitude_guard": [],
@@ -463,7 +482,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     def run_epoch(loader, training: bool):
         unet.train(training)
         bae_model.eval()
-        totals = np.zeros(7, dtype=np.float64)
+        totals = np.zeros(9, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -485,6 +504,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
                 delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
                 loss_delta_recon = F.mse_loss(delta_pred, delta)
+                loss_delta_direction, loss_delta_norm = delta_direction_norm_losses(delta_pred, delta)
                 loss_delta_magnitude_guard = delta_magnitude_guard_loss(delta_pred, delta)
                 z_pred_next = z_curr + denormalize_delta(torch.clamp(delta_pred, -1.0, 1.0), delta_mean, delta_scale)
                 loss_xy_recon, loss_do_no_harm = one_step_xy_losses(bae_model, z_curr, z_pred_next, z_next)
@@ -492,6 +512,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     loss_noise
                     + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                     + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
+                    + DELTA_DIRECTION_LOSS_WEIGHT * loss_delta_direction
+                    + DELTA_NORM_LOSS_WEIGHT * loss_delta_norm
                     + ONE_STEP_XY_RECON_LOSS_WEIGHT * loss_xy_recon
                     + ONE_STEP_DO_NO_HARM_LOSS_WEIGHT * loss_do_no_harm
                     + DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT * loss_delta_magnitude_guard
@@ -509,6 +531,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         loss_noise.item(),
                         loss_alpha.item(),
                         loss_delta_recon.item(),
+                        loss_delta_direction.item(),
+                        loss_delta_norm.item(),
                         loss_xy_recon.item(),
                         loss_do_no_harm.item(),
                         loss_delta_magnitude_guard.item(),
@@ -529,6 +553,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 "train_noise",
                 "train_alpha",
                 "train_delta_recon",
+                "train_delta_direction",
+                "train_delta_norm",
                 "train_xy_recon",
                 "train_do_no_harm",
                 "train_delta_magnitude_guard",
@@ -542,6 +568,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 "val_noise",
                 "val_alpha",
                 "val_delta_recon",
+                "val_delta_direction",
+                "val_delta_norm",
                 "val_xy_recon",
                 "val_do_no_harm",
                 "val_delta_magnitude_guard",
@@ -553,8 +581,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             print(
                 f"Epoch {epoch}, train={train_vals[0]:.6f}, val={val_vals[0]:.6f}, "
                 f"noise={val_vals[1]:.6f}, alpha={val_vals[2]:.6f}, "
-                f"delta={val_vals[3]:.6f}, xy={val_vals[4]:.6f}, "
-                f"harm={val_vals[5]:.6f}, mag={val_vals[6]:.6f}"
+                f"delta={val_vals[3]:.6f}, dir={val_vals[4]:.6f}, norm={val_vals[5]:.6f}, "
+                f"xy={val_vals[6]:.6f}, harm={val_vals[7]:.6f}, guard={val_vals[8]:.6f}"
             )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b_onestep.csv", index=False)
@@ -1353,6 +1381,10 @@ def main(prepared):
             "model": MODEL_ALIAS,
             "step_compression": STEP_COMPRESSION,
             "epochs": DDM_TRAIN_EPOCHS,
+            "delta_direction_loss_weight": DELTA_DIRECTION_LOSS_WEIGHT,
+            "delta_direction_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",
+            "delta_norm_loss_weight": DELTA_NORM_LOSS_WEIGHT,
+            "delta_norm_definition": "Huber loss between log(1 + ||delta_pred||_2) and log(1 + ||delta_true||_2)",
             "one_step_xy_recon_loss_weight": ONE_STEP_XY_RECON_LOSS_WEIGHT,
             "one_step_do_no_harm_loss_weight": ONE_STEP_DO_NO_HARM_LOSS_WEIGHT,
             "do_no_harm_definition": "mean relu(pred_next_xy_mse - current_to_target_next_xy_mse), using AE-normalized decoded xy",
