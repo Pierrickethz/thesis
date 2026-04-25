@@ -22,6 +22,7 @@ try:
         from .metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
+            plot_bezier_target_control_points,
             plot_bezier_chain_comparison_a_new,
             plot_bezier_test_samples,
             smooth_train_test_loss_plot,
@@ -42,6 +43,7 @@ except Exception:
     from metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
     from plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
+        plot_bezier_target_control_points,
         plot_bezier_chain_comparison_a_new,
         plot_bezier_test_samples,
         smooth_train_test_loss_plot,
@@ -90,7 +92,7 @@ DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
 DDM_PUNISH_TAIL_CROSSING = False
-DDM_GEOM_REG_WEIGHT = 0.0
+DDM_GEOM_REG_WEIGHT = 0.1
 DDM_LOWER_SURFACE_WEIGHT = 1.0
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
@@ -1108,6 +1110,15 @@ def main(prepared):
                 n_samples=5,
                 seed=SEED,
                 prefix="target_bezier_test_a_new",
+            )
+            plot_bezier_target_control_points(
+                x_batch=target_airfoils_test_np,
+                bae_model=bae_model,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="target_xy_with_learned_control_points_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 119, 42, 12],
             )
             plot_true_vs_generated_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,

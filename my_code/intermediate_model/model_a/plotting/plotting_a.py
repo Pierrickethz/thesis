@@ -239,6 +239,74 @@ def plot_bezier_autoencoder_reconstructions(
     plt.close(fig)
 
 
+def plot_bezier_target_control_points(
+    x_batch,
+    bae_model,
+    plot_dir,
+    device: str,
+    filename: str,
+    seed: int = 42,
+    n_samples: int = 5,
+    selected_indices=None,
+):
+    if selected_indices is None:
+        rng = np.random.default_rng(seed)
+        n = min(n_samples, len(x_batch))
+        if n <= 0:
+            return
+        selected_indices = rng.choice(len(x_batch), size=n, replace=False).tolist()
+    selected_indices = [int(i) for i in selected_indices if 0 <= int(i) < len(x_batch)]
+    if not selected_indices:
+        return
+
+    x_np = np.asarray(x_batch[selected_indices], dtype=np.float32)
+    x_tensor = torch.from_numpy(x_np.copy()).to(device)
+    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        _, _, _, cp, w = bae_model.forward(x_tensor)
+        recon_xy, _, _ = bae_model.decode(cp, w)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+
+    cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
+    recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+
+    fig, ax = plt.subplots(len(selected_indices), 2, figsize=(9, 2.8 * len(selected_indices)))
+    if len(selected_indices) == 1:
+        ax = np.asarray([ax])
+
+    for row, idx in enumerate(selected_indices):
+        true_xy = np.asarray(x_batch[idx], dtype=np.float32)
+        learned_cp = cp_np[row].copy()
+        learned_cp[0, :] = learned_cp[0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+        learned_cp[1, :] = learned_cp[1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+        recon_xy_row = recon_np[row]
+
+        _plot_airfoil(ax[row, 0], true_xy, color="black")
+        ax[row, 0].set_title(f"target xy {int(idx)}")
+
+        _plot_airfoil(ax[row, 1], true_xy, color="#c7c7c7", linewidth=1.2)
+        _plot_airfoil(ax[row, 1], recon_xy_row, color="#9467bd", linewidth=1.2, canonicalize=False)
+        ax[row, 1].plot(learned_cp[0], learned_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.85)
+        ax[row, 1].scatter(learned_cp[0], learned_cp[1], color="#ff7f0e", s=18, zorder=3)
+        ax[row, 1].set_title("xy + learned control points")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
 def plot_bezier_test_samples(
     x_batch,
     plot_dir,
