@@ -27,6 +27,17 @@ DEFAULT_FRACTION = 100
 DEFAULT_TOP_K = 25
 DEFAULT_CLUSTER_Q = 4
 
+ATTRIBUTE_LABELS = {
+    "true_max_thickness": "t_max",
+    "true_le_thickness_max": "le_t_max",
+    "true_x_max_thickness": "x_t_max",
+    "aoa_true": "aoa",
+    "mach": "mach",
+    "reynolds": "re",
+    "cl_target": "cl",
+    "min_area": "min_area",
+}
+
 
 def default_metrics_csv(fraction: int) -> Path:
     return pipeline.output_root_a / f"frac{fraction}" / "metrics" / "csv" / "block_a_airfoil_statistics_per_sample_a_new.csv"
@@ -135,7 +146,7 @@ def plot_cluster_heatmaps(summary_long: pd.DataFrame, save_path: Path) -> None:
 
     nrows = 2
     ncols = int(np.ceil(len(metrics) / nrows))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4.0 * ncols, 2.8 * nrows), squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6.2 * ncols, 4.6 * nrows), squeeze=False)
 
     for idx, metric in enumerate(metrics):
         ax = axes[idx // ncols][idx % ncols]
@@ -156,9 +167,9 @@ def plot_cluster_heatmaps(summary_long: pd.DataFrame, save_path: Path) -> None:
         im = ax.imshow(heat, aspect="auto", cmap="YlOrRd", vmin=vmin, vmax=vmax)
         ax.set_title(metric_titles[metric])
         ax.set_xticks(np.arange(len(attributes)))
-        ax.set_xticklabels([a.replace("_", "\n") for a in attributes], fontsize=8)
+        ax.set_xticklabels([ATTRIBUTE_LABELS.get(a, a) for a in attributes], fontsize=10, rotation=25, ha="right")
         ax.set_yticks(np.arange(len(bin_labels)))
-        ax.set_yticklabels([f"Q{i + 1}" for i in range(len(bin_labels))], fontsize=8)
+        ax.set_yticklabels([f"Q{i + 1}" for i in range(len(bin_labels))], fontsize=10)
         ax.set_xlabel("Attribute")
         ax.set_ylabel("Quantile Bin")
 
@@ -168,10 +179,10 @@ def plot_cluster_heatmaps(summary_long: pd.DataFrame, save_path: Path) -> None:
                     ax.text(
                         col_idx,
                         row_idx,
-                        f"{heat[row_idx, col_idx]:.3g}\n(n={count_heat[row_idx, col_idx]})",
+                        f"{heat[row_idx, col_idx]:.3g}",
                         ha="center",
                         va="center",
-                        fontsize=7,
+                        fontsize=9,
                         color="black",
                     )
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
@@ -183,6 +194,50 @@ def plot_cluster_heatmaps(summary_long: pd.DataFrame, save_path: Path) -> None:
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(save_path, dpi=220)
     plt.close(fig)
+
+
+def plot_cluster_rankings(summary_long: pd.DataFrame, output_dir: Path) -> None:
+    if summary_long.empty:
+        return
+
+    metric_titles = {
+        "abs_err_max_thickness": "Thickness Error",
+        "abs_err_le_thickness_max": "Leading-Edge Error",
+        "abs_err_x_max_thickness": "Thickness-X Error",
+        "xy_mse": "XY MSE",
+    }
+    metrics = [m for m in metric_titles if m in summary_long.columns]
+    if not metrics:
+        return
+
+    for metric in metrics:
+        sub = summary_long[["attribute", "bin", "n", metric]].dropna().copy()
+        if sub.empty:
+            continue
+        sub["label"] = sub["attribute"].map(lambda a: ATTRIBUTE_LABELS.get(a, a)) + " | " + sub["bin"].map(str)
+        sub = sub.sort_values(metric, ascending=False).head(12)
+        sub = sub.iloc[::-1]
+
+        fig, ax = plt.subplots(figsize=(10.5, 6.8))
+        bars = ax.barh(sub["label"], sub[metric], color="#d95f02", alpha=0.88)
+        ax.set_title(f"Worst Attribute Clusters: {metric_titles[metric]}")
+        ax.set_xlabel(metric_titles[metric])
+        ax.set_ylabel("Attribute | Quantile bin")
+        ax.grid(axis="x", alpha=0.25)
+
+        for bar, val, n in zip(bars, sub[metric], sub["n"]):
+            ax.text(
+                float(val),
+                bar.get_y() + bar.get_height() / 2.0,
+                f"  {float(val):.3g} (n={int(n)})",
+                va="center",
+                ha="left",
+                fontsize=9,
+            )
+
+        fig.tight_layout()
+        fig.savefig(output_dir / f"cluster_ranking_{metric}.png", dpi=220)
+        plt.close(fig)
 
 
 def write_markdown_report(
@@ -351,6 +406,7 @@ def main() -> None:
     if not cluster_summary_long.empty:
         cluster_summary_long.to_csv(output_dir / "cluster_attribute_summary_long.csv", index=False)
         plot_cluster_heatmaps(cluster_summary_long, output_dir / "cluster_attribute_heatmaps.png")
+        plot_cluster_rankings(cluster_summary_long, output_dir)
 
     write_markdown_report(output_dir / "model_a_error_analysis.md", df, worst_tables, cluster_tables)
     print(f"Analysis written to: {output_dir}")
