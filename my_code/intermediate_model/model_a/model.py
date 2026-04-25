@@ -110,7 +110,9 @@ DDM_BATCH_TEST = "full"
 DDM_USE_THICKNESS_SAMPLE_WEIGHTING = True
 DDM_THICKNESS_WEIGHT_POWER = 1.0
 DDM_THICKNESS_WEIGHT_MIN = 1.0
-DDM_THICKNESS_WEIGHT_MAX = 4.0
+DDM_THICKNESS_WEIGHT_MAX = 3.0
+DDM_XMAX_WEIGHT_BLEND = 0.5
+DDM_XMAX_WEIGHT_POWER = 1.0
 
 #UNET hyperparameters
 UNET_CFG = {
@@ -416,14 +418,18 @@ def format_metrics_for_readability(obj):
 
 def compute_thickness_sample_weights(target_xy_np: np.ndarray) -> np.ndarray:
     thicknesses = []
+    x_max_thicknesses = []
     for xy in np.asarray(target_xy_np, dtype=np.float32):
         stats = airfoil_statistics(renorm_airfoil(xy))
         if stats is None or not np.isfinite(stats.get("max_thickness", np.nan)):
             thicknesses.append(np.nan)
+            x_max_thicknesses.append(np.nan)
         else:
             thicknesses.append(float(stats["max_thickness"]))
+            x_max_thicknesses.append(float(stats.get("x_max_thickness", np.nan)))
     thicknesses = np.asarray(thicknesses, dtype=np.float32)
-    finite_mask = np.isfinite(thicknesses)
+    x_max_thicknesses = np.asarray(x_max_thicknesses, dtype=np.float32)
+    finite_mask = np.isfinite(thicknesses) & np.isfinite(x_max_thicknesses)
     if not np.any(finite_mask):
         return np.ones(len(thicknesses), dtype=np.float32)
 
@@ -433,8 +439,22 @@ def compute_thickness_sample_weights(target_xy_np: np.ndarray) -> np.ndarray:
     denom = max(t_max - t_min, 1e-8)
     normalized = np.ones_like(thicknesses, dtype=np.float32)
     normalized[finite_mask] = (thicknesses[finite_mask] - t_min) / denom
-    inverse = 1.0 - normalized
-    weights = DDM_THICKNESS_WEIGHT_MIN + (DDM_THICKNESS_WEIGHT_MAX - DDM_THICKNESS_WEIGHT_MIN) * np.power(inverse, DDM_THICKNESS_WEIGHT_POWER)
+    thickness_focus = np.power(1.0 - normalized, DDM_THICKNESS_WEIGHT_POWER)
+
+    finite_x = x_max_thicknesses[finite_mask]
+    x_min = float(np.min(finite_x))
+    x_max = float(np.max(finite_x))
+    x_denom = max(x_max - x_min, 1e-8)
+    x_normalized = np.ones_like(x_max_thicknesses, dtype=np.float32)
+    x_normalized[finite_mask] = (x_max_thicknesses[finite_mask] - x_min) / x_denom
+    x_focus = np.power(1.0 - x_normalized, DDM_XMAX_WEIGHT_POWER)
+
+    combined_focus = thickness_focus
+    combined_focus[finite_mask] = (
+        (1.0 - DDM_XMAX_WEIGHT_BLEND) * thickness_focus[finite_mask]
+        + DDM_XMAX_WEIGHT_BLEND * x_focus[finite_mask]
+    )
+    weights = DDM_THICKNESS_WEIGHT_MIN + (DDM_THICKNESS_WEIGHT_MAX - DDM_THICKNESS_WEIGHT_MIN) * combined_focus
     weights = np.where(finite_mask, weights, 1.0).astype(np.float32)
     return weights
 
