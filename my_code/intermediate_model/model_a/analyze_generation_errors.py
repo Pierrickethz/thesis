@@ -96,6 +96,24 @@ def write_markdown_report(
     worst_tables: dict[str, pd.DataFrame],
     cluster_tables: dict[str, pd.DataFrame],
 ) -> None:
+    def _table_to_markdown_fallback(table: pd.DataFrame) -> str:
+        cols = [str(c) for c in table.columns]
+        header = "| " + " | ".join(cols) + " |"
+        sep = "| " + " | ".join(["---"] * len(cols)) + " |"
+        rows = []
+        for _, row in table.iterrows():
+            vals = []
+            for col in table.columns:
+                val = row[col]
+                if pd.isna(val):
+                    vals.append("")
+                elif isinstance(val, (float, np.floating)):
+                    vals.append(f"{float(val):.6g}")
+                else:
+                    vals.append(str(val))
+            rows.append("| " + " | ".join(vals) + " |")
+        return "\n".join([header, sep] + rows)
+
     lines: list[str] = []
     lines.append("# Model A Error Analysis")
     lines.append("")
@@ -116,7 +134,10 @@ def write_markdown_report(
         if table.empty:
             lines.append("No rows available.")
         else:
-            lines.append(table.to_markdown(index=False))
+            try:
+                lines.append(table.to_markdown(index=False))
+            except ImportError:
+                lines.append(_table_to_markdown_fallback(table))
         lines.append("")
 
     for title, table in cluster_tables.items():
@@ -125,7 +146,10 @@ def write_markdown_report(
         if table.empty:
             lines.append("No summary available.")
         else:
-            lines.append(table.to_markdown(index=False))
+            try:
+                lines.append(table.to_markdown(index=False))
+            except ImportError:
+                lines.append(_table_to_markdown_fallback(table))
         lines.append("")
 
     out_path.write_text("\n".join(lines), encoding="utf-8")
