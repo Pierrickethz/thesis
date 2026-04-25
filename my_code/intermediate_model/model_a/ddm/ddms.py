@@ -203,7 +203,15 @@ class DDM:
                 torch.full_like(target_y, self.lower_surface_weight),
                 torch.ones_like(target_y),
             ).unsqueeze(1)
-            geom_term = (((x_decoded - target_decoded) ** 2) * point_weights).mean()
+            # Geometry supervision is only meaningful once the latent is fairly denoised.
+            # Applying it at large timesteps can explode because decoded intermediate latents
+            # are far outside the AE manifold.
+            geom_mask = (t < 0.15 * self.sampler.T).float().view(-1, 1, 1)
+            geom_diff = F.huber_loss(x_decoded, target_decoded, delta=0.05, reduction="none")
+            geom_per_sample = (geom_diff * point_weights * geom_mask).mean(dim=(1, 2))
+            geom_active = torch.clamp(geom_mask.mean(dim=(1, 2)), min=0.0, max=1.0)
+            geom_denom = torch.clamp(geom_active.sum(), min=1.0)
+            geom_term = (geom_per_sample.sum() / geom_denom)
             reg_term = reg_term + self.geom_reg_weight * geom_term
 
         if self.punish_tail_crossing:
