@@ -66,7 +66,7 @@ FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
 #AE hyperparameters
-AE_N_CONTROL_POINTS = 36 #amount of controlpoints in bezier latent
+AE_N_CONTROL_POINTS = 48 #more control points to better preserve thicker profiles and sharper local features
 AE_N_DATA_POINTS = 192 #amount points in airfoils (true data)
 AE_CP_LAYERS = [384, 384, 384]
 AE_W_LAYERS = [384, 384, 384]
