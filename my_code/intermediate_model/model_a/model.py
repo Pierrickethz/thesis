@@ -229,8 +229,39 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
     alpha_pred_np = alpha_pred.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
     alpha_true_arr = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
 
-    gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy_np], dtype=np.float32)
-    target_xy_r = np.asarray([renorm_airfoil(x) for x in np.asarray(target_xy_np, dtype=np.float32)], dtype=np.float32)
+    gen_xy_r_list = []
+    target_xy_r_list = []
+    kept_indices = []
+    dropped_indices = []
+    target_xy_np_arr = np.asarray(target_xy_np, dtype=np.float32)
+    for i, (gen_xy_i, target_xy_i) in enumerate(zip(gen_xy_np, target_xy_np_arr)):
+        gen_xy_ri = renorm_airfoil(gen_xy_i)
+        target_xy_ri = renorm_airfoil(target_xy_i)
+        if (
+            gen_xy_ri is None
+            or target_xy_ri is None
+            or np.asarray(gen_xy_ri).ndim != 2
+            or np.asarray(target_xy_ri).ndim != 2
+            or np.asarray(gen_xy_ri).shape != np.asarray(target_xy_ri).shape
+            or not np.all(np.isfinite(gen_xy_ri))
+            or not np.all(np.isfinite(target_xy_ri))
+        ):
+            dropped_indices.append(int(i))
+            continue
+        gen_xy_r_list.append(np.asarray(gen_xy_ri, dtype=np.float32))
+        target_xy_r_list.append(np.asarray(target_xy_ri, dtype=np.float32))
+        kept_indices.append(int(i))
+
+    if not kept_indices:
+        raise RuntimeError(
+            "No valid generated airfoils after renorm in evaluate_generation. "
+            f"generated_shape={gen_xy_np.shape}, "
+            f"generated_has_nan={bool(np.isnan(gen_xy_np).any())}, "
+            f"generated_has_inf={bool(np.isinf(gen_xy_np).any())}"
+        )
+
+    gen_xy_r = np.stack(gen_xy_r_list, axis=0).astype(np.float32)
+    target_xy_r = np.stack(target_xy_r_list, axis=0).astype(np.float32)
     diff = gen_xy_r - target_xy_r
     sample_xy_mse = np.mean(diff ** 2, axis=(1, 2))
     sample_xy_mae = np.mean(np.abs(diff), axis=(1, 2))
@@ -243,6 +274,11 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
     shape_pair_count = 0
     contour_ok = 0
     case_nums_arr = None if case_nums_np is None else np.asarray(case_nums_np)
+    case_nums_valid = None if case_nums_arr is None else case_nums_arr[kept_indices]
+    alpha_true_valid = alpha_true_arr[kept_indices]
+    alpha_pred_valid = alpha_pred_np[kept_indices]
+    gen_latent_valid = gen_latent_np[kept_indices]
+    target_latent_valid = target_latent_np[kept_indices]
     for i in range(len(gen_xy_r)):
         stats_gen = airfoil_statistics(gen_xy_r[i])
         stats_true = airfoil_statistics(target_xy_r[i])
@@ -258,13 +294,13 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
             shape_pair_count += shape_dist["numel"]
 
         row = {
-            "sample_index": int(i),
-            "case_num": int(case_nums_arr[i]) if case_nums_arr is not None and i < len(case_nums_arr) else None,
+            "sample_index": int(kept_indices[i]),
+            "case_num": int(case_nums_valid[i]) if case_nums_valid is not None and i < len(case_nums_valid) else None,
             "xy_mse": float(sample_xy_mse[i]),
             "xy_mae": float(sample_xy_mae[i]),
-            "aoa_true": float(alpha_true_arr[i, 0]),
-            "aoa_pred": float(alpha_pred_np[i, 0]),
-            "latent_l2": float(np.mean((gen_latent_np[i] - target_latent_np[i]) ** 2)),
+            "aoa_true": float(alpha_true_valid[i, 0]),
+            "aoa_pred": float(alpha_pred_valid[i, 0]),
+            "latent_l2": float(np.mean((gen_latent_valid[i] - target_latent_valid[i]) ** 2)),
             "geom_gen_ok": stats_gen is not None,
             "geom_true_ok": stats_true is not None,
             "contour_extraction_ok": stats_gen is not None,
@@ -276,10 +312,11 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         rows.append(row)
 
     worst_xy_idx = int(np.nanargmax(sample_xy_mse)) if len(sample_xy_mse) else None
-    alpha_err = alpha_pred_np - alpha_true_arr
+    alpha_err = alpha_pred_valid - alpha_true_valid
     metrics = {
         "metric_definition": "model a",
         "generated_samples": int(len(gen_xy_r)),
+        "dropped_invalid_samples": int(len(dropped_indices)),
         "xy_mse": float(np.mean(diff ** 2)),
         "xy_mae": float(np.mean(np.abs(diff))),
         "xy_rmse": float(np.sqrt(np.mean(diff ** 2))),
@@ -291,18 +328,18 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         "xy_mae_sample_mean": float(np.nanmean(sample_xy_mae)),
         "xy_mae_sample_median": float(np.nanmedian(sample_xy_mae)),
         "xy_worst_sample_index": worst_xy_idx,
-        "xy_worst_case_num": int(case_nums_arr[worst_xy_idx]) if case_nums_arr is not None and worst_xy_idx is not None else None,
+        "xy_worst_case_num": int(case_nums_valid[worst_xy_idx]) if case_nums_valid is not None and worst_xy_idx is not None else None,
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
-        "latent_mse": float(np.mean((gen_latent_np - target_latent_np) ** 2)),
+        "latent_mse": float(np.mean((gen_latent_valid - target_latent_valid) ** 2)),
         "aoa_mae": float(np.mean(np.abs(alpha_err))),
         "aoa_rmse": float(np.sqrt(np.mean(alpha_err ** 2))),
-        "aoa_true_mean": float(np.mean(alpha_true_arr)),
-        "aoa_true_std": float(np.std(alpha_true_arr)),
-        "aoa_pred_mean": float(np.mean(alpha_pred_np)),
-        "aoa_pred_std": float(np.std(alpha_pred_np)),
+        "aoa_true_mean": float(np.mean(alpha_true_valid)),
+        "aoa_true_std": float(np.std(alpha_true_valid)),
+        "aoa_pred_mean": float(np.mean(alpha_pred_valid)),
+        "aoa_pred_std": float(np.std(alpha_pred_valid)),
         "aoa_bias": float(np.mean(alpha_err)),
-        "aoa_corr": float(np.corrcoef(alpha_true_arr.reshape(-1), alpha_pred_np.reshape(-1))[0, 1]) if len(alpha_true_arr) > 1 else float("nan"),
+        "aoa_corr": float(np.corrcoef(alpha_true_valid.reshape(-1), alpha_pred_valid.reshape(-1))[0, 1]) if len(alpha_true_valid) > 1 else float("nan"),
         "contour_extraction_success_rate": float(contour_ok / len(gen_xy_r)) if len(gen_xy_r) else float("nan"),
         "airfoil_statistics_generated_vs_true": {
             "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
@@ -325,6 +362,12 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
             "le_camber_mean_true": mean_stat(geom_true_list, "le_camber_mean"),
         },
     }
+    if dropped_indices:
+        print(
+            "evaluate_generation dropped invalid samples after renorm:",
+            dropped_indices[:20],
+            "(truncated)" if len(dropped_indices) > 20 else "",
+        )
     return metrics, pd.DataFrame(rows)
 
 
