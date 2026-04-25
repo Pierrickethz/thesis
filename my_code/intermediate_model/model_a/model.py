@@ -68,13 +68,13 @@ FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
 #AE hyperparameters
-AE_N_CONTROL_POINTS = 48 #more control points to better preserve thicker profiles and sharper local features
+AE_N_CONTROL_POINTS = 36 #baseline setting; more stable downstream DDM behavior than 48 in current setup
 AE_N_DATA_POINTS = 192 #amount points in airfoils (true data)
 AE_CP_LAYERS = [384, 384, 384]
 AE_W_LAYERS = [384, 384, 384]
 AE_BATCH_SIZE = 8192
 AE_EPOCHS = 1000 #training epoches 
-AE_REG_FAC = 0.0005 #reduced smoothness regularization to preserve thicker and sharper shapes better
+AE_REG_FAC = 0.0015 #baseline AE regularization; gave better end-to-end generation in current experiments
 AE_LR_INIT = 1e-3 #initial learning rate for AE training
 AE_USE_SCHEDULER = True
 AE_SCHED_T_MAX = 1000
@@ -92,7 +92,7 @@ DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
 DDM_PUNISH_TAIL_CROSSING = False
-DDM_GEOM_REG_WEIGHT = 0.1
+DDM_GEOM_REG_WEIGHT = 0.01 #effective weight is scaled again by DDM_REG_FACTOR, so keep this mild
 DDM_LOWER_SURFACE_WEIGHT = 1.0
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
