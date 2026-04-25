@@ -107,6 +107,10 @@ DDM_TRAIN_EPOCHS = 4500
 DDM_STATS_INTERVAL = 1
 DDM_BATCH_TRAIN = "full"
 DDM_BATCH_TEST = "full"
+DDM_USE_THICKNESS_SAMPLE_WEIGHTING = True
+DDM_THICKNESS_WEIGHT_POWER = 1.0
+DDM_THICKNESS_WEIGHT_MIN = 1.0
+DDM_THICKNESS_WEIGHT_MAX = 3.0
 
 #UNET hyperparameters
 UNET_CFG = {
@@ -410,6 +414,31 @@ def format_metrics_for_readability(obj):
     return obj
 
 
+def compute_thickness_sample_weights(target_xy_np: np.ndarray) -> np.ndarray:
+    thicknesses = []
+    for xy in np.asarray(target_xy_np, dtype=np.float32):
+        stats = airfoil_statistics(renorm_airfoil(xy))
+        if stats is None or not np.isfinite(stats.get("max_thickness", np.nan)):
+            thicknesses.append(np.nan)
+        else:
+            thicknesses.append(float(stats["max_thickness"]))
+    thicknesses = np.asarray(thicknesses, dtype=np.float32)
+    finite_mask = np.isfinite(thicknesses)
+    if not np.any(finite_mask):
+        return np.ones(len(thicknesses), dtype=np.float32)
+
+    finite_t = thicknesses[finite_mask]
+    t_min = float(np.min(finite_t))
+    t_max = float(np.max(finite_t))
+    denom = max(t_max - t_min, 1e-8)
+    normalized = np.ones_like(thicknesses, dtype=np.float32)
+    normalized[finite_mask] = (thicknesses[finite_mask] - t_min) / denom
+    inverse = 1.0 - normalized
+    weights = DDM_THICKNESS_WEIGHT_MIN + (DDM_THICKNESS_WEIGHT_MAX - DDM_THICKNESS_WEIGHT_MIN) * np.power(inverse, DDM_THICKNESS_WEIGHT_POWER)
+    weights = np.where(finite_mask, weights, 1.0).astype(np.float32)
+    return weights
+
+
 def save_loss_csv(path: Path, epochs, losses) -> None:
     pd.DataFrame({
         "epoch": list(epochs),
@@ -675,12 +704,24 @@ def train_ddm(
     latent_init_train = encode_airfoils(bae_model, init_train_np, device=device)
     latent_test = encode_airfoils(bae_model, target_test_np, device=device)
     latent_init_test = encode_airfoils(bae_model, init_test_np, device=device)
+    train_sample_weights_np = compute_thickness_sample_weights(target_train_np) if DDM_USE_THICKNESS_SAMPLE_WEIGHTING else np.ones(len(target_train_np), dtype=np.float32)
+
+    if DDM_USE_THICKNESS_SAMPLE_WEIGHTING:
+        finite_weights = train_sample_weights_np[np.isfinite(train_sample_weights_np)]
+        if finite_weights.size > 0:
+            print(
+                "DDM thickness sample weighting active:",
+                f"min={float(np.min(finite_weights)):.3f},",
+                f"mean={float(np.mean(finite_weights)):.3f},",
+                f"max={float(np.max(finite_weights)):.3f}",
+            )
 
     dataset_train = TensorDataset(
         torch.from_numpy(latent_train.astype(np.float32)),
         torch.from_numpy(normalize_with_stats(np.asarray(alpha_train_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
         torch.from_numpy(normalize_with_stats(np.asarray(c_train_np, dtype=np.float32), PARAMS_MEAN_STD)),
         torch.from_numpy(latent_init_train.astype(np.float32)),
+        torch.from_numpy(train_sample_weights_np.astype(np.float32)),
     )
     dataset_test = TensorDataset(
         torch.from_numpy(latent_test.astype(np.float32)),

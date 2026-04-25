@@ -145,6 +145,14 @@ class DDM:
             return F.huber_loss(pred, target, delta=self.huber_delta)
         return F.mse_loss(pred, target)
 
+    def _base_loss_per_sample(self, pred, target):
+        reduction_dims = tuple(range(1, pred.ndim))
+        if self.loss_type == "huber":
+            loss = F.huber_loss(pred, target, delta=self.huber_delta, reduction="none")
+        else:
+            loss = F.mse_loss(pred, target, reduction="none")
+        return loss.mean(dim=reduction_dims) if reduction_dims else loss
+
     def _decode_latent(self, latent, target_latent=None):
         old_auto_batch = getattr(self.bae_model, "auto_batch", False)
         try:
@@ -335,7 +343,12 @@ class DDM:
             #take a training batch
             for batch in train_loader:
                 start_time = time.time()
-                x_target, alpha_target, cond, x_init = batch
+                if len(batch) == 5:
+                    x_target, alpha_target, cond, x_init, sample_weight = batch
+                    sample_weight = sample_weight.to(device).reshape(-1)
+                else:
+                    x_target, alpha_target, cond, x_init = batch
+                    sample_weight = None
                 x_target = x_target.to(device)
                 alpha_target = alpha_target.to(device)
                 cond = cond.to(device).float()
@@ -352,8 +365,13 @@ class DDM:
                 x_noise_pred, alpha_noise_pred = self.unet(x_noisy,alpha_noisy,cond,x_init,t,)
 
                 # compute loss
-                loss_x = self._base_loss(x_noise_pred, x_noise)
-                loss_aoa = self._base_loss(alpha_noise_pred, alpha_noise)
+                if sample_weight is None:
+                    loss_x = self._base_loss(x_noise_pred, x_noise)
+                    loss_aoa = self._base_loss(alpha_noise_pred, alpha_noise)
+                else:
+                    weight_norm = torch.clamp(sample_weight.mean(), min=1e-8)
+                    loss_x = (self._base_loss_per_sample(x_noise_pred, x_noise) * sample_weight).mean() / weight_norm
+                    loss_aoa = (self._base_loss_per_sample(alpha_noise_pred, alpha_noise) * sample_weight).mean() / weight_norm
                 reg_core = self._compute_reg_term(x_noisy, x_noise_pred, t, x_target)
                 reg_loss = self.reg_factor * reg_core
                 total_loss = self.weights[0] * loss_x + self.weights[1] * loss_aoa + reg_loss
