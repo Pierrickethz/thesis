@@ -68,7 +68,7 @@ FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
 #AE hyperparameters
-AE_N_CONTROL_POINTS = 36 #baseline setting; more stable downstream DDM behavior than 48 in current setup
+AE_N_CONTROL_POINTS = 48 #keep higher local shape capacity for sharper leading-edge behavior
 AE_N_DATA_POINTS = 192 #amount points in airfoils (true data)
 AE_CP_LAYERS = [384, 384, 384]
 AE_W_LAYERS = [384, 384, 384]
@@ -92,8 +92,10 @@ DDM_APPLY_REG = False
 DDM_REG_FACTOR = 10.0
 DDM_REG_EXP = 20
 DDM_PUNISH_TAIL_CROSSING = False
-DDM_GEOM_REG_WEIGHT = 0.01 #effective weight is scaled again by DDM_REG_FACTOR, so keep this mild
+DDM_GEOM_REG_WEIGHT = 0.0
 DDM_LOWER_SURFACE_WEIGHT = 1.0
+DDM_LEADING_EDGE_WEIGHT = 0.01
+DDM_LEADING_EDGE_FRAC = 0.08
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
 DDM_OPT_LR = 1e-3
@@ -705,6 +707,8 @@ def train_ddm(
         punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
         geom_reg_weight=DDM_GEOM_REG_WEIGHT,
         lower_surface_weight=DDM_LOWER_SURFACE_WEIGHT,
+        leading_edge_weight=DDM_LEADING_EDGE_WEIGHT,
+        leading_edge_frac=DDM_LEADING_EDGE_FRAC,
         loss_type=DDM_LOSS_TYPE,
         huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
