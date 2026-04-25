@@ -45,10 +45,6 @@ class DDM:
         punish_tail_crossing: bool = False,
         geom_reg_weight: float = 0.0,
         lower_surface_weight: float = 1.0,
-        leading_edge_weight: float = 0.0,
-        leading_edge_frac: float = 0.08,
-        trailing_edge_tangent_weight: float = 0.0,
-        trailing_edge_tangent_points: int = 4,
         loss_type: str = "mse",
         huber_delta: float = 1.0,
         opt_lr: float = 1e-3,
@@ -74,10 +70,6 @@ class DDM:
         self.punish_tail_crossing = punish_tail_crossing
         self.geom_reg_weight = geom_reg_weight
         self.lower_surface_weight = lower_surface_weight
-        self.leading_edge_weight = leading_edge_weight
-        self.leading_edge_frac = leading_edge_frac
-        self.trailing_edge_tangent_weight = trailing_edge_tangent_weight
-        self.trailing_edge_tangent_points = trailing_edge_tangent_points
         self.loss_type = loss_type
         self.huber_delta = huber_delta
         self.elapsed_time = 0.0
@@ -184,18 +176,12 @@ class DDM:
         return decoded, target_decoded
 
     def _compute_reg_term(self, x_noisy, x_noise_pred, t, x_target):
-        need_decode = (
-            self.apply_reg
-            or self.punish_tail_crossing
-            or self.geom_reg_weight > 0
-            or self.leading_edge_weight > 0
-            or self.trailing_edge_tangent_weight > 0
-        )
+        need_decode = self.apply_reg or self.punish_tail_crossing or self.geom_reg_weight > 0
         if not need_decode:
             return torch.tensor(0.0, device=x_noisy.device)
 
         x_denoised = self.sampler.schedule_x.diffusion_step_sample(x_noise_pred, x_noisy, t, x_noisy.device)
-        target_for_geom = x_target if (self.geom_reg_weight > 0 or self.leading_edge_weight > 0) else None
+        target_for_geom = x_target if self.geom_reg_weight > 0 else None
         x_decoded, target_decoded = self._decode_latent(x_denoised, target_for_geom)
 
         reg_term = torch.tensor(0.0, device=x_noisy.device)
@@ -227,55 +213,6 @@ class DDM:
             geom_denom = torch.clamp(geom_active.sum(), min=1.0)
             geom_term = (geom_per_sample.sum() / geom_denom)
             reg_term = reg_term + self.geom_reg_weight * geom_term
-
-        if self.leading_edge_weight > 0 and target_decoded is not None:
-            target_x = target_decoded[:, 0, :]
-            pred_x = x_decoded[:, 0, :]
-            chord_min = target_x.min(dim=1, keepdim=True).values
-            chord_max = target_x.max(dim=1, keepdim=True).values
-            chord = torch.clamp(chord_max - chord_min, min=1e-6)
-            le_cutoff = chord_min + self.leading_edge_frac * chord
-            le_mask = (target_x <= le_cutoff).float().unsqueeze(1)
-
-            # Only enforce local tip geometry late in the reverse process.
-            time_mask = (t < 0.10 * self.sampler.T).float().view(-1, 1, 1)
-            active_mask = le_mask * time_mask
-            active_count = torch.clamp(active_mask.sum(dim=(1, 2)), min=1.0)
-
-            xy_diff = F.huber_loss(x_decoded, target_decoded, delta=0.02, reduction="none")
-            x_focus = torch.where(
-                target_decoded[:, 0:1, :] <= le_cutoff.unsqueeze(1),
-                torch.full_like(target_decoded[:, 0:1, :], 2.0),
-                torch.ones_like(target_decoded[:, 0:1, :]),
-            )
-            le_weight_map = torch.cat([x_focus, torch.ones_like(x_focus)], dim=1)
-            le_loss_per_sample = ((xy_diff * le_weight_map * active_mask).sum(dim=(1, 2)) / active_count)
-            le_active = (active_mask.sum(dim=(1, 2)) > 0).float()
-            le_denom = torch.clamp(le_active.sum(), min=1.0)
-            le_term = le_loss_per_sample.sum() / le_denom
-            reg_term = reg_term + self.leading_edge_weight * le_term
-
-        if self.trailing_edge_tangent_weight > 0:
-            n_pts = int(max(2, min(self.trailing_edge_tangent_points, max(2, x_decoded.shape[2] // 16))))
-            te_mid = 0.5 * (x_decoded[:, :, 0] + x_decoded[:, :, -1])
-            upper_anchor = x_decoded[:, :, 1 : n_pts + 1].mean(dim=2)
-            lower_anchor = x_decoded[:, :, -(n_pts + 1) : -1].mean(dim=2)
-
-            # Tangents from both sides oriented toward the common trailing-edge midpoint.
-            upper_vec = te_mid - upper_anchor
-            lower_vec = te_mid - lower_anchor
-            upper_norm = torch.clamp(torch.linalg.vector_norm(upper_vec, dim=1, keepdim=True), min=1e-6)
-            lower_norm = torch.clamp(torch.linalg.vector_norm(lower_vec, dim=1, keepdim=True), min=1e-6)
-            upper_dir = upper_vec / upper_norm
-            lower_dir = lower_vec / lower_norm
-            te_cos = torch.sum(upper_dir * lower_dir, dim=1).clamp(-1.0, 1.0)
-
-            # Only enforce this near the end of reverse diffusion where geometry is meaningful.
-            te_active = (t < 0.10 * self.sampler.T).float()
-            te_loss_per_sample = (1.0 - te_cos) * te_active
-            te_denom = torch.clamp(te_active.sum(), min=1.0)
-            te_tangent_term = te_loss_per_sample.sum() / te_denom
-            reg_term = reg_term + self.trailing_edge_tangent_weight * te_tangent_term
 
         if self.punish_tail_crossing:
             lead_slice = int(x_decoded.shape[2] / 8)
