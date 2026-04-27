@@ -139,8 +139,17 @@ def plot_case_slice_reconstructions(
 
     x_tensor = torch.from_numpy(np.asarray(x_np, dtype=np.float32)).to(device)
     with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
         z = bae_model.encode(x_tensor, z_ae_mode=True, scale_input=True)
         recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
     recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
 
     fig, ax = plt.subplots(len(x_np), 2, figsize=(8.5, 2.6 * len(x_np)))
