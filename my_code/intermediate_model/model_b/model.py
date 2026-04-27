@@ -58,6 +58,11 @@ AE_STAT_INTERVAL = bezier_a.AE_STAT_INTERVAL
 AE_MODEL_SAVE_INTERVAL = bezier_a.AE_MODEL_SAVE_INTERVAL
 AE_W_MIN = bezier_a.AE_W_MIN
 AE_W_MULTIPLIER = 2.0
+AE_LOSS_CONFIG = {
+    "point_weight": 1.0,
+    "diff1_weight": 0.5,
+    "diff2_weight": 0.25,
+}
 
 STEP_COMPRESSION = 1
 MAX_INFERENCE_STEPS = 80
@@ -250,6 +255,7 @@ def train_ae(
         bezier_save_name=bezier_save_name,
         bae_stats_save_name=bae_stats_save_name,
         use_fourier_features=False,
+        loss_config=AE_LOSS_CONFIG,
     )
 
 

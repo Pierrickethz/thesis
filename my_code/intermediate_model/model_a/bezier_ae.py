@@ -301,6 +301,7 @@ class BAE(nn.Module):
         bezier_save_name="bezier_ae",
         bae_stats_save_name="bezier_ae_stats",
         use_fourier_features=False,
+        loss_config=None,
     ):
         video_dir = os.path.join("results", "videos", bezier_save_name)
         if not os.path.exists(video_dir):
@@ -366,7 +367,7 @@ class BAE(nn.Module):
                     y, pv, intvls, cp, w = self.forward(x)
 
                 # Calculate the loss
-                loss = loss_reg_fn(y, x, cp, w, reg_fac=reg_fac)
+                loss = loss_reg_fn(y, x, cp, w, reg_fac=reg_fac, loss_config=loss_config)
 
                 # Backward pass
                 loss.backward()
@@ -390,7 +391,10 @@ class BAE(nn.Module):
                     test_vals = test_vals.to(device)
                     test_inp = test_inp.to(device)
                     y0, pv0, intvls0, cp0, w0 = self(test_inp)
-                    test_loss = np.append(test_loss, [loss_reg_fn(y0, test_vals, cp0, w0, reg_fac=reg_fac).item()])
+                    test_loss = np.append(
+                        test_loss,
+                        [loss_reg_fn(y0, test_vals, cp0, w0, reg_fac=reg_fac, loss_config=loss_config).item()],
+                    )
                     # Simple mse without regularization
                     test_loss_mse = np.append(test_loss_mse, [loss_mse(y0, test_vals).item()])
                     self.change_auto_batch(False)
@@ -469,9 +473,38 @@ class BAE(nn.Module):
         }
 
 
-def loss_reg_fn(y, x, cp, w, reg_fac=0.001):
+def _sequence_diff_loss(y, x, order=1):
+    if order < 1:
+        raise ValueError("order must be >= 1")
+
+    y_diff = y
+    x_diff = x
+    for _ in range(order):
+        y_diff = y_diff[:, :, 1:] - y_diff[:, :, :-1]
+        x_diff = x_diff[:, :, 1:] - x_diff[:, :, :-1]
+
+    return F.mse_loss(y_diff, x_diff)
+
+
+def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
+    if loss_config is None:
+        loss_config = {}
+
+    point_weight = float(loss_config.get("point_weight", 1.0))
+    diff1_weight = float(loss_config.get("diff1_weight", 0.0))
+    diff2_weight = float(loss_config.get("diff2_weight", 0.0))
+
+    point_loss = F.mse_loss(y, x)
+    diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
+    diff2_loss = _sequence_diff_loss(y, x, order=2) if diff2_weight > 0.0 else torch.zeros((), device=y.device)
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
-    return F.mse_loss(y, x) + reg_fac * mean_reg  #regularization to encourage smoothness in control points
+
+    return (
+        point_weight * point_loss
+        + diff1_weight * diff1_loss
+        + diff2_weight * diff2_loss
+        + reg_fac * mean_reg
+    )
 
 
 def save_model_stats(epoch, cur_loss, test_loss, test_loss_mse, train_loss, stats_save_path):
