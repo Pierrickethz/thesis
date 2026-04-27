@@ -253,7 +253,7 @@ def train_ae(
     )
 
 
-def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
+def train_or_load_ae(bae_model, train_airfoils_np: np.ndarray, val_airfoils_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
         print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
@@ -272,22 +272,13 @@ def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
         bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
         ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False) if AE_STATS_PATH.exists() else {}
     else:
-        train_airfoils = np.concatenate(
-            [
-                np.asarray(train_traj["pair_curr_airfoils_np"], dtype=np.float32),
-                np.asarray(train_traj["pair_next_airfoils_np"], dtype=np.float32),
-            ],
-            axis=0,
-        )
-        val_airfoils = np.concatenate(
-            [
-                np.asarray(val_traj["pair_curr_airfoils_np"], dtype=np.float32),
-                np.asarray(val_traj["pair_next_airfoils_np"], dtype=np.float32),
-            ],
-            axis=0,
-        )
         print("Training Bezier Model B AE from scratch.")
-        train_ae(bae_model, train_airfoils, val_airfoils, device=device)
+        train_ae(
+            bae_model,
+            np.asarray(train_airfoils_np, dtype=np.float32),
+            np.asarray(val_airfoils_np, dtype=np.float32),
+            device=device,
+        )
         torch.save(bae_model.state_dict(), AE_STATE_PATH)
         internal_stats_path = Path("model_data") / "model_checkpoints" / "model_b_bezier_autoencoder_stats"
         ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False) if internal_stats_path.exists() else {}
@@ -775,8 +766,15 @@ def main(prepared):
     train_traj = prepared["train_trajectory"]
     val_traj = prepared["val_trajectory"]
     test_traj = prepared["test_trajectory"]
+    train_airfoils_np = np.asarray(prepared["airfoils_train_np"], dtype=np.float32)
+    val_airfoils_np = np.asarray(prepared["airfoils_val_np"], dtype=np.float32)
     bae_model = build_ae(device)
-    bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_traj, val_traj, device)
+    bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(
+        bae_model,
+        train_airfoils_np,
+        val_airfoils_np,
+        device,
+    )
 
     n_train = max(1, int(len(train_traj["pair_curr_airfoils_np"]) * float(TRAIN_FRACTION) / 100.0))
     for key in list(train_traj.keys()):

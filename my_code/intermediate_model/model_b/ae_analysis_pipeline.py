@@ -208,7 +208,7 @@ def summarize_train_slice_coverage() -> dict:
     all_slices = sorted(df_train["slice_num"].astype(int).unique().tolist())
     used_slices = sorted(set(used_slice_curr).union(set(used_slice_next)))
 
-    coverage_ratio = float(len(used_row_indices_np) / max(1, len(df_train)))
+    pair_coverage_ratio = float(len(used_row_indices_np) / max(1, len(df_train)))
     case_coverages = [
         float(per_case_used[case_num] / max(1, per_case_total[case_num]))
         for case_num in sorted(per_case_total.keys())
@@ -217,18 +217,23 @@ def summarize_train_slice_coverage() -> dict:
     return {
         "step_compression": int(model.STEP_COMPRESSION),
         "train_total_rows": int(len(df_train)),
-        "train_rows_used_by_ae_pairs": int(len(used_row_indices_np)),
-        "train_row_coverage_ratio": coverage_ratio,
+        "ae_training_rows_used": int(len(df_train)),
+        "ae_training_row_coverage_ratio": 1.0,
+        "pair_transition_rows_used": int(len(used_row_indices_np)),
+        "pair_transition_row_coverage_ratio": pair_coverage_ratio,
         "train_unique_case_count": int(df_train["case_num"].nunique()),
-        "train_used_unique_case_count": int(used_rows["case_num"].nunique()) if len(used_rows) else 0,
+        "ae_training_used_unique_case_count": int(df_train["case_num"].nunique()),
+        "pair_transition_used_unique_case_count": int(used_rows["case_num"].nunique()) if len(used_rows) else 0,
         "all_unique_slices": [int(s) for s in all_slices],
-        "used_unique_slices": [int(s) for s in used_slices],
+        "ae_training_used_unique_slices": [int(s) for s in all_slices],
+        "pair_transition_used_unique_slices": [int(s) for s in used_slices],
         "num_all_unique_slices": int(len(all_slices)),
-        "num_used_unique_slices": int(len(used_slices)),
-        "per_case_slice_coverage_mean": float(np.mean(case_coverages)) if case_coverages else 0.0,
-        "per_case_slice_coverage_min": float(np.min(case_coverages)) if case_coverages else 0.0,
-        "per_case_slice_coverage_max": float(np.max(case_coverages)) if case_coverages else 0.0,
-        "note": "AE training uses the union of pair_curr and pair_next airfoils from valid slice-to-slice transitions.",
+        "num_ae_training_used_unique_slices": int(len(all_slices)),
+        "num_pair_transition_used_unique_slices": int(len(used_slices)),
+        "pair_transition_per_case_slice_coverage_mean": float(np.mean(case_coverages)) if case_coverages else 0.0,
+        "pair_transition_per_case_slice_coverage_min": float(np.min(case_coverages)) if case_coverages else 0.0,
+        "pair_transition_per_case_slice_coverage_max": float(np.max(case_coverages)) if case_coverages else 0.0,
+        "note": "AE training now uses the full train split; pair-transition coverage is reported separately for the DDM trajectory construction.",
     }
 
 
@@ -252,24 +257,10 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
         return bae_model, ae_stats, True, ae_test_state_path
 
     print("No AE_test checkpoint found. Training a fresh Bezier Model B AE for analysis without writing to model_data.")
-    train_airfoils = np.concatenate(
-        [
-            np.asarray(prepared["train_trajectory"]["pair_curr_airfoils_np"], dtype=np.float32),
-            np.asarray(prepared["train_trajectory"]["pair_next_airfoils_np"], dtype=np.float32),
-        ],
-        axis=0,
-    )
-    val_airfoils = np.concatenate(
-        [
-            np.asarray(prepared["val_trajectory"]["pair_curr_airfoils_np"], dtype=np.float32),
-            np.asarray(prepared["val_trajectory"]["pair_next_airfoils_np"], dtype=np.float32),
-        ],
-        axis=0,
-    )
     ae_stats = model.train_ae(
         bae_model,
-        train_airfoils,
-        val_airfoils,
+        np.asarray(prepared["airfoils_train_np"], dtype=np.float32),
+        np.asarray(prepared["airfoils_val_np"], dtype=np.float32),
         device=device,
         save_autoencoder=False,
         bezier_save_name="ae_test_unused",
