@@ -222,8 +222,17 @@ def plot_bezier_autoencoder_reconstructions(
     indices = rng.choice(len(x_batch), size=n, replace=False)
     x_tensor = torch.from_numpy(np.asarray(x_batch[indices], dtype=np.float32)).to(device)
     with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
         z = bae_model.encode(x_tensor, z_ae_mode=True, scale_input=True)
         recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
     recon_np = recon_xy.detach().cpu().numpy()
 
     fig, ax = plt.subplots(n, 2, figsize=(8, 2.4 * n))
