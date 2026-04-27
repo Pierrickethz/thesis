@@ -175,45 +175,83 @@ def build_ae_analysis_splits(prepared: dict) -> dict:
     }
 
 
+def summarize_train_slice_coverage() -> dict:
+    df_train, _, _ = pd.read_pickle(data_pipeline.data_dir_b / "train_test_val.pkl")
+    df_train = df_train.reset_index(drop=True).copy()
+    df_train["_row_idx"] = np.arange(len(df_train), dtype=np.int64)
+
+    used_row_indices = []
+    used_slice_curr = []
+    used_slice_next = []
+    per_case_total = {}
+    per_case_used = {}
+
+    for case_num, case_df in df_train.groupby("case_num", sort=True):
+        case_df = case_df.sort_values("slice_num")
+        slice_to_row = {int(row["slice_num"]): int(row["_row_idx"]) for _, row in case_df.iterrows()}
+        slices = sorted(slice_to_row.keys())
+        per_case_total[int(case_num)] = len(slices)
+
+        used_slices_case = set()
+        for slice_curr in slices:
+            slice_next = slice_curr + model.STEP_COMPRESSION
+            if slice_next in slice_to_row:
+                used_row_indices.extend([slice_to_row[slice_curr], slice_to_row[slice_next]])
+                used_slice_curr.append(int(slice_curr))
+                used_slice_next.append(int(slice_next))
+                used_slices_case.add(int(slice_curr))
+                used_slices_case.add(int(slice_next))
+        per_case_used[int(case_num)] = len(used_slices_case)
+
+    used_row_indices_np = np.asarray(sorted(set(used_row_indices)), dtype=np.int64)
+    used_rows = df_train.loc[used_row_indices_np] if len(used_row_indices_np) else df_train.iloc[0:0]
+    all_slices = sorted(df_train["slice_num"].astype(int).unique().tolist())
+    used_slices = sorted(set(used_slice_curr).union(set(used_slice_next)))
+
+    coverage_ratio = float(len(used_row_indices_np) / max(1, len(df_train)))
+    case_coverages = [
+        float(per_case_used[case_num] / max(1, per_case_total[case_num]))
+        for case_num in sorted(per_case_total.keys())
+    ]
+
+    return {
+        "step_compression": int(model.STEP_COMPRESSION),
+        "train_total_rows": int(len(df_train)),
+        "train_rows_used_by_ae_pairs": int(len(used_row_indices_np)),
+        "train_row_coverage_ratio": coverage_ratio,
+        "train_unique_case_count": int(df_train["case_num"].nunique()),
+        "train_used_unique_case_count": int(used_rows["case_num"].nunique()) if len(used_rows) else 0,
+        "all_unique_slices": [int(s) for s in all_slices],
+        "used_unique_slices": [int(s) for s in used_slices],
+        "num_all_unique_slices": int(len(all_slices)),
+        "num_used_unique_slices": int(len(used_slices)),
+        "per_case_slice_coverage_mean": float(np.mean(case_coverages)) if case_coverages else 0.0,
+        "per_case_slice_coverage_min": float(np.min(case_coverages)) if case_coverages else 0.0,
+        "per_case_slice_coverage_max": float(np.max(case_coverages)) if case_coverages else 0.0,
+        "note": "AE training uses the union of pair_curr and pair_next airfoils from valid slice-to-slice transitions.",
+    }
+
+
 def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output_dir: Path):
     ae_test_checkpoint = ensure_dir(output_dir / "checkpoint_ae")
     ae_test_state_path = ae_test_checkpoint / "ae_state_dict.pt"
     ae_test_stats_path = ae_test_checkpoint / "ae_stats.json"
 
-    candidate_checkpoints = [
-        model.AE_STATE_PATH,
-        model.MODEL_A_AE_STATE_PATH,
-    ]
-    candidate_stats = [
-        model.AE_STATS_PATH,
-        model.MODEL_A_AE_STATS_PATH,
-    ]
-
-    checkpoint_path = None
-    stats_path = None
-    for cp_path, st_path in zip(candidate_checkpoints, candidate_stats):
-        if Path(cp_path).exists():
-            checkpoint_path = Path(cp_path)
-            stats_path = Path(st_path) if Path(st_path).exists() else None
-            break
-
-    if checkpoint_path is not None:
-        print(f"Loading Bezier Model B AE for analysis from: {checkpoint_path}")
-        bae_model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=False))
+    if ae_test_state_path.exists():
+        print(f"Loading Bezier Model B AE analysis checkpoint from: {ae_test_state_path}")
+        bae_model.load_state_dict(torch.load(ae_test_state_path, map_location=device, weights_only=False))
         ae_stats = {}
-        if stats_path is not None:
+        if ae_test_stats_path.exists():
             try:
-                ae_stats = torch.load(stats_path, map_location="cpu", weights_only=False)
+                ae_stats = json.loads(ae_test_stats_path.read_text(encoding="utf-8"))
             except Exception:
                 ae_stats = {}
-        torch.save(bae_model.state_dict(), ae_test_state_path)
-        save_json(_serialize_stats(ae_stats), ae_test_stats_path)
         for param in bae_model.parameters():
             param.requires_grad_(False)
         bae_model.eval()
-        return bae_model, ae_stats, True, checkpoint_path
+        return bae_model, ae_stats, True, ae_test_state_path
 
-    print("No existing AE checkpoint found. Training Bezier Model B AE for analysis without writing to model_data.")
+    print("No AE_test checkpoint found. Training a fresh Bezier Model B AE for analysis without writing to model_data.")
     train_airfoils = np.concatenate(
         [
             np.asarray(prepared["train_trajectory"]["pair_curr_airfoils_np"], dtype=np.float32),
@@ -265,6 +303,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     train_metrics = evaluate_bezier_autoencoder(bae_model, splits["train_np"], device=device)
     val_metrics = evaluate_bezier_autoencoder(bae_model, splits["val_np"], device=device)
     test_metrics = evaluate_bezier_autoencoder(bae_model, splits["test_np"], device=device)
+    train_slice_coverage = summarize_train_slice_coverage()
 
     selected_indices = _default_selected_indices(len(splits["test_np"]))
     plot_bezier_autoencoder_reconstructions(
@@ -318,6 +357,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
             "test_metrics": test_metrics,
+            "train_slice_coverage": train_slice_coverage,
             "slice_plot_case_index": 3,
             "slice_plot_case_num": int(case_num),
             "slice_plot_requested_slices": [1, 3, 4, 5, 6],
