@@ -460,6 +460,14 @@ class BAE(nn.Module):
             cur_loss = test_loss[-1]
             save_model_stats(epoch, cur_loss, test_loss, test_loss_mse, train_loss, bae_stats_save_path)
 
+        return {
+            "epoch": int(epoch),
+            "cur_loss": float(cur_loss if np.isscalar(cur_loss) else np.asarray(cur_loss).reshape(-1)[0]),
+            "test_loss": np.asarray(test_loss, dtype=np.float32),
+            "train_loss": np.asarray(train_loss, dtype=np.float32),
+            "test_loss_mse": np.asarray(test_loss_mse, dtype=np.float32),
+        }
+
 
 def loss_reg_fn(y, x, cp, w, reg_fac=0.001):
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()

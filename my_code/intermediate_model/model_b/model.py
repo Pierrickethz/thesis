@@ -221,15 +221,23 @@ def build_ae(device: str):
     return ae
 
 
-def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -> None:
+def train_ae(
+    bae_model,
+    train_np: np.ndarray,
+    val_np: np.ndarray,
+    device: str,
+    save_autoencoder: bool = True,
+    bezier_save_name: str = "model_b_bezier_autoencoder",
+    bae_stats_save_name: str = "model_b_bezier_autoencoder_stats",
+):
     bezier_train = torch.tensor(bezier_a.normalize_xy(train_np), dtype=torch.float32)
     bezier_val = torch.tensor(bezier_a.normalize_xy(val_np), dtype=torch.float32)
-    bae_model.train_bae(
+    return bae_model.train_bae(
         bezier_train,
         bezier_val,
         device,
         bae_stats=None,
-        save_autoencoder=True,
+        save_autoencoder=save_autoencoder,
         n_epochs=AE_EPOCHS,
         batch_size=AE_BATCH_SIZE,
         lr_init=AE_LR_INIT,
@@ -239,11 +247,10 @@ def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -
         model_save_interval=AE_MODEL_SAVE_INTERVAL,
         stat_interval=AE_STAT_INTERVAL,
         animate_bezier=False,
-        bezier_save_name="model_b_bezier_autoencoder",
-        bae_stats_save_name="model_b_bezier_autoencoder_stats",
+        bezier_save_name=bezier_save_name,
+        bae_stats_save_name=bae_stats_save_name,
         use_fourier_features=False,
     )
-    bae_model.eval()
 
 
 def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
