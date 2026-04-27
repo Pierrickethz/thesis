@@ -16,11 +16,18 @@ try:
     if __package__:
         from . import model
         from . import pipeline as data_pipeline
-        from ..model_a.model import evaluate_bezier_autoencoder
+        from ..model_a.model import (
+            as_list,
+            evaluate_bezier_autoencoder,
+            plateau_summary,
+            save_loss_csv,
+        )
         from ..model_a.plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
             plot_bezier_target_control_points,
             plot_bezier_test_samples,
+            smooth_train_test_loss_plot,
+            train_test_loss_plot,
         )
     else:
         raise ImportError
@@ -40,11 +47,18 @@ except Exception:
     assert pipeline_spec.loader is not None
     pipeline_spec.loader.exec_module(data_pipeline)
 
-    from model_a.model import evaluate_bezier_autoencoder
+    from model_a.model import (
+        as_list,
+        evaluate_bezier_autoencoder,
+        plateau_summary,
+        save_loss_csv,
+    )
     from model_a.plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_target_control_points,
         plot_bezier_test_samples,
+        smooth_train_test_loss_plot,
+        train_test_loss_plot,
     )
 
 
@@ -281,6 +295,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     output_dir = ensure_dir(Path(model.OUTPUT_DIR) if model.OUTPUT_DIR else (data_pipeline.local_root / AE_TEST_DIRNAME))
     plot_dir = ensure_dir(output_dir / "plots")
     metrics_dir = ensure_dir(output_dir / "metrics")
+    csv_dir = ensure_dir(metrics_dir / "csv")
 
     splits = build_ae_analysis_splits(prepared)
     bae_model = model.build_ae(device)
@@ -295,6 +310,41 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     val_metrics = evaluate_bezier_autoencoder(bae_model, splits["val_np"], device=device)
     test_metrics = evaluate_bezier_autoencoder(bae_model, splits["test_np"], device=device)
     train_slice_coverage = summarize_train_slice_coverage()
+    ae_train_loss = as_list(ae_stats.get("train_loss", []))
+    ae_test_loss = as_list(ae_stats.get("test_loss", []))
+    ae_train_epochs = [int(i * model.AE_STAT_INTERVAL) for i in range(len(ae_train_loss))]
+    ae_test_epochs = [int(i * model.AE_STAT_INTERVAL) for i in range(len(ae_test_loss))]
+
+    if ae_train_loss:
+        save_loss_csv(csv_dir / "train_loss_ae.csv", ae_train_epochs, ae_train_loss)
+    if ae_test_loss:
+        save_loss_csv(csv_dir / "test_loss_ae.csv", ae_test_epochs, ae_test_loss)
+
+    if ae_train_loss and ae_test_loss:
+        max_loss = max(max(ae_train_loss), max(ae_test_loss))
+        y_max = float(max(0.002, min(0.02, max_loss * 1.1)))
+        train_test_loss_plot(
+            csv_dir / "train_loss_ae.csv",
+            csv_dir / "test_loss_ae.csv",
+            metrics_dir / "train_test_loss_plot_ae.png",
+            title="Model B AE Train vs Val Loss",
+            y_max=y_max,
+        )
+        smooth_train_test_loss_plot(
+            csv_dir / "train_loss_ae.csv",
+            csv_dir / "test_loss_ae.csv",
+            metrics_dir / "train_test_loss_plot_ae_smooth.png",
+            title="Model B AE Smoothed Train vs Val Loss",
+            y_max=y_max,
+            window=200,
+        )
+
+    ae_plateau = plateau_summary(
+        ae_train_epochs,
+        ae_train_loss,
+        smooth_window=200,
+        future_window=200,
+    )
 
     selected_indices = _default_selected_indices(len(splits["test_np"]))
     plot_bezier_autoencoder_reconstructions(
@@ -340,15 +390,22 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         "AE": {
             "model": model.MODEL_ALIAS,
             "shared_from": model.SHARED_AE_SOURCE_ALIAS,
-            "shared_model_a_ae": True,
+            "shared_model_a_ae": False,
             "checkpoint": str(ae_checkpoint_path),
             "ae_test_dir": str(output_dir),
             "loaded_from_checkpoint": bool(ae_loaded_from_checkpoint),
             "history": _serialize_stats(ae_stats),
+            "plateau": ae_plateau,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
             "test_metrics": test_metrics,
             "train_slice_coverage": train_slice_coverage,
+            "loss_history_files": {
+                "train_loss_csv": "metrics/csv/train_loss_ae.csv",
+                "test_loss_csv": "metrics/csv/test_loss_ae.csv",
+                "train_vs_val_loss_plot": "metrics/train_test_loss_plot_ae.png",
+                "smooth_train_vs_val_loss_plot": "metrics/train_test_loss_plot_ae_smooth.png",
+            },
             "slice_plot_case_index": 3,
             "slice_plot_case_num": int(case_num),
             "slice_plot_requested_slices": [1, 3, 4, 5, 6],
