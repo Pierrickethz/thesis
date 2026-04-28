@@ -272,19 +272,27 @@ def plot_case_slice_control_point_overlay(
             pass
 
     cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    w_np = w.detach().cpu().numpy().astype(np.float32)
     recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
     cp_np[:, 0, :] = cp_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
     cp_np[:, 1, :] = cp_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
     recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
     recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
 
+    w_min = float(np.min(w_np))
+    w_max = float(np.max(w_np))
+    if abs(w_max - w_min) < 1e-8:
+        w_max = w_min + 1e-8
+
     fig, ax = plt.subplots(len(x_np), 1, figsize=(8.4, 2.9 * len(x_np)))
     if len(x_np) == 1:
         ax = np.asarray([ax])
 
+    point_scatter = None
     for row, slice_num in enumerate(slices):
         true_xy = np.asarray(x_np[row], dtype=np.float32)
         learned_cp = cp_np[row]
+        learned_w = w_np[row, 0]
         recon_xy_row = recon_np[row]
 
         ax[row].plot(true_xy[0], true_xy[1], color="black", linewidth=1.5, label="true contour")
@@ -297,7 +305,18 @@ def plot_case_slice_control_point_overlay(
             alpha=0.9,
             label="control polygon",
         )
-        ax[row].scatter(learned_cp[0], learned_cp[1], color="#ff7f0e", s=18, zorder=3, label="control points")
+        point_scatter = ax[row].scatter(
+            learned_cp[0],
+            learned_cp[1],
+            c=learned_w,
+            cmap="YlOrRd",
+            vmin=w_min,
+            vmax=w_max,
+            s=22,
+            edgecolors="none",
+            zorder=3,
+            label="control points (weight-colored)",
+        )
         ax[row].set_xlim(-0.02, 1.02)
         ax[row].set_ylim(-0.18, 0.18)
         ax[row].set_aspect("equal")
@@ -313,6 +332,11 @@ def plot_case_slice_control_point_overlay(
                 frameon=True,
                 fontsize=8,
             )
+
+    if point_scatter is not None:
+        cbar = fig.colorbar(point_scatter, ax=ax, fraction=0.025, pad=0.02)
+        cbar.set_label("control point weight", fontsize=8)
+        cbar.ax.tick_params(labelsize=8)
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=220)
