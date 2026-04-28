@@ -93,10 +93,10 @@ class BAE(nn.Module):
         self.tip_shoulder_dy_min = max(1e-4, 0.0012 * scale_y)
         self.tip_shoulder_dx_gap = max(1e-4, 0.0045 * scale_x)
         self.tip_shoulder_dy_gap = max(1e-4, 0.0018 * scale_y)
-        self.tip_shoulder_dx1_max = max(self.tip_shoulder_dx_min, 0.0035 * scale_x)
+        self.tip_shoulder_dx1_max = max(self.tip_shoulder_dx_min, 0.0025 * scale_x)
         self.tip_shoulder_dx2_max = max(self.tip_shoulder_dx1_max + self.tip_shoulder_dx_gap, 0.0085 * scale_x)
         self.tip_shoulder_dx3_max = max(self.tip_shoulder_dx2_max + self.tip_shoulder_dx_gap, 0.0135 * scale_x)
-        self.tip_shoulder_dy1_max = max(self.tip_shoulder_dy_min, 0.0060 * scale_y)
+        self.tip_shoulder_dy1_max = max(self.tip_shoulder_dy_min, 0.0040 * scale_y)
         self.tip_shoulder_dy2_max = max(self.tip_shoulder_dy1_max + self.tip_shoulder_dy_gap, 0.0135 * scale_y)
         self.tip_shoulder_dy3_max = max(self.tip_shoulder_dy2_max + self.tip_shoulder_dy_gap, 0.0210 * scale_y)
 
