@@ -154,6 +154,8 @@ def main():
         model.DATA_DIR = str(data_dir_a)
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
+        model.LOADING_AE = False
+        model.LOADING_DDM = False
         model.SEED = seed
         model.BATCH_SIZE = batch_size
         model.main(prepared_a)

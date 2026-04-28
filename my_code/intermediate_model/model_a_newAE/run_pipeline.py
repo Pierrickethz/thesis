@@ -18,11 +18,13 @@ fractions = [100]
 def main():
     prepared_a = pipeline.prepare_data_a()
     for fraction in fractions:
-        print(f"\nRunning model_a fraction {fraction}%")
+        print(f"\nRunning model_a_newAE fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.DEVICE = "auto"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
+        model.LOADING_AE = False
+        model.LOADING_DDM = False
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
         model.main(prepared_a)
