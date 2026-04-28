@@ -61,6 +61,7 @@ AE_STAT_INTERVAL = bezier_a.AE_STAT_INTERVAL
 AE_MODEL_SAVE_INTERVAL = bezier_a.AE_MODEL_SAVE_INTERVAL
 AE_W_MIN = bezier_a.AE_W_MIN
 AE_W_MULTIPLIER = 2.0
+AE_FREE_W_MULTIPLIER = 3.0
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
@@ -233,6 +234,7 @@ def build_ae(device: str):
         unrestricted=AE_UNRESTRICTED,
         tip_structure=AE_TIP_STRATEGY,
         w_multiplier=AE_W_MULTIPLIER,
+        free_w_multiplier=AE_FREE_W_MULTIPLIER,
         w_min=AE_W_MIN,
         x_scaler=bezier_a.AE_X_SCALER,
         y_scaler=bezier_a.AE_Y_SCALER,

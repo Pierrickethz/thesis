@@ -50,6 +50,7 @@ class BAE(nn.Module):
         batch_size=1,
         auto_batch=False,
         w_multiplier=2,
+        free_w_multiplier=None,
         w_min=0.1,
         cpx_bound=[-0.75, 1.00],
         cpy_bound=[-0.75, 0.75],
@@ -77,6 +78,7 @@ class BAE(nn.Module):
         self.cpx_bound = cpx_bound
         self.cpy_bound = cpy_bound
         self.w_multiplier = w_multiplier
+        self.free_w_multiplier = w_multiplier if free_w_multiplier is None else free_w_multiplier
         self.w_min = w_min
         self.learn_weights = learn_weights
 
@@ -340,7 +342,7 @@ class BAE(nn.Module):
         cp = z[:, 1:, :]
         if normalized_data:
             cp = self.cp_transform(cp)
-            w = ((w + 1) / 2) * (self.w_multiplier - self.w_min) + self.w_min
+            w = ((w + 1) / 2) * (self.free_w_multiplier - self.w_min) + self.w_min
 
         if z_ae_mode and not self.unrestricted and cp.shape[2] != self.n_control_points:
             cp = self._augment_restricted_cp(cp)
@@ -383,12 +385,12 @@ class BAE(nn.Module):
         if self.learn_weights:
             pass
 
-        w = w * self.w_multiplier
+        w = w * self.free_w_multiplier
         if self.unrestricted:
             w = w.view(-1, 1, self.n_control_points)
         else:
             w = w.view(-1, 1, self.n_control_points - self.restricted_free_w)
-        w = torch.clamp(w, self.w_min, self.w_multiplier)
+        w = torch.clamp(w, self.w_min, self.free_w_multiplier)
         w_raw = w
 
         if not self.unrestricted:
@@ -400,14 +402,14 @@ class BAE(nn.Module):
             if full_latent_hard:
                 if normalize_output:
                     cp_ae = self.cp_inverse_transform(cp)
-                    w_ae = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                    w_ae = 2 * (w - self.w_min) / (self.free_w_multiplier - self.w_min) - 1
                 else:
                     cp_ae = cp
                     w_ae = w
             else:
                 if normalize_output:
                     cp_ae = cp_raw
-                    w_ae = 2 * (w_raw - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                    w_ae = 2 * (w_raw - self.w_min) / (self.free_w_multiplier - self.w_min) - 1
                 else:
                     cp_ae = self.cp_transform(cp_raw)
                     w_ae = w_raw
@@ -416,7 +418,7 @@ class BAE(nn.Module):
 
         if return_z:
             if normalize_output:
-                w_out = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                w_out = 2 * (w - self.w_min) / (self.free_w_multiplier - self.w_min) - 1
                 cp_out = self.cp_inverse_transform(cp)
                 z = torch.cat([w_out, cp_out], dim=1)
             else:
