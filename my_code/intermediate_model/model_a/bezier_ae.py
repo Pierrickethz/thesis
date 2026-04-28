@@ -91,14 +91,14 @@ class BAE(nn.Module):
         self.tip_shoulder_dx_min = max(1e-4, 0.0015 * scale_x)
         self.tip_shoulder_dx_max = max(self.tip_shoulder_dx_min, 0.009 * scale_x)
         self.tip_shoulder_dy_min = max(1e-4, 0.0012 * scale_y)
-        self.tip_shoulder_dx_gap = max(1e-4, 0.0025 * scale_x)
-        self.tip_shoulder_dy_gap = max(1e-4, 0.0010 * scale_y)
+        self.tip_shoulder_dx_gap = max(1e-4, 0.0045 * scale_x)
+        self.tip_shoulder_dy_gap = max(1e-4, 0.0018 * scale_y)
         self.tip_shoulder_dx1_max = max(self.tip_shoulder_dx_min, 0.0035 * scale_x)
-        self.tip_shoulder_dx2_max = max(self.tip_shoulder_dx1_max + self.tip_shoulder_dx_gap, 0.0070 * scale_x)
-        self.tip_shoulder_dx3_max = max(self.tip_shoulder_dx2_max + self.tip_shoulder_dx_gap, 0.0105 * scale_x)
+        self.tip_shoulder_dx2_max = max(self.tip_shoulder_dx1_max + self.tip_shoulder_dx_gap, 0.0085 * scale_x)
+        self.tip_shoulder_dx3_max = max(self.tip_shoulder_dx2_max + self.tip_shoulder_dx_gap, 0.0135 * scale_x)
         self.tip_shoulder_dy1_max = max(self.tip_shoulder_dy_min, 0.0060 * scale_y)
-        self.tip_shoulder_dy2_max = max(self.tip_shoulder_dy1_max + self.tip_shoulder_dy_gap, 0.0110 * scale_y)
-        self.tip_shoulder_dy3_max = max(self.tip_shoulder_dy2_max + self.tip_shoulder_dy_gap, 0.0160 * scale_y)
+        self.tip_shoulder_dy2_max = max(self.tip_shoulder_dy1_max + self.tip_shoulder_dy_gap, 0.0135 * scale_y)
+        self.tip_shoulder_dy3_max = max(self.tip_shoulder_dy2_max + self.tip_shoulder_dy_gap, 0.0210 * scale_y)
 
         base_intvls_init = torch.ones((1, n_data_points), requires_grad=False) * (1.0 / (n_data_points - 1))
         base_intvls_init[0, 0] = 0
@@ -638,6 +638,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_sharpness_weight = float(loss_config.get("tip_sharpness_weight", 0.0))
     tip_weight_boost_weight = float(loss_config.get("tip_weight_boost_weight", 0.0))
     tip_weight_target = float(loss_config.get("tip_weight_target", 1.5))
+    tip_weight_targets_hard = loss_config.get("tip_weight_targets_hard")
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -674,7 +675,13 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     )
     if tip_weight_boost_weight > 0.0:
         tip_zone_w = torch.cat([w[:, :, idx : idx + 1] for idx in tip_zone_weight_idxs], dim=2)
-        tip_weight_boost_loss = F.mse_loss(tip_zone_w, torch.full_like(tip_zone_w, tip_weight_target))
+        if tip_structure == "hard":
+            if tip_weight_targets_hard is None:
+                tip_weight_targets_hard = [0.65, 1.10, 1.85, 1.85, 1.10, 0.65]
+            target = torch.tensor(tip_weight_targets_hard, device=w.device, dtype=w.dtype).view(1, 1, -1).expand_as(tip_zone_w)
+            tip_weight_boost_loss = F.mse_loss(tip_zone_w, target)
+        else:
+            tip_weight_boost_loss = F.mse_loss(tip_zone_w, torch.full_like(tip_zone_w, tip_weight_target))
     else:
         tip_weight_boost_loss = torch.zeros((), device=y.device)
 

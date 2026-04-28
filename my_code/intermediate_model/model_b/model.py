@@ -71,6 +71,7 @@ AE_LOSS_CONFIG = {
     "tip_sharpness_weight": 0.02,
     "tip_weight_boost_weight": 0.08,
     "tip_weight_target": 1.6,
+    "tip_weight_targets_hard": [0.65, 1.10, 1.85, 1.85, 1.10, 0.65],
 }
 
 STEP_COMPRESSION = 1
