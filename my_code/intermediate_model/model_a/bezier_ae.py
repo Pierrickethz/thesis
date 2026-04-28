@@ -664,6 +664,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_weight_target = float(loss_config.get("tip_weight_target", 1.5))
     tip_weight_targets_hard = loss_config.get("tip_weight_targets_hard")
     tip_point_enforce_weight = float(loss_config.get("tip_point_enforce_weight", 0.0))
+    tip_weight_symmetry_weight = float(loss_config.get("tip_weight_symmetry_weight", 0.0))
+    tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -718,6 +720,34 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
             tip_weight_boost_loss = F.mse_loss(tip_zone_w, torch.full_like(tip_zone_w, tip_weight_target))
     else:
         tip_weight_boost_loss = torch.zeros((), device=y.device)
+        tip_zone_w = None
+
+    if tip_structure == "hard" and tip_zone_w is not None:
+        upper3, upper2, upper1, lower1, lower2, lower3 = [tip_zone_w[:, :, i : i + 1] for i in range(6)]
+        if tip_weight_symmetry_weight > 0.0:
+            tip_weight_symmetry_loss = (
+                F.mse_loss(upper1, lower1) + F.mse_loss(upper2, lower2) + F.mse_loss(upper3, lower3)
+            ) / 3.0
+        else:
+            tip_weight_symmetry_loss = torch.zeros((), device=y.device)
+
+        if tip_weight_order_weight > 0.0:
+            zeros = torch.zeros_like(upper1)
+            tip_weight_order_loss = (
+                F.relu(upper2 - upper1).mean()
+                + F.relu(upper3 - upper2).mean()
+                + F.relu(lower2 - lower1).mean()
+                + F.relu(lower3 - lower2).mean()
+                + F.relu(zeros + 0.15 - (upper1 - upper2)).mean()
+                + F.relu(zeros + 0.15 - (upper2 - upper3)).mean()
+                + F.relu(zeros + 0.15 - (lower1 - lower2)).mean()
+                + F.relu(zeros + 0.15 - (lower2 - lower3)).mean()
+            ) / 8.0
+        else:
+            tip_weight_order_loss = torch.zeros((), device=y.device)
+    else:
+        tip_weight_symmetry_loss = torch.zeros((), device=y.device)
+        tip_weight_order_loss = torch.zeros((), device=y.device)
 
     return (
         point_weight * point_loss
@@ -729,6 +759,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_sharpness_weight * tip_sharpness_loss
         + tip_point_enforce_weight * tip_point_enforce_loss
         + tip_weight_boost_weight * tip_weight_boost_loss
+        + tip_weight_symmetry_weight * tip_weight_symmetry_loss
+        + tip_weight_order_weight * tip_weight_order_loss
     )
 
 
