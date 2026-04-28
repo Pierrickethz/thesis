@@ -644,6 +644,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_weight_target = float(loss_config.get("tip_weight_target", 1.5))
     tip_weight_targets_hard = loss_config.get("tip_weight_targets_hard")
     tip_point_enforce_weight = float(loss_config.get("tip_point_enforce_weight", 0.0))
+    tip_side_point_enforce_weight = float(loss_config.get("tip_side_point_enforce_weight", 0.0))
     tip_weight_symmetry_weight = float(loss_config.get("tip_weight_symmetry_weight", 0.0))
     tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
 
@@ -689,6 +690,23 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_point_enforce_loss = F.mse_loss(y_tip, x_tip)
     else:
         tip_point_enforce_loss = torch.zeros((), device=y.device)
+
+    if tip_structure == "hard" and tip_side_point_enforce_weight > 0.0:
+        x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
+        upper_true_idx = torch.clamp(x_tip_idx - 3, min=0)
+        lower_true_idx = torch.clamp(x_tip_idx + 3, max=x.shape[2] - 1)
+        x_upper = x[torch.arange(x.shape[0], device=x.device), :, upper_true_idx]
+        x_lower = x[torch.arange(x.shape[0], device=x.device), :, lower_true_idx]
+
+        upper_dist = ((y.transpose(1, 2) - x_upper.unsqueeze(1)) ** 2).sum(dim=2)
+        lower_dist = ((y.transpose(1, 2) - x_lower.unsqueeze(1)) ** 2).sum(dim=2)
+        y_upper_idx = torch.argmin(upper_dist, dim=1)
+        y_lower_idx = torch.argmin(lower_dist, dim=1)
+        y_upper = y[torch.arange(y.shape[0], device=y.device), :, y_upper_idx]
+        y_lower = y[torch.arange(y.shape[0], device=y.device), :, y_lower_idx]
+        tip_side_point_enforce_loss = 0.5 * (F.mse_loss(y_upper, x_upper) + F.mse_loss(y_lower, x_lower))
+    else:
+        tip_side_point_enforce_loss = torch.zeros((), device=y.device)
     if tip_weight_boost_weight > 0.0:
         tip_zone_w = torch.cat([w[:, :, idx : idx + 1] for idx in tip_zone_weight_idxs], dim=2)
         if tip_structure == "hard":
@@ -722,6 +740,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_y_symmetry_weight * tip_y_symmetry_loss
         + tip_sharpness_weight * tip_sharpness_loss
         + tip_point_enforce_weight * tip_point_enforce_loss
+        + tip_side_point_enforce_weight * tip_side_point_enforce_loss
         + tip_weight_boost_weight * tip_weight_boost_loss
         + tip_weight_symmetry_weight * tip_weight_symmetry_loss
         + tip_weight_order_weight * tip_weight_order_loss

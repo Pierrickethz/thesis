@@ -70,6 +70,7 @@ AE_LOSS_CONFIG = {
     "tip_y_symmetry_weight": 0.05,
     "tip_sharpness_weight": 0.05,
     "tip_point_enforce_weight": 1.5,
+    "tip_side_point_enforce_weight": 1.0,
     "tip_weight_boost_weight": 0.16,
     "tip_weight_symmetry_weight": 0.12,
     "tip_weight_order_weight": 0.0,
