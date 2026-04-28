@@ -77,6 +77,10 @@ AE_LOSS_CONFIG = {
     "tip_weight_order_weight": 0.0,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": [2.0, 2.0],
+    "middle_weight_boost_weight": 0.08,
+    "middle_weight_target": 2.2,
+    "middle_weight_x_start": 0.2,
+    "middle_weight_x_end": 0.8,
 }
 
 STEP_COMPRESSION = 1
