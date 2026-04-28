@@ -65,9 +65,12 @@ AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
     "diff2_weight": 0.3,
+    "tip_structure": AE_TIP_STRATEGY,
     "tip_x_alignment_weight": 0.05,
     "tip_y_symmetry_weight": 0.05,
     "tip_sharpness_weight": 0.02,
+    "tip_weight_boost_weight": 0.08,
+    "tip_weight_target": 1.6,
 }
 
 STEP_COMPRESSION = 1
