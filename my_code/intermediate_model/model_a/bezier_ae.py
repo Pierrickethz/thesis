@@ -407,7 +407,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             w = w.view(-1, 1, self.n_control_points)
         else:
-            w = w.view(-1, 1, self.n_control_points - self.restricted_free_cp)
+            w = w.view(-1, 1, self.n_control_points - self.restricted_free_w)
         w = torch.clamp(w, self.w_min, self.w_multiplier)
         w_raw = w
 
