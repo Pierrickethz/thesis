@@ -64,7 +64,7 @@ AE_W_MULTIPLIER = 2.0
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
-    "diff2_weight": 0.6,
+    "diff2_weight": 0.3,
     "tip_x_alignment_weight": 0.05,
     "tip_y_symmetry_weight": 0.05,
     "tip_sharpness_weight": 0.02,
