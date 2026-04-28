@@ -60,8 +60,8 @@ AE_W_MIN = bezier_a.AE_W_MIN
 AE_W_MULTIPLIER = 2.0
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
-    "diff1_weight": 0.5,
-    "diff2_weight": 0.25,
+    "diff1_weight": 0.25,
+    "diff2_weight": 0.6,
 }
 
 STEP_COMPRESSION = 1
