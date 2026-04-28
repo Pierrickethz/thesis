@@ -45,7 +45,7 @@ SEED = 42
 BATCH_SIZE = 32
 
 AE_N_CONTROL_POINTS = 80
-AE_UNRESTRICTED = True
+AE_UNRESTRICTED = False
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
 AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
@@ -92,7 +92,7 @@ UNET_CFG.update(
     {
         "c_dim": 8,
         "latent_channels": 4,
-        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 3,
+        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 4,
     }
 )
 

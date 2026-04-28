@@ -110,12 +110,12 @@ class BAE(nn.Module):
         self.cp_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=cp_layers,
-            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 6,
+            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 8,
             activation_template=activation_cp,
             final_activation=None if no_activ else nn.Tanh(),
         )
 
-        self.w_size = n_control_points if self.unrestricted else n_control_points - 3
+        self.w_size = n_control_points if self.unrestricted else n_control_points - 4
         self.w_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=w_layers,
@@ -176,18 +176,21 @@ class BAE(nn.Module):
             cp_loop_point_b = self.cp_loop_point_batch
             cp_tip_point_b = self.cp_tip_point_batch
 
-        n_before_tip = self.n_control_points // 2 - 1
+        n_before_tip = (self.n_control_points - 4) // 2
         cp_before_tip = cp[:, :, :n_before_tip]
         cp_after_tip = cp[:, :, n_before_tip:]
-        return torch.cat((cp_loop_point_b, cp_before_tip, cp_tip_point_b, cp_after_tip, cp_loop_point_b), dim=2)
+        return torch.cat(
+            (cp_loop_point_b, cp_before_tip, cp_tip_point_b, cp_tip_point_b, cp_after_tip, cp_loop_point_b),
+            dim=2,
+        )
 
     def _augment_restricted_w(self, w):
-        n_before_tip = self.n_control_points // 2 - 1
+        n_before_tip = (self.n_control_points - 4) // 2
         w_before_tip = w[:, :, :n_before_tip]
         w_after_tip = w[:, :, n_before_tip:]
         tip_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
         edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
-        return torch.cat((edge_weight, w_before_tip, tip_weight, w_after_tip, edge_weight), dim=2)
+        return torch.cat((edge_weight, w_before_tip, tip_weight, tip_weight, w_after_tip, edge_weight), dim=2)
 
     def forward(self, x):
         cp, w = self.encode(x)
@@ -232,7 +235,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             cp = cp.view(-1, 2, self.n_control_points)
         else:
-            cp = cp.view(-1, 2, self.n_control_points - 3)
+            cp = cp.view(-1, 2, self.n_control_points - 4)
 
         if self.learn_weights:
             w = self._apply_layers(self.w_encoder, x)
@@ -270,7 +273,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             w = w.view(-1, 1, self.n_control_points)
         else:
-            w = w.view(-1, 1, self.n_control_points - 3)
+            w = w.view(-1, 1, self.n_control_points - 4)
         w = torch.clamp(w, self.w_min, self.w_multiplier)
 
         if z_ae_mode:
