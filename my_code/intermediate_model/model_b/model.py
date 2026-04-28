@@ -95,8 +95,8 @@ DDM_LR = 3e-4
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
-DDM_BATCH_TRAIN = "full"
-DDM_BATCH_TEST = "full"
+DDM_BATCH_TRAIN = 32
+DDM_BATCH_TEST = 32
 
 SAMPLER_CFG = {
     "T": 150,
@@ -373,6 +373,14 @@ def make_loader(split, shuffle: bool, batch_size: int):
         split["alpha_next"],
     )
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=False)
+
+
+def resolve_loader_batch_size(mode, n_items: int) -> int:
+    if mode == "full":
+        return max(1, int(n_items))
+    if isinstance(mode, int):
+        return max(1, min(int(mode), max(1, int(n_items))))
+    return max(1, min(int(BATCH_SIZE), max(1, int(n_items))))
 
 
 def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
@@ -835,8 +843,11 @@ def main(prepared):
         output_dir / "metrics" / "bezier_model_b_normalization.json",
     )
 
-    batch_train = len(train_split["z_curr"]) if DDM_BATCH_TRAIN == "full" else BATCH_SIZE
-    batch_val = len(val_split["z_curr"]) if DDM_BATCH_TEST == "full" else BATCH_SIZE
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+    batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, len(train_split["z_curr"]))
+    batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, len(val_split["z_curr"]))
     train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train)
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val)
 
