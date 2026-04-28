@@ -88,6 +88,37 @@ def _serialize_stats(stats):
     return stats
 
 
+def _summarize_loss_series(values, tail_window: int = 50):
+    vals = [float(v) for v in as_list(values)]
+    if not vals:
+        return {
+            "count": 0,
+            "last": None,
+            "best": None,
+            "mean_last_window": None,
+            "window_size": tail_window,
+        }
+    window_vals = vals[-min(tail_window, len(vals)) :]
+    return {
+        "count": int(len(vals)),
+        "last": float(vals[-1]),
+        "best": float(min(vals)),
+        "mean_last_window": float(np.mean(window_vals)),
+        "window_size": int(len(window_vals)),
+    }
+
+
+def _compact_history(stats: dict) -> dict:
+    stats_s = _serialize_stats(stats)
+    compact = {}
+    for key, value in stats_s.items():
+        if key in {"train_loss", "test_loss", "test_loss_mse"}:
+            compact[key] = _summarize_loss_series(value)
+        else:
+            compact[key] = value
+    return compact
+
+
 def _default_selected_indices(n_items: int) -> list[int]:
     preferred = [108, 67, 119, 42, 12]
     chosen = [idx for idx in preferred if idx < n_items]
@@ -574,7 +605,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
             "checkpoint": str(ae_checkpoint_path),
             "ae_test_dir": str(output_dir),
             "loaded_from_checkpoint": bool(ae_loaded_from_checkpoint),
-            "history": _serialize_stats(ae_stats),
+            "history": _compact_history(ae_stats),
             "plateau": ae_plateau,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,

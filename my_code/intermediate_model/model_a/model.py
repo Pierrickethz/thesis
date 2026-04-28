@@ -856,6 +856,13 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
     shape_pairs = 0
     point_count = 0
     all_point_errors = []
+    middle_point_l2_sum = 0.0
+    middle_point_count = 0
+    middle_point_errors = []
+    middle_slope_l2_sum = 0.0
+    middle_slope_count = 0
+    middle_curvature_l2_sum = 0.0
+    middle_curvature_count = 0
     tip_error_sum = 0.0
     tip_upper_1_error_sum = 0.0
     tip_lower_1_error_sum = 0.0
@@ -892,6 +899,37 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             point_l2_sum += float(point_errors.sum())
             point_count += int(point_errors.size)
             all_point_errors.append(point_errors.reshape(-1))
+
+            x_min = true_xy[:, 0, :].min(axis=1, keepdims=True)
+            x_max = true_xy[:, 0, :].max(axis=1, keepdims=True)
+            chord = np.maximum(x_max - x_min, 1e-8)
+            x_norm = (true_xy[:, 0, :] - x_min) / chord
+            middle_mask = (x_norm >= 0.2) & (x_norm <= 0.8)
+            if np.any(middle_mask):
+                middle_vals = point_errors[middle_mask]
+                middle_point_l2_sum += float(middle_vals.sum())
+                middle_point_count += int(middle_vals.size)
+                middle_point_errors.append(middle_vals.reshape(-1))
+
+            true_slope = np.diff(true_xy, axis=2)
+            recon_slope = np.diff(recon_xy, axis=2)
+            slope_errors = np.linalg.norm(recon_slope - true_slope, axis=1)
+            slope_x_norm = 0.5 * (x_norm[:, 1:] + x_norm[:, :-1])
+            middle_slope_mask = (slope_x_norm >= 0.2) & (slope_x_norm <= 0.8)
+            if np.any(middle_slope_mask):
+                middle_slope_vals = slope_errors[middle_slope_mask]
+                middle_slope_l2_sum += float(middle_slope_vals.sum())
+                middle_slope_count += int(middle_slope_vals.size)
+
+            true_curvature = true_xy[:, :, 2:] - 2.0 * true_xy[:, :, 1:-1] + true_xy[:, :, :-2]
+            recon_curvature = recon_xy[:, :, 2:] - 2.0 * recon_xy[:, :, 1:-1] + recon_xy[:, :, :-2]
+            curvature_errors = np.linalg.norm(recon_curvature - true_curvature, axis=1)
+            curvature_x_norm = x_norm[:, 1:-1]
+            middle_curvature_mask = (curvature_x_norm >= 0.2) & (curvature_x_norm <= 0.8)
+            if np.any(middle_curvature_mask):
+                middle_curvature_vals = curvature_errors[middle_curvature_mask]
+                middle_curvature_l2_sum += float(middle_curvature_vals.sum())
+                middle_curvature_count += int(middle_curvature_vals.size)
 
             tip_idx = np.argmin(true_xy[:, 0, :], axis=1)
             recon_tip = _gather_np_points(recon_xy, tip_idx)
@@ -943,6 +981,7 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             pass
 
     all_point_errors_flat = np.concatenate(all_point_errors, axis=0) if all_point_errors else np.empty((0,), dtype=np.float32)
+    middle_point_errors_flat = np.concatenate(middle_point_errors, axis=0) if middle_point_errors else np.empty((0,), dtype=np.float32)
 
     return {
         "xy_recon_mse": float(xy_mse_sum / xy_numel) if xy_numel > 0 else float("nan"),
@@ -952,6 +991,11 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
         "point_error_mean_l2": float(point_l2_sum / point_count) if point_count > 0 else float("nan"),
         "point_error_p95_l2": float(np.percentile(all_point_errors_flat, 95)) if all_point_errors_flat.size > 0 else float("nan"),
         "point_error_max_l2": float(all_point_errors_flat.max()) if all_point_errors_flat.size > 0 else float("nan"),
+        "middle_band_point_error_mean_l2": float(middle_point_l2_sum / middle_point_count) if middle_point_count > 0 else float("nan"),
+        "middle_band_point_error_p95_l2": float(np.percentile(middle_point_errors_flat, 95)) if middle_point_errors_flat.size > 0 else float("nan"),
+        "middle_band_point_error_max_l2": float(middle_point_errors_flat.max()) if middle_point_errors_flat.size > 0 else float("nan"),
+        "middle_band_slope_error_mean_l2": float(middle_slope_l2_sum / middle_slope_count) if middle_slope_count > 0 else float("nan"),
+        "middle_band_curvature_error_mean_l2": float(middle_curvature_l2_sum / middle_curvature_count) if middle_curvature_count > 0 else float("nan"),
         "tip_error_l2": float(tip_error_sum / tip_eval_count) if tip_eval_count > 0 else float("nan"),
         "tip_upper_1_error_l2": float(tip_upper_1_error_sum / tip_side_eval_count) if tip_side_eval_count > 0 else float("nan"),
         "tip_lower_1_error_l2": float(tip_lower_1_error_sum / tip_side_eval_count) if tip_side_eval_count > 0 else float("nan"),
