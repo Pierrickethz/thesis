@@ -88,9 +88,9 @@ class BAE(nn.Module):
         shift_y = self.y_scaler[0]
         trailing_point = [scale_x * (1.0 - shift_x), scale_y * (0.0 - shift_y)]
         leading_point = [scale_x * (0.0 - shift_x), scale_y * (0.0 - shift_y)]
-        self.tip_shoulder_dx_min = max(1e-4, 0.005 * scale_x)
-        self.tip_shoulder_dx_max = max(self.tip_shoulder_dx_min, 0.08 * scale_x)
-        self.tip_shoulder_dy_min = max(1e-4, 0.0025 * scale_y)
+        self.tip_shoulder_dx_min = max(1e-4, 0.002 * scale_x)
+        self.tip_shoulder_dx_max = max(self.tip_shoulder_dx_min, 0.015 * scale_x)
+        self.tip_shoulder_dy_min = max(1e-4, 0.0015 * scale_y)
 
         base_intvls_init = torch.ones((1, n_data_points), requires_grad=False) * (1.0 / (n_data_points - 1))
         base_intvls_init[0, 0] = 0
