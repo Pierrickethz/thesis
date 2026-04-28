@@ -65,7 +65,7 @@ AE_FREE_W_MULTIPLIER = 3.0
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
-    "diff2_weight": 0.3,
+    "diff2_weight": 0.15,
     "tip_structure": AE_TIP_STRATEGY,
     "tip_x_alignment_weight": 0.05,
     "tip_y_symmetry_weight": 0.05,
