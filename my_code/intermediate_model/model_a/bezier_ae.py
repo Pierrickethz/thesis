@@ -105,7 +105,7 @@ class BAE(nn.Module):
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
-            self.restricted_free_cp = 4 if self.tip_structure == "hard" else 3
+            self.restricted_free_cp = 5 if self.tip_structure == "hard" else 3
         else:
             self.restricted_free_cp = 0
 
@@ -185,7 +185,7 @@ class BAE(nn.Module):
             cp_tip_point_b = self.cp_tip_point_batch
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - 5) // 2
+            n_before_tip = (self.n_control_points - 6) // 2
             cp_before_tip = cp[:, :, :n_before_tip]
             cp_tip_seed = cp[:, :, n_before_tip : n_before_tip + 1]
             cp_after_tip = cp[:, :, n_before_tip + 1 :]
@@ -223,6 +223,21 @@ class BAE(nn.Module):
             cp_tip_upper = torch.cat((cp_tip_upper_x, cp_tip_upper[:, 1:2, :]), dim=1)
             cp_tip_lower = torch.cat((cp_tip_lower_x, cp_tip_lower[:, 1:2, :]), dim=1)
 
+        if self.tip_structure == "hard":
+            return torch.cat(
+                (
+                    cp_loop_point_b,
+                    cp_before_tip,
+                    cp_tip_upper,
+                    cp_tip_point_b,
+                    cp_tip_point_b,
+                    cp_tip_lower,
+                    cp_after_tip,
+                    cp_loop_point_b,
+                ),
+                dim=2,
+            )
+
         return torch.cat(
             (cp_loop_point_b, cp_before_tip, cp_tip_upper, cp_tip_point_b, cp_tip_lower, cp_after_tip, cp_loop_point_b),
             dim=2,
@@ -233,11 +248,14 @@ class BAE(nn.Module):
         edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - 5) // 2
+            n_before_tip = (self.n_control_points - 6) // 2
             w_before_tip = w[:, :, :n_before_tip]
             w_tip_seed = w[:, :, n_before_tip : n_before_tip + 1]
             w_after_tip = w[:, :, n_before_tip + 1 :]
-            return torch.cat((edge_weight, w_before_tip, w_tip_seed, tip_weight, w_tip_seed, w_after_tip, edge_weight), dim=2)
+            return torch.cat(
+                (edge_weight, w_before_tip, w_tip_seed, tip_weight, tip_weight, w_tip_seed, w_after_tip, edge_weight),
+                dim=2,
+            )
 
         n_before_tip = self.n_control_points // 2 - 3
         w_before_tip = w[:, :, :n_before_tip]
