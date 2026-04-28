@@ -85,6 +85,7 @@ class BAE(nn.Module):
         scale_y = self.y_scaler[1]
         shift_y = self.y_scaler[0]
         trailing_point = [scale_x * (1.0 - shift_x), scale_y * (0.0 - shift_y)]
+        leading_point = [scale_x * (0.0 - shift_x), scale_y * (0.0 - shift_y)]
 
         base_intvls_init = torch.ones((1, n_data_points), requires_grad=False) * (1.0 / (n_data_points - 1))
         base_intvls_init[0, 0] = 0
@@ -94,8 +95,11 @@ class BAE(nn.Module):
 
         if not self.unrestricted:
             loop_point = torch.tensor(trailing_point, requires_grad=False).view(1, 2, 1)
+            tip_point = torch.tensor(leading_point, requires_grad=False).view(1, 2, 1)
             self.register_buffer("cp_loop_point", loop_point, persistent=False)
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
+            self.register_buffer("cp_tip_point", tip_point, persistent=False)
+            self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
 
         self.bezier_decoder = Layer(n_control_points=n_control_points, n_data_points=n_data_points)
 
@@ -106,12 +110,12 @@ class BAE(nn.Module):
         self.cp_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=cp_layers,
-            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 4,
+            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 6,
             activation_template=activation_cp,
             final_activation=None if no_activ else nn.Tanh(),
         )
 
-        self.w_size = n_control_points if self.unrestricted else n_control_points - 2
+        self.w_size = n_control_points if self.unrestricted else n_control_points - 3
         self.w_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=w_layers,
@@ -147,6 +151,7 @@ class BAE(nn.Module):
         self.base_intvls_batch = self.base_intvls.repeat(self.batch_size, 1)
         if not self.unrestricted:
             self.cp_loop_point_batch = self.cp_loop_point.repeat(self.batch_size, 1, 1)
+            self.cp_tip_point_batch = self.cp_tip_point.repeat(self.batch_size, 1, 1)
 
     def change_auto_batch(self, auto_batch):
         self.auto_batch = auto_batch
@@ -162,6 +167,27 @@ class BAE(nn.Module):
             device=cp_ae.device,
         ).view(1, 2, 1)
         return cp_ae
+
+    def _augment_restricted_cp(self, cp):
+        if self.auto_batch:
+            cp_loop_point_b = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
+            cp_tip_point_b = self.cp_tip_point.repeat(cp.shape[0], 1, 1).to(cp.device)
+        else:
+            cp_loop_point_b = self.cp_loop_point_batch
+            cp_tip_point_b = self.cp_tip_point_batch
+
+        n_before_tip = self.n_control_points // 2 - 1
+        cp_before_tip = cp[:, :, :n_before_tip]
+        cp_after_tip = cp[:, :, n_before_tip:]
+        return torch.cat((cp_loop_point_b, cp_before_tip, cp_tip_point_b, cp_after_tip, cp_loop_point_b), dim=2)
+
+    def _augment_restricted_w(self, w):
+        n_before_tip = self.n_control_points // 2 - 1
+        w_before_tip = w[:, :, :n_before_tip]
+        w_after_tip = w[:, :, n_before_tip:]
+        tip_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
+        edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
+        return torch.cat((edge_weight, w_before_tip, tip_weight, w_after_tip, edge_weight), dim=2)
 
     def forward(self, x):
         cp, w = self.encode(x)
@@ -184,12 +210,8 @@ class BAE(nn.Module):
             w = ((w + 1) / 2) * (self.w_multiplier - self.w_min) + self.w_min
 
         if z_ae_mode and not self.unrestricted:
-            if self.auto_batch:
-                cp_loop_point_b = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
-                cp = torch.cat((cp_loop_point_b, cp, cp_loop_point_b), dim=2)
-            else:
-                cp = torch.cat((self.cp_loop_point_batch, cp, self.cp_loop_point_batch), dim=2)
-            w = nn.ConstantPad1d((1, 1), 1.0)(w)
+            cp = self._augment_restricted_cp(cp)
+            w = self._augment_restricted_w(w)
 
         dp, pv, intvls = self.decode(cp, w)
         if denormalize_output:
@@ -210,7 +232,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             cp = cp.view(-1, 2, self.n_control_points)
         else:
-            cp = cp.view(-1, 2, self.n_control_points - 2)  # [B, 62] -> [B, 2, 32] (if unrestricted) or [B, 2, 30] (if restricted)
+            cp = cp.view(-1, 2, self.n_control_points - 3)
 
         if self.learn_weights:
             w = self._apply_layers(self.w_encoder, x)
@@ -226,11 +248,7 @@ class BAE(nn.Module):
         if return_z and normalize_output:
             cp_out = cp
             if not self.unrestricted:
-                if self.auto_batch:
-                    cp_loop_point_b = self.cp_loop_point.repeat(cp_out.shape[0], 1, 1).to(cp_out.device)
-                    cp_out = torch.cat((cp_loop_point_b, cp_out, cp_loop_point_b), dim=2)
-                else:
-                    cp_out = torch.cat((self.cp_loop_point_batch, cp_out, self.cp_loop_point_batch), dim=2)
+                cp_out = self._augment_restricted_cp(cp_out)
 
         #transform control points from [-1, 1] (result form tanh) to actual bounds
         if z_ae_mode:
@@ -242,11 +260,7 @@ class BAE(nn.Module):
                 cp_ae = cp
 
         if not self.unrestricted:
-            if self.auto_batch:
-                cp_loop_point_b = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
-                cp = torch.cat((cp_loop_point_b, cp, cp_loop_point_b), dim=2)
-            else:
-                cp = torch.cat((self.cp_loop_point_batch, cp, self.cp_loop_point_batch), dim=2)
+            cp = self._augment_restricted_cp(cp)
 
         #MLP for weights
         if self.learn_weights:
@@ -256,7 +270,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             w = w.view(-1, 1, self.n_control_points)
         else:
-            w = w.view(-1, 1, self.n_control_points - 2)
+            w = w.view(-1, 1, self.n_control_points - 3)
         w = torch.clamp(w, self.w_min, self.w_multiplier)
 
         if z_ae_mode:
@@ -266,7 +280,7 @@ class BAE(nn.Module):
                 w_ae = w
 
         if not self.unrestricted:
-            w = nn.ConstantPad1d((1, 1), 1.0)(w)
+            w = self._augment_restricted_w(w)
 
         if z_ae_mode:
             z_ae = torch.cat([w_ae, cp_ae], dim=1)

@@ -92,7 +92,7 @@ UNET_CFG.update(
     {
         "c_dim": 8,
         "latent_channels": 4,
-        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 2,
+        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 3,
     }
 )
 
