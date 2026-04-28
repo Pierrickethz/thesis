@@ -99,6 +99,9 @@ class BAE(nn.Module):
         self.tip_shoulder_dy1_max = max(self.tip_shoulder_dy_min, 0.0040 * scale_y)
         self.tip_shoulder_dy2_max = max(self.tip_shoulder_dy1_max + self.tip_shoulder_dy_gap, 0.0135 * scale_y)
         self.tip_shoulder_dy3_max = max(self.tip_shoulder_dy2_max + self.tip_shoulder_dy_gap, 0.0210 * scale_y)
+        self.tip_landmark_offsets = (9, 6, 3)
+        self.hard_tip_weight_profile = (0.55, 1.30, 2.00, 2.00, 1.30, 0.55)
+        self.hard_edge_weight = 1.0
 
         base_intvls_init = torch.ones((1, n_data_points), requires_grad=False) * (1.0 / (n_data_points - 1))
         base_intvls_init[0, 0] = 0
@@ -113,7 +116,7 @@ class BAE(nn.Module):
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
-            self.restricted_free_cp = 7 if self.tip_structure == "hard" else 3
+            self.restricted_free_cp = 10 if self.tip_structure == "hard" else 3
         else:
             self.restricted_free_cp = 0
 
@@ -184,7 +187,45 @@ class BAE(nn.Module):
         ).view(1, 2, 1)
         return cp_ae
 
-    def _augment_restricted_cp(self, cp):
+    def cp_inverse_transform(self, cp):
+        cp = cp - torch.tensor(
+            [self.cpx_bound[0], self.cpy_bound[0]],
+            device=cp.device,
+        ).view(1, 2, 1)
+        cp = cp / torch.tensor(
+            [self.cpx_bound[1] - self.cpx_bound[0], self.cpy_bound[1] - self.cpy_bound[0]],
+            device=cp.device,
+        ).view(1, 2, 1)
+        return 2 * cp - 1
+
+    def _gather_points(self, contour, idx):
+        idx_expanded = idx.view(-1, 1, 1).expand(-1, 2, 1)
+        return torch.gather(contour, 2, idx_expanded)
+
+    def _build_hard_contour_landmarks(self, x_ref):
+        x_coord = x_ref[:, 0, :]
+        n_points = x_ref.shape[2]
+        tip_idx = torch.argmin(x_coord, dim=1)
+        tail_idx = torch.argmax(x_coord, dim=1)
+
+        tip_point = self._gather_points(x_ref, tip_idx)
+        tail_point = self._gather_points(x_ref, tail_idx)
+
+        offsets = torch.tensor(self.tip_landmark_offsets, device=x_ref.device, dtype=tip_idx.dtype).view(1, -1)
+        upper_idx = torch.clamp(tip_idx.unsqueeze(1) - offsets, min=0)
+        lower_idx = torch.clamp(tip_idx.unsqueeze(1) + torch.flip(offsets, dims=(1,)), max=n_points - 1)
+
+        upper_points = torch.gather(x_ref, 2, upper_idx.unsqueeze(1).expand(-1, 2, -1))
+        lower_points = torch.gather(x_ref, 2, lower_idx.unsqueeze(1).expand(-1, 2, -1))
+
+        return {
+            "tail_point": tail_point,
+            "tip_point": tip_point,
+            "upper_points": upper_points,
+            "lower_points": lower_points,
+        }
+
+    def _augment_restricted_cp(self, cp, x_ref=None):
         if self.auto_batch:
             cp_loop_point_b = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
             cp_tip_point_b = self.cp_tip_point.repeat(cp.shape[0], 1, 1).to(cp.device)
@@ -195,45 +236,26 @@ class BAE(nn.Module):
         if self.tip_structure == "hard":
             n_before_tip = (self.n_control_points - 10) // 2
             cp_before_tip = cp[:, :, :n_before_tip]
-            cp_tip_seeds = cp[:, :, n_before_tip : n_before_tip + 3]
-            cp_after_tip = cp[:, :, n_before_tip + 3 :]
-
-            tip_x = cp_tip_point_b[:, 0:1, :]
-            tip_y = cp_tip_point_b[:, 1:2, :]
-            raw_dx = torch.abs(cp_tip_seeds[:, 0:1, :] - tip_x)
-            raw_dy = torch.abs(cp_tip_seeds[:, 1:2, :] - tip_y)
-            raw_dx_sorted, sort_idx = torch.sort(raw_dx, dim=2)
-            raw_dy_sorted = torch.gather(raw_dy, 2, sort_idx)
-
-            dx1 = torch.clamp(raw_dx_sorted[:, :, 0:1], min=self.tip_shoulder_dx_min, max=self.tip_shoulder_dx1_max)
-            dx2 = torch.clamp(
-                torch.maximum(raw_dx_sorted[:, :, 1:2], dx1 + self.tip_shoulder_dx_gap),
-                min=self.tip_shoulder_dx_min + self.tip_shoulder_dx_gap,
-                max=self.tip_shoulder_dx2_max,
-            )
-            dx3 = torch.clamp(
-                torch.maximum(raw_dx_sorted[:, :, 2:3], dx2 + self.tip_shoulder_dx_gap),
-                min=self.tip_shoulder_dx_min + 2.0 * self.tip_shoulder_dx_gap,
-                max=self.tip_shoulder_dx3_max,
-            )
-            dy1 = torch.clamp(raw_dy_sorted[:, :, 0:1], min=self.tip_shoulder_dy_min, max=self.tip_shoulder_dy1_max)
-            dy2 = torch.clamp(
-                torch.maximum(raw_dy_sorted[:, :, 1:2], dy1 + self.tip_shoulder_dy_gap),
-                min=self.tip_shoulder_dy_min + self.tip_shoulder_dy_gap,
-                max=self.tip_shoulder_dy2_max,
-            )
-            dy3 = torch.clamp(
-                torch.maximum(raw_dy_sorted[:, :, 2:3], dy2 + self.tip_shoulder_dy_gap),
-                min=self.tip_shoulder_dy_min + 2.0 * self.tip_shoulder_dy_gap,
-                max=self.tip_shoulder_dy3_max,
-            )
-
-            cp_tip_upper_1 = torch.cat((tip_x + dx1, tip_y + dy1), dim=1)
-            cp_tip_upper_2 = torch.cat((tip_x + dx2, tip_y + dy2), dim=1)
-            cp_tip_upper_3 = torch.cat((tip_x + dx3, tip_y + dy3), dim=1)
-            cp_tip_lower_1 = torch.cat((tip_x + dx1, tip_y - dy1), dim=1)
-            cp_tip_lower_2 = torch.cat((tip_x + dx2, tip_y - dy2), dim=1)
-            cp_tip_lower_3 = torch.cat((tip_x + dx3, tip_y - dy3), dim=1)
+            cp_after_tip = cp[:, :, n_before_tip:]
+            if x_ref is not None:
+                landmarks = self._build_hard_contour_landmarks(x_ref)
+                cp_loop_point_b = landmarks["tail_point"]
+                cp_tip_point_b = landmarks["tip_point"]
+                cp_tip_upper_3 = landmarks["upper_points"][:, :, 0:1]
+                cp_tip_upper_2 = landmarks["upper_points"][:, :, 1:2]
+                cp_tip_upper_1 = landmarks["upper_points"][:, :, 2:3]
+                cp_tip_lower_1 = landmarks["lower_points"][:, :, 0:1]
+                cp_tip_lower_2 = landmarks["lower_points"][:, :, 1:2]
+                cp_tip_lower_3 = landmarks["lower_points"][:, :, 2:3]
+            else:
+                tip_x = cp_tip_point_b[:, 0:1, :]
+                tip_y = cp_tip_point_b[:, 1:2, :]
+                cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
+                cp_tip_upper_2 = torch.cat((tip_x + self.tip_shoulder_dx2_max, tip_y + self.tip_shoulder_dy2_max), dim=1)
+                cp_tip_upper_3 = torch.cat((tip_x + self.tip_shoulder_dx3_max, tip_y + self.tip_shoulder_dy3_max), dim=1)
+                cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
+                cp_tip_lower_2 = torch.cat((tip_x + self.tip_shoulder_dx2_max, tip_y - self.tip_shoulder_dy2_max), dim=1)
+                cp_tip_lower_3 = torch.cat((tip_x + self.tip_shoulder_dx3_max, tip_y - self.tip_shoulder_dy3_max), dim=1)
         else:
             n_before_tip = self.n_control_points // 2 - 3
             cp_before_tip = cp[:, :, :n_before_tip]
@@ -284,11 +306,14 @@ class BAE(nn.Module):
         if self.tip_structure == "hard":
             n_before_tip = (self.n_control_points - 10) // 2
             w_before_tip = w[:, :, :n_before_tip]
-            w_tip_seeds = w[:, :, n_before_tip : n_before_tip + 3]
-            w_after_tip = w[:, :, n_before_tip + 3 :]
-            w_tip_upper_1 = w_tip_seeds[:, :, 0:1]
-            w_tip_upper_2 = w_tip_seeds[:, :, 1:2]
-            w_tip_upper_3 = w_tip_seeds[:, :, 2:3]
+            w_after_tip = w[:, :, n_before_tip:]
+            hard_profile = torch.tensor(self.hard_tip_weight_profile, device=w.device, dtype=w.dtype).view(1, 1, -1)
+            hard_profile = hard_profile.repeat(w.shape[0], 1, 1)
+            w_tip_upper_3 = hard_profile[:, :, 0:1]
+            w_tip_upper_2 = hard_profile[:, :, 1:2]
+            w_tip_upper_1 = hard_profile[:, :, 2:3]
+            tip_weight = hard_profile[:, :, 3:4]
+            edge_weight = torch.full((w.shape[0], 1, 1), self.hard_edge_weight, device=w.device, dtype=w.dtype)
             return torch.cat(
                 (
                     edge_weight,
@@ -334,7 +359,7 @@ class BAE(nn.Module):
             cp = self.cp_transform(cp)
             w = ((w + 1) / 2) * (self.w_multiplier - self.w_min) + self.w_min
 
-        if z_ae_mode and not self.unrestricted:
+        if z_ae_mode and not self.unrestricted and cp.shape[2] != self.n_control_points:
             cp = self._augment_restricted_cp(cp)
             w = self._augment_restricted_w(w)
 
@@ -346,10 +371,12 @@ class BAE(nn.Module):
 
     def encode(self, x, return_z=False, z_ae_mode=False, normalize_output=False, scale_input=False):  # takes x
         #normize input
+        x = x.clone()
         if scale_input:
             x[:, 0, :] = (x[:, 0, :] - self.x_scaler[0]) * self.x_scaler[1]
             x[:, 1, :] = (x[:, 1, :] - self.y_scaler[0]) * self.y_scaler[1]
 
+        x_geom = x
         x = x.flatten(start_dim=1)  # [B, 2, 192] -> [B, 384]
 
         #MLP for control points
@@ -362,30 +389,12 @@ class BAE(nn.Module):
         if self.learn_weights:
             w = self._apply_layers(self.w_encoder, x)
         else:
-            w = torch.ones(x.shape[0], 1, self.w_size, device=x.device)
-            if z_ae_mode:
-                if normalize_output:
-                    cp_ae = cp
-                else:
-                    cp_ae = self.cp_transform(cp)
+            w = torch.ones(x.shape[0], self.w_size, device=x.device)
 
-        cp_out = None
-        if return_z and normalize_output:
-            cp_out = cp
-            if not self.unrestricted:
-                cp_out = self._augment_restricted_cp(cp_out)
-
-        #transform control points from [-1, 1] (result form tanh) to actual bounds
-        if z_ae_mode:
-            if normalize_output:
-                cp_ae = cp
-                cp = self.cp_transform(cp)
-            else:
-                cp = self.cp_transform(cp)
-                cp_ae = cp
-
+        cp_raw = cp
+        cp = self.cp_transform(cp)
         if not self.unrestricted:
-            cp = self._augment_restricted_cp(cp)
+            cp = self._augment_restricted_cp(cp, x_ref=x_geom if self.tip_structure == "hard" else None)
 
         #MLP for weights
         if self.learn_weights:
@@ -397,23 +406,35 @@ class BAE(nn.Module):
         else:
             w = w.view(-1, 1, self.n_control_points - self.restricted_free_cp)
         w = torch.clamp(w, self.w_min, self.w_multiplier)
-
-        if z_ae_mode:
-            if normalize_output:
-                w_ae = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
-            else:
-                w_ae = w
+        w_raw = w
 
         if not self.unrestricted:
             w = self._augment_restricted_w(w)
 
+        full_latent_hard = (not self.unrestricted) and self.tip_structure == "hard"
+
         if z_ae_mode:
+            if full_latent_hard:
+                if normalize_output:
+                    cp_ae = self.cp_inverse_transform(cp)
+                    w_ae = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                else:
+                    cp_ae = cp
+                    w_ae = w
+            else:
+                if normalize_output:
+                    cp_ae = cp_raw
+                    w_ae = 2 * (w_raw - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                else:
+                    cp_ae = self.cp_transform(cp_raw)
+                    w_ae = w_raw
             z_ae = torch.cat([w_ae, cp_ae], dim=1)
             return z_ae
 
         if return_z:
             if normalize_output:
                 w_out = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                cp_out = self.cp_inverse_transform(cp)
                 z = torch.cat([w_out, cp_out], dim=1)
             else:
                 z = torch.cat([w, cp], dim=1)
