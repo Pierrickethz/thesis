@@ -117,8 +117,10 @@ class BAE(nn.Module):
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
             self.restricted_free_cp = 10 if self.tip_structure == "hard" else 3
+            self.restricted_free_w = 4 if self.tip_structure == "hard" else 3
         else:
             self.restricted_free_cp = 0
+            self.restricted_free_w = 0
 
         self.bezier_decoder = Layer(n_control_points=n_control_points, n_data_points=n_data_points)
 
@@ -134,7 +136,7 @@ class BAE(nn.Module):
             final_activation=None if no_activ else nn.Tanh(),
         )
 
-        self.w_size = n_control_points if self.unrestricted else n_control_points - self.restricted_free_cp
+        self.w_size = n_control_points if self.unrestricted else n_control_points - self.restricted_free_w
         self.w_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=w_layers,
@@ -306,13 +308,14 @@ class BAE(nn.Module):
         if self.tip_structure == "hard":
             n_before_tip = (self.n_control_points - 10) // 2
             w_before_tip = w[:, :, :n_before_tip]
-            w_after_tip = w[:, :, n_before_tip:]
-            hard_profile = torch.tensor(self.hard_tip_weight_profile, device=w.device, dtype=w.dtype).view(1, 1, -1)
-            hard_profile = hard_profile.repeat(w.shape[0], 1, 1)
-            w_tip_upper_3 = hard_profile[:, :, 0:1]
-            w_tip_upper_2 = hard_profile[:, :, 1:2]
-            w_tip_upper_1 = hard_profile[:, :, 2:3]
-            tip_weight = hard_profile[:, :, 3:4]
+            w_tip_front = w[:, :, n_before_tip : n_before_tip + 6]
+            w_after_tip = w[:, :, n_before_tip + 6 :]
+            w_tip_upper_3 = w_tip_front[:, :, 0:1]
+            w_tip_upper_2 = w_tip_front[:, :, 1:2]
+            w_tip_upper_1 = w_tip_front[:, :, 2:3]
+            w_tip_lower_1 = w_tip_front[:, :, 3:4]
+            w_tip_lower_2 = w_tip_front[:, :, 4:5]
+            w_tip_lower_3 = w_tip_front[:, :, 5:6]
             edge_weight = torch.full((w.shape[0], 1, 1), self.hard_edge_weight, device=w.device, dtype=w.dtype)
             return torch.cat(
                 (
@@ -323,9 +326,9 @@ class BAE(nn.Module):
                     w_tip_upper_1,
                     tip_weight,
                     tip_weight,
-                    w_tip_upper_1,
-                    w_tip_upper_2,
-                    w_tip_upper_3,
+                    w_tip_lower_1,
+                    w_tip_lower_2,
+                    w_tip_lower_3,
                     w_after_tip,
                     edge_weight,
                 ),
@@ -660,6 +663,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_weight_boost_weight = float(loss_config.get("tip_weight_boost_weight", 0.0))
     tip_weight_target = float(loss_config.get("tip_weight_target", 1.5))
     tip_weight_targets_hard = loss_config.get("tip_weight_targets_hard")
+    tip_point_enforce_weight = float(loss_config.get("tip_point_enforce_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -694,6 +698,15 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_sharpness_loss = (
         ((tip_upper_x - tip_x).pow(2) + (tip_lower_x - tip_x).pow(2)).mean() if tip_sharpness_weight > 0.0 else torch.zeros((), device=y.device)
     )
+    if tip_point_enforce_weight > 0.0:
+        x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
+        x_tip = x[torch.arange(x.shape[0], device=x.device), :, x_tip_idx]
+        tip_dist = ((y.transpose(1, 2) - x_tip.unsqueeze(1)) ** 2).sum(dim=2)
+        y_tip_idx = torch.argmin(tip_dist, dim=1)
+        y_tip = y[torch.arange(y.shape[0], device=y.device), :, y_tip_idx]
+        tip_point_enforce_loss = F.mse_loss(y_tip, x_tip)
+    else:
+        tip_point_enforce_loss = torch.zeros((), device=y.device)
     if tip_weight_boost_weight > 0.0:
         tip_zone_w = torch.cat([w[:, :, idx : idx + 1] for idx in tip_zone_weight_idxs], dim=2)
         if tip_structure == "hard":
@@ -714,6 +727,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_x_alignment_weight * tip_x_alignment_loss
         + tip_y_symmetry_weight * tip_y_symmetry_loss
         + tip_sharpness_weight * tip_sharpness_loss
+        + tip_point_enforce_weight * tip_point_enforce_loss
         + tip_weight_boost_weight * tip_weight_boost_loss
     )
 
