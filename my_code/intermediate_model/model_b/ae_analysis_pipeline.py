@@ -287,11 +287,32 @@ def plot_case_slice_control_point_overlay(
         learned_cp = cp_np[row]
         recon_xy_row = recon_np[row]
 
-        _plot_airfoil(ax[row], true_xy, color="black", linewidth=1.5)
-        _plot_airfoil(ax[row], recon_xy_row, color="#9467bd", linewidth=1.2)
-        ax[row].plot(learned_cp[0], learned_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.9)
-        ax[row].scatter(learned_cp[0], learned_cp[1], color="#ff7f0e", s=18, zorder=3)
+        ax[row].plot(true_xy[0], true_xy[1], color="black", linewidth=1.5, label="true contour")
+        ax[row].plot(recon_xy_row[0], recon_xy_row[1], color="#9467bd", linewidth=1.2, label="AE reconstruction")
+        ax[row].plot(
+            learned_cp[0],
+            learned_cp[1],
+            color="#ff7f0e",
+            linewidth=1.0,
+            alpha=0.9,
+            label="control polygon",
+        )
+        ax[row].scatter(learned_cp[0], learned_cp[1], color="#ff7f0e", s=18, zorder=3, label="control points")
+        ax[row].set_xlim(-0.02, 1.02)
+        ax[row].set_ylim(-0.18, 0.18)
+        ax[row].set_aspect("equal")
+        ax[row].axis("off")
         ax[row].set_title(f"case {case_num} slice {int(slice_num)}: true + AE recon + control polygon")
+        if row == 0:
+            handles, labels = ax[row].get_legend_handles_labels()
+            unique = dict(zip(labels, handles))
+            ax[row].legend(
+                unique.values(),
+                unique.keys(),
+                loc="lower left",
+                frameon=True,
+                fontsize=8,
+            )
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=220)
