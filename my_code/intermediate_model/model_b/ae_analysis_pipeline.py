@@ -242,6 +242,62 @@ def plot_case_slice_control_points_only(
     plt.close(fig)
 
 
+def plot_case_slice_control_point_overlay(
+    x_np: np.ndarray,
+    slices: list[int],
+    case_num: int,
+    bae_model,
+    device: str,
+    plot_dir: Path,
+    filename: str,
+) -> None:
+    if len(x_np) == 0:
+        return
+
+    x_tensor = torch.from_numpy(np.asarray(x_np, dtype=np.float32).copy()).to(device)
+    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        _, _, _, cp, w = bae_model.forward(x_tensor)
+        recon_xy, _, _ = bae_model.decode(cp, w)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+
+    cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
+    cp_np[:, 0, :] = cp_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    cp_np[:, 1, :] = cp_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+
+    fig, ax = plt.subplots(len(x_np), 1, figsize=(8.4, 2.9 * len(x_np)))
+    if len(x_np) == 1:
+        ax = np.asarray([ax])
+
+    for row, slice_num in enumerate(slices):
+        true_xy = np.asarray(x_np[row], dtype=np.float32)
+        learned_cp = cp_np[row]
+        recon_xy_row = recon_np[row]
+
+        _plot_airfoil(ax[row], true_xy, color="black", linewidth=1.5)
+        _plot_airfoil(ax[row], recon_xy_row, color="#9467bd", linewidth=1.2)
+        ax[row].plot(learned_cp[0], learned_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.9)
+        ax[row].scatter(learned_cp[0], learned_cp[1], color="#ff7f0e", s=18, zorder=3)
+        ax[row].set_title(f"case {case_num} slice {int(slice_num)}: true + AE recon + control polygon")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
 def build_ae_analysis_splits(prepared: dict) -> dict:
     return {
         "train_np": np.asarray(prepared["airfoils_train_np"], dtype=np.float32),
@@ -455,6 +511,15 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         plot_dir=plot_dir,
         filename="bezier_model_b_ae_caseidx003_control_points_only.png",
     )
+    plot_case_slice_control_point_overlay(
+        x_np=case_xy_np,
+        slices=case_slices,
+        case_num=case_num,
+        bae_model=bae_model,
+        device=device,
+        plot_dir=plot_dir,
+        filename="bezier_model_b_ae_caseidx003_control_point_overlay.png",
+    )
 
     summary = {
         "AE": {
@@ -477,6 +542,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
                 "smooth_train_vs_val_loss_plot": "metrics/train_test_loss_plot_ae_smooth.png",
             },
             "control_point_plot_file": "metrics/bezier_model_b_ae_caseidx003_control_points_only.png",
+            "control_point_overlay_plot_file": "metrics/bezier_model_b_ae_caseidx003_control_point_overlay.png",
             "slice_plot_case_index": 3,
             "slice_plot_case_num": int(case_num),
             "slice_plot_requested_slices": [1, 3, 4, 5, 6],
