@@ -54,6 +54,7 @@ class BAE(nn.Module):
         cpx_bound=[-0.75, 1.00],
         cpy_bound=[-0.75, 0.75],
         unrestricted=False,
+        tip_structure="soft",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
         activation_w=nn.GELU(),
@@ -71,6 +72,7 @@ class BAE(nn.Module):
         self.auto_batch = auto_batch
         self.batch_size = batch_size
         self.unrestricted = unrestricted
+        self.tip_structure = tip_structure
 
         self.cpx_bound = cpx_bound
         self.cpy_bound = cpy_bound
@@ -113,12 +115,12 @@ class BAE(nn.Module):
         self.cp_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=cp_layers,
-            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 8,
+            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 6,
             activation_template=activation_cp,
             final_activation=None if no_activ else nn.Tanh(),
         )
 
-        self.w_size = n_control_points if self.unrestricted else n_control_points - 4
+        self.w_size = n_control_points if self.unrestricted else n_control_points - 3
         self.w_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=w_layers,
@@ -179,25 +181,44 @@ class BAE(nn.Module):
             cp_loop_point_b = self.cp_loop_point_batch
             cp_tip_point_b = self.cp_tip_point_batch
 
-        n_before_tip = (self.n_control_points - 5) // 2
-        cp_before_tip = cp[:, :, :n_before_tip]
-        cp_tip_seed = cp[:, :, n_before_tip : n_before_tip + 1]
-        cp_after_tip = cp[:, :, n_before_tip + 1 :]
+        if self.tip_structure == "hard":
+            n_before_tip = (self.n_control_points - 5) // 2
+            cp_before_tip = cp[:, :, :n_before_tip]
+            cp_tip_seed = cp[:, :, n_before_tip : n_before_tip + 1]
+            cp_after_tip = cp[:, :, n_before_tip + 1 :]
 
-        tip_x = cp_tip_point_b[:, 0:1, :]
-        tip_y = cp_tip_point_b[:, 1:2, :]
-        shoulder_dx = torch.clamp(
-            torch.abs(cp_tip_seed[:, 0:1, :] - tip_x),
-            min=self.tip_shoulder_dx_min,
-            max=self.tip_shoulder_dx_max,
-        )
-        shoulder_x = tip_x + shoulder_dx
-        shoulder_dy = torch.clamp(
-            torch.abs(cp_tip_seed[:, 1:2, :] - tip_y),
-            min=self.tip_shoulder_dy_min,
-        )
-        cp_tip_upper = torch.cat((shoulder_x, tip_y + shoulder_dy), dim=1)
-        cp_tip_lower = torch.cat((shoulder_x, tip_y - shoulder_dy), dim=1)
+            tip_x = cp_tip_point_b[:, 0:1, :]
+            tip_y = cp_tip_point_b[:, 1:2, :]
+            shoulder_dx = torch.clamp(
+                torch.abs(cp_tip_seed[:, 0:1, :] - tip_x),
+                min=self.tip_shoulder_dx_min,
+                max=self.tip_shoulder_dx_max,
+            )
+            shoulder_x = tip_x + shoulder_dx
+            shoulder_dy = torch.clamp(
+                torch.abs(cp_tip_seed[:, 1:2, :] - tip_y),
+                min=self.tip_shoulder_dy_min,
+            )
+            cp_tip_upper = torch.cat((shoulder_x, tip_y + shoulder_dy), dim=1)
+            cp_tip_lower = torch.cat((shoulder_x, tip_y - shoulder_dy), dim=1)
+        else:
+            n_before_tip = self.n_control_points // 2 - 3
+            cp_before_tip = cp[:, :, :n_before_tip]
+            cp_tip_upper = cp[:, :, n_before_tip : n_before_tip + 1]
+            cp_tip_lower = cp[:, :, n_before_tip + 1 : n_before_tip + 2]
+            cp_after_tip = cp[:, :, n_before_tip + 2 :]
+
+            tip_x = cp_tip_point_b[:, 0:1, :]
+            cp_tip_upper_x = tip_x + torch.clamp(
+                torch.abs(cp_tip_upper[:, 0:1, :] - tip_x),
+                min=self.tip_shoulder_dx_min,
+            )
+            cp_tip_lower_x = tip_x + torch.clamp(
+                torch.abs(cp_tip_lower[:, 0:1, :] - tip_x),
+                min=self.tip_shoulder_dx_min,
+            )
+            cp_tip_upper = torch.cat((cp_tip_upper_x, cp_tip_upper[:, 1:2, :]), dim=1)
+            cp_tip_lower = torch.cat((cp_tip_lower_x, cp_tip_lower[:, 1:2, :]), dim=1)
 
         return torch.cat(
             (cp_loop_point_b, cp_before_tip, cp_tip_upper, cp_tip_point_b, cp_tip_lower, cp_after_tip, cp_loop_point_b),
@@ -205,13 +226,22 @@ class BAE(nn.Module):
         )
 
     def _augment_restricted_w(self, w):
-        n_before_tip = (self.n_control_points - 5) // 2
-        w_before_tip = w[:, :, :n_before_tip]
-        w_tip_seed = w[:, :, n_before_tip : n_before_tip + 1]
-        w_after_tip = w[:, :, n_before_tip + 1 :]
         tip_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
         edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
-        return torch.cat((edge_weight, w_before_tip, w_tip_seed, tip_weight, w_tip_seed, w_after_tip, edge_weight), dim=2)
+
+        if self.tip_structure == "hard":
+            n_before_tip = (self.n_control_points - 5) // 2
+            w_before_tip = w[:, :, :n_before_tip]
+            w_tip_seed = w[:, :, n_before_tip : n_before_tip + 1]
+            w_after_tip = w[:, :, n_before_tip + 1 :]
+            return torch.cat((edge_weight, w_before_tip, w_tip_seed, tip_weight, w_tip_seed, w_after_tip, edge_weight), dim=2)
+
+        n_before_tip = self.n_control_points // 2 - 3
+        w_before_tip = w[:, :, :n_before_tip]
+        w_tip_upper = w[:, :, n_before_tip : n_before_tip + 1]
+        w_tip_lower = w[:, :, n_before_tip + 1 : n_before_tip + 2]
+        w_after_tip = w[:, :, n_before_tip + 2 :]
+        return torch.cat((edge_weight, w_before_tip, w_tip_upper, tip_weight, w_tip_lower, w_after_tip, edge_weight), dim=2)
 
     def forward(self, x):
         cp, w = self.encode(x)
@@ -256,7 +286,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             cp = cp.view(-1, 2, self.n_control_points)
         else:
-            cp = cp.view(-1, 2, self.n_control_points - 4)
+            cp = cp.view(-1, 2, self.n_control_points - 3)
 
         if self.learn_weights:
             w = self._apply_layers(self.w_encoder, x)
@@ -294,7 +324,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             w = w.view(-1, 1, self.n_control_points)
         else:
-            w = w.view(-1, 1, self.n_control_points - 4)
+            w = w.view(-1, 1, self.n_control_points - 3)
         w = torch.clamp(w, self.w_min, self.w_multiplier)
 
         if z_ae_mode:
@@ -531,17 +561,41 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     point_weight = float(loss_config.get("point_weight", 1.0))
     diff1_weight = float(loss_config.get("diff1_weight", 0.0))
     diff2_weight = float(loss_config.get("diff2_weight", 0.0))
+    tip_x_alignment_weight = float(loss_config.get("tip_x_alignment_weight", 0.0))
+    tip_y_symmetry_weight = float(loss_config.get("tip_y_symmetry_weight", 0.0))
+    tip_sharpness_weight = float(loss_config.get("tip_sharpness_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
     diff2_loss = _sequence_diff_loss(y, x, order=2) if diff2_weight > 0.0 else torch.zeros((), device=y.device)
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
 
+    tip_idx = cp.shape[2] // 2 - 1
+    tip_upper_idx = tip_idx - 1
+    tip_lower_idx = tip_idx + 1
+    tip_x = cp[:, 0, tip_idx]
+    tip_y = cp[:, 1, tip_idx]
+    tip_upper_x = cp[:, 0, tip_upper_idx]
+    tip_lower_x = cp[:, 0, tip_lower_idx]
+    tip_upper_y = cp[:, 1, tip_upper_idx]
+    tip_lower_y = cp[:, 1, tip_lower_idx]
+
+    tip_x_alignment_loss = F.mse_loss(tip_upper_x, tip_lower_x) if tip_x_alignment_weight > 0.0 else torch.zeros((), device=y.device)
+    tip_y_symmetry_loss = (
+        F.mse_loss(tip_upper_y - tip_y, -(tip_lower_y - tip_y)) if tip_y_symmetry_weight > 0.0 else torch.zeros((), device=y.device)
+    )
+    tip_sharpness_loss = (
+        ((tip_upper_x - tip_x).pow(2) + (tip_lower_x - tip_x).pow(2)).mean() if tip_sharpness_weight > 0.0 else torch.zeros((), device=y.device)
+    )
+
     return (
         point_weight * point_loss
         + diff1_weight * diff1_loss
         + diff2_weight * diff2_loss
         + reg_fac * mean_reg
+        + tip_x_alignment_weight * tip_x_alignment_loss
+        + tip_y_symmetry_weight * tip_y_symmetry_loss
+        + tip_sharpness_weight * tip_sharpness_loss
     )
 
 

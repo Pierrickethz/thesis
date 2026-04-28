@@ -46,6 +46,7 @@ BATCH_SIZE = 32
 
 AE_N_CONTROL_POINTS = 80
 AE_UNRESTRICTED = False
+AE_TIP_STRATEGY = "soft"
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
 AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
@@ -63,6 +64,9 @@ AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
     "diff2_weight": 0.6,
+    "tip_x_alignment_weight": 0.05,
+    "tip_y_symmetry_weight": 0.05,
+    "tip_sharpness_weight": 0.02,
 }
 
 STEP_COMPRESSION = 1
@@ -92,7 +96,7 @@ UNET_CFG.update(
     {
         "c_dim": 8,
         "latent_channels": 4,
-        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 4,
+        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 3,
     }
 )
 
@@ -218,6 +222,7 @@ def build_ae(device: str):
         batch_size=AE_BATCH_SIZE,
         auto_batch=True,
         unrestricted=AE_UNRESTRICTED,
+        tip_structure=AE_TIP_STRATEGY,
         w_multiplier=AE_W_MULTIPLIER,
         w_min=AE_W_MIN,
         x_scaler=bezier_a.AE_X_SCALER,
