@@ -579,6 +579,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
             "test_metrics": test_metrics,
+            "metric_note": "Extended reconstruction metrics now include global pointwise error and local tip/upper1/lower1 errors. Use these values as the main guide for further AE refinement.",
             "train_slice_coverage": train_slice_coverage,
             "loss_history_files": {
                 "train_loss_csv": "metrics/csv/train_loss_ae.csv",

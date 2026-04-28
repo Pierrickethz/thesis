@@ -850,9 +850,21 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
     xy_mae_sum = 0.0
     shape_mse_sum = 0.0
     shape_mae_sum = 0.0
+    point_l2_sum = 0.0
     n_items = 0
     xy_numel = 0
     shape_pairs = 0
+    point_count = 0
+    all_point_errors = []
+    tip_error_sum = 0.0
+    tip_upper_1_error_sum = 0.0
+    tip_lower_1_error_sum = 0.0
+    tip_eval_count = 0
+    tip_side_eval_count = 0
+
+    def _gather_np_points(contour: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        batch_idx = np.arange(contour.shape[0])
+        return contour[batch_idx, :, idx]
 
     with torch.no_grad():
         try:
@@ -875,6 +887,29 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             recon_xy[:, 1, :] = recon_xy[:, 1, :] / AE_Y_SCALER[1] + AE_Y_SCALER[0]
             true_xy[:, 0, :] = true_xy[:, 0, :] / AE_X_SCALER[1] + AE_X_SCALER[0]
             true_xy[:, 1, :] = true_xy[:, 1, :] / AE_Y_SCALER[1] + AE_Y_SCALER[0]
+
+            point_errors = np.linalg.norm(recon_xy - true_xy, axis=1)
+            point_l2_sum += float(point_errors.sum())
+            point_count += int(point_errors.size)
+            all_point_errors.append(point_errors.reshape(-1))
+
+            tip_idx = np.argmin(true_xy[:, 0, :], axis=1)
+            recon_tip = _gather_np_points(recon_xy, tip_idx)
+            true_tip = _gather_np_points(true_xy, tip_idx)
+            tip_error_sum += float(np.linalg.norm(recon_tip - true_tip, axis=1).sum())
+            tip_eval_count += int(true_xy.shape[0])
+
+            if hasattr(bae_model, "_build_hard_contour_landmarks"):
+                true_xy_t = torch.from_numpy(true_xy).to(device)
+                landmarks = bae_model._build_hard_contour_landmarks(true_xy_t)
+                upper_true = landmarks["upper_point_1"].detach().cpu().numpy().astype(np.float32)[:, :, 0]
+                lower_true = landmarks["lower_point_1"].detach().cpu().numpy().astype(np.float32)[:, :, 0]
+                recon_points = np.transpose(recon_xy, (0, 2, 1))
+                upper_dist = np.linalg.norm(recon_points - upper_true[:, None, :], axis=2)
+                lower_dist = np.linalg.norm(recon_points - lower_true[:, None, :], axis=2)
+                tip_upper_1_error_sum += float(upper_dist.min(axis=1).sum())
+                tip_lower_1_error_sum += float(lower_dist.min(axis=1).sum())
+                tip_side_eval_count += int(true_xy.shape[0])
 
             recon_np_raw = recon_xy.astype(np.float32)
             true_np_raw = true_xy.astype(np.float32)
@@ -907,11 +942,19 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
         except Exception:
             pass
 
+    all_point_errors_flat = np.concatenate(all_point_errors, axis=0) if all_point_errors else np.empty((0,), dtype=np.float32)
+
     return {
         "xy_recon_mse": float(xy_mse_sum / xy_numel) if xy_numel > 0 else float("nan"),
         "xy_recon_mae": float(xy_mae_sum / xy_numel) if xy_numel > 0 else float("nan"),
         "shape_recon_mse": float(shape_mse_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
         "shape_recon_mae": float(shape_mae_sum / shape_pairs) if shape_pairs > 0 else float("nan"),
+        "point_error_mean_l2": float(point_l2_sum / point_count) if point_count > 0 else float("nan"),
+        "point_error_p95_l2": float(np.percentile(all_point_errors_flat, 95)) if all_point_errors_flat.size > 0 else float("nan"),
+        "point_error_max_l2": float(all_point_errors_flat.max()) if all_point_errors_flat.size > 0 else float("nan"),
+        "tip_error_l2": float(tip_error_sum / tip_eval_count) if tip_eval_count > 0 else float("nan"),
+        "tip_upper_1_error_l2": float(tip_upper_1_error_sum / tip_side_eval_count) if tip_side_eval_count > 0 else float("nan"),
+        "tip_lower_1_error_l2": float(tip_lower_1_error_sum / tip_side_eval_count) if tip_side_eval_count > 0 else float("nan"),
         "n_test": int(n_items),
     }
 
