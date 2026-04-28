@@ -66,7 +66,7 @@ AE_FREE_W_MULTIPLIER = 3.0
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
-    "diff2_weight": 0.15,
+    "diff2_weight": 0.3,
     "tip_structure": AE_TIP_STRATEGY,
     "tip_x_alignment_weight": 0.05,
     "tip_y_symmetry_weight": 0.05,
@@ -78,7 +78,7 @@ AE_LOSS_CONFIG = {
     "tip_weight_order_weight": 0.0,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": [2.0, 2.0],
-    "middle_weight_boost_weight": 0.08,
+    "middle_weight_boost_weight": 0.0,
     "middle_weight_target": 2.2,
     "middle_weight_x_start": 0.2,
     "middle_weight_x_end": 0.8,
