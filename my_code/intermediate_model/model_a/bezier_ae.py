@@ -56,6 +56,7 @@ class BAE(nn.Module):
         cpy_bound=[-0.75, 0.75],
         unrestricted=False,
         tip_structure="soft",
+        decoder_mode="global",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
         activation_w=nn.GELU(),
@@ -74,6 +75,7 @@ class BAE(nn.Module):
         self.batch_size = batch_size
         self.unrestricted = unrestricted
         self.tip_structure = tip_structure
+        self.decoder_mode = decoder_mode
 
         self.cpx_bound = cpx_bound
         self.cpy_bound = cpy_bound
@@ -329,7 +331,52 @@ class BAE(nn.Module):
         dp, pv, intvls = self.decode(cp, w)
         return dp, pv, intvls, cp, w
 
+    def _decode_segment(self, control_points, weights, n_segment_points):
+        if n_segment_points <= 1:
+            dp = control_points[:, :, :1]
+            pv = torch.zeros((control_points.shape[0], 1, 1), device=control_points.device, dtype=control_points.dtype)
+            intvls = torch.zeros((control_points.shape[0], 1), device=control_points.device, dtype=control_points.dtype)
+            return dp, pv, intvls
+
+        intvls = torch.ones((control_points.shape[0], n_segment_points), device=control_points.device, dtype=control_points.dtype)
+        intvls[:, 0] = 0.0
+        intvls[:, 1:] = 1.0 / (n_segment_points - 1)
+        pv = torch.cumsum(intvls, dim=-1).clamp(0, 1).unsqueeze(1)
+        n_cp = control_points.shape[2]
+        pw1 = torch.arange(0.0, n_cp, device=control_points.device, dtype=control_points.dtype).view(1, -1, 1)
+        pw2 = torch.flip(pw1, dims=(1,))
+        lgamma_n = torch.lgamma(torch.tensor(float(n_cp), device=control_points.device, dtype=control_points.dtype) + _eps).view(1, 1, 1)
+        lbs = (
+            pw1 * torch.log(pv + _eps)
+            + pw2 * torch.log(1 - pv + _eps)
+            + lgamma_n
+            - torch.lgamma(pw1 + 1 + _eps)
+            - torch.lgamma(pw2 + 1 + _eps)
+        )
+        bs = torch.exp(lbs)
+        dp = (control_points * weights) @ bs / (weights @ bs + _eps)
+        return dp, pv, intvls
+
     def decode(self, cp, w):
+        if self.decoder_mode == "piecewise" and not self.unrestricted:
+            tip_left_idx = cp.shape[2] // 2 - 1
+            tip_right_idx = cp.shape[2] // 2
+            cp_upper = cp[:, :, : tip_left_idx + 1]
+            w_upper = w[:, :, : tip_left_idx + 1]
+            cp_lower = cp[:, :, tip_right_idx:]
+            w_lower = w[:, :, tip_right_idx:]
+
+            n_upper_points = self.n_data_points // 2 + 1
+            n_lower_points = self.n_data_points - n_upper_points + 1
+
+            dp_upper, pv_upper, intvls_upper = self._decode_segment(cp_upper, w_upper, n_upper_points)
+            dp_lower, pv_lower, intvls_lower = self._decode_segment(cp_lower, w_lower, n_lower_points)
+
+            dp = torch.cat((dp_upper, dp_lower[:, :, 1:]), dim=2)
+            pv = torch.cat((pv_upper, pv_lower[:, :, 1:]), dim=2)
+            intvls = torch.cat((intvls_upper, intvls_lower[:, 1:]), dim=1)
+            return dp, pv, intvls
+
         if self.auto_batch:
             intvl_b = self.base_intvls.repeat(cp.shape[0], 1).to(cp.device)
             dp, pv, intvls = self.bezier_decoder(intvl_b, cp, w)

@@ -47,6 +47,7 @@ BATCH_SIZE = 32
 AE_N_CONTROL_POINTS = 80
 AE_UNRESTRICTED = False
 AE_TIP_STRATEGY = "hard"
+AE_DECODER_MODE = "piecewise"
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
@@ -237,6 +238,7 @@ def build_ae(device: str):
         auto_batch=True,
         unrestricted=AE_UNRESTRICTED,
         tip_structure=AE_TIP_STRATEGY,
+        decoder_mode=AE_DECODER_MODE,
         w_multiplier=AE_W_MULTIPLIER,
         free_w_multiplier=AE_FREE_W_MULTIPLIER,
         w_min=AE_W_MIN,
