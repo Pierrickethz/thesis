@@ -105,6 +105,9 @@ class BAE(nn.Module):
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
+            self.restricted_free_cp = 4 if self.tip_structure == "hard" else 3
+        else:
+            self.restricted_free_cp = 0
 
         self.bezier_decoder = Layer(n_control_points=n_control_points, n_data_points=n_data_points)
 
@@ -115,12 +118,12 @@ class BAE(nn.Module):
         self.cp_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=cp_layers,
-            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 6,
+            output_dim=2 * n_control_points if self.unrestricted else 2 * n_control_points - 2 * self.restricted_free_cp,
             activation_template=activation_cp,
             final_activation=None if no_activ else nn.Tanh(),
         )
 
-        self.w_size = n_control_points if self.unrestricted else n_control_points - 3
+        self.w_size = n_control_points if self.unrestricted else n_control_points - self.restricted_free_cp
         self.w_encoder = self._build_encoder(
             input_dim=n_channels * n_data_points,
             hidden_layers=w_layers,
@@ -286,7 +289,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             cp = cp.view(-1, 2, self.n_control_points)
         else:
-            cp = cp.view(-1, 2, self.n_control_points - 3)
+            cp = cp.view(-1, 2, self.n_control_points - self.restricted_free_cp)
 
         if self.learn_weights:
             w = self._apply_layers(self.w_encoder, x)
@@ -324,7 +327,7 @@ class BAE(nn.Module):
         if self.unrestricted:
             w = w.view(-1, 1, self.n_control_points)
         else:
-            w = w.view(-1, 1, self.n_control_points - 3)
+            w = w.view(-1, 1, self.n_control_points - self.restricted_free_cp)
         w = torch.clamp(w, self.w_min, self.w_multiplier)
 
         if z_ae_mode:

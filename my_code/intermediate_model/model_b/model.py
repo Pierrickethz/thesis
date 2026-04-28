@@ -47,6 +47,7 @@ BATCH_SIZE = 32
 AE_N_CONTROL_POINTS = 80
 AE_UNRESTRICTED = False
 AE_TIP_STRATEGY = "hard"
+AE_RESTRICTED_FREE_CP = 4 if AE_TIP_STRATEGY == "hard" else 3
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
 AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
@@ -96,7 +97,7 @@ UNET_CFG.update(
     {
         "c_dim": 8,
         "latent_channels": 4,
-        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 3,
+        "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     }
 )
 
