@@ -116,7 +116,7 @@ class BAE(nn.Module):
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
-            self.restricted_free_cp = 10 if self.tip_structure == "hard" else 3
+            self.restricted_free_cp = 6 if self.tip_structure == "hard" else 3
             self.restricted_free_w = 4 if self.tip_structure == "hard" else 3
         else:
             self.restricted_free_cp = 0
@@ -223,8 +223,8 @@ class BAE(nn.Module):
         return {
             "tail_point": tail_point,
             "tip_point": tip_point,
-            "upper_points": upper_points,
-            "lower_points": lower_points,
+            "upper_point_1": upper_points[:, :, 2:3],
+            "lower_point_1": lower_points[:, :, 0:1],
         }
 
     def _augment_restricted_cp(self, cp, x_ref=None):
@@ -236,28 +236,20 @@ class BAE(nn.Module):
             cp_tip_point_b = self.cp_tip_point_batch
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - 10) // 2
+            n_before_tip = (self.n_control_points - 6) // 2
             cp_before_tip = cp[:, :, :n_before_tip]
             cp_after_tip = cp[:, :, n_before_tip:]
             if x_ref is not None:
                 landmarks = self._build_hard_contour_landmarks(x_ref)
                 cp_loop_point_b = landmarks["tail_point"]
                 cp_tip_point_b = landmarks["tip_point"]
-                cp_tip_upper_3 = landmarks["upper_points"][:, :, 0:1]
-                cp_tip_upper_2 = landmarks["upper_points"][:, :, 1:2]
-                cp_tip_upper_1 = landmarks["upper_points"][:, :, 2:3]
-                cp_tip_lower_1 = landmarks["lower_points"][:, :, 0:1]
-                cp_tip_lower_2 = landmarks["lower_points"][:, :, 1:2]
-                cp_tip_lower_3 = landmarks["lower_points"][:, :, 2:3]
+                cp_tip_upper_1 = landmarks["upper_point_1"]
+                cp_tip_lower_1 = landmarks["lower_point_1"]
             else:
                 tip_x = cp_tip_point_b[:, 0:1, :]
                 tip_y = cp_tip_point_b[:, 1:2, :]
                 cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
-                cp_tip_upper_2 = torch.cat((tip_x + self.tip_shoulder_dx2_max, tip_y + self.tip_shoulder_dy2_max), dim=1)
-                cp_tip_upper_3 = torch.cat((tip_x + self.tip_shoulder_dx3_max, tip_y + self.tip_shoulder_dy3_max), dim=1)
                 cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
-                cp_tip_lower_2 = torch.cat((tip_x + self.tip_shoulder_dx2_max, tip_y - self.tip_shoulder_dy2_max), dim=1)
-                cp_tip_lower_3 = torch.cat((tip_x + self.tip_shoulder_dx3_max, tip_y - self.tip_shoulder_dy3_max), dim=1)
         else:
             n_before_tip = self.n_control_points // 2 - 3
             cp_before_tip = cp[:, :, :n_before_tip]
@@ -282,14 +274,10 @@ class BAE(nn.Module):
                 (
                     cp_loop_point_b,
                     cp_before_tip,
-                    cp_tip_upper_3,
-                    cp_tip_upper_2,
                     cp_tip_upper_1,
                     cp_tip_point_b,
                     cp_tip_point_b,
                     cp_tip_lower_1,
-                    cp_tip_lower_2,
-                    cp_tip_lower_3,
                     cp_after_tip,
                     cp_loop_point_b,
                 ),
@@ -306,29 +294,21 @@ class BAE(nn.Module):
         edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - 10) // 2
+            n_before_tip = (self.n_control_points - 6) // 2
             w_before_tip = w[:, :, :n_before_tip]
-            w_tip_front = w[:, :, n_before_tip : n_before_tip + 6]
-            w_after_tip = w[:, :, n_before_tip + 6 :]
-            w_tip_upper_3 = w_tip_front[:, :, 0:1]
-            w_tip_upper_2 = w_tip_front[:, :, 1:2]
-            w_tip_upper_1 = w_tip_front[:, :, 2:3]
-            w_tip_lower_1 = w_tip_front[:, :, 3:4]
-            w_tip_lower_2 = w_tip_front[:, :, 4:5]
-            w_tip_lower_3 = w_tip_front[:, :, 5:6]
+            w_tip_front = w[:, :, n_before_tip : n_before_tip + 2]
+            w_after_tip = w[:, :, n_before_tip + 2 :]
+            w_tip_upper_1 = w_tip_front[:, :, 0:1]
+            w_tip_lower_1 = w_tip_front[:, :, 1:2]
             edge_weight = torch.full((w.shape[0], 1, 1), self.hard_edge_weight, device=w.device, dtype=w.dtype)
             return torch.cat(
                 (
                     edge_weight,
                     w_before_tip,
-                    w_tip_upper_3,
-                    w_tip_upper_2,
                     w_tip_upper_1,
                     tip_weight,
                     tip_weight,
                     w_tip_lower_1,
-                    w_tip_lower_2,
-                    w_tip_lower_3,
                     w_after_tip,
                     edge_weight,
                 ),
@@ -679,7 +659,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_lower_idx = tip_right_idx + 1
         tip_x = 0.5 * (cp[:, 0, tip_left_idx] + cp[:, 0, tip_right_idx])
         tip_y = 0.5 * (cp[:, 1, tip_left_idx] + cp[:, 1, tip_right_idx])
-        tip_zone_weight_idxs = [tip_upper_idx - 2, tip_upper_idx - 1, tip_upper_idx, tip_lower_idx, tip_lower_idx + 1, tip_lower_idx + 2]
+        tip_zone_weight_idxs = [tip_upper_idx, tip_lower_idx]
     else:
         tip_idx = cp.shape[2] // 2 - 1
         tip_upper_idx = tip_idx - 1
@@ -713,7 +693,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_zone_w = torch.cat([w[:, :, idx : idx + 1] for idx in tip_zone_weight_idxs], dim=2)
         if tip_structure == "hard":
             if tip_weight_targets_hard is None:
-                tip_weight_targets_hard = [0.65, 1.10, 1.85, 1.85, 1.10, 0.65]
+                tip_weight_targets_hard = [2.0, 2.0]
             target = torch.tensor(tip_weight_targets_hard, device=w.device, dtype=w.dtype).view(1, 1, -1).expand_as(tip_zone_w)
             tip_weight_boost_loss = F.mse_loss(tip_zone_w, target)
         else:
@@ -723,28 +703,12 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_zone_w = None
 
     if tip_structure == "hard" and tip_zone_w is not None:
-        upper3, upper2, upper1, lower1, lower2, lower3 = [tip_zone_w[:, :, i : i + 1] for i in range(6)]
         if tip_weight_symmetry_weight > 0.0:
-            tip_weight_symmetry_loss = (
-                F.mse_loss(upper1, lower1) + F.mse_loss(upper2, lower2) + F.mse_loss(upper3, lower3)
-            ) / 3.0
+            tip_weight_symmetry_loss = F.mse_loss(tip_zone_w[:, :, 0:1], tip_zone_w[:, :, 1:2])
         else:
             tip_weight_symmetry_loss = torch.zeros((), device=y.device)
 
-        if tip_weight_order_weight > 0.0:
-            zeros = torch.zeros_like(upper1)
-            tip_weight_order_loss = (
-                F.relu(upper2 - upper1).mean()
-                + F.relu(upper3 - upper2).mean()
-                + F.relu(lower2 - lower1).mean()
-                + F.relu(lower3 - lower2).mean()
-                + F.relu(zeros + 0.15 - (upper1 - upper2)).mean()
-                + F.relu(zeros + 0.15 - (upper2 - upper3)).mean()
-                + F.relu(zeros + 0.15 - (lower1 - lower2)).mean()
-                + F.relu(zeros + 0.15 - (lower2 - lower3)).mean()
-            ) / 8.0
-        else:
-            tip_weight_order_loss = torch.zeros((), device=y.device)
+        tip_weight_order_loss = torch.zeros((), device=y.device)
     else:
         tip_weight_symmetry_loss = torch.zeros((), device=y.device)
         tip_weight_order_loss = torch.zeros((), device=y.device)

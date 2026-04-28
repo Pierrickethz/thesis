@@ -47,7 +47,7 @@ BATCH_SIZE = 32
 AE_N_CONTROL_POINTS = 80
 AE_UNRESTRICTED = False
 AE_TIP_STRATEGY = "hard"
-AE_RESTRICTED_FREE_CP = 10 if AE_TIP_STRATEGY == "hard" else 3
+AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
 AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
@@ -72,9 +72,9 @@ AE_LOSS_CONFIG = {
     "tip_point_enforce_weight": 1.5,
     "tip_weight_boost_weight": 0.16,
     "tip_weight_symmetry_weight": 0.12,
-    "tip_weight_order_weight": 0.12,
+    "tip_weight_order_weight": 0.0,
     "tip_weight_target": 1.6,
-    "tip_weight_targets_hard": [0.55, 1.30, 2.00, 2.00, 1.30, 0.55],
+    "tip_weight_targets_hard": [2.0, 2.0],
 }
 
 STEP_COMPRESSION = 1
