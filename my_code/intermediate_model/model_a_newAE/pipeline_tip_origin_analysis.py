@@ -3,6 +3,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
@@ -11,6 +14,9 @@ try:
         from . import model, pipeline
         from .metrics import renorm_airfoil
         from .plotting.plotting_a import (
+            AIRFOIL_XLIM,
+            AIRFOIL_YLIM,
+            _plot_airfoil,
             plot_bezier_control_points_only,
             plot_bezier_target_control_points,
             plot_tip_diagnostic_airfoils_a_new,
@@ -27,6 +33,9 @@ except Exception:
     import pipeline
     from metrics import renorm_airfoil
     from plotting.plotting_a import (
+        AIRFOIL_XLIM,
+        AIRFOIL_YLIM,
+        _plot_airfoil,
         plot_bezier_control_points_only,
         plot_bezier_target_control_points,
         plot_tip_diagnostic_airfoils_a_new,
@@ -63,6 +72,28 @@ def _nearest_front_side_error(curve_pred: np.ndarray, curve_true: np.ndarray, si
 def _shape_mse(curve_pred: np.ndarray, curve_true: np.ndarray) -> float:
     diff = np.asarray(curve_pred, dtype=np.float32) - np.asarray(curve_true, dtype=np.float32)
     return float(np.mean(diff ** 2))
+
+
+def _save_target_generated_controlpoint_overlay(
+    target_xy: np.ndarray,
+    generated_xy: np.ndarray,
+    learned_cp: np.ndarray,
+    learned_w: np.ndarray,
+    output_path: Path,
+) -> None:
+    fig, ax = plt.subplots(figsize=(7.5, 2.8))
+    _plot_airfoil(ax, target_xy, color="black")
+    _plot_airfoil(ax, generated_xy, color="#9467bd", linewidth=1.6)
+    ax.plot(learned_cp[0], learned_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.9)
+    sc = ax.scatter(learned_cp[0], learned_cp[1], c=learned_w, cmap="YlOrRd", s=28, zorder=4)
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_title("target + generated + learned control points")
+    ax.axis("off")
+    fig.colorbar(sc, ax=ax, fraction=0.03, pad=0.02, label="control point weight")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=220)
+    plt.close(fig)
 
 
 def main() -> None:
@@ -130,6 +161,10 @@ def main() -> None:
         ae_recon_xy, _, _ = bae_model.decode_z(
             target_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
+        target_norm = torch.from_numpy(np.asarray(target_xy[None, ...], dtype=np.float32).copy()).to(device)
+        target_norm[:, 0, :] = (target_norm[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+        target_norm[:, 1, :] = (target_norm[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+        _, _, _, cp_target, w_target = bae_model.forward(target_norm)
 
         init_latent = bae_model.encode(init_t, z_ae_mode=True, scale_input=True)
         noise_x = torch.randn_like(init_latent)
@@ -143,6 +178,10 @@ def main() -> None:
     target_r = renorm_airfoil(target_xy)
     ae_r = renorm_airfoil(ae_recon_xy[0].detach().cpu().numpy())
     gen_r = renorm_airfoil(gen_xy[0].detach().cpu().numpy())
+    cp_target_np = cp_target[0].detach().cpu().numpy().astype(np.float32).copy()
+    cp_target_np[0, :] = cp_target_np[0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    cp_target_np[1, :] = cp_target_np[1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    w_target_np = w_target[0, 0].detach().cpu().numpy().astype(np.float32)
 
     ae_tip_error = _tip_point_error(ae_r, target_r)
     gen_tip_error = _tip_point_error(gen_r, target_r)
@@ -196,6 +235,13 @@ def main() -> None:
         seed=model.SEED,
         selected_indices=[idx],
     )
+    _save_target_generated_controlpoint_overlay(
+        target_xy=target_r,
+        generated_xy=gen_r,
+        learned_cp=cp_target_np,
+        learned_w=w_target_np,
+        output_path=tip_diag_dir / f"tip_origin_caseidx{idx:03d}_target_generated_controlpoint_overlay.png",
+    )
 
     summary = {
         "case_index": int(idx),
@@ -216,6 +262,7 @@ def main() -> None:
         "plot_file": f"tip_origin_caseidx{idx:03d}.png",
         "control_points_only_file": f"tip_origin_caseidx{idx:03d}_control_points_only.png",
         "control_point_overlay_file": f"tip_origin_caseidx{idx:03d}_control_point_overlay.png",
+        "target_generated_controlpoint_overlay_file": f"tip_origin_caseidx{idx:03d}_target_generated_controlpoint_overlay.png",
     }
     model.save_json(summary, tip_diag_dir / f"tip_origin_caseidx{idx:03d}.json")
     print(f"Saved tip-origin plot to {tip_diag_dir / f'tip_origin_caseidx{idx:03d}.png'}")
