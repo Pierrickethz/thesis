@@ -561,12 +561,12 @@ def plot_tip_diagnostic_airfoils_a_new(
                 x_all = np.concatenate([curve[0] for curve in valid_curves], axis=0)
                 y_all = np.concatenate([curve[1] for curve in valid_curves], axis=0)
                 tip_x = float(np.min(x_all))
-                x_mask = x_all <= tip_x + 0.18
+                x_mask = x_all <= tip_x + 0.10
                 y_mask = y_all[x_mask] if np.any(x_mask) else y_all
                 y_min = float(np.min(y_mask))
                 y_max = float(np.max(y_mask))
-                y_pad = max(0.01, 0.15 * (y_max - y_min + 1e-6))
-                zoom_ax.set_xlim(max(-0.01, tip_x - 0.01), min(0.22, tip_x + 0.18))
+                y_pad = max(0.006, 0.10 * (y_max - y_min + 1e-6))
+                zoom_ax.set_xlim(max(-0.005, tip_x - 0.002), min(0.12, tip_x + 0.10))
                 zoom_ax.set_ylim(y_min - y_pad, y_max + y_pad)
             if row == 0:
                 zoom_ax.legend(loc="upper right", fontsize=8)
