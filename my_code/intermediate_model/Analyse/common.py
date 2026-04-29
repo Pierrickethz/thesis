@@ -68,6 +68,9 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
     model_mod.LOADING_AE = bool(load_existing)
     model_mod.LOADING_DDM = bool(load_existing)
     model_mod.DDM_USE_THICKNESS_SAMPLE_WEIGHTING = bool(variant.use_weighting)
+    latent_n_dim = _infer_model_a_latent_n_dim(model_mod)
+    model_mod.UNET_CFG = dict(model_mod.UNET_CFG)
+    model_mod.UNET_CFG["N_dim"] = int(latent_n_dim)
     model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
     model_mod.DDM_CHECKPOINT_DIR = ddm_checkpoint_dir
     model_mod.AE_STATE_PATH = ae_checkpoint_dir / "ae_state_dict.pt"
@@ -80,7 +83,20 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
         "variant_checkpoint_root": variant_checkpoint_root,
         "ae_checkpoint_dir": ae_checkpoint_dir,
         "ddm_checkpoint_dir": ddm_checkpoint_dir,
+        "latent_n_dim": int(latent_n_dim),
     }
+
+
+def _infer_model_a_latent_n_dim(model_mod) -> int:
+    if bool(getattr(model_mod, "AE_UNRESTRICTED", False)):
+        return int(model_mod.AE_N_CONTROL_POINTS)
+
+    tip_strategy = getattr(model_mod, "AE_TIP_STRATEGY", "soft")
+    if tip_strategy == "hard":
+        restricted_free_cp = 6
+    else:
+        restricted_free_cp = 3
+    return int(model_mod.AE_N_CONTROL_POINTS - restricted_free_cp)
 
 
 def get_device() -> str:
@@ -339,4 +355,3 @@ def save_variant_profile_outputs(variant: VariantSpec) -> Path:
     profile_df.to_csv(profile_csv, index=False)
     plot_variant_profile_bars(profile_df, variant.title, variant_output_dir / "x_profile_bars.png")
     return profile_csv
-
