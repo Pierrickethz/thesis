@@ -25,6 +25,8 @@ class VariantSpec:
     name: str
     use_weighting: bool
     title: str
+    module_name: str = "model_a"
+    use_analysis_checkpoints: bool = True
 
 
 MODEL_A_BEFORE_WEIGHTING = VariantSpec(
@@ -36,6 +38,13 @@ MODEL_A_WITH_WEIGHTING = VariantSpec(
     name="model_a_with_weighting",
     use_weighting=True,
     title="Model A With Sample Weighting",
+)
+MODEL_A_NEWAE_BEST = VariantSpec(
+    name="model_a_newae_best",
+    use_weighting=True,
+    title="Model A NewAE Best (80 CP + Fixation)",
+    module_name="model_a_newAE",
+    use_analysis_checkpoints=False,
 )
 
 
@@ -50,11 +59,11 @@ def _ensure_import_path() -> None:
         sys.path.insert(0, intermediate_root_str)
 
 
-def import_model_a_modules():
+def import_model_modules(module_name: str = "model_a"):
     _ensure_import_path()
-    pipeline_mod = importlib.import_module("model_a.pipeline")
-    model_mod = importlib.import_module("model_a.model")
-    metrics_mod = importlib.import_module("model_a.metrics")
+    pipeline_mod = importlib.import_module(f"{module_name}.pipeline")
+    model_mod = importlib.import_module(f"{module_name}.model")
+    metrics_mod = importlib.import_module(f"{module_name}.metrics")
     return pipeline_mod, model_mod, metrics_mod
 
 
@@ -76,12 +85,16 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
         model_mod.UNET_CFG["down_channels"] = [32, 64]
         model_mod.UNET_CFG["middle_channel"] = 64
         model_mod.UNET_CFG["up_channels"] = [64, 32]
-    model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
-    model_mod.DDM_CHECKPOINT_DIR = ddm_checkpoint_dir
-    model_mod.AE_STATE_PATH = ae_checkpoint_dir / "ae_state_dict.pt"
-    model_mod.AE_STATS_PATH = ae_checkpoint_dir / "ae_stats.pt"
-    model_mod.DDM_STATE_PATH = ddm_checkpoint_dir / "ddm_unet_state_dict.pt"
-    model_mod.DDM_STATS_PATH = ddm_checkpoint_dir / "ddm_stats.pt"
+    if variant.use_analysis_checkpoints:
+        model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
+        model_mod.DDM_CHECKPOINT_DIR = ddm_checkpoint_dir
+        model_mod.AE_STATE_PATH = ae_checkpoint_dir / "ae_state_dict.pt"
+        model_mod.AE_STATS_PATH = ae_checkpoint_dir / "ae_stats.pt"
+        model_mod.DDM_STATE_PATH = ddm_checkpoint_dir / "ddm_unet_state_dict.pt"
+        model_mod.DDM_STATS_PATH = ddm_checkpoint_dir / "ddm_stats.pt"
+    else:
+        model_mod.LOADING_AE = True
+        model_mod.LOADING_DDM = True
 
     return {
         "variant_output_dir": variant_output_dir,
@@ -109,13 +122,19 @@ def get_device() -> str:
 
 
 def load_prepared_model_a_data():
-    pipeline_mod, model_mod, _ = import_model_a_modules()
+    pipeline_mod, model_mod, _ = import_model_modules("model_a")
+    prepared = pipeline_mod.prepare_data_a()
+    return pipeline_mod, model_mod, prepared
+
+
+def load_prepared_variant_data(variant: VariantSpec):
+    pipeline_mod, model_mod, _ = import_model_modules(variant.module_name)
     prepared = pipeline_mod.prepare_data_a()
     return pipeline_mod, model_mod, prepared
 
 
 def run_model_a_variant(variant: VariantSpec, load_existing: bool = False):
-    pipeline_mod, model_mod, prepared = load_prepared_model_a_data()
+    pipeline_mod, model_mod, prepared = load_prepared_variant_data(variant)
     paths = configure_model_a_variant(model_mod, variant, load_existing=load_existing)
     model_mod.DATA_DIR = str(pipeline_mod.data_dir_a)
     model_mod.TRAIN_FRACTION = 100
@@ -126,7 +145,7 @@ def run_model_a_variant(variant: VariantSpec, load_existing: bool = False):
 
 
 def load_trained_model_a_components(variant: VariantSpec):
-    pipeline_mod, model_mod, prepared = load_prepared_model_a_data()
+    pipeline_mod, model_mod, prepared = load_prepared_variant_data(variant)
     paths = configure_model_a_variant(model_mod, variant, load_existing=True)
     device = get_device()
     model_mod.set_seed(pipeline_mod.seed)
@@ -407,13 +426,17 @@ def plot_variant_profile_bars(profile_df: pd.DataFrame, title: str, output_path:
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
 
-
-def plot_comparison_profile_bars(before_df: pd.DataFrame, weighted_df: pd.DataFrame, output_path: Path) -> None:
+def plot_comparison_profile_bars(
+    before_df: pd.DataFrame,
+    weighted_df: pd.DataFrame,
+    newae_df: pd.DataFrame,
+    output_path: Path,
+) -> None:
     x = before_df["x"].to_numpy(dtype=np.float32)
     width_2 = _bar_width(x, 2)
 
-    fig, axes = plt.subplots(2, 2, figsize=(18, 9), constrained_layout=True)
-    fig.suptitle("Model A Sample-Weighting Comparison")
+    fig, axes = plt.subplots(3, 2, figsize=(18, 13), constrained_layout=True)
+    fig.suptitle("Model A Comparison")
 
     axes[0, 0].bar(x, before_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
     axes[0, 0].set_title("Thickness Error(x) Mean Before")
@@ -435,6 +458,16 @@ def plot_comparison_profile_bars(before_df: pd.DataFrame, weighted_df: pd.DataFr
     axes[1, 1].set_xlabel("x")
     axes[1, 1].set_ylabel("mse")
 
+    axes[2, 0].bar(x, newae_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
+    axes[2, 0].set_title("Thickness Error(x) Mean Model A NewAE")
+    axes[2, 0].set_xlabel("x")
+    axes[2, 0].set_ylabel("abs thickness error")
+
+    axes[2, 1].bar(x, newae_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
+    axes[2, 1].set_title("XY MSE(x) Mean Model A NewAE")
+    axes[2, 1].set_xlabel("x")
+    axes[2, 1].set_ylabel("mse")
+
     for ax in axes.flat:
         ax.set_xlim(0.0, 1.0)
         ax.grid(axis="y", alpha=0.2)
@@ -445,7 +478,7 @@ def plot_comparison_profile_bars(before_df: pd.DataFrame, weighted_df: pd.DataFr
 
 
 def save_variant_profile_outputs(variant: VariantSpec) -> Path:
-    _, _, metrics_mod = import_model_a_modules()
+    _, _, metrics_mod = import_model_modules(variant.module_name)
     generated = generate_all_test_airfoils(variant)
     profile_df = compute_x_profile_statistics(generated["gen_xy"], generated["target_xy"], metrics_mod)
     variant_output_dir = ensure_dir(OUTPUT_ROOT / variant.name / "profile_analysis")
