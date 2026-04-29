@@ -10,7 +10,11 @@ try:
     if __package__:
         from . import model, pipeline
         from .metrics import renorm_airfoil
-        from .plotting.plotting_a import plot_tip_diagnostic_airfoils_a_new
+        from .plotting.plotting_a import (
+            plot_bezier_control_points_only,
+            plot_bezier_target_control_points,
+            plot_tip_diagnostic_airfoils_a_new,
+        )
     else:
         raise ImportError
 except Exception:
@@ -22,7 +26,11 @@ except Exception:
     import model
     import pipeline
     from metrics import renorm_airfoil
-    from plotting.plotting_a import plot_tip_diagnostic_airfoils_a_new
+    from plotting.plotting_a import (
+        plot_bezier_control_points_only,
+        plot_bezier_target_control_points,
+        plot_tip_diagnostic_airfoils_a_new,
+    )
 
 
 DEFAULT_INDEX = 139
@@ -170,6 +178,24 @@ def main() -> None:
         seed=model.SEED,
         selected_indices=[idx],
     )
+    plot_bezier_control_points_only(
+        x_batch=prepared["target_airfoils_test_np"],
+        bae_model=bae_model,
+        plot_dir=tip_diag_dir,
+        device=device,
+        filename=f"tip_origin_caseidx{idx:03d}_control_points_only.png",
+        seed=model.SEED,
+        selected_indices=[idx],
+    )
+    plot_bezier_target_control_points(
+        x_batch=prepared["target_airfoils_test_np"],
+        bae_model=bae_model,
+        plot_dir=tip_diag_dir,
+        device=device,
+        filename=f"tip_origin_caseidx{idx:03d}_control_point_overlay.png",
+        seed=model.SEED,
+        selected_indices=[idx],
+    )
 
     summary = {
         "case_index": int(idx),
@@ -188,6 +214,8 @@ def main() -> None:
         "ddm_xy_mse": float(gen_xy_mse),
         "dominant_source": dominant_source,
         "plot_file": f"tip_origin_caseidx{idx:03d}.png",
+        "control_points_only_file": f"tip_origin_caseidx{idx:03d}_control_points_only.png",
+        "control_point_overlay_file": f"tip_origin_caseidx{idx:03d}_control_point_overlay.png",
     }
     model.save_json(summary, tip_diag_dir / f"tip_origin_caseidx{idx:03d}.json")
     print(f"Saved tip-origin plot to {tip_diag_dir / f'tip_origin_caseidx{idx:03d}.png'}")
