@@ -33,7 +33,15 @@ def _load_or_create_profile_csv(variant) -> Path:
     profile_csv = OUTPUT_ROOT / variant.name / "profile_analysis" / "x_profile_metrics.csv"
     if profile_csv.exists():
         return profile_csv
-    return save_variant_profile_outputs(variant)
+    try:
+        return save_variant_profile_outputs(variant)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Missing analysis checkpoint/output for '{variant.name}'. "
+            f"Run the matching pipeline first, e.g. "
+            f"`python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/Analyse/"
+            f"{'pipeline_model_a_with_weighting.py' if variant.name == 'model_a_with_weighting' else 'pipeline_model_a_before_weighting.py'}`"
+        ) from exc
 
 
 def main() -> None:

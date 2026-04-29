@@ -262,7 +262,12 @@ def compute_x_profile_statistics(gen_xy_batch: np.ndarray, target_xy_batch: np.n
 
     def _stack_mean(curves):
         arr = np.stack(curves, axis=0).astype(np.float32)
-        return np.nanmean(arr, axis=0)
+        valid_counts = np.sum(np.isfinite(arr), axis=0)
+        sums = np.nansum(arr, axis=0)
+        out = np.full(arr.shape[1], np.nan, dtype=np.float32)
+        mask = valid_counts > 0
+        out[mask] = (sums[mask] / valid_counts[mask]).astype(np.float32)
+        return out
 
     return pd.DataFrame(
         {
