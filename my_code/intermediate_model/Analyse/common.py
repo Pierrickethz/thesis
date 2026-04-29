@@ -71,6 +71,10 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
     latent_n_dim = _infer_model_a_latent_n_dim(model_mod)
     model_mod.UNET_CFG = dict(model_mod.UNET_CFG)
     model_mod.UNET_CFG["N_dim"] = int(latent_n_dim)
+    if int(latent_n_dim) % 2 == 1:
+        model_mod.UNET_CFG["down_channels"] = [32, 64]
+        model_mod.UNET_CFG["middle_channel"] = 64
+        model_mod.UNET_CFG["up_channels"] = [64, 32]
     model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
     model_mod.DDM_CHECKPOINT_DIR = ddm_checkpoint_dir
     model_mod.AE_STATE_PATH = ae_checkpoint_dir / "ae_state_dict.pt"
