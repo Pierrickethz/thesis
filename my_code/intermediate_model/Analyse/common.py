@@ -78,13 +78,15 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
     model_mod.LOADING_DDM = bool(load_existing)
     model_mod.AE_EPOCHS = 2000
     model_mod.DDM_USE_THICKNESS_SAMPLE_WEIGHTING = bool(variant.use_weighting)
-    latent_n_dim = _infer_model_a_latent_n_dim(model_mod)
+    latent_n_dim = None
     model_mod.UNET_CFG = dict(model_mod.UNET_CFG)
-    model_mod.UNET_CFG["N_dim"] = int(latent_n_dim)
-    if int(latent_n_dim) % 2 == 1:
-        model_mod.UNET_CFG["down_channels"] = [32, 64]
-        model_mod.UNET_CFG["middle_channel"] = 64
-        model_mod.UNET_CFG["up_channels"] = [64, 32]
+    if variant.use_analysis_checkpoints:
+        latent_n_dim = _infer_model_a_latent_n_dim(model_mod)
+        model_mod.UNET_CFG["N_dim"] = int(latent_n_dim)
+        if int(latent_n_dim) % 2 == 1:
+            model_mod.UNET_CFG["down_channels"] = [32, 64]
+            model_mod.UNET_CFG["middle_channel"] = 64
+            model_mod.UNET_CFG["up_channels"] = [64, 32]
     if variant.use_analysis_checkpoints:
         model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
         model_mod.DDM_CHECKPOINT_DIR = ddm_checkpoint_dir
@@ -93,6 +95,8 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
         model_mod.DDM_STATE_PATH = ddm_checkpoint_dir / "ddm_unet_state_dict.pt"
         model_mod.DDM_STATS_PATH = ddm_checkpoint_dir / "ddm_stats.pt"
     else:
+        latent_n_dim = _infer_model_a_latent_n_dim(model_mod)
+        model_mod.UNET_CFG["N_dim"] = int(latent_n_dim)
         model_mod.LOADING_AE = True
         model_mod.LOADING_DDM = True
 
@@ -101,7 +105,7 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
         "variant_checkpoint_root": variant_checkpoint_root,
         "ae_checkpoint_dir": ae_checkpoint_dir,
         "ddm_checkpoint_dir": ddm_checkpoint_dir,
-        "latent_n_dim": int(latent_n_dim),
+        "latent_n_dim": int(latent_n_dim) if latent_n_dim is not None else None,
     }
 
 
@@ -111,9 +115,9 @@ def _infer_model_a_latent_n_dim(model_mod) -> int:
 
     tip_strategy = getattr(model_mod, "AE_TIP_STRATEGY", "soft")
     if tip_strategy == "hard":
-        restricted_free_cp = 6
-    else:
-        restricted_free_cp = 3
+        return int(model_mod.AE_N_CONTROL_POINTS)
+
+    restricted_free_cp = int(getattr(model_mod, "AE_RESTRICTED_FREE_CP", 3))
     return int(model_mod.AE_N_CONTROL_POINTS - restricted_free_cp)
 
 
