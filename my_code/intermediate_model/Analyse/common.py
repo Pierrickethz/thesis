@@ -66,6 +66,7 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
     model_mod.OUTPUT_DIR = str(variant_output_dir / "ae_analysis")
     model_mod.LOADING_AE = bool(load_existing)
     model_mod.LOADING_DDM = False
+    model_mod.AE_EPOCHS = 2000
     model_mod.DDM_USE_THICKNESS_SAMPLE_WEIGHTING = bool(variant.use_weighting)
     model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
     model_mod.AE_STATE_PATH = ae_checkpoint_dir / "ae_state_dict.pt"
