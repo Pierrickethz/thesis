@@ -290,37 +290,22 @@ def _bar_width(x_vals: np.ndarray, n_series: int) -> float:
 
 def plot_variant_profile_bars(profile_df: pd.DataFrame, title: str, output_path: Path) -> None:
     x = profile_df["x"].to_numpy(dtype=np.float32)
-    width_3 = _bar_width(x, 3)
     width_2 = _bar_width(x, 2)
 
-    fig, axes = plt.subplots(2, 2, figsize=(18, 10), constrained_layout=True)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 5), constrained_layout=True)
     fig.suptitle(title)
 
-    axes[0, 0].bar(x - width_3, profile_df["target_thickness_mean"], width=width_3, label="target mean", alpha=0.9)
-    axes[0, 0].bar(x, profile_df["generated_thickness_mean"], width=width_3, label="generated mean", alpha=0.85)
-    axes[0, 0].set_title("Thickness(x) Mean")
-    axes[0, 0].set_xlabel("x")
-    axes[0, 0].set_ylabel("thickness")
-    axes[0, 0].legend()
+    axes[0].bar(x, profile_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
+    axes[0].set_title("Thickness Error(x) Mean")
+    axes[0].set_xlabel("x")
+    axes[0].set_ylabel("abs thickness error")
 
-    axes[0, 1].bar(x, profile_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
-    axes[0, 1].set_title("Thickness Error(x) Mean")
-    axes[0, 1].set_xlabel("x")
-    axes[0, 1].set_ylabel("abs thickness error")
+    axes[1].bar(x, profile_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
+    axes[1].set_title("XY MSE(x) Mean")
+    axes[1].set_xlabel("x")
+    axes[1].set_ylabel("mse")
 
-    axes[1, 0].bar(x, np.nan_to_num(profile_df["leading_edge_error_mean"], nan=0.0), width=width_2, color="#7570b3", alpha=0.85)
-    axes[1, 0].axvline(LE_X_THRESHOLD, color="black", linestyle="--", linewidth=1.0, label=f"LE threshold={LE_X_THRESHOLD:.2f}")
-    axes[1, 0].set_title("Leading-Edge Error(x) Mean")
-    axes[1, 0].set_xlabel("x")
-    axes[1, 0].set_ylabel("mean |Δy|")
-    axes[1, 0].legend()
-
-    axes[1, 1].bar(x, profile_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
-    axes[1, 1].set_title("XY MSE(x) Mean")
-    axes[1, 1].set_xlabel("x")
-    axes[1, 1].set_ylabel("mse")
-
-    for ax in axes.flat:
+    for ax in axes:
         ax.set_xlim(0.0, 1.0)
         ax.grid(axis="y", alpha=0.2)
 
@@ -331,41 +316,30 @@ def plot_variant_profile_bars(profile_df: pd.DataFrame, title: str, output_path:
 
 def plot_comparison_profile_bars(before_df: pd.DataFrame, weighted_df: pd.DataFrame, output_path: Path) -> None:
     x = before_df["x"].to_numpy(dtype=np.float32)
-    width_3 = _bar_width(x, 3)
     width_2 = _bar_width(x, 2)
 
-    fig, axes = plt.subplots(2, 2, figsize=(18, 10), constrained_layout=True)
+    fig, axes = plt.subplots(2, 2, figsize=(18, 9), constrained_layout=True)
     fig.suptitle("Model A Sample-Weighting Comparison")
 
-    axes[0, 0].bar(x - width_3, before_df["target_thickness_mean"], width=width_3, label="target mean", alpha=0.85)
-    axes[0, 0].bar(x, before_df["generated_thickness_mean"], width=width_3, label="before weighting", alpha=0.8)
-    axes[0, 0].bar(x + width_3, weighted_df["generated_thickness_mean"], width=width_3, label="with weighting", alpha=0.8)
-    axes[0, 0].set_title("Thickness(x) Mean")
+    axes[0, 0].bar(x, before_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
+    axes[0, 0].set_title("Thickness Error(x) Mean Before")
     axes[0, 0].set_xlabel("x")
-    axes[0, 0].set_ylabel("thickness")
-    axes[0, 0].legend()
+    axes[0, 0].set_ylabel("abs thickness error")
 
-    axes[0, 1].bar(x - width_2 / 2.0, before_df["thickness_error_mean"], width=width_2, label="before weighting", alpha=0.8)
-    axes[0, 1].bar(x + width_2 / 2.0, weighted_df["thickness_error_mean"], width=width_2, label="with weighting", alpha=0.8)
-    axes[0, 1].set_title("Thickness Error(x) Mean")
+    axes[0, 1].bar(x, weighted_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
+    axes[0, 1].set_title("Thickness Error(x) Mean With Sample Weighting")
     axes[0, 1].set_xlabel("x")
     axes[0, 1].set_ylabel("abs thickness error")
-    axes[0, 1].legend()
 
-    axes[1, 0].bar(x - width_2 / 2.0, np.nan_to_num(before_df["leading_edge_error_mean"], nan=0.0), width=width_2, label="before weighting", alpha=0.8)
-    axes[1, 0].bar(x + width_2 / 2.0, np.nan_to_num(weighted_df["leading_edge_error_mean"], nan=0.0), width=width_2, label="with weighting", alpha=0.8)
-    axes[1, 0].axvline(LE_X_THRESHOLD, color="black", linestyle="--", linewidth=1.0, label=f"LE threshold={LE_X_THRESHOLD:.2f}")
-    axes[1, 0].set_title("Leading-Edge Error(x) Mean")
+    axes[1, 0].bar(x, before_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
+    axes[1, 0].set_title("XY MSE(x) Mean Before")
     axes[1, 0].set_xlabel("x")
-    axes[1, 0].set_ylabel("mean |Δy|")
-    axes[1, 0].legend()
+    axes[1, 0].set_ylabel("mse")
 
-    axes[1, 1].bar(x - width_2 / 2.0, before_df["xy_mse_x_mean"], width=width_2, label="before weighting", alpha=0.8)
-    axes[1, 1].bar(x + width_2 / 2.0, weighted_df["xy_mse_x_mean"], width=width_2, label="with weighting", alpha=0.8)
-    axes[1, 1].set_title("XY MSE(x) Mean")
+    axes[1, 1].bar(x, weighted_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
+    axes[1, 1].set_title("XY MSE(x) Mean With Sample Weighting")
     axes[1, 1].set_xlabel("x")
     axes[1, 1].set_ylabel("mse")
-    axes[1, 1].legend()
 
     for ax in axes.flat:
         ax.set_xlim(0.0, 1.0)
