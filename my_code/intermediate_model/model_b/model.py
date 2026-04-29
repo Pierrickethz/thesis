@@ -166,8 +166,19 @@ def ensure_dir(path: Path) -> Path:
 
 
 def save_json(obj, path: Path) -> None:
+    def _json_default(value):
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, (np.floating,)):
+            return float(value)
+        if isinstance(value, (np.integer,)):
+            return int(value)
+        if isinstance(value, (np.bool_,)):
+            return bool(value)
+        raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
+
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
+        json.dump(obj, f, indent=2, default=_json_default)
 
 
 def resolve_device() -> str:
