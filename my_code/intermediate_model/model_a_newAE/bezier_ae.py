@@ -357,73 +357,8 @@ class BAE(nn.Module):
         dp = (control_points * weights) @ bs / (weights @ bs + _eps)
         return dp, pv, intvls
 
-    def _decode_piecewise_hard_tip(self, cp, w):
-        tip_left_idx = cp.shape[2] // 2 - 1
-        tip_right_idx = cp.shape[2] // 2
-        upper_shoulder_idx = tip_left_idx - 1
-        lower_shoulder_idx = tip_right_idx + 1
-
-        cp_upper_back = cp[:, :, : upper_shoulder_idx + 1]
-        w_upper_back = w[:, :, : upper_shoulder_idx + 1]
-        cp_upper_front = cp[:, :, upper_shoulder_idx : tip_left_idx + 1]
-        w_upper_front = w[:, :, upper_shoulder_idx : tip_left_idx + 1]
-        cp_lower_front = cp[:, :, tip_right_idx : lower_shoulder_idx + 1]
-        w_lower_front = w[:, :, tip_right_idx : lower_shoulder_idx + 1]
-        cp_lower_back = cp[:, :, lower_shoulder_idx:]
-        w_lower_back = w[:, :, lower_shoulder_idx:]
-
-        # Make the short nose shoulder segments explicit interpolation pieces so the
-        # curve passes exactly through upper_tip_1 -> tip and tip -> lower_tip_1.
-        front_contrib = max(6, self.n_data_points // 24)
-        front_contrib = min(front_contrib, max(2, (self.n_data_points - 4) // 4))
-        remaining = max(4, self.n_data_points - 2 * front_contrib)
-        upper_back_contrib = max(2, remaining // 2)
-        lower_back_contrib = max(1, remaining - upper_back_contrib)
-
-        n_upper_back = upper_back_contrib
-        n_upper_front = front_contrib + 1
-        n_lower_front = front_contrib + 1
-        n_lower_back = lower_back_contrib + 1
-
-        dp_upper_back, pv_upper_back, intvls_upper_back = self._decode_segment(cp_upper_back, w_upper_back, n_upper_back)
-        dp_upper_front, pv_upper_front, intvls_upper_front = self._decode_segment(cp_upper_front, w_upper_front, n_upper_front)
-        dp_lower_front, pv_lower_front, intvls_lower_front = self._decode_segment(cp_lower_front, w_lower_front, n_lower_front)
-        dp_lower_back, pv_lower_back, intvls_lower_back = self._decode_segment(cp_lower_back, w_lower_back, n_lower_back)
-
-        dp = torch.cat(
-            (
-                dp_upper_back,
-                dp_upper_front[:, :, 1:],
-                dp_lower_front[:, :, 1:],
-                dp_lower_back[:, :, 1:],
-            ),
-            dim=2,
-        )
-        pv = torch.cat(
-            (
-                pv_upper_back,
-                pv_upper_front[:, :, 1:],
-                pv_lower_front[:, :, 1:],
-                pv_lower_back[:, :, 1:],
-            ),
-            dim=2,
-        )
-        intvls = torch.cat(
-            (
-                intvls_upper_back,
-                intvls_upper_front[:, 1:],
-                intvls_lower_front[:, 1:],
-                intvls_lower_back[:, 1:],
-            ),
-            dim=1,
-        )
-        return dp, pv, intvls
-
     def decode(self, cp, w):
         if self.decoder_mode == "piecewise" and not self.unrestricted:
-            if self.tip_structure == "hard":
-                return self._decode_piecewise_hard_tip(cp, w)
-
             tip_left_idx = cp.shape[2] // 2 - 1
             tip_right_idx = cp.shape[2] // 2
             cp_upper = cp[:, :, : tip_left_idx + 1]
@@ -765,6 +700,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_side_point_enforce_weight = float(loss_config.get("tip_side_point_enforce_weight", 0.0))
     tip_weight_symmetry_weight = float(loss_config.get("tip_weight_symmetry_weight", 0.0))
     tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
+    tip_polygon_tangent_weight = float(loss_config.get("tip_polygon_tangent_weight", 0.0))
+    tip_polygon_curvature_weight = float(loss_config.get("tip_polygon_curvature_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -849,6 +786,33 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_weight_symmetry_loss = torch.zeros((), device=y.device)
         tip_weight_order_loss = torch.zeros((), device=y.device)
 
+    if tip_structure == "hard" and tip_polygon_tangent_weight > 0.0:
+        upper_prev_idx = max(0, tip_upper_idx - 1)
+        lower_next_idx = min(cp.shape[2] - 1, tip_lower_idx + 1)
+
+        upper_in = cp[:, :, tip_upper_idx] - cp[:, :, upper_prev_idx]
+        upper_out = cp[:, :, tip_left_idx] - cp[:, :, tip_upper_idx]
+        lower_in = cp[:, :, tip_lower_idx] - cp[:, :, tip_right_idx]
+        lower_out = cp[:, :, lower_next_idx] - cp[:, :, tip_lower_idx]
+
+        tip_polygon_tangent_loss = 0.5 * (
+            F.mse_loss(upper_in, upper_out) + F.mse_loss(lower_in, lower_out)
+        )
+    else:
+        tip_polygon_tangent_loss = torch.zeros((), device=y.device)
+
+    if tip_structure == "hard" and tip_polygon_curvature_weight > 0.0:
+        upper_prev_idx = max(0, tip_upper_idx - 1)
+        lower_next_idx = min(cp.shape[2] - 1, tip_lower_idx + 1)
+
+        upper_second_diff = cp[:, :, upper_prev_idx] - 2.0 * cp[:, :, tip_upper_idx] + cp[:, :, tip_left_idx]
+        lower_second_diff = cp[:, :, tip_right_idx] - 2.0 * cp[:, :, tip_lower_idx] + cp[:, :, lower_next_idx]
+        tip_polygon_curvature_loss = 0.5 * (
+            upper_second_diff.pow(2).mean() + lower_second_diff.pow(2).mean()
+        )
+    else:
+        tip_polygon_curvature_loss = torch.zeros((), device=y.device)
+
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
         cp_x_min = cp_x.min(dim=1, keepdim=True).values
@@ -878,6 +842,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_weight_boost_weight * tip_weight_boost_loss
         + tip_weight_symmetry_weight * tip_weight_symmetry_loss
         + tip_weight_order_weight * tip_weight_order_loss
+        + tip_polygon_tangent_weight * tip_polygon_tangent_loss
+        + tip_polygon_curvature_weight * tip_polygon_curvature_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 
