@@ -62,45 +62,21 @@ def configure_model_a_variant(model_mod, variant: VariantSpec, load_existing: bo
     variant_output_dir = ensure_dir(OUTPUT_ROOT / variant.name)
     variant_checkpoint_root = ensure_dir(CHECKPOINT_ROOT / variant.name)
     ae_checkpoint_dir = ensure_dir(variant_checkpoint_root / "checkpoint_ae")
-    ddm_checkpoint_dir = ensure_dir(variant_checkpoint_root / "checkpoint_ddm")
 
-    model_mod.OUTPUT_DIR = str(variant_output_dir / "model_run")
+    model_mod.OUTPUT_DIR = str(variant_output_dir / "ae_analysis")
     model_mod.LOADING_AE = bool(load_existing)
-    model_mod.LOADING_DDM = bool(load_existing)
+    model_mod.LOADING_DDM = False
     model_mod.DDM_USE_THICKNESS_SAMPLE_WEIGHTING = bool(variant.use_weighting)
-    latent_n_dim = _infer_model_a_latent_n_dim(model_mod)
-    model_mod.UNET_CFG = dict(model_mod.UNET_CFG)
-    model_mod.UNET_CFG["N_dim"] = int(latent_n_dim)
-    if int(latent_n_dim) % 2 == 1:
-        model_mod.UNET_CFG["down_channels"] = [32, 64]
-        model_mod.UNET_CFG["middle_channel"] = 64
-        model_mod.UNET_CFG["up_channels"] = [64, 32]
     model_mod.AE_CHECKPOINT_DIR = ae_checkpoint_dir
-    model_mod.DDM_CHECKPOINT_DIR = ddm_checkpoint_dir
     model_mod.AE_STATE_PATH = ae_checkpoint_dir / "ae_state_dict.pt"
     model_mod.AE_STATS_PATH = ae_checkpoint_dir / "ae_stats.pt"
-    model_mod.DDM_STATE_PATH = ddm_checkpoint_dir / "ddm_unet_state_dict.pt"
-    model_mod.DDM_STATS_PATH = ddm_checkpoint_dir / "ddm_stats.pt"
 
     return {
         "variant_output_dir": variant_output_dir,
         "variant_checkpoint_root": variant_checkpoint_root,
         "ae_checkpoint_dir": ae_checkpoint_dir,
-        "ddm_checkpoint_dir": ddm_checkpoint_dir,
-        "latent_n_dim": int(latent_n_dim),
+        "ddm_checkpoint_dir": None,
     }
-
-
-def _infer_model_a_latent_n_dim(model_mod) -> int:
-    if bool(getattr(model_mod, "AE_UNRESTRICTED", False)):
-        return int(model_mod.AE_N_CONTROL_POINTS)
-
-    tip_strategy = getattr(model_mod, "AE_TIP_STRATEGY", "soft")
-    if tip_strategy == "hard":
-        restricted_free_cp = 6
-    else:
-        restricted_free_cp = 3
-    return int(model_mod.AE_N_CONTROL_POINTS - restricted_free_cp)
 
 
 def get_device() -> str:
@@ -120,7 +96,7 @@ def run_model_a_variant(variant: VariantSpec, load_existing: bool = False):
     model_mod.TRAIN_FRACTION = 100
     model_mod.SEED = pipeline_mod.seed
     model_mod.BATCH_SIZE = pipeline_mod.batch_size
-    model_mod.main(prepared)
+    run_ae_analysis_variant(model_mod, prepared, load_existing=load_existing)
     return prepared, paths
 
 
@@ -131,49 +107,97 @@ def load_trained_model_a_components(variant: VariantSpec):
     model_mod.set_seed(pipeline_mod.seed)
 
     bae_model = model_mod.build_ae().to(device)
-    unet = model_mod.build_unet().to(device)
-    sampler = model_mod.build_sampler()
 
     if not model_mod.AE_STATE_PATH.exists():
         raise FileNotFoundError(f"AE checkpoint not found for {variant.name}: {model_mod.AE_STATE_PATH}")
-    if not model_mod.DDM_STATE_PATH.exists():
-        raise FileNotFoundError(f"DDM checkpoint not found for {variant.name}: {model_mod.DDM_STATE_PATH}")
 
     bae_model.load_state_dict(torch.load(model_mod.AE_STATE_PATH, map_location=device, weights_only=False))
-    unet.load_state_dict(torch.load(model_mod.DDM_STATE_PATH, map_location=device, weights_only=False))
     bae_model.eval()
-    unet.eval()
-    return pipeline_mod, model_mod, prepared, paths, device, bae_model, unet, sampler
+    return pipeline_mod, model_mod, prepared, paths, device, bae_model
+
+
+def train_or_load_ae_for_analysis(model_mod, bae_model, prepared: dict, device: str):
+    if model_mod.LOADING_AE and model_mod.AE_STATE_PATH.exists() and model_mod.AE_STATS_PATH.exists():
+        bae_model.load_state_dict(torch.load(model_mod.AE_STATE_PATH, map_location=device, weights_only=False))
+        bae_model.eval()
+        ae_stats = torch.load(model_mod.AE_STATS_PATH, map_location="cpu", weights_only=False)
+        return bae_model, ae_stats, True
+
+    ae_stats = model_mod.train_or_load_ae(
+        bae_model,
+        np.asarray(prepared["target_airfoils_train_np"], dtype=np.float32),
+        np.asarray(prepared["target_airfoils_val_np"], dtype=np.float32),
+        device=device,
+    )[1]
+    return bae_model, ae_stats, False
+
+
+def run_ae_analysis_variant(model_mod, prepared: dict, load_existing: bool = False):
+    device = get_device()
+    model_mod.set_seed(int(getattr(model_mod, "SEED", 42)))
+    bae_model = model_mod.build_ae().to(device)
+    bae_model, ae_stats, _ = train_or_load_ae_for_analysis(model_mod, bae_model, prepared, device)
+
+    output_dir = ensure_dir(Path(model_mod.OUTPUT_DIR))
+    metrics_dir = ensure_dir(output_dir / "metrics")
+    csv_dir = ensure_dir(metrics_dir / "csv")
+
+    train_metrics = model_mod.evaluate_bezier_autoencoder(bae_model, np.asarray(prepared["target_airfoils_train_np"], dtype=np.float32), device=device)
+    val_metrics = model_mod.evaluate_bezier_autoencoder(bae_model, np.asarray(prepared["target_airfoils_val_np"], dtype=np.float32), device=device)
+    test_metrics = model_mod.evaluate_bezier_autoencoder(bae_model, np.asarray(prepared["target_airfoils_test_np"], dtype=np.float32), device=device)
+
+    ae_train_loss = list(model_mod.as_list(ae_stats.get("train_loss", [])))
+    ae_test_loss = list(model_mod.as_list(ae_stats.get("test_loss", [])))
+    ae_train_epochs = [int(i * model_mod.AE_STAT_INTERVAL) for i in range(len(ae_train_loss))]
+    ae_test_epochs = [int(i * model_mod.AE_STAT_INTERVAL) for i in range(len(ae_test_loss))]
+
+    if ae_train_loss:
+        model_mod.save_loss_csv(csv_dir / "train_loss_ae.csv", ae_train_epochs, ae_train_loss)
+    if ae_test_loss:
+        model_mod.save_loss_csv(csv_dir / "test_loss_ae.csv", ae_test_epochs, ae_test_loss)
+
+    summary = {
+        "AE": {
+            "test_metrics": test_metrics,
+            "val_metrics": val_metrics,
+            "train_metrics": train_metrics,
+            "history": {
+                "trained_from_scratch": not load_existing,
+                "ae_epochs": int(model_mod.AE_EPOCHS),
+                "ae_batch_size": int(model_mod.AE_BATCH_SIZE),
+                "cp_layers": list(model_mod.AE_CP_LAYERS),
+                "w_layers": list(model_mod.AE_W_LAYERS),
+                "loaded_from_checkpoint": bool(load_existing),
+                "train_loss_csv": "csv/train_loss_ae.csv",
+                "test_loss_csv": "csv/test_loss_ae.csv",
+            },
+        }
+    }
+    with open(metrics_dir / "metrics_summary.json", "w", encoding="utf-8") as f:
+        import json
+        json.dump(summary, f, indent=2)
+    return summary
 
 
 def generate_all_test_airfoils(variant: VariantSpec):
-    _, model_mod, prepared, paths, device, bae_model, unet, sampler = load_trained_model_a_components(variant)
-    c_scaled = model_mod.normalize_with_stats(prepared["c_test_np"], model_mod.PARAMS_MEAN_STD)
-
+    _, model_mod, prepared, paths, device, bae_model = load_trained_model_a_components(variant)
     with torch.no_grad():
         old_auto_batch = getattr(bae_model, "auto_batch", False)
         bae_model.change_auto_batch(True)
-        init_t = torch.from_numpy(np.asarray(prepared["init_airfoils_test_np"], dtype=np.float32)).to(device)
         target_t = torch.from_numpy(np.asarray(prepared["target_airfoils_test_np"], dtype=np.float32)).to(device)
-        c_t = torch.from_numpy(c_scaled).to(device)
-        alpha_t = torch.from_numpy(np.asarray(prepared["alpha_test_np"], dtype=np.float32).reshape(-1, 1)).to(device)
-        init_latent = bae_model.encode(init_t, z_ae_mode=True, scale_input=True)
-        noise_x = torch.randn((target_t.shape[0],) + tuple(init_latent.shape[1:]), device=device, dtype=init_latent.dtype)
-        noise_alpha = torch.randn_like(alpha_t)
-        gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent, T=sampler.T)
-        gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        target_norm = torch.from_numpy(model_mod.normalize_xy(np.asarray(prepared["target_airfoils_test_np"], dtype=np.float32))).to(device)
+        recon_xy_norm, _, _, _, _ = bae_model.forward(target_norm)
         bae_model.change_auto_batch(old_auto_batch)
-        alpha_pred = model_mod.denormalize_tensor_with_stats(alpha_scaled, model_mod.AOAS_MEAN_STD)
 
-    gen_xy_np = gen_xy.detach().cpu().numpy().astype(np.float32)
+    recon_xy_np = recon_xy_norm.detach().cpu().numpy().astype(np.float32)
+    recon_xy_np[:, 0, :] = recon_xy_np[:, 0, :] / float(model_mod.AE_X_SCALER[1]) + float(model_mod.AE_X_SCALER[0])
+    recon_xy_np[:, 1, :] = recon_xy_np[:, 1, :] / float(model_mod.AE_Y_SCALER[1]) + float(model_mod.AE_Y_SCALER[0])
     target_xy_np = np.asarray(prepared["target_airfoils_test_np"], dtype=np.float32)
 
     renorm_gen = []
     renorm_target = []
     valid_case_nums = []
-    valid_alpha_true = []
-    valid_alpha_pred = []
-    for idx, (gen_i, target_i) in enumerate(zip(gen_xy_np, target_xy_np)):
+    for idx, (gen_i, target_i) in enumerate(zip(recon_xy_np, target_xy_np)):
         gen_r = model_mod.renorm_airfoil(gen_i)
         target_r = model_mod.renorm_airfoil(target_i)
         if gen_r is None or target_r is None:
@@ -185,8 +209,6 @@ def generate_all_test_airfoils(variant: VariantSpec):
         renorm_gen.append(np.asarray(gen_r, dtype=np.float32))
         renorm_target.append(np.asarray(target_r, dtype=np.float32))
         valid_case_nums.append(int(prepared["case_nums_test_np"][idx]))
-        valid_alpha_true.append(float(prepared["alpha_test_np"][idx, 0]))
-        valid_alpha_pred.append(float(alpha_pred[idx, 0].detach().cpu().item()))
 
     if not renorm_gen:
         raise RuntimeError(f"No valid generated test airfoils for {variant.name}.")
@@ -197,8 +219,6 @@ def generate_all_test_airfoils(variant: VariantSpec):
         "gen_xy": np.stack(renorm_gen, axis=0).astype(np.float32),
         "target_xy": np.stack(renorm_target, axis=0).astype(np.float32),
         "case_nums": np.asarray(valid_case_nums, dtype=np.int64),
-        "alpha_true": np.asarray(valid_alpha_true, dtype=np.float32),
-        "alpha_pred": np.asarray(valid_alpha_pred, dtype=np.float32),
     }
 
 
