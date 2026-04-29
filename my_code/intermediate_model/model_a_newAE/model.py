@@ -30,6 +30,7 @@ try:
             train_loss_plot,
             train_test_loss_plot,
             plot_true_vs_generated_airfoils_a_new,
+            plot_tip_diagnostic_airfoils_a_new,
         )
     else:
         raise ImportError
@@ -52,6 +53,7 @@ except Exception:
         train_loss_plot,
         train_test_loss_plot,
         plot_true_vs_generated_airfoils_a_new,
+        plot_tip_diagnostic_airfoils_a_new,
     )
 
 
@@ -298,6 +300,33 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
     diff = gen_xy_r - target_xy_r
     sample_xy_mse = np.mean(diff ** 2, axis=(1, 2))
     sample_xy_mae = np.mean(np.abs(diff), axis=(1, 2))
+    tip_l2_vals = []
+    tip_upper_1_l2_vals = []
+    tip_lower_1_l2_vals = []
+
+    def _nearest_side_point_error(gen_xy_i: np.ndarray, target_xy_i: np.ndarray, side: str) -> float:
+        tip_idx_i = int(np.argmin(target_xy_i[0]))
+        tip_x_i = float(target_xy_i[0, tip_idx_i])
+        tip_y_i = float(target_xy_i[1, tip_idx_i])
+        front_mask = target_xy_i[0] <= (tip_x_i + 0.12)
+        if side == "upper":
+            side_mask = front_mask & (target_xy_i[1] >= tip_y_i)
+        else:
+            side_mask = front_mask & (target_xy_i[1] <= tip_y_i)
+        candidate_idx = np.where(side_mask)[0]
+        if candidate_idx.size == 0:
+            return float("nan")
+        candidate_idx = candidate_idx[np.argsort(target_xy_i[0, candidate_idx])]
+        shoulder_idx = int(candidate_idx[min(1, len(candidate_idx) - 1)])
+        target_point = target_xy_i[:, shoulder_idx]
+        gen_points = np.transpose(gen_xy_i, (1, 0))
+        return float(np.min(np.linalg.norm(gen_points - target_point[None, :], axis=1)))
+
+    for gen_xy_i, target_xy_i in zip(gen_xy_r, target_xy_r):
+        tip_idx_i = int(np.argmin(target_xy_i[0]))
+        tip_l2_vals.append(float(np.linalg.norm(gen_xy_i[:, tip_idx_i] - target_xy_i[:, tip_idx_i])))
+        tip_upper_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="upper"))
+        tip_lower_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="lower"))
 
     geom_gen_list = []
     geom_true_list = []
@@ -364,6 +393,9 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         "xy_worst_case_num": int(case_nums_valid[worst_xy_idx]) if case_nums_valid is not None and worst_xy_idx is not None else None,
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "tip_error_l2": float(np.nanmean(np.asarray(tip_l2_vals, dtype=np.float32))) if tip_l2_vals else float("nan"),
+        "tip_upper_1_error_l2": float(np.nanmean(np.asarray(tip_upper_1_l2_vals, dtype=np.float32))) if tip_upper_1_l2_vals else float("nan"),
+        "tip_lower_1_error_l2": float(np.nanmean(np.asarray(tip_lower_1_l2_vals, dtype=np.float32))) if tip_lower_1_l2_vals else float("nan"),
         "latent_mse": float(np.mean((gen_latent_valid - target_latent_valid) ** 2)),
         "aoa_mae": float(np.mean(np.abs(alpha_err))),
         "aoa_rmse": float(np.sqrt(np.mean(alpha_err ** 2))),
@@ -1363,6 +1395,21 @@ def main(prepared):
                 plot_dir=bezier_test_plot_dir,
                 device=device,
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 139, 119, 42],
+            )
+            plot_tip_diagnostic_airfoils_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
+                c_scaled_test=c_test_scaled_np,
+                alpha_true_test=alpha_test_true_np.reshape(-1),
+                bae_model=bae_model,
+                sampler=sampler,
+                unet=unet,
+                alpha_stats=AOAS_MEAN_STD,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="tip_diagnostic_bezier_airfoils_a_new.png",
                 seed=SEED,
                 selected_indices=[108, 67, 139, 119, 42],
             )

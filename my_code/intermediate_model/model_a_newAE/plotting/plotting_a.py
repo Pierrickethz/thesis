@@ -466,6 +466,116 @@ def plot_true_vs_generated_airfoils_a_new(
     plt.close(fig)
 
 
+def plot_tip_diagnostic_airfoils_a_new(
+    init_airfoils_xy,
+    target_airfoils_xy,
+    c_scaled_test,
+    alpha_true_test,
+    bae_model,
+    sampler,
+    unet,
+    alpha_stats,
+    plot_dir,
+    device: str,
+    filename: str,
+    seed: int = 42,
+    selected_indices=None,
+):
+    if selected_indices is None:
+        rng = np.random.default_rng(seed)
+        n = min(5, len(target_airfoils_xy))
+        selected_indices = rng.choice(len(target_airfoils_xy), size=n, replace=False).tolist()
+    selected_indices = [int(i) for i in selected_indices if 0 <= int(i) < len(target_airfoils_xy)]
+    if not selected_indices:
+        return
+
+    fig, ax = plt.subplots(len(selected_indices), 4, figsize=(16, 2.7 * len(selected_indices)))
+    if len(selected_indices) == 1:
+        ax = np.asarray([ax])
+
+    with torch.no_grad():
+        for row, idx in enumerate(selected_indices):
+            init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
+            target_xy = torch.from_numpy(np.asarray(target_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
+            c_scaled = torch.from_numpy(np.asarray(c_scaled_test[idx:idx + 1], dtype=np.float32)).to(device)
+
+            target_latent = bae_model.encode(target_xy, z_ae_mode=True, scale_input=True)
+            ae_recon_xy, _, _ = bae_model.decode_z(
+                target_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
+            )
+
+            init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
+            noise_x = torch.randn_like(init_latent)
+            noise_alpha = torch.randn(1, 1, device=device)
+            gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent, T=sampler.T)
+            gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+
+            alpha_mean, alpha_std = alpha_stats
+            alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
+
+            target_np = renorm_airfoil(np.asarray(target_airfoils_xy[idx], dtype=np.float32))
+            ae_np = renorm_airfoil(ae_recon_xy[0].detach().cpu().numpy())
+            gen_np = renorm_airfoil(gen_xy[0].detach().cpu().numpy())
+
+            _plot_airfoil(ax[row, 0], target_np, color="black")
+            ax[row, 0].set_title("target final")
+
+            _plot_airfoil(ax[row, 1], ae_np, color="#1f77b4")
+            if target_np is not None and ae_np is not None and target_np.shape == ae_np.shape:
+                tip_idx = int(np.argmin(target_np[0]))
+                ae_tip_l2 = float(np.linalg.norm(ae_np[:, tip_idx] - target_np[:, tip_idx]))
+            else:
+                ae_tip_l2 = float("nan")
+            ax[row, 1].set_title(f"AE recon final\ntip l2={ae_tip_l2:.4f}" if np.isfinite(ae_tip_l2) else "AE recon final")
+
+            _plot_airfoil(ax[row, 2], gen_np, color="#9467bd")
+            if target_np is not None and gen_np is not None and target_np.shape == gen_np.shape:
+                tip_idx = int(np.argmin(target_np[0]))
+                gen_tip_l2 = float(np.linalg.norm(gen_np[:, tip_idx] - target_np[:, tip_idx]))
+            else:
+                gen_tip_l2 = float("nan")
+            ax[row, 2].set_title(f"generated final\ntip l2={gen_tip_l2:.4f}" if np.isfinite(gen_tip_l2) else "generated final")
+            ax[row, 2].text(
+                0.02,
+                0.95,
+                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={float(alpha_pred[0]):.3f}",
+                transform=ax[row, 2].transAxes,
+                ha="left",
+                va="top",
+                fontsize=8,
+            )
+
+            zoom_ax = ax[row, 3]
+            if target_np is not None:
+                zoom_ax.plot(target_np[0], target_np[1], color="black", linewidth=1.6, label="target")
+            if ae_np is not None:
+                zoom_ax.plot(ae_np[0], ae_np[1], color="#1f77b4", linewidth=1.4, label="AE recon")
+            if gen_np is not None:
+                zoom_ax.plot(gen_np[0], gen_np[1], color="#9467bd", linewidth=1.4, label="generated")
+            zoom_ax.set_title("tip zoom")
+            zoom_ax.grid(True, alpha=0.2)
+            zoom_ax.set_aspect("equal")
+
+            valid_curves = [curve for curve in (target_np, ae_np, gen_np) if curve is not None]
+            if valid_curves:
+                x_all = np.concatenate([curve[0] for curve in valid_curves], axis=0)
+                y_all = np.concatenate([curve[1] for curve in valid_curves], axis=0)
+                tip_x = float(np.min(x_all))
+                x_mask = x_all <= tip_x + 0.18
+                y_mask = y_all[x_mask] if np.any(x_mask) else y_all
+                y_min = float(np.min(y_mask))
+                y_max = float(np.max(y_mask))
+                y_pad = max(0.01, 0.15 * (y_max - y_min + 1e-6))
+                zoom_ax.set_xlim(max(-0.01, tip_x - 0.01), min(0.22, tip_x + 0.18))
+                zoom_ax.set_ylim(y_min - y_pad, y_max + y_pad)
+            if row == 0:
+                zoom_ax.legend(loc="upper right", fontsize=8)
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
 def plot_bezier_chain_comparison_a_new(
     init_airfoils_xy,
     target_airfoils_xy,
