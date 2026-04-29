@@ -58,13 +58,13 @@ def load_data(**kwargs):
     train_data = np.load("train_data.npz")["data"]
 
     # Make the training data a tensor
-    train_data = torch.tensor(train_data, dtype=torch.float32)
+    train_data = torch.tensor(train_data, dtype=torch.float32) / 255.0
 
     # Load the test data
     test_data_input = np.load("test_data.npz")["data"]
 
     # Make the test data a tensor
-    test_data_input = torch.tensor(test_data_input, dtype=torch.float32)
+    test_data_input = torch.tensor(test_data_input, dtype=torch.float32) / 255.0
 
     ########################################
     # TODO: Given the original training images, create the input images and the
@@ -74,7 +74,7 @@ def load_data(**kwargs):
     
     train_data_label = train_data.clone() # original label
     train_data_input = train_data.clone()
-    train_data_input[:, 10:18, 10:18] = 0 # masked input
+    train_data_input[:, :,10:18, 10:18] = 0 # masked input
 
     # Visualize the training data if needed
     # Set to False if you don't want to save the images
@@ -109,7 +109,7 @@ def training(train_data_input, train_data_label, **kwargs):
     dataset = TensorDataset(train_data_input, train_data_label)
     data_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
 
-    n_epochs = 20
+    n_epochs = 200
 
     for epoch in range(n_epochs):
         epoch_loss = 0.0
