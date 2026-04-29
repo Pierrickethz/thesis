@@ -439,42 +439,63 @@ def plot_comparison_profile_bars(
     x = before_df["x"].to_numpy(dtype=np.float32)
     width_2 = _bar_width(x, 2)
 
-    fig, axes = plt.subplots(3, 2, figsize=(18, 13), constrained_layout=True)
+    fig, axes = plt.subplots(2, 3, figsize=(20, 9), constrained_layout=True)
     fig.suptitle("Model A Comparison")
 
+    thickness_ylim_max = float(
+        max(
+            np.nanmax(before_df["thickness_error_mean"].to_numpy(dtype=np.float32)),
+            np.nanmax(weighted_df["thickness_error_mean"].to_numpy(dtype=np.float32)),
+            np.nanmax(newae_df["thickness_error_mean"].to_numpy(dtype=np.float32)),
+        )
+    )
+    mse_ylim_max = float(
+        max(
+            np.nanmax(before_df["xy_mse_x_mean"].to_numpy(dtype=np.float32)),
+            np.nanmax(weighted_df["xy_mse_x_mean"].to_numpy(dtype=np.float32)),
+            np.nanmax(newae_df["xy_mse_x_mean"].to_numpy(dtype=np.float32)),
+        )
+    )
+
     axes[0, 0].bar(x, before_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
-    axes[0, 0].set_title("Thickness Error(x) Mean Before")
+    axes[0, 0].set_title("Thickness Error(x) Mean\nNo Sample Weight")
     axes[0, 0].set_xlabel("x")
     axes[0, 0].set_ylabel("abs thickness error")
 
     axes[0, 1].bar(x, weighted_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
-    axes[0, 1].set_title("Thickness Error(x) Mean With Sample Weighting")
+    axes[0, 1].set_title("Thickness Error(x) Mean\nWith Sample Weight")
     axes[0, 1].set_xlabel("x")
     axes[0, 1].set_ylabel("abs thickness error")
 
+    axes[0, 2].bar(x, newae_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
+    axes[0, 2].set_title("Thickness Error(x) Mean\nWith Sample Weight + Fixation 80 CP")
+    axes[0, 2].set_xlabel("x")
+    axes[0, 2].set_ylabel("abs thickness error")
+
     axes[1, 0].bar(x, before_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
-    axes[1, 0].set_title("XY MSE(x) Mean Before")
+    axes[1, 0].set_title("XY MSE(x) Mean\nNo Sample Weight")
     axes[1, 0].set_xlabel("x")
     axes[1, 0].set_ylabel("mse")
 
     axes[1, 1].bar(x, weighted_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
-    axes[1, 1].set_title("XY MSE(x) Mean With Sample Weighting")
+    axes[1, 1].set_title("XY MSE(x) Mean\nWith Sample Weight")
     axes[1, 1].set_xlabel("x")
     axes[1, 1].set_ylabel("mse")
 
-    axes[2, 0].bar(x, newae_df["thickness_error_mean"], width=width_2, color="#d95f02", alpha=0.85)
-    axes[2, 0].set_title("Thickness Error(x) Mean Model A NewAE")
-    axes[2, 0].set_xlabel("x")
-    axes[2, 0].set_ylabel("abs thickness error")
-
-    axes[2, 1].bar(x, newae_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
-    axes[2, 1].set_title("XY MSE(x) Mean Model A NewAE")
-    axes[2, 1].set_xlabel("x")
-    axes[2, 1].set_ylabel("mse")
+    axes[1, 2].bar(x, newae_df["xy_mse_x_mean"], width=width_2, color="#1b9e77", alpha=0.85)
+    axes[1, 2].set_title("XY MSE(x) Mean\nWith Sample Weight + Fixation 80 CP")
+    axes[1, 2].set_xlabel("x")
+    axes[1, 2].set_ylabel("mse")
 
     for ax in axes.flat:
         ax.set_xlim(0.0, 1.0)
         ax.grid(axis="y", alpha=0.2)
+
+    for ax in axes[0, :]:
+        ax.set_ylim(0.0, thickness_ylim_max * 1.05 if thickness_ylim_max > 0.0 else 1.0)
+
+    for ax in axes[1, :]:
+        ax.set_ylim(0.0, mse_ylim_max * 1.05 if mse_ylim_max > 0.0 else 1.0)
 
     ensure_dir(output_path.parent)
     fig.savefig(output_path, dpi=200)
