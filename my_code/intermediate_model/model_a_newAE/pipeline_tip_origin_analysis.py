@@ -100,8 +100,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze whether a bad tip shape comes from the AE or the DDM.")
     parser.add_argument("--index", type=int, default=DEFAULT_INDEX, help="Test-set index to analyze.")
     parser.add_argument("--fraction", type=int, default=100, help="Output fraction folder to reuse.")
-    parser.add_argument("--load-existing-ae", action="store_true", help="Load an existing AE checkpoint instead of retraining.")
-    parser.add_argument("--load-existing-ddm", action="store_true", help="Load an existing DDM checkpoint instead of retraining.")
+    parser.add_argument("--retrain-ae", action="store_true", help="Retrain AE instead of loading an existing checkpoint.")
+    parser.add_argument("--retrain-ddm", action="store_true", help="Retrain DDM instead of loading an existing checkpoint.")
     args = parser.parse_args()
 
     prepared = pipeline.prepare_data_a()
@@ -112,10 +112,8 @@ def main() -> None:
     model.DEVICE = "auto"
     model.TRAIN_FRACTION = int(args.fraction)
     model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{int(args.fraction)}")
-    model.LOADING_AE = bool(args.load_existing_ae)
-    # If the AE is retrained with changed geometry, default to retraining DDM too so
-    # the generated-final diagnostic stays consistent with the new latent space.
-    model.LOADING_DDM = bool(args.load_existing_ddm) if model.LOADING_AE else False
+    model.LOADING_AE = not bool(args.retrain_ae)
+    model.LOADING_DDM = not bool(args.retrain_ddm)
     model.SEED = pipeline.seed
     model.BATCH_SIZE = pipeline.batch_size
 
