@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader, Dataset
 
 try:
     if __package__:
+        from .bezier_ae import BAE
         from ..model_a import model as bezier_a
         from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
         from ..model_a.ddm.unets import UNET
@@ -28,6 +29,7 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
+    from model_b_onestep.bezier_ae import BAE
     from model_a import model as bezier_a
     from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
     from model_a.ddm.unets import UNET
@@ -44,20 +46,49 @@ TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
 
-AE_N_CONTROL_POINTS = 36
-AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
-AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
-AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
-AE_BATCH_SIZE = bezier_a.AE_BATCH_SIZE
-AE_EPOCHS = bezier_a.AE_EPOCHS
-AE_REG_FAC = bezier_a.AE_REG_FAC
-AE_LR_INIT = bezier_a.AE_LR_INIT
-AE_USE_SCHEDULER = bezier_a.AE_USE_SCHEDULER
-AE_SCHED_T_MAX = bezier_a.AE_SCHED_T_MAX
-AE_STAT_INTERVAL = bezier_a.AE_STAT_INTERVAL
-AE_MODEL_SAVE_INTERVAL = bezier_a.AE_MODEL_SAVE_INTERVAL
-AE_W_MIN = bezier_a.AE_W_MIN
-AE_W_MULTIPLIER = bezier_a.AE_W_MULTIPLIER
+AE_N_CONTROL_POINTS = 80
+AE_N_DATA_POINTS = 192
+AE_CP_LAYERS = [384, 384, 384]
+AE_W_LAYERS = [384, 384, 384]
+AE_BATCH_SIZE = 8192
+AE_EPOCHS = 2000
+AE_REG_FAC = 0.0001
+AE_LR_INIT = 1e-3
+AE_USE_SCHEDULER = True
+AE_SCHED_T_MAX = 2000
+AE_STAT_INTERVAL = 1
+AE_MODEL_SAVE_INTERVAL = 100
+AE_W_MIN = 0.10
+AE_W_MULTIPLIER = 2.0
+AE_FREE_W_MULTIPLIER = 3.0
+AE_UNRESTRICTED = False
+AE_TIP_STRATEGY = "hard"
+AE_DECODER_MODE = "piecewise"
+AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
+AE_LOSS_CONFIG = {
+    "point_weight": 1.0,
+    "diff1_weight": 0.25,
+    "diff2_weight": 0.3,
+    "tip_structure": AE_TIP_STRATEGY,
+    "tip_x_alignment_weight": 0.05,
+    "tip_y_symmetry_weight": 0.05,
+    "tip_sharpness_weight": 0.05,
+    "tip_point_enforce_weight": 1.5,
+    "tip_side_point_enforce_weight": 1.0,
+    "tip_weight_boost_weight": 0.16,
+    "tip_weight_symmetry_weight": 0.12,
+    "tip_weight_order_weight": 0.0,
+    "tip_polygon_tangent_weight": 0.10,
+    "tip_polygon_curvature_weight": 0.05,
+    "tip_weight_target": 1.6,
+    "tip_weight_targets_hard": [2.0, 2.0],
+    "middle_weight_boost_weight": 0.0,
+    "middle_weight_target": 2.2,
+    "middle_weight_x_start": 0.2,
+    "middle_weight_x_end": 0.8,
+}
+AE_X_SCALER = [0.25, 1.0]
+AE_Y_SCALER = [0.0, 5.0]
 
 STEP_COMPRESSION = 3
 MAX_INFERENCE_STEPS = 80
@@ -96,14 +127,14 @@ UNET_CFG.update(
     {
         "c_dim": 8,
         "latent_channels": 4,
-        "N_dim": AE_N_CONTROL_POINTS - 2,
+        "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     }
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
-MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a"
+MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a_newAE"
 MODEL_ALIAS = "model_b_onestep"
-SHARED_AE_SOURCE_ALIAS = "model_a"
+SHARED_AE_SOURCE_ALIAS = "model_a_newAE"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
@@ -224,8 +255,15 @@ def base_loss(pred, target):
     return F.mse_loss(pred, target)
 
 
+def normalize_xy(x_np: np.ndarray) -> np.ndarray:
+    x = np.asarray(x_np, dtype=np.float32).copy()
+    x[:, 0, :] = (x[:, 0, :] - AE_X_SCALER[0]) * AE_X_SCALER[1]
+    x[:, 1, :] = (x[:, 1, :] - AE_Y_SCALER[0]) * AE_Y_SCALER[1]
+    return x
+
+
 def build_ae(device: str):
-    ae = bezier_a.BAE(
+    ae = BAE(
         n_control_points=AE_N_CONTROL_POINTS,
         n_data_points=AE_N_DATA_POINTS,
         cp_layers=AE_CP_LAYERS,
@@ -233,16 +271,19 @@ def build_ae(device: str):
         batch_size=1,
         auto_batch=False,
         w_multiplier=AE_W_MULTIPLIER,
+        free_w_multiplier=AE_FREE_W_MULTIPLIER,
         w_min=AE_W_MIN,
-        unrestricted=False,
+        unrestricted=AE_UNRESTRICTED,
+        tip_structure=AE_TIP_STRATEGY,
+        decoder_mode=AE_DECODER_MODE,
         activation=torch.nn.GELU(),
         activation_cp=torch.nn.GELU(),
         activation_w=torch.nn.GELU(),
         learn_weights=True,
         n_channels=2,
         no_activ=False,
-        x_scaler=bezier_a.AE_X_SCALER,
-        y_scaler=bezier_a.AE_Y_SCALER,
+        x_scaler=AE_X_SCALER,
+        y_scaler=AE_Y_SCALER,
     ).to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
@@ -263,8 +304,8 @@ def build_ae(device: str):
 
 
 def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -> None:
-    bezier_train = torch.tensor(bezier_a.normalize_xy(train_np), dtype=torch.float32)
-    bezier_val = torch.tensor(bezier_a.normalize_xy(val_np), dtype=torch.float32)
+    bezier_train = torch.tensor(normalize_xy(train_np), dtype=torch.float32)
+    bezier_val = torch.tensor(normalize_xy(val_np), dtype=torch.float32)
     bae_model.train_bae(
         bezier_train,
         bezier_val,
@@ -283,11 +324,12 @@ def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -
         bezier_save_name="model_b_onestep_bezier_autoencoder",
         bae_stats_save_name="model_b_onestep_bezier_autoencoder_stats",
         use_fourier_features=False,
+        loss_config=AE_LOSS_CONFIG,
     )
     bae_model.eval()
 
 
-def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
+def train_or_load_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and AE_STATE_PATH.exists():
         ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False) if AE_STATS_PATH.exists() else {}
@@ -295,22 +337,13 @@ def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
             param.requires_grad_(False)
         return bae_model, ae_stats, True
 
-    train_airfoils = np.concatenate(
-        [
-            np.asarray(train_traj["pair_curr_airfoils_np"], dtype=np.float32),
-            np.asarray(train_traj["pair_next_airfoils_np"], dtype=np.float32),
-        ],
-        axis=0,
-    )
-    val_airfoils = np.concatenate(
-        [
-            np.asarray(val_traj["pair_curr_airfoils_np"], dtype=np.float32),
-            np.asarray(val_traj["pair_next_airfoils_np"], dtype=np.float32),
-        ],
-        axis=0,
-    )
     print("Training Bezier Model B One-Step AE from scratch.")
-    train_ae(bae_model, train_airfoils, val_airfoils, device=device)
+    train_ae(
+        bae_model,
+        np.asarray(train_np, dtype=np.float32),
+        np.asarray(val_np, dtype=np.float32),
+        device=device,
+    )
     torch.save(bae_model.state_dict(), AE_STATE_PATH)
     internal_stats_path = Path("model_data") / "model_checkpoints" / "model_b_onestep_bezier_autoencoder_stats"
     ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False) if internal_stats_path.exists() else {}
@@ -321,7 +354,23 @@ def train_or_load_ae(bae_model, train_traj, val_traj, device: str):
 
 
 def encode_airfoils(bae_model, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
-    return bezier_a.encode_airfoils(bae_model, x_np, device=device, batch_size=batch_size)
+    bae_model.eval()
+    encoded = []
+    with torch.no_grad():
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, len(x_np), batch_size):
+            end = min(start + batch_size, len(x_np))
+            x_batch = torch.from_numpy(normalize_xy(x_np[start:end])).to(device)
+            z_batch = bae_model.encode(x_batch, z_ae_mode=True, normalize_output=False)
+            encoded.append(z_batch.detach().cpu().numpy().astype(np.float32))
+        try:
+            bae_model.change_auto_batch(False)
+        except Exception:
+            pass
+    return np.concatenate(encoded, axis=0) if encoded else np.empty((0,), dtype=np.float32)
 
 
 def decode_latents(bae_model, z_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
@@ -344,8 +393,8 @@ def decode_latents(bae_model, z_np: np.ndarray, device: str, batch_size: int = 5
 
 def normalize_xy_tensor(xy: torch.Tensor) -> torch.Tensor:
     xy_norm = xy.clone()
-    xy_norm[:, 0, :] = (xy_norm[:, 0, :] - float(bezier_a.AE_X_SCALER[0])) * float(bezier_a.AE_X_SCALER[1])
-    xy_norm[:, 1, :] = (xy_norm[:, 1, :] - float(bezier_a.AE_Y_SCALER[0])) * float(bezier_a.AE_Y_SCALER[1])
+    xy_norm[:, 0, :] = (xy_norm[:, 0, :] - float(AE_X_SCALER[0])) * float(AE_X_SCALER[1])
+    xy_norm[:, 1, :] = (xy_norm[:, 1, :] - float(AE_Y_SCALER[0])) * float(AE_Y_SCALER[1])
     return xy_norm
 
 
@@ -1267,8 +1316,10 @@ def main(prepared):
     train_traj = prepared["train_trajectory"]
     val_traj = prepared["val_trajectory"]
     test_traj = prepared["test_trajectory"]
+    train_airfoils = np.asarray(prepared["airfoils_train_np"], dtype=np.float32)
+    val_airfoils = np.asarray(prepared["airfoils_val_np"], dtype=np.float32)
     bae_model = build_ae(device)
-    bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_traj, val_traj, device)
+    bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_airfoils, val_airfoils, device)
 
     n_train = max(1, int(len(train_traj["pair_curr_airfoils_np"]) * float(TRAIN_FRACTION) / 100.0))
     for key in list(train_traj.keys()):
@@ -1369,7 +1420,7 @@ def main(prepared):
     summary = {
         "AE": {
             "model": MODEL_ALIAS,
-            "shared_from": None,
+            "shared_from": SHARED_AE_SOURCE_ALIAS,
             "shared_model_a_ae": False,
             "n_control_points": AE_N_CONTROL_POINTS,
             "checkpoint": str(AE_STATE_PATH),
