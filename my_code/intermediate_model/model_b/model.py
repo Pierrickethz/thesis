@@ -38,8 +38,8 @@ DATA_DIR = None
 OUTPUT_DIR = None
 DEVICE = "auto"
 
-LOADING_AE = True
-LOADING_DDM = True
+LOADING_AE = False
+LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
@@ -64,6 +64,7 @@ AE_W_MIN = bezier_a.AE_W_MIN
 AE_W_MULTIPLIER = 2.0
 AE_FREE_W_MULTIPLIER = 3.0
 AE_HARD_TIP_FREE_SHOULDERS = True
+AE_HARD_TIP_DUPLICATE_TIP = False
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
@@ -79,6 +80,7 @@ AE_LOSS_CONFIG = {
     "tip_weight_order_weight": 0.0,
     "tip_roundness_curvature_weight": 0.03,
     "tip_roundness_symmetry_weight": 0.05,
+    "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": [2.0, 2.0],
     "middle_weight_boost_weight": 0.0,
@@ -253,6 +255,7 @@ def build_ae(device: str):
         unrestricted=AE_UNRESTRICTED,
         tip_structure=AE_TIP_STRATEGY,
         hard_tip_free_shoulders=AE_HARD_TIP_FREE_SHOULDERS,
+        hard_tip_duplicate_tip=AE_HARD_TIP_DUPLICATE_TIP,
         decoder_mode=AE_DECODER_MODE,
         w_multiplier=AE_W_MULTIPLIER,
         free_w_multiplier=AE_FREE_W_MULTIPLIER,

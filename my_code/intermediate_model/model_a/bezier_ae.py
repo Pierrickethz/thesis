@@ -57,6 +57,7 @@ class BAE(nn.Module):
         unrestricted=False,
         tip_structure="soft",
         hard_tip_free_shoulders=False,
+        hard_tip_duplicate_tip=True,
         decoder_mode="global",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
@@ -77,6 +78,7 @@ class BAE(nn.Module):
         self.unrestricted = unrestricted
         self.tip_structure = tip_structure
         self.hard_tip_free_shoulders = hard_tip_free_shoulders
+        self.hard_tip_duplicate_tip = hard_tip_duplicate_tip
         self.decoder_mode = decoder_mode
 
         self.cpx_bound = cpx_bound
@@ -123,10 +125,16 @@ class BAE(nn.Module):
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
             if self.tip_structure == "hard":
-                self.restricted_free_cp = 4 if self.hard_tip_free_shoulders else 6
+                if self.hard_tip_duplicate_tip:
+                    self.restricted_free_cp = 4 if self.hard_tip_free_shoulders else 6
+                else:
+                    self.restricted_free_cp = 3 if self.hard_tip_free_shoulders else 5
             else:
                 self.restricted_free_cp = 3
-            self.restricted_free_w = 4 if self.tip_structure == "hard" else 3
+            if self.tip_structure == "hard":
+                self.restricted_free_w = 4 if self.hard_tip_duplicate_tip else 3
+            else:
+                self.restricted_free_w = 3
         else:
             self.restricted_free_cp = 0
             self.restricted_free_w = 0
@@ -245,7 +253,7 @@ class BAE(nn.Module):
             cp_tip_point_b = self.cp_tip_point_batch
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - 6) // 2
+            n_before_tip = (self.n_control_points - (6 if self.hard_tip_duplicate_tip else 5)) // 2
             if self.hard_tip_free_shoulders:
                 cp_before_tip = cp[:, :, :n_before_tip]
                 cp_tip_upper_raw = cp[:, :, n_before_tip : n_before_tip + 1]
@@ -335,12 +343,25 @@ class BAE(nn.Module):
             cp_tip_lower = torch.cat((cp_tip_lower_x, cp_tip_lower[:, 1:2, :]), dim=1)
 
         if self.tip_structure == "hard":
+            if self.hard_tip_duplicate_tip:
+                return torch.cat(
+                    (
+                        cp_loop_point_b,
+                        cp_before_tip,
+                        cp_tip_upper_1,
+                        cp_tip_point_b,
+                        cp_tip_point_b,
+                        cp_tip_lower_1,
+                        cp_after_tip,
+                        cp_loop_point_b,
+                    ),
+                    dim=2,
+                )
             return torch.cat(
                 (
                     cp_loop_point_b,
                     cp_before_tip,
                     cp_tip_upper_1,
-                    cp_tip_point_b,
                     cp_tip_point_b,
                     cp_tip_lower_1,
                     cp_after_tip,
@@ -359,19 +380,32 @@ class BAE(nn.Module):
         edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - 6) // 2
+            n_before_tip = (self.n_control_points - (6 if self.hard_tip_duplicate_tip else 5)) // 2
             w_before_tip = w[:, :, :n_before_tip]
             w_tip_front = w[:, :, n_before_tip : n_before_tip + 2]
             w_after_tip = w[:, :, n_before_tip + 2 :]
             w_tip_upper_1 = w_tip_front[:, :, 0:1]
             w_tip_lower_1 = w_tip_front[:, :, 1:2]
             edge_weight = torch.full((w.shape[0], 1, 1), self.hard_edge_weight, device=w.device, dtype=w.dtype)
+            if self.hard_tip_duplicate_tip:
+                return torch.cat(
+                    (
+                        edge_weight,
+                        w_before_tip,
+                        w_tip_upper_1,
+                        tip_weight,
+                        tip_weight,
+                        w_tip_lower_1,
+                        w_after_tip,
+                        edge_weight,
+                    ),
+                    dim=2,
+                )
             return torch.cat(
                 (
                     edge_weight,
                     w_before_tip,
                     w_tip_upper_1,
-                    tip_weight,
                     tip_weight,
                     w_tip_lower_1,
                     w_after_tip,
@@ -420,12 +454,19 @@ class BAE(nn.Module):
 
     def decode(self, cp, w):
         if self.decoder_mode == "piecewise" and not self.unrestricted:
-            tip_left_idx = cp.shape[2] // 2 - 1
-            tip_right_idx = cp.shape[2] // 2
-            cp_upper = cp[:, :, : tip_left_idx + 1]
-            w_upper = w[:, :, : tip_left_idx + 1]
-            cp_lower = cp[:, :, tip_right_idx:]
-            w_lower = w[:, :, tip_right_idx:]
+            if self.tip_structure == "hard" and not self.hard_tip_duplicate_tip:
+                tip_idx = cp.shape[2] // 2 - 1
+                cp_upper = cp[:, :, : tip_idx + 1]
+                w_upper = w[:, :, : tip_idx + 1]
+                cp_lower = cp[:, :, tip_idx:]
+                w_lower = w[:, :, tip_idx:]
+            else:
+                tip_left_idx = cp.shape[2] // 2 - 1
+                tip_right_idx = cp.shape[2] // 2
+                cp_upper = cp[:, :, : tip_left_idx + 1]
+                w_upper = w[:, :, : tip_left_idx + 1]
+                cp_lower = cp[:, :, tip_right_idx:]
+                w_lower = w[:, :, tip_right_idx:]
 
             n_upper_points = self.n_data_points // 2 + 1
             n_lower_points = self.n_data_points - n_upper_points + 1
@@ -763,6 +804,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
     tip_roundness_curvature_weight = float(loss_config.get("tip_roundness_curvature_weight", 0.0))
     tip_roundness_symmetry_weight = float(loss_config.get("tip_roundness_symmetry_weight", 0.0))
+    tip_duplicate_point = bool(loss_config.get("tip_duplicate_point", True))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -770,12 +812,18 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
 
     if tip_structure == "hard":
-        tip_left_idx = cp.shape[2] // 2 - 1
-        tip_right_idx = cp.shape[2] // 2
+        if tip_duplicate_point:
+            tip_left_idx = cp.shape[2] // 2 - 1
+            tip_right_idx = cp.shape[2] // 2
+            tip_x = 0.5 * (cp[:, 0, tip_left_idx] + cp[:, 0, tip_right_idx])
+            tip_y = 0.5 * (cp[:, 1, tip_left_idx] + cp[:, 1, tip_right_idx])
+        else:
+            tip_left_idx = cp.shape[2] // 2 - 1
+            tip_right_idx = tip_left_idx
+            tip_x = cp[:, 0, tip_left_idx]
+            tip_y = cp[:, 1, tip_left_idx]
         tip_upper_idx = tip_left_idx - 1
         tip_lower_idx = tip_right_idx + 1
-        tip_x = 0.5 * (cp[:, 0, tip_left_idx] + cp[:, 0, tip_right_idx])
-        tip_y = 0.5 * (cp[:, 1, tip_left_idx] + cp[:, 1, tip_right_idx])
         tip_zone_weight_idxs = [tip_upper_idx, tip_lower_idx]
     else:
         tip_idx = cp.shape[2] // 2 - 1
