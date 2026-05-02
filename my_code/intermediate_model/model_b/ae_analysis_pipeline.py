@@ -460,17 +460,22 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
 
     if ae_test_state_path.exists():
         print(f"Loading Bezier Model B AE analysis checkpoint from: {ae_test_state_path}")
-        bae_model.load_state_dict(torch.load(ae_test_state_path, map_location=device, weights_only=False))
-        ae_stats = {}
-        if ae_test_stats_path.exists():
-            try:
-                ae_stats = json.loads(ae_test_stats_path.read_text(encoding="utf-8"))
-            except Exception:
-                ae_stats = {}
-        for param in bae_model.parameters():
-            param.requires_grad_(False)
-        bae_model.eval()
-        return bae_model, ae_stats, True, ae_test_state_path
+        try:
+            bae_model.load_state_dict(torch.load(ae_test_state_path, map_location=device, weights_only=False))
+            ae_stats = {}
+            if ae_test_stats_path.exists():
+                try:
+                    ae_stats = json.loads(ae_test_stats_path.read_text(encoding="utf-8"))
+                except Exception:
+                    ae_stats = {}
+            for param in bae_model.parameters():
+                param.requires_grad_(False)
+            bae_model.eval()
+            return bae_model, ae_stats, True, ae_test_state_path
+        except RuntimeError as exc:
+            print("AE_test checkpoint is incompatible with the current AE architecture.")
+            print(f"Reason: {exc}")
+            print("Retraining a fresh Bezier Model B AE for analysis and overwriting the stale AE_test checkpoint.")
 
     print("No AE_test checkpoint found. Training a fresh Bezier Model B AE for analysis without writing to model_data.")
     ae_stats = model.train_ae(
