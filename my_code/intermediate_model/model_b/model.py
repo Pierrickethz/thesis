@@ -63,6 +63,7 @@ AE_MODEL_SAVE_INTERVAL = bezier_a.AE_MODEL_SAVE_INTERVAL
 AE_W_MIN = bezier_a.AE_W_MIN
 AE_W_MULTIPLIER = 2.0
 AE_FREE_W_MULTIPLIER = 3.0
+AE_HARD_TIP_FREE_SHOULDERS = True
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
@@ -251,6 +252,7 @@ def build_ae(device: str):
         auto_batch=True,
         unrestricted=AE_UNRESTRICTED,
         tip_structure=AE_TIP_STRATEGY,
+        hard_tip_free_shoulders=AE_HARD_TIP_FREE_SHOULDERS,
         decoder_mode=AE_DECODER_MODE,
         w_multiplier=AE_W_MULTIPLIER,
         free_w_multiplier=AE_FREE_W_MULTIPLIER,

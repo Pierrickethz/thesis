@@ -56,6 +56,7 @@ class BAE(nn.Module):
         cpy_bound=[-0.75, 0.75],
         unrestricted=False,
         tip_structure="soft",
+        hard_tip_free_shoulders=False,
         decoder_mode="global",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
@@ -75,6 +76,7 @@ class BAE(nn.Module):
         self.batch_size = batch_size
         self.unrestricted = unrestricted
         self.tip_structure = tip_structure
+        self.hard_tip_free_shoulders = hard_tip_free_shoulders
         self.decoder_mode = decoder_mode
 
         self.cpx_bound = cpx_bound
@@ -120,7 +122,10 @@ class BAE(nn.Module):
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
-            self.restricted_free_cp = 6 if self.tip_structure == "hard" else 3
+            if self.tip_structure == "hard":
+                self.restricted_free_cp = 4 if self.hard_tip_free_shoulders else 6
+            else:
+                self.restricted_free_cp = 3
             self.restricted_free_w = 4 if self.tip_structure == "hard" else 3
         else:
             self.restricted_free_cp = 0
@@ -241,19 +246,75 @@ class BAE(nn.Module):
 
         if self.tip_structure == "hard":
             n_before_tip = (self.n_control_points - 6) // 2
-            cp_before_tip = cp[:, :, :n_before_tip]
-            cp_after_tip = cp[:, :, n_before_tip:]
+            if self.hard_tip_free_shoulders:
+                cp_before_tip = cp[:, :, :n_before_tip]
+                cp_tip_upper_raw = cp[:, :, n_before_tip : n_before_tip + 1]
+                cp_tip_lower_raw = cp[:, :, n_before_tip + 1 : n_before_tip + 2]
+                cp_after_tip = cp[:, :, n_before_tip + 2 :]
+            else:
+                cp_before_tip = cp[:, :, :n_before_tip]
+                cp_after_tip = cp[:, :, n_before_tip:]
             if x_ref is not None:
                 landmarks = self._build_hard_contour_landmarks(x_ref)
                 cp_loop_point_b = landmarks["tail_point"]
                 cp_tip_point_b = landmarks["tip_point"]
-                cp_tip_upper_1 = landmarks["upper_point_1"]
-                cp_tip_lower_1 = landmarks["lower_point_1"]
+                if self.hard_tip_free_shoulders:
+                    tip_x = cp_tip_point_b[:, 0:1, :]
+                    tip_y = cp_tip_point_b[:, 1:2, :]
+                    upper_dx = torch.clamp(
+                        torch.abs(cp_tip_upper_raw[:, 0:1, :] - tip_x),
+                        min=self.tip_shoulder_dx_min,
+                        max=self.tip_shoulder_dx3_max,
+                    )
+                    lower_dx = torch.clamp(
+                        torch.abs(cp_tip_lower_raw[:, 0:1, :] - tip_x),
+                        min=self.tip_shoulder_dx_min,
+                        max=self.tip_shoulder_dx3_max,
+                    )
+                    upper_dy = torch.clamp(
+                        torch.abs(cp_tip_upper_raw[:, 1:2, :] - tip_y),
+                        min=self.tip_shoulder_dy_min,
+                        max=self.tip_shoulder_dy3_max,
+                    )
+                    lower_dy = torch.clamp(
+                        torch.abs(cp_tip_lower_raw[:, 1:2, :] - tip_y),
+                        min=self.tip_shoulder_dy_min,
+                        max=self.tip_shoulder_dy3_max,
+                    )
+                    cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
+                    cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
+                else:
+                    cp_tip_upper_1 = landmarks["upper_point_1"]
+                    cp_tip_lower_1 = landmarks["lower_point_1"]
             else:
                 tip_x = cp_tip_point_b[:, 0:1, :]
                 tip_y = cp_tip_point_b[:, 1:2, :]
-                cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
-                cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
+                if self.hard_tip_free_shoulders:
+                    upper_dx = torch.clamp(
+                        torch.abs(cp_tip_upper_raw[:, 0:1, :] - tip_x),
+                        min=self.tip_shoulder_dx_min,
+                        max=self.tip_shoulder_dx3_max,
+                    )
+                    lower_dx = torch.clamp(
+                        torch.abs(cp_tip_lower_raw[:, 0:1, :] - tip_x),
+                        min=self.tip_shoulder_dx_min,
+                        max=self.tip_shoulder_dx3_max,
+                    )
+                    upper_dy = torch.clamp(
+                        torch.abs(cp_tip_upper_raw[:, 1:2, :] - tip_y),
+                        min=self.tip_shoulder_dy_min,
+                        max=self.tip_shoulder_dy3_max,
+                    )
+                    lower_dy = torch.clamp(
+                        torch.abs(cp_tip_lower_raw[:, 1:2, :] - tip_y),
+                        min=self.tip_shoulder_dy_min,
+                        max=self.tip_shoulder_dy3_max,
+                    )
+                    cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
+                    cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
+                else:
+                    cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
+                    cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
         else:
             n_before_tip = self.n_control_points // 2 - 3
             cp_before_tip = cp[:, :, :n_before_tip]
