@@ -116,11 +116,11 @@ DDM_XMAX_WEIGHT_POWER = 1.0
 
 #UNET hyperparameters
 UNET_CFG = {
-    "N_dim": AE_N_CONTROL_POINTS - 2,
+    "N_dim": AE_N_CONTROL_POINTS - 3,
     "latent_channels": 4,
-    "down_channels": [32, 64, 128],
-    "middle_channel": 128,
-    "up_channels": [128, 64, 32],
+    "down_channels": [32, 64],
+    "middle_channel": 64,
+    "up_channels": [64, 32],
     "time_emb_dim": 64,
     "upsampling_factor": 2,
     "kernel_size": 3,
