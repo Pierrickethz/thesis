@@ -700,6 +700,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_side_point_enforce_weight = float(loss_config.get("tip_side_point_enforce_weight", 0.0))
     tip_weight_symmetry_weight = float(loss_config.get("tip_weight_symmetry_weight", 0.0))
     tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
+    tip_roundness_curvature_weight = float(loss_config.get("tip_roundness_curvature_weight", 0.0))
+    tip_roundness_symmetry_weight = float(loss_config.get("tip_roundness_symmetry_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -784,6 +786,31 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_weight_symmetry_loss = torch.zeros((), device=y.device)
         tip_weight_order_loss = torch.zeros((), device=y.device)
 
+    if tip_structure == "hard" and (tip_roundness_curvature_weight > 0.0 or tip_roundness_symmetry_weight > 0.0):
+        tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
+        upper_vec = cp[:, :, tip_upper_idx] - tip_point
+        lower_vec = cp[:, :, tip_lower_idx] - tip_point
+        upper_len = torch.norm(upper_vec, dim=1)
+        lower_len = torch.norm(lower_vec, dim=1)
+        bridge_vec = cp[:, :, tip_lower_idx] - cp[:, :, tip_upper_idx]
+        bridge_len = torch.norm(bridge_vec, dim=1)
+
+        twice_area = torch.abs(
+            upper_vec[:, 0] * lower_vec[:, 1]
+            - upper_vec[:, 1] * lower_vec[:, 0]
+        )
+        discrete_curvature = (2.0 * twice_area) / torch.clamp(upper_len * lower_len * bridge_len, min=1e-8)
+        tip_roundness_curvature_loss = discrete_curvature.pow(2).mean()
+
+        tip_roundness_symmetry_loss = (
+            F.mse_loss(upper_vec[:, 0], lower_vec[:, 0])
+            + F.mse_loss(upper_vec[:, 1], -lower_vec[:, 1])
+            + F.mse_loss(upper_len, lower_len)
+        ) / 3.0
+    else:
+        tip_roundness_curvature_loss = torch.zeros((), device=y.device)
+        tip_roundness_symmetry_loss = torch.zeros((), device=y.device)
+
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
         cp_x_min = cp_x.min(dim=1, keepdim=True).values
@@ -813,6 +840,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_weight_boost_weight * tip_weight_boost_loss
         + tip_weight_symmetry_weight * tip_weight_symmetry_loss
         + tip_weight_order_weight * tip_weight_order_loss
+        + tip_roundness_curvature_weight * tip_roundness_curvature_loss
+        + tip_roundness_symmetry_weight * tip_roundness_symmetry_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 

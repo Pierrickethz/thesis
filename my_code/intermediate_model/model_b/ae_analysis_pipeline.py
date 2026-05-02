@@ -664,6 +664,7 @@ def main(fraction: int = FRACTION) -> None:
     model.OUTPUT_DIR = str(data_pipeline.local_root / AE_TEST_DIRNAME)
     model.SEED = data_pipeline.seed
     model.BATCH_SIZE = data_pipeline.batch_size
+    model.LOADING_AE = False
     output_dir = run_ae_analysis(prepared_b, fraction=fraction)
     print(f"model_b ae_analysis output: {output_dir}")
 

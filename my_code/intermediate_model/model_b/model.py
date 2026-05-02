@@ -76,6 +76,8 @@ AE_LOSS_CONFIG = {
     "tip_weight_boost_weight": 0.16,
     "tip_weight_symmetry_weight": 0.12,
     "tip_weight_order_weight": 0.0,
+    "tip_roundness_curvature_weight": 0.03,
+    "tip_roundness_symmetry_weight": 0.05,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": [2.0, 2.0],
     "middle_weight_boost_weight": 0.0,
