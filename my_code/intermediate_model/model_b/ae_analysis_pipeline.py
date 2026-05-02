@@ -64,6 +64,11 @@ except Exception:
 
 FRACTION = 100
 AE_TEST_DIRNAME = "AE_test"
+CASE_SLICE_PLOT_SPECS = [
+    {"split_name": "test", "case_index": 3, "slices": [1, 3, 4, 5, 6]},
+    {"split_name": "test", "case_index": 8, "slices": [1, 2, 3, 4, 5]},
+    {"split_name": "test", "case_index": 12, "slices": [1, 3, 5, 7, 9]},
+]
 
 
 def ensure_dir(path: Path) -> Path:
@@ -74,6 +79,10 @@ def ensure_dir(path: Path) -> Path:
 def save_json(obj, path: Path) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2)
+
+
+def _case_plot_prefix(split_name: str, case_index: int) -> str:
+    return f"bezier_model_b_ae_{split_name}_caseidx{int(case_index):03d}"
 
 
 def _serialize_stats(stats):
@@ -564,38 +573,56 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         seed=model.SEED,
         selected_indices=selected_indices,
     )
-    case_xy_np, case_slices, case_num = load_case_slice_airfoils(
-        split_name="test",
-        case_index=3,
-        slices=[1, 3, 4, 5, 6],
-    )
-    plot_case_slice_reconstructions(
-        x_np=case_xy_np,
-        slices=case_slices,
-        case_num=case_num,
-        bae_model=bae_model,
-        device=device,
-        plot_dir=plot_dir,
-        filename="bezier_model_b_ae_caseidx003_selected_slices.png",
-    )
-    plot_case_slice_control_points_only(
-        x_np=case_xy_np,
-        slices=case_slices,
-        case_num=case_num,
-        bae_model=bae_model,
-        device=device,
-        plot_dir=plot_dir,
-        filename="bezier_model_b_ae_caseidx003_control_points_only.png",
-    )
-    plot_case_slice_control_point_overlay(
-        x_np=case_xy_np,
-        slices=case_slices,
-        case_num=case_num,
-        bae_model=bae_model,
-        device=device,
-        plot_dir=plot_dir,
-        filename="bezier_model_b_ae_caseidx003_control_point_overlay.png",
-    )
+    case_slice_plot_entries = []
+    for spec in CASE_SLICE_PLOT_SPECS:
+        split_name = str(spec["split_name"])
+        case_index = int(spec["case_index"])
+        requested_slices = [int(s) for s in spec["slices"]]
+        case_xy_np, case_slices, case_num = load_case_slice_airfoils(
+            split_name=split_name,
+            case_index=case_index,
+            slices=requested_slices,
+        )
+        prefix = _case_plot_prefix(split_name, case_index)
+        plot_case_slice_reconstructions(
+            x_np=case_xy_np,
+            slices=case_slices,
+            case_num=case_num,
+            bae_model=bae_model,
+            device=device,
+            plot_dir=plot_dir,
+            filename=f"{prefix}_selected_slices.png",
+        )
+        plot_case_slice_control_points_only(
+            x_np=case_xy_np,
+            slices=case_slices,
+            case_num=case_num,
+            bae_model=bae_model,
+            device=device,
+            plot_dir=plot_dir,
+            filename=f"{prefix}_control_points_only.png",
+        )
+        plot_case_slice_control_point_overlay(
+            x_np=case_xy_np,
+            slices=case_slices,
+            case_num=case_num,
+            bae_model=bae_model,
+            device=device,
+            plot_dir=plot_dir,
+            filename=f"{prefix}_control_point_overlay.png",
+        )
+        case_slice_plot_entries.append(
+            {
+                "split_name": split_name,
+                "case_index": case_index,
+                "case_num": int(case_num),
+                "requested_slices": requested_slices,
+                "available_slices": [int(s) for s in case_slices],
+                "selected_slices_plot_file": f"metrics/{prefix}_selected_slices.png",
+                "control_point_plot_file": f"metrics/{prefix}_control_points_only.png",
+                "control_point_overlay_plot_file": f"metrics/{prefix}_control_point_overlay.png",
+            }
+        )
 
     summary = {
         "AE": {
@@ -618,12 +645,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
                 "train_vs_val_loss_plot": "metrics/train_test_loss_plot_ae.png",
                 "smooth_train_vs_val_loss_plot": "metrics/train_test_loss_plot_ae_smooth.png",
             },
-            "control_point_plot_file": "metrics/bezier_model_b_ae_caseidx003_control_points_only.png",
-            "control_point_overlay_plot_file": "metrics/bezier_model_b_ae_caseidx003_control_point_overlay.png",
-            "slice_plot_case_index": 3,
-            "slice_plot_case_num": int(case_num),
-            "slice_plot_requested_slices": [1, 3, 4, 5, 6],
-            "slice_plot_available_slices": [int(s) for s in case_slices],
+            "case_slice_plots": case_slice_plot_entries,
             "n_train": int(len(splits["train_np"])),
             "n_val": int(len(splits["val_np"])),
             "n_test": int(len(splits["test_np"])),
