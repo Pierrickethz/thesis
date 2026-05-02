@@ -111,8 +111,8 @@ DDM_LR = 3e-4
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
-DDM_BATCH_TRAIN = "full"
-DDM_BATCH_TEST = "full"
+DDM_BATCH_TRAIN = 32
+DDM_BATCH_TEST = 32
 
 SAMPLER_CFG = {
     "T": 150,
@@ -242,6 +242,17 @@ def normalize_delta(delta_raw, mean, scale):
 
 def denormalize_delta(delta_norm, mean, scale):
     return delta_norm * scale + mean
+
+
+def resolve_loader_batch_size(config_value, fallback: int, n_items: int) -> int:
+    if isinstance(config_value, str):
+        if config_value == "full":
+            return max(1, int(n_items))
+        return max(1, int(fallback))
+    try:
+        return max(1, min(int(config_value), int(n_items)))
+    except Exception:
+        return max(1, int(fallback))
 
 
 def reconstruct_clean_delta(delta_noisy, noise_pred, t, schedule_x):
@@ -1350,8 +1361,10 @@ def main(prepared):
         output_dir / "metrics" / "bezier_model_b_normalization.json",
     )
 
-    batch_train = len(train_split["z_curr"]) if DDM_BATCH_TRAIN == "full" else BATCH_SIZE
-    batch_val = len(val_split["z_curr"]) if DDM_BATCH_TEST == "full" else BATCH_SIZE
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, BATCH_SIZE, len(train_split["z_curr"]))
+    batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(val_split["z_curr"]))
     train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train)
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val)
 
