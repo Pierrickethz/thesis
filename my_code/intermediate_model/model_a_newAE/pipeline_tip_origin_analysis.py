@@ -45,7 +45,7 @@ except Exception:
     )
 
 
-DEFAULT_INDEX = 139
+DEFAULT_INDEX = 108
 
 
 def _tip_point_error(curve_pred: np.ndarray, curve_true: np.ndarray) -> float:
