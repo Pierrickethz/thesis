@@ -59,6 +59,7 @@ class BAE(nn.Module):
         hard_tip_free_shoulders=False,
         hard_tip_duplicate_tip=True,
         hard_tip_use_neighbor_guides=False,
+        hard_tip_nose_cap=False,
         decoder_mode="global",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
@@ -81,6 +82,7 @@ class BAE(nn.Module):
         self.hard_tip_free_shoulders = hard_tip_free_shoulders
         self.hard_tip_duplicate_tip = hard_tip_duplicate_tip
         self.hard_tip_use_neighbor_guides = hard_tip_use_neighbor_guides
+        self.hard_tip_nose_cap = hard_tip_nose_cap
         self.decoder_mode = decoder_mode
 
         self.cpx_bound = cpx_bound
@@ -109,6 +111,10 @@ class BAE(nn.Module):
         self.tip_shoulder_dy1_max = max(self.tip_shoulder_dy_min, 0.0040 * scale_y)
         self.tip_shoulder_dy2_max = max(self.tip_shoulder_dy1_max + self.tip_shoulder_dy_gap, 0.0135 * scale_y)
         self.tip_shoulder_dy3_max = max(self.tip_shoulder_dy2_max + self.tip_shoulder_dy_gap, 0.0210 * scale_y)
+        self.tip_cap_dx_min = max(1e-4, 0.0006 * scale_x)
+        self.tip_cap_dx_gap = max(1e-4, 0.0009 * scale_x)
+        self.tip_cap_dy_min = max(1e-4, 0.0005 * scale_y)
+        self.tip_cap_dy_gap = max(1e-4, 0.0008 * scale_y)
         self.tip_landmark_offsets = (9, 6, 3)
         self.hard_tip_weight_profile = (0.55, 1.30, 2.00, 2.00, 1.30, 0.55)
         self.hard_edge_weight = 1.0
@@ -261,6 +267,14 @@ class BAE(nn.Module):
                 cp_tip_upper_raw = cp[:, :, n_before_tip : n_before_tip + 1]
                 cp_tip_lower_raw = cp[:, :, n_before_tip + 1 : n_before_tip + 2]
                 cp_after_tip = cp[:, :, n_before_tip + 2 :]
+                if self.hard_tip_nose_cap and cp_before_tip.shape[2] > 0 and cp_after_tip.shape[2] > 0:
+                    cp_tip_upper_0_raw = cp_before_tip[:, :, -1:]
+                    cp_tip_lower_0_raw = cp_after_tip[:, :, :1]
+                    cp_before_tip = cp_before_tip[:, :, :-1]
+                    cp_after_tip = cp_after_tip[:, :, 1:]
+                else:
+                    cp_tip_upper_0_raw = None
+                    cp_tip_lower_0_raw = None
             else:
                 cp_before_tip = cp[:, :, :n_before_tip]
                 cp_after_tip = cp[:, :, n_before_tip:]
@@ -293,6 +307,33 @@ class BAE(nn.Module):
                     )
                     cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
                     cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
+                    if self.hard_tip_nose_cap and cp_tip_upper_0_raw is not None and cp_tip_lower_0_raw is not None:
+                        upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                        lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                        upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                        lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                        upper0_dx = torch.clamp(
+                            torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
+                            min=self.tip_cap_dx_min,
+                        )
+                        upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
+                        lower0_dx = torch.clamp(
+                            torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
+                            min=self.tip_cap_dx_min,
+                        )
+                        lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
+                        upper0_dy = torch.clamp(
+                            torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
+                            min=self.tip_cap_dy_min,
+                        )
+                        upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
+                        lower0_dy = torch.clamp(
+                            torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
+                            min=self.tip_cap_dy_min,
+                        )
+                        lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
+                        cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
+                        cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
                 else:
                     cp_tip_upper_1 = landmarks["upper_point_1"]
                     cp_tip_lower_1 = landmarks["lower_point_1"]
@@ -322,9 +363,38 @@ class BAE(nn.Module):
                     )
                     cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
                     cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
+                    if self.hard_tip_nose_cap and cp_tip_upper_0_raw is not None and cp_tip_lower_0_raw is not None:
+                        upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                        lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                        upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                        lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                        upper0_dx = torch.clamp(
+                            torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
+                            min=self.tip_cap_dx_min,
+                        )
+                        upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
+                        lower0_dx = torch.clamp(
+                            torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
+                            min=self.tip_cap_dx_min,
+                        )
+                        lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
+                        upper0_dy = torch.clamp(
+                            torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
+                            min=self.tip_cap_dy_min,
+                        )
+                        upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
+                        lower0_dy = torch.clamp(
+                            torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
+                            min=self.tip_cap_dy_min,
+                        )
+                        lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
+                        cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
+                        cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
                 else:
                     cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
                     cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
+                    cp_tip_upper_0 = None
+                    cp_tip_lower_0 = None
 
             if self.hard_tip_free_shoulders and self.hard_tip_use_neighbor_guides:
                 if cp_before_tip.shape[2] > 0:
@@ -407,6 +477,21 @@ class BAE(nn.Module):
                     ),
                     dim=2,
                 )
+            if self.hard_tip_nose_cap and self.hard_tip_free_shoulders:
+                return torch.cat(
+                    (
+                        cp_loop_point_b,
+                        cp_before_tip,
+                        cp_tip_upper_1,
+                        cp_tip_upper_0,
+                        cp_tip_point_b,
+                        cp_tip_lower_0,
+                        cp_tip_lower_1,
+                        cp_after_tip,
+                        cp_loop_point_b,
+                    ),
+                    dim=2,
+                )
             return torch.cat(
                 (
                     cp_loop_point_b,
@@ -436,6 +521,11 @@ class BAE(nn.Module):
             w_after_tip = w[:, :, n_before_tip + 2 :]
             w_tip_upper_1 = w_tip_front[:, :, 0:1]
             w_tip_lower_1 = w_tip_front[:, :, 1:2]
+            if self.hard_tip_nose_cap and not self.hard_tip_duplicate_tip and w_before_tip.shape[2] > 0 and w_after_tip.shape[2] > 0:
+                w_tip_upper_0 = w_before_tip[:, :, -1:]
+                w_tip_lower_0 = w_after_tip[:, :, :1]
+                w_before_tip = w_before_tip[:, :, :-1]
+                w_after_tip = w_after_tip[:, :, 1:]
             edge_weight = torch.full((w.shape[0], 1, 1), self.hard_edge_weight, device=w.device, dtype=w.dtype)
             if self.hard_tip_duplicate_tip:
                 return torch.cat(
@@ -445,6 +535,21 @@ class BAE(nn.Module):
                         w_tip_upper_1,
                         tip_weight,
                         tip_weight,
+                        w_tip_lower_1,
+                        w_after_tip,
+                        edge_weight,
+                    ),
+                    dim=2,
+                )
+            if self.hard_tip_nose_cap:
+                return torch.cat(
+                    (
+                        edge_weight,
+                        w_before_tip,
+                        w_tip_upper_1,
+                        w_tip_upper_0,
+                        tip_weight,
+                        w_tip_lower_0,
                         w_tip_lower_1,
                         w_after_tip,
                         edge_weight,
