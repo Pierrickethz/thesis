@@ -240,6 +240,14 @@ def denormalize_tensor_with_stats(x: torch.Tensor, mean_std) -> torch.Tensor:
     return x * std_t + mean_t
 
 
+def _prepared_get(prepared: dict, *keys):
+    for key in keys:
+        if key in prepared:
+            return prepared[key]
+    available = ", ".join(sorted(prepared.keys()))
+    raise KeyError(f"None of the keys {keys} found in prepared data. Available keys: {available}")
+
+
 def get_model_b_test_case_nums():
     parent_dir = LOCAL_ROOT.parent
     if str(parent_dir) not in sys.path:
@@ -1124,17 +1132,17 @@ def main(prepared):
 
         #only train with the fraction (100, 75, 50, 25)%
         init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
-            prepared["init_airfoils_train_np"],
-            prepared["target_airfoils_train_np"],
-            prepared["c_train_np"],
-            prepared["alpha_train_np"],
+            _prepared_get(prepared, "init_airfoils_train_np"),
+            _prepared_get(prepared, "target_airfoils_train_np"),
+            _prepared_get(prepared, "c_train_np"),
+            _prepared_get(prepared, "alpha_train_np", "aoa_train_np"),
         )
 
         #use the full test set for evaluation
-        init_airfoils_test_np = prepared["init_airfoils_test_np"]
-        target_airfoils_test_np = prepared["target_airfoils_test_np"]
-        c_test_np = prepared["c_test_np"]
-        alpha_test_np = prepared["alpha_test_np"]
+        init_airfoils_test_np = _prepared_get(prepared, "init_airfoils_test_np")
+        target_airfoils_test_np = _prepared_get(prepared, "target_airfoils_test_np")
+        c_test_np = _prepared_get(prepared, "c_test_np")
+        alpha_test_np = _prepared_get(prepared, "alpha_test_np", "aoa_test_np")
 
         #autoencoder gets trained or loaded
         bae_model = build_ae()
