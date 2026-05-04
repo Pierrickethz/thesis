@@ -861,6 +861,11 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_curve_curvature_window = int(loss_config.get("tip_curve_curvature_window", 2))
     tip_min_radius_weight = float(loss_config.get("tip_min_radius_weight", 0.0))
     tip_min_radius = float(loss_config.get("tip_min_radius", 0.01))
+    tip_local_convexity_weight = float(loss_config.get("tip_local_convexity_weight", 0.0))
+    tip_local_convexity_margin = float(loss_config.get("tip_local_convexity_margin", 0.0))
+    tip_local_cp_laplacian_weight = float(loss_config.get("tip_local_cp_laplacian_weight", 0.0))
+    tip_local_min_spacing_weight = float(loss_config.get("tip_local_min_spacing_weight", 0.0))
+    tip_local_min_spacing = float(loss_config.get("tip_local_min_spacing", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -1033,6 +1038,56 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     else:
         tip_min_radius_loss = torch.zeros((), device=y.device)
 
+    if (
+        tip_structure == "hard"
+        and (tip_local_convexity_weight > 0.0 or tip_local_cp_laplacian_weight > 0.0 or tip_local_min_spacing_weight > 0.0)
+        and tip_upper_idx - 1 >= 0
+        and tip_lower_idx + 1 < cp.shape[2]
+    ):
+        if "tip_point" not in locals():
+            tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
+        upper2_idx = tip_upper_idx - 1
+        lower2_idx = tip_lower_idx + 1
+        local_cp = torch.stack(
+            (
+                cp[:, :, upper2_idx],
+                cp[:, :, tip_upper_idx],
+                tip_point,
+                cp[:, :, tip_lower_idx],
+                cp[:, :, lower2_idx],
+            ),
+            dim=1,
+        )
+
+        local_edges = local_cp[:, 1:, :] - local_cp[:, :-1, :]
+        local_turns = (
+            local_edges[:, :-1, 0] * local_edges[:, 1:, 1]
+            - local_edges[:, :-1, 1] * local_edges[:, 1:, 0]
+        )
+
+        sign_consistency = (
+            torch.relu(-(local_turns[:, 0] * local_turns[:, 1]))
+            + torch.relu(-(local_turns[:, 1] * local_turns[:, 2]))
+            + torch.relu(-(local_turns[:, 0] * local_turns[:, 2]))
+        ) / 3.0
+        if tip_local_convexity_margin > 0.0:
+            margin_t = torch.tensor(tip_local_convexity_margin, device=y.device, dtype=y.dtype)
+            magnitude_term = torch.relu(margin_t - torch.abs(local_turns)).pow(2).mean(dim=1)
+        else:
+            magnitude_term = torch.zeros_like(sign_consistency)
+        tip_local_convexity_loss = (sign_consistency + magnitude_term).mean()
+
+        local_d2 = local_cp[:, 2:, :] - 2.0 * local_cp[:, 1:-1, :] + local_cp[:, :-2, :]
+        tip_local_cp_laplacian_loss = local_d2.pow(2).mean()
+
+        local_seg_lengths = torch.norm(local_edges, dim=2)
+        min_spacing_t = torch.tensor(tip_local_min_spacing, device=y.device, dtype=y.dtype)
+        tip_local_min_spacing_loss = torch.relu(min_spacing_t - local_seg_lengths).pow(2).mean()
+    else:
+        tip_local_convexity_loss = torch.zeros((), device=y.device)
+        tip_local_cp_laplacian_loss = torch.zeros((), device=y.device)
+        tip_local_min_spacing_loss = torch.zeros((), device=y.device)
+
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
         cp_x_min = cp_x.min(dim=1, keepdim=True).values
@@ -1067,6 +1122,9 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_exit_min_angle_weight * tip_exit_min_angle_loss
         + tip_curve_curvature_weight * tip_curve_curvature_loss
         + tip_min_radius_weight * tip_min_radius_loss
+        + tip_local_convexity_weight * tip_local_convexity_loss
+        + tip_local_cp_laplacian_weight * tip_local_cp_laplacian_loss
+        + tip_local_min_spacing_weight * tip_local_min_spacing_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 
