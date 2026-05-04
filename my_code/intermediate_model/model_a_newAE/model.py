@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 try:
     if __package__:
-        from .bezier_ae import BAE
+        from ..model_a.bezier_ae import BAE
         from .ddm.ddms import DDM
         from .ddm.samplers import BaselineSampler_AoA
         from .ddm.unets import UNET
@@ -38,7 +38,10 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
-    from bezier_ae import BAE
+    _PARENT = _THIS_DIR.parent
+    if str(_PARENT) not in sys.path:
+        sys.path.insert(0, str(_PARENT))
+    from model_a.bezier_ae import BAE
     from ddm.ddms import DDM
     from ddm.samplers import BaselineSampler_AoA
     from ddm.unets import UNET
@@ -90,6 +93,11 @@ AE_FREE_W_MULTIPLIER = 3.0
 AE_UNRESTRICTED = False
 AE_TIP_STRATEGY = "hard"
 AE_DECODER_MODE = "piecewise"
+AE_HARD_TIP_FREE_SHOULDERS = True
+AE_HARD_TIP_DUPLICATE_TIP = False
+AE_HARD_TIP_USE_NEIGHBOR_GUIDES = True
+AE_HARD_TIP_NOSE_CAP = True
+AE_HARD_TIP_FIXED_NOSE_ARC = True
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
@@ -104,8 +112,20 @@ AE_LOSS_CONFIG = {
     "tip_weight_boost_weight": 0.16,
     "tip_weight_symmetry_weight": 0.12,
     "tip_weight_order_weight": 0.0,
-    "tip_polygon_tangent_weight": 0.10,
-    "tip_polygon_curvature_weight": 0.05,
+    "tip_roundness_curvature_weight": 0.0,
+    "tip_roundness_symmetry_weight": 0.0,
+    "tip_exit_min_angle_weight": 0.0,
+    "tip_exit_min_angle_deg": 28.0,
+    "tip_curve_curvature_weight": 0.0,
+    "tip_curve_curvature_window": 2,
+    "tip_min_radius_weight": 0.0,
+    "tip_min_radius": 0.01,
+    "tip_local_convexity_weight": 0.08,
+    "tip_local_convexity_margin": 5e-4,
+    "tip_local_cp_laplacian_weight": 0.02,
+    "tip_local_min_spacing_weight": 0.03,
+    "tip_local_min_spacing": 0.012,
+    "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": [2.0, 2.0],
     "middle_weight_boost_weight": 0.0,
@@ -675,6 +695,11 @@ def build_ae() -> BAE:
         w_min=AE_W_MIN,
         unrestricted=AE_UNRESTRICTED,
         tip_structure=AE_TIP_STRATEGY,
+        hard_tip_free_shoulders=AE_HARD_TIP_FREE_SHOULDERS,
+        hard_tip_duplicate_tip=AE_HARD_TIP_DUPLICATE_TIP,
+        hard_tip_use_neighbor_guides=AE_HARD_TIP_USE_NEIGHBOR_GUIDES,
+        hard_tip_nose_cap=AE_HARD_TIP_NOSE_CAP,
+        hard_tip_fixed_nose_arc=AE_HARD_TIP_FIXED_NOSE_ARC,
         decoder_mode=AE_DECODER_MODE,
         activation=nn.GELU(),
         activation_cp=nn.GELU(),
