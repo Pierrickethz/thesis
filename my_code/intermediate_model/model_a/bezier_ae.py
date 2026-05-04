@@ -805,6 +805,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_roundness_curvature_weight = float(loss_config.get("tip_roundness_curvature_weight", 0.0))
     tip_roundness_symmetry_weight = float(loss_config.get("tip_roundness_symmetry_weight", 0.0))
     tip_duplicate_point = bool(loss_config.get("tip_duplicate_point", True))
+    tip_exit_min_angle_weight = float(loss_config.get("tip_exit_min_angle_weight", 0.0))
+    tip_exit_min_angle_deg = float(loss_config.get("tip_exit_min_angle_deg", 25.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -920,6 +922,29 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_roundness_curvature_loss = torch.zeros((), device=y.device)
         tip_roundness_symmetry_loss = torch.zeros((), device=y.device)
 
+    if tip_structure == "hard" and tip_exit_min_angle_weight > 0.0:
+        if "tip_point" not in locals():
+            tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
+            upper_vec = cp[:, :, tip_upper_idx] - tip_point
+            lower_vec = cp[:, :, tip_lower_idx] - tip_point
+        upper_dx = torch.clamp(upper_vec[:, 0], min=1e-8)
+        upper_dy = torch.clamp(upper_vec[:, 1], min=0.0)
+        lower_dx = torch.clamp(lower_vec[:, 0], min=1e-8)
+        lower_dy = torch.clamp(-lower_vec[:, 1], min=0.0)
+        upper_angle = torch.atan2(upper_dy, upper_dx)
+        lower_angle = torch.atan2(lower_dy, lower_dx)
+        min_angle = torch.tensor(
+            np.deg2rad(tip_exit_min_angle_deg),
+            device=y.device,
+            dtype=y.dtype,
+        )
+        tip_exit_min_angle_loss = 0.5 * (
+            torch.relu(min_angle - upper_angle).pow(2).mean()
+            + torch.relu(min_angle - lower_angle).pow(2).mean()
+        )
+    else:
+        tip_exit_min_angle_loss = torch.zeros((), device=y.device)
+
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
         cp_x_min = cp_x.min(dim=1, keepdim=True).values
@@ -951,6 +976,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_weight_order_weight * tip_weight_order_loss
         + tip_roundness_curvature_weight * tip_roundness_curvature_loss
         + tip_roundness_symmetry_weight * tip_roundness_symmetry_loss
+        + tip_exit_min_angle_weight * tip_exit_min_angle_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 
