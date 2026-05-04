@@ -42,11 +42,11 @@ except Exception:
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
     from model_a.bezier_ae import BAE
-    from ddm.ddms import DDM
-    from ddm.samplers import BaselineSampler_AoA
-    from ddm.unets import UNET
-    from metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
-    from plotting.plotting_a import (
+    from model_a_newAE.ddm.ddms import DDM
+    from model_a_newAE.ddm.samplers import BaselineSampler_AoA
+    from model_a_newAE.ddm.unets import UNET
+    from model_a_newAE.metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
+    from model_a_newAE.plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
         plot_bezier_control_points_only,
         plot_bezier_target_control_points,
