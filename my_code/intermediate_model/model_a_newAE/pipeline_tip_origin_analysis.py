@@ -29,10 +29,13 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
+    _PARENT = _THIS_DIR.parent
+    if str(_PARENT) not in sys.path:
+        sys.path.insert(0, str(_PARENT))
     import model
-    import pipeline
-    from metrics import renorm_airfoil
-    from plotting.plotting_a import (
+    from model_a_newAE import pipeline
+    from model_a_newAE.metrics import renorm_airfoil
+    from model_a_newAE.plotting.plotting_a import (
         AIRFOIL_XLIM,
         AIRFOIL_YLIM,
         _plot_airfoil,
