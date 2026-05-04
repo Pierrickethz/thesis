@@ -331,16 +331,18 @@ class BAE(nn.Module):
                     upper2_raw = cp_before_tip[:, :, -1:]
                     upper1_dx = cp_tip_upper_1[:, 0:1, :] - tip_x
                     upper1_dy = cp_tip_upper_1[:, 1:2, :] - tip_y
-                    upper2_dx = torch.clamp(
+                    upper2_dx_min = torch.clamp(upper1_dx + self.tip_shoulder_dx_gap, max=self.tip_shoulder_dx2_max)
+                    upper2_dy_min = torch.clamp(upper1_dy + self.tip_shoulder_dy_gap, max=self.tip_shoulder_dy2_max)
+                    upper2_dx = torch.maximum(
                         torch.abs(upper2_raw[:, 0:1, :] - tip_x),
-                        min=torch.clamp(upper1_dx + self.tip_shoulder_dx_gap, max=self.tip_shoulder_dx2_max),
-                        max=self.tip_shoulder_dx3_max,
+                        upper2_dx_min,
                     )
-                    upper2_dy = torch.clamp(
+                    upper2_dx = torch.clamp(upper2_dx, max=self.tip_shoulder_dx3_max)
+                    upper2_dy = torch.maximum(
                         torch.abs(upper2_raw[:, 1:2, :] - tip_y),
-                        min=torch.clamp(upper1_dy + self.tip_shoulder_dy_gap, max=self.tip_shoulder_dy2_max),
-                        max=self.tip_shoulder_dy3_max,
+                        upper2_dy_min,
                     )
+                    upper2_dy = torch.clamp(upper2_dy, max=self.tip_shoulder_dy3_max)
                     cp_before_tip = torch.cat(
                         (
                             cp_before_tip[:, :, :-1],
@@ -352,16 +354,18 @@ class BAE(nn.Module):
                     lower2_raw = cp_after_tip[:, :, :1]
                     lower1_dx = cp_tip_lower_1[:, 0:1, :] - tip_x
                     lower1_dy = tip_y - cp_tip_lower_1[:, 1:2, :]
-                    lower2_dx = torch.clamp(
+                    lower2_dx_min = torch.clamp(lower1_dx + self.tip_shoulder_dx_gap, max=self.tip_shoulder_dx2_max)
+                    lower2_dy_min = torch.clamp(lower1_dy + self.tip_shoulder_dy_gap, max=self.tip_shoulder_dy2_max)
+                    lower2_dx = torch.maximum(
                         torch.abs(lower2_raw[:, 0:1, :] - tip_x),
-                        min=torch.clamp(lower1_dx + self.tip_shoulder_dx_gap, max=self.tip_shoulder_dx2_max),
-                        max=self.tip_shoulder_dx3_max,
+                        lower2_dx_min,
                     )
-                    lower2_dy = torch.clamp(
+                    lower2_dx = torch.clamp(lower2_dx, max=self.tip_shoulder_dx3_max)
+                    lower2_dy = torch.maximum(
                         torch.abs(lower2_raw[:, 1:2, :] - tip_y),
-                        min=torch.clamp(lower1_dy + self.tip_shoulder_dy_gap, max=self.tip_shoulder_dy2_max),
-                        max=self.tip_shoulder_dy3_max,
+                        lower2_dy_min,
                     )
+                    lower2_dy = torch.clamp(lower2_dy, max=self.tip_shoulder_dy3_max)
                     cp_after_tip = torch.cat(
                         (
                             torch.cat((tip_x + lower2_dx, tip_y - lower2_dy), dim=1),
