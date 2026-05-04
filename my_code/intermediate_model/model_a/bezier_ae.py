@@ -807,6 +807,10 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_duplicate_point = bool(loss_config.get("tip_duplicate_point", True))
     tip_exit_min_angle_weight = float(loss_config.get("tip_exit_min_angle_weight", 0.0))
     tip_exit_min_angle_deg = float(loss_config.get("tip_exit_min_angle_deg", 25.0))
+    tip_curve_curvature_weight = float(loss_config.get("tip_curve_curvature_weight", 0.0))
+    tip_curve_curvature_window = int(loss_config.get("tip_curve_curvature_window", 2))
+    tip_min_radius_weight = float(loss_config.get("tip_min_radius_weight", 0.0))
+    tip_min_radius = float(loss_config.get("tip_min_radius", 0.01))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -945,6 +949,40 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     else:
         tip_exit_min_angle_loss = torch.zeros((), device=y.device)
 
+    if tip_curve_curvature_weight > 0.0 and y.shape[2] >= 3:
+        x_tip_idx_curve = torch.argmin(x[:, 0, :], dim=1)
+        d2_curve = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+        d2_center_idx = torch.clamp(x_tip_idx_curve - 1, min=0, max=d2_curve.shape[2] - 1)
+        offsets = torch.arange(
+            -tip_curve_curvature_window,
+            tip_curve_curvature_window + 1,
+            device=y.device,
+            dtype=d2_center_idx.dtype,
+        ).view(1, -1)
+        gather_idx = torch.clamp(
+            d2_center_idx.unsqueeze(1) + offsets,
+            min=0,
+            max=d2_curve.shape[2] - 1,
+        )
+        gather_idx = gather_idx.unsqueeze(1).expand(-1, d2_curve.shape[1], -1)
+        d2_tip = torch.gather(d2_curve, 2, gather_idx)
+        tip_curve_curvature_loss = d2_tip.pow(2).mean()
+    else:
+        tip_curve_curvature_loss = torch.zeros((), device=y.device)
+
+    if tip_structure == "hard" and tip_min_radius_weight > 0.0:
+        if "tip_point" not in locals():
+            tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
+        upper_radius = torch.norm(cp[:, :, tip_upper_idx] - tip_point, dim=1)
+        lower_radius = torch.norm(cp[:, :, tip_lower_idx] - tip_point, dim=1)
+        min_radius_t = torch.tensor(tip_min_radius, device=y.device, dtype=y.dtype)
+        tip_min_radius_loss = (
+            torch.relu(min_radius_t - upper_radius).pow(2).mean()
+            + torch.relu(min_radius_t - lower_radius).pow(2).mean()
+        ) * 0.5
+    else:
+        tip_min_radius_loss = torch.zeros((), device=y.device)
+
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
         cp_x_min = cp_x.min(dim=1, keepdim=True).values
@@ -977,6 +1015,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_roundness_curvature_weight * tip_roundness_curvature_loss
         + tip_roundness_symmetry_weight * tip_roundness_symmetry_loss
         + tip_exit_min_angle_weight * tip_exit_min_angle_loss
+        + tip_curve_curvature_weight * tip_curve_curvature_loss
+        + tip_min_radius_weight * tip_min_radius_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 
