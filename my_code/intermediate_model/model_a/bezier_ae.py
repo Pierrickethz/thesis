@@ -60,6 +60,7 @@ class BAE(nn.Module):
         hard_tip_duplicate_tip=True,
         hard_tip_use_neighbor_guides=False,
         hard_tip_nose_cap=False,
+        hard_tip_fixed_nose_arc=False,
         decoder_mode="global",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
@@ -83,6 +84,7 @@ class BAE(nn.Module):
         self.hard_tip_duplicate_tip = hard_tip_duplicate_tip
         self.hard_tip_use_neighbor_guides = hard_tip_use_neighbor_guides
         self.hard_tip_nose_cap = hard_tip_nose_cap
+        self.hard_tip_fixed_nose_arc = hard_tip_fixed_nose_arc
         self.decoder_mode = decoder_mode
 
         self.cpx_bound = cpx_bound
@@ -115,7 +117,7 @@ class BAE(nn.Module):
         self.tip_cap_dx_gap = max(1e-4, 0.0018 * scale_x)
         self.tip_cap_dy_min = max(1e-4, 0.0010 * scale_y)
         self.tip_cap_dy_gap = max(1e-4, 0.0016 * scale_y)
-        self.tip_landmark_offsets = (9, 6, 3)
+        self.tip_landmark_offsets = (9, 6, 3, 1)
         self.hard_tip_weight_profile = (0.55, 1.30, 2.00, 2.00, 1.30, 0.55)
         self.hard_edge_weight = 1.0
 
@@ -249,7 +251,9 @@ class BAE(nn.Module):
             "tail_point": tail_point,
             "tip_point": tip_point,
             "upper_point_1": upper_points[:, :, 2:3],
-            "lower_point_1": lower_points[:, :, 0:1],
+            "lower_point_1": lower_points[:, :, 1:2],
+            "upper_point_0": upper_points[:, :, 3:4],
+            "lower_point_0": lower_points[:, :, 0:1],
         }
 
     def _augment_restricted_cp(self, cp, x_ref=None):
@@ -308,32 +312,36 @@ class BAE(nn.Module):
                     cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
                     cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
                     if self.hard_tip_nose_cap and cp_tip_upper_0_raw is not None and cp_tip_lower_0_raw is not None:
-                        upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                        lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                        upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                        lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                        upper0_dx = torch.clamp(
-                            torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
-                            min=self.tip_cap_dx_min,
-                        )
-                        upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
-                        lower0_dx = torch.clamp(
-                            torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
-                            min=self.tip_cap_dx_min,
-                        )
-                        lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
-                        upper0_dy = torch.clamp(
-                            torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
-                            min=self.tip_cap_dy_min,
-                        )
-                        upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
-                        lower0_dy = torch.clamp(
-                            torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
-                            min=self.tip_cap_dy_min,
-                        )
-                        lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
-                        cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
-                        cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
+                        if self.hard_tip_fixed_nose_arc:
+                            cp_tip_upper_0 = landmarks["upper_point_0"]
+                            cp_tip_lower_0 = landmarks["lower_point_0"]
+                        else:
+                            upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                            lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                            upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                            lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                            upper0_dx = torch.clamp(
+                                torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
+                                min=self.tip_cap_dx_min,
+                            )
+                            upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
+                            lower0_dx = torch.clamp(
+                                torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
+                                min=self.tip_cap_dx_min,
+                            )
+                            lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
+                            upper0_dy = torch.clamp(
+                                torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
+                                min=self.tip_cap_dy_min,
+                            )
+                            upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
+                            lower0_dy = torch.clamp(
+                                torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
+                                min=self.tip_cap_dy_min,
+                            )
+                            lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
+                            cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
+                            cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
                 else:
                     cp_tip_upper_1 = landmarks["upper_point_1"]
                     cp_tip_lower_1 = landmarks["lower_point_1"]
@@ -364,32 +372,40 @@ class BAE(nn.Module):
                     cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
                     cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
                     if self.hard_tip_nose_cap and cp_tip_upper_0_raw is not None and cp_tip_lower_0_raw is not None:
-                        upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                        lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                        upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                        lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                        upper0_dx = torch.clamp(
-                            torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
-                            min=self.tip_cap_dx_min,
-                        )
-                        upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
-                        lower0_dx = torch.clamp(
-                            torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
-                            min=self.tip_cap_dx_min,
-                        )
-                        lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
-                        upper0_dy = torch.clamp(
-                            torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
-                            min=self.tip_cap_dy_min,
-                        )
-                        upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
-                        lower0_dy = torch.clamp(
-                            torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
-                            min=self.tip_cap_dy_min,
-                        )
-                        lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
-                        cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
-                        cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
+                        if self.hard_tip_fixed_nose_arc:
+                            upper0_dx = torch.clamp(0.4 * upper_dx, min=self.tip_cap_dx_min)
+                            lower0_dx = torch.clamp(0.4 * lower_dx, min=self.tip_cap_dx_min)
+                            upper0_dy = torch.clamp(0.4 * upper_dy, min=self.tip_cap_dy_min)
+                            lower0_dy = torch.clamp(0.4 * lower_dy, min=self.tip_cap_dy_min)
+                            cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
+                            cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
+                        else:
+                            upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                            lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
+                            upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                            lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
+                            upper0_dx = torch.clamp(
+                                torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
+                                min=self.tip_cap_dx_min,
+                            )
+                            upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
+                            lower0_dx = torch.clamp(
+                                torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
+                                min=self.tip_cap_dx_min,
+                            )
+                            lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
+                            upper0_dy = torch.clamp(
+                                torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
+                                min=self.tip_cap_dy_min,
+                            )
+                            upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
+                            lower0_dy = torch.clamp(
+                                torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
+                                min=self.tip_cap_dy_min,
+                            )
+                            lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
+                            cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
+                            cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
                 else:
                     cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
                     cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)

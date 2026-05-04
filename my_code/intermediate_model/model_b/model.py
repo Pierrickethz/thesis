@@ -67,6 +67,7 @@ AE_HARD_TIP_FREE_SHOULDERS = True
 AE_HARD_TIP_DUPLICATE_TIP = False
 AE_HARD_TIP_USE_NEIGHBOR_GUIDES = True
 AE_HARD_TIP_NOSE_CAP = True
+AE_HARD_TIP_FIXED_NOSE_ARC = True
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "diff1_weight": 0.25,
@@ -271,6 +272,7 @@ def build_ae(device: str):
         hard_tip_duplicate_tip=AE_HARD_TIP_DUPLICATE_TIP,
         hard_tip_use_neighbor_guides=AE_HARD_TIP_USE_NEIGHBOR_GUIDES,
         hard_tip_nose_cap=AE_HARD_TIP_NOSE_CAP,
+        hard_tip_fixed_nose_arc=AE_HARD_TIP_FIXED_NOSE_ARC,
         decoder_mode=AE_DECODER_MODE,
         w_multiplier=AE_W_MULTIPLIER,
         free_w_multiplier=AE_FREE_W_MULTIPLIER,
