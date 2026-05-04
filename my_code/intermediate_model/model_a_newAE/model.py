@@ -214,6 +214,8 @@ AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
 MODEL_B_ROOT = LOCAL_ROOT.parent / "model_b"
+MODEL_B_AE_TEST_STATE_PATH = MODEL_B_ROOT / "AE_test" / "checkpoint_ae" / "ae_state_dict.pt"
+MODEL_B_AE_TEST_STATS_PATH = MODEL_B_ROOT / "AE_test" / "checkpoint_ae" / "ae_stats.json"
 MODEL_B_AE_STATE_PATH = MODEL_B_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
 MODEL_B_AE_STATS_PATH = MODEL_B_ROOT / "checkpoint_ae" / "ae_stats.pt"
 
@@ -816,19 +818,37 @@ def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: 
 #train / load AE 
 def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
-    if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_B_AE_STATE_PATH.exists():
-        print(f"Copying shared AE checkpoint from model_b: {MODEL_B_AE_STATE_PATH}")
-        import shutil
-        shutil.copy2(MODEL_B_AE_STATE_PATH, AE_STATE_PATH)
-        if MODEL_B_AE_STATS_PATH.exists():
-            shutil.copy2(MODEL_B_AE_STATS_PATH, AE_STATS_PATH)
+    if LOADING_AE:
+        source_state_path = None
+        source_stats_path = None
+        if MODEL_B_AE_TEST_STATE_PATH.exists():
+            source_state_path = MODEL_B_AE_TEST_STATE_PATH
+            source_stats_path = MODEL_B_AE_TEST_STATS_PATH if MODEL_B_AE_TEST_STATS_PATH.exists() else None
+        elif MODEL_B_AE_STATE_PATH.exists():
+            source_state_path = MODEL_B_AE_STATE_PATH
+            source_stats_path = MODEL_B_AE_STATS_PATH if MODEL_B_AE_STATS_PATH.exists() else None
+        if source_state_path is not None:
+            print(f"Copying shared AE checkpoint from model_b: {source_state_path}")
+            import shutil
+            shutil.copy2(source_state_path, AE_STATE_PATH)
+            if source_stats_path is not None:
+                shutil.copy2(source_stats_path, AE_STATS_PATH)
+    if LOADING_AE and AE_STATE_PATH.exists() and not AE_STATS_PATH.exists():
+        print("AE state exists but stats are missing; proceeding with checkpoint load and empty stats.")
     #take checkpoint if exist
-    if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
+    if LOADING_AE and AE_STATE_PATH.exists():
         print(f"Loading AE checkpoint: {AE_STATE_PATH}")
         bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
         bae_model.to(device)
         bae_model.eval()
-        ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
+        if AE_STATS_PATH.exists():
+            if AE_STATS_PATH.suffix == ".json":
+                with open(AE_STATS_PATH, "r", encoding="utf-8") as f:
+                    ae_stats = json.load(f)
+            else:
+                ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
+        else:
+            ae_stats = {}
         return bae_model, ae_stats, True
     
     #or train fresh
