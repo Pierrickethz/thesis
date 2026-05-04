@@ -288,6 +288,16 @@ def _recover_alpha_arrays_from_data_dir():
     }
 
 
+def _load_ae_stats_file(path: Path):
+    if not path.exists():
+        return {}
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except Exception:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+
 def get_model_b_test_case_nums():
     parent_dir = LOCAL_ROOT.parent
     if str(parent_dir) not in sys.path:
@@ -841,14 +851,7 @@ def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, 
         bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
         bae_model.to(device)
         bae_model.eval()
-        if AE_STATS_PATH.exists():
-            if AE_STATS_PATH.suffix == ".json":
-                with open(AE_STATS_PATH, "r", encoding="utf-8") as f:
-                    ae_stats = json.load(f)
-            else:
-                ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
-        else:
-            ae_stats = {}
+        ae_stats = _load_ae_stats_file(AE_STATS_PATH)
         return bae_model, ae_stats, True
     
     #or train fresh
@@ -857,7 +860,7 @@ def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, 
     torch.save(bae_model.state_dict(), AE_STATE_PATH)
     internal_stats_path = Path("model_data") / "model_checkpoints" / "main_bezier_autoencoder_stats"
     if internal_stats_path.exists():
-        ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False)
+        ae_stats = _load_ae_stats_file(internal_stats_path)
     else:
         ae_stats = {"train_loss": [], "test_loss": [], "test_loss_mse": []}
     torch.save(ae_stats, AE_STATS_PATH)
