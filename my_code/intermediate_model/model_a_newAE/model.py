@@ -97,7 +97,7 @@ AE_DECODER_MODE = "piecewise"
 AE_HARD_TIP_FREE_SHOULDERS = True
 AE_HARD_TIP_DUPLICATE_TIP = False
 AE_HARD_TIP_USE_NEIGHBOR_GUIDES = True
-AE_HARD_TIP_NOSE_CAP = True
+AE_HARD_TIP_NOSE_CAP = False
 AE_HARD_TIP_FIXED_NOSE_ARC = False
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_LOSS_CONFIG = {
@@ -126,7 +126,7 @@ AE_LOSS_CONFIG = {
     "tip_local_cp_laplacian_weight": 0.02,
     "tip_local_min_spacing_weight": 0.03,
     "tip_local_min_spacing": 0.012,
-    "tip_local_outlier_weight": 0.15,
+    "tip_local_outlier_weight": 0.0,
     "tip_local_outlier_radius": 0.02,
     "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
     "tip_weight_target": 1.6,
