@@ -66,6 +66,7 @@ CHECKPOINT_DIR = None
 DEVICE = "auto"
 LOADING_AE = False
 LOADING_DDM = False
+USE_SHARED_MODEL_B_AE = False
 
 TRAIN_FRACTION = 100.0
 SEED = 123
@@ -833,7 +834,7 @@ def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: 
 #train / load AE 
 def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
-    if LOADING_AE:
+    if LOADING_AE and USE_SHARED_MODEL_B_AE:
         source_state_path = None
         source_stats_path = None
         if MODEL_B_AE_TEST_STATE_PATH.exists():

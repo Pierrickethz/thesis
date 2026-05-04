@@ -45,7 +45,7 @@ except Exception:
     )
 
 
-DEFAULT_INDEX = 108
+DEFAULT_INDEX = 67
 
 
 def _tip_point_error(curve_pred: np.ndarray, curve_true: np.ndarray) -> float:
@@ -115,10 +115,9 @@ def main() -> None:
     model.DEVICE = "auto"
     model.TRAIN_FRACTION = int(args.fraction)
     model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{int(args.fraction)}")
-    # Default diagnostic mode: load the shared model_b AE so we can compare
-    # AE reconstruction vs DDM generation with exactly the same AE weights.
     model.LOADING_AE = not bool(args.retrain_ae)
     model.LOADING_DDM = not bool(args.retrain_ddm)
+    model.USE_SHARED_MODEL_B_AE = False
     model.SEED = pipeline.seed
     model.BATCH_SIZE = pipeline.batch_size
 
