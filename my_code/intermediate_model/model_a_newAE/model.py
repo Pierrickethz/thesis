@@ -248,6 +248,41 @@ def _prepared_get(prepared: dict, *keys):
     raise KeyError(f"None of the keys {keys} found in prepared data. Available keys: {available}")
 
 
+def _build_alpha_pairs_from_df(df_split: pd.DataFrame) -> np.ndarray:
+    df_split = df_split.reset_index(drop=True).copy()
+    df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
+    init_rows = (
+        df_split.loc[df_split["initial"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+    final_rows = (
+        df_split.loc[df_split["final"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+    pair_rows = init_rows[["case_num", "_row_idx"]].merge(
+        final_rows[["case_num", "_row_idx"]],
+        on="case_num",
+        how="inner",
+        suffixes=("_init", "_final"),
+    ).sort_values("case_num")
+    final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
+    return df_split.loc[final_idx, ["alpha"]].to_numpy(dtype=np.float32)
+
+
+def _recover_alpha_arrays_from_data_dir():
+    if DATA_DIR is None:
+        raise KeyError("alpha_* arrays are missing and DATA_DIR is not set, so AoA values cannot be recovered.")
+    data_dir = Path(DATA_DIR)
+    df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
+    return {
+        "alpha_train_np": _build_alpha_pairs_from_df(df_train),
+        "alpha_val_np": _build_alpha_pairs_from_df(df_val),
+        "alpha_test_np": _build_alpha_pairs_from_df(df_test),
+    }
+
+
 def get_model_b_test_case_nums():
     parent_dir = LOCAL_ROOT.parent
     if str(parent_dir) not in sys.path:
@@ -1130,19 +1165,23 @@ def main(prepared):
         else:
             device = "cuda" if torch.cuda.is_available() else "cpu"
 
+        recovered_alpha = None
+        if "alpha_train_np" not in prepared and "aoa_train_np" not in prepared:
+            recovered_alpha = _recover_alpha_arrays_from_data_dir()
+
         #only train with the fraction (100, 75, 50, 25)%
         init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
             _prepared_get(prepared, "init_airfoils_train_np"),
             _prepared_get(prepared, "target_airfoils_train_np"),
             _prepared_get(prepared, "c_train_np"),
-            _prepared_get(prepared, "alpha_train_np", "aoa_train_np"),
+            _prepared_get(recovered_alpha or prepared, "alpha_train_np", "aoa_train_np"),
         )
 
         #use the full test set for evaluation
         init_airfoils_test_np = _prepared_get(prepared, "init_airfoils_test_np")
         target_airfoils_test_np = _prepared_get(prepared, "target_airfoils_test_np")
         c_test_np = _prepared_get(prepared, "c_test_np")
-        alpha_test_np = _prepared_get(prepared, "alpha_test_np", "aoa_test_np")
+        alpha_test_np = _prepared_get(recovered_alpha or prepared, "alpha_test_np", "aoa_test_np")
 
         #autoencoder gets trained or loaded
         bae_model = build_ae()
