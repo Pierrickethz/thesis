@@ -987,6 +987,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_local_cp_laplacian_weight = float(loss_config.get("tip_local_cp_laplacian_weight", 0.0))
     tip_local_min_spacing_weight = float(loss_config.get("tip_local_min_spacing_weight", 0.0))
     tip_local_min_spacing = float(loss_config.get("tip_local_min_spacing", 0.0))
+    tip_local_outlier_weight = float(loss_config.get("tip_local_outlier_weight", 0.0))
+    tip_local_outlier_radius = float(loss_config.get("tip_local_outlier_radius", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -1200,6 +1202,9 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
 
         local_d2 = local_cp[:, 2:, :] - 2.0 * local_cp[:, 1:-1, :] + local_cp[:, :-2, :]
         tip_local_cp_laplacian_loss = local_d2.pow(2).mean()
+        local_d2_norm = torch.norm(local_d2, dim=2)
+        outlier_radius_t = torch.tensor(tip_local_outlier_radius, device=y.device, dtype=y.dtype)
+        tip_local_outlier_loss = torch.relu(local_d2_norm - outlier_radius_t).pow(2).mean()
 
         local_seg_lengths = torch.norm(local_edges, dim=2)
         min_spacing_t = torch.tensor(tip_local_min_spacing, device=y.device, dtype=y.dtype)
@@ -1208,6 +1213,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_local_convexity_loss = torch.zeros((), device=y.device)
         tip_local_cp_laplacian_loss = torch.zeros((), device=y.device)
         tip_local_min_spacing_loss = torch.zeros((), device=y.device)
+        tip_local_outlier_loss = torch.zeros((), device=y.device)
 
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
@@ -1246,6 +1252,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_local_convexity_weight * tip_local_convexity_loss
         + tip_local_cp_laplacian_weight * tip_local_cp_laplacian_loss
         + tip_local_min_spacing_weight * tip_local_min_spacing_loss
+        + tip_local_outlier_weight * tip_local_outlier_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 

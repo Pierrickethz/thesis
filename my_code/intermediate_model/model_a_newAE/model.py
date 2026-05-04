@@ -126,6 +126,8 @@ AE_LOSS_CONFIG = {
     "tip_local_cp_laplacian_weight": 0.02,
     "tip_local_min_spacing_weight": 0.03,
     "tip_local_min_spacing": 0.012,
+    "tip_local_outlier_weight": 0.15,
+    "tip_local_outlier_radius": 0.02,
     "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": [2.0, 2.0],
