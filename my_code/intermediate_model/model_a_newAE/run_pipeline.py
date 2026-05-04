@@ -28,7 +28,18 @@ def main():
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
         model.main(prepared_a)
-        print(f"model_a_newAE output: {Path(model.OUTPUT_DIR)}")
+        output_dir = Path(model.OUTPUT_DIR)
+        bezier_plot_dir = output_dir / "plots" / "bezier_test"
+        print(f"model_a_newAE output: {output_dir}")
+        print(f"model_a_newAE bezier plots: {bezier_plot_dir}")
+        print(
+            "model_a_newAE key plots:\n"
+            f"  - {bezier_plot_dir / 'bezier_ae_reconstructions_a_new.png'}\n"
+            f"  - {bezier_plot_dir / 'bezier_latent_chain_a_new.png'}\n"
+            f"  - {bezier_plot_dir / 'target_xy_with_learned_control_points_a_new.png'}\n"
+            f"  - {bezier_plot_dir / 'true_vs_generated_bezier_airfoils_a_new.png'}\n"
+            f"  - {bezier_plot_dir / 'tip_diagnostic_bezier_airfoils_a_new.png'}"
+        )
 
 
 if __name__ == "__main__":
