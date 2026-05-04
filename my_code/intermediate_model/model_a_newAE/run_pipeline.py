@@ -23,7 +23,7 @@ def main():
         model.DEVICE = "auto"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
-        model.LOADING_AE = False
+        model.LOADING_AE = True
         model.LOADING_DDM = False
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size

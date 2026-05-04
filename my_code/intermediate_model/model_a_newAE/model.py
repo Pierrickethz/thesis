@@ -213,6 +213,9 @@ AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
+MODEL_B_ROOT = LOCAL_ROOT.parent / "model_b"
+MODEL_B_AE_STATE_PATH = MODEL_B_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+MODEL_B_AE_STATS_PATH = MODEL_B_ROOT / "checkpoint_ae" / "ae_stats.pt"
 
 class Tee:
     def __init__(self, *streams):
@@ -813,6 +816,12 @@ def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: 
 #train / load AE 
 def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
+    if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_B_AE_STATE_PATH.exists():
+        print(f"Copying shared AE checkpoint from model_b: {MODEL_B_AE_STATE_PATH}")
+        import shutil
+        shutil.copy2(MODEL_B_AE_STATE_PATH, AE_STATE_PATH)
+        if MODEL_B_AE_STATS_PATH.exists():
+            shutil.copy2(MODEL_B_AE_STATS_PATH, AE_STATS_PATH)
     #take checkpoint if exist
     if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
         print(f"Loading AE checkpoint: {AE_STATE_PATH}")
