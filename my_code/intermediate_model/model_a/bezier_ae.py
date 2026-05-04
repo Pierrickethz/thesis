@@ -989,6 +989,10 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_local_min_spacing = float(loss_config.get("tip_local_min_spacing", 0.0))
     tip_local_outlier_weight = float(loss_config.get("tip_local_outlier_weight", 0.0))
     tip_local_outlier_radius = float(loss_config.get("tip_local_outlier_radius", 0.0))
+    tip_first_point_symmetry_weight = float(loss_config.get("tip_first_point_symmetry_weight", 0.0))
+    tip_first_point_radius_weight = float(loss_config.get("tip_first_point_radius_weight", 0.0))
+    tip_first_point_radius_target = float(loss_config.get("tip_first_point_radius_target", 0.0))
+    tip_first_point_tangent_weight = float(loss_config.get("tip_first_point_tangent_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -1029,6 +1033,43 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_sharpness_loss = (
         ((tip_upper_x - tip_x).pow(2) + (tip_lower_x - tip_x).pow(2)).mean() if tip_sharpness_weight > 0.0 else torch.zeros((), device=y.device)
     )
+    tip_first_upper_dx = tip_upper_x - tip_x
+    tip_first_lower_dx = tip_lower_x - tip_x
+    tip_first_upper_dy = tip_upper_y - tip_y
+    tip_first_lower_dy = tip_lower_y - tip_y
+    if tip_first_point_symmetry_weight > 0.0:
+        tip_first_point_symmetry_loss = 0.5 * (
+            F.mse_loss(tip_first_upper_dx, tip_first_lower_dx)
+            + F.mse_loss(tip_first_upper_dy, -tip_first_lower_dy)
+        )
+    else:
+        tip_first_point_symmetry_loss = torch.zeros((), device=y.device)
+
+    if tip_first_point_radius_weight > 0.0:
+        target_r = torch.tensor(tip_first_point_radius_target, device=y.device, dtype=y.dtype)
+        upper_r = torch.sqrt(tip_first_upper_dx.pow(2) + tip_first_upper_dy.pow(2) + 1e-12)
+        lower_r = torch.sqrt(tip_first_lower_dx.pow(2) + tip_first_lower_dy.pow(2) + 1e-12)
+        tip_first_point_radius_loss = 0.5 * (
+            F.mse_loss(upper_r, torch.full_like(upper_r, target_r))
+            + F.mse_loss(lower_r, torch.full_like(lower_r, target_r))
+        )
+    else:
+        tip_first_point_radius_loss = torch.zeros((), device=y.device)
+
+    if tip_first_point_tangent_weight > 0.0 and tip_upper_idx - 1 >= 0 and tip_lower_idx + 1 < cp.shape[2]:
+        upper2 = cp[:, :, tip_upper_idx - 1]
+        lower2 = cp[:, :, tip_lower_idx + 1]
+        upper_first = cp[:, :, tip_upper_idx]
+        lower_first = cp[:, :, tip_lower_idx]
+        upper_edge_1 = upper_first - torch.stack((tip_x, tip_y), dim=1)
+        upper_edge_2 = upper2 - upper_first
+        lower_edge_1 = lower2 - lower_first
+        lower_edge_2 = lower_first - torch.stack((tip_x, tip_y), dim=1)
+        upper_turn = upper_edge_1[:, 0] * upper_edge_2[:, 1] - upper_edge_1[:, 1] * upper_edge_2[:, 0]
+        lower_turn = lower_edge_1[:, 0] * lower_edge_2[:, 1] - lower_edge_1[:, 1] * lower_edge_2[:, 0]
+        tip_first_point_tangent_loss = 0.5 * (upper_turn.pow(2).mean() + lower_turn.pow(2).mean())
+    else:
+        tip_first_point_tangent_loss = torch.zeros((), device=y.device)
     if tip_point_enforce_weight > 0.0:
         x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
         x_tip = x[torch.arange(x.shape[0], device=x.device), :, x_tip_idx]
@@ -1239,6 +1280,9 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + tip_x_alignment_weight * tip_x_alignment_loss
         + tip_y_symmetry_weight * tip_y_symmetry_loss
         + tip_sharpness_weight * tip_sharpness_loss
+        + tip_first_point_symmetry_weight * tip_first_point_symmetry_loss
+        + tip_first_point_radius_weight * tip_first_point_radius_loss
+        + tip_first_point_tangent_weight * tip_first_point_tangent_loss
         + tip_point_enforce_weight * tip_point_enforce_loss
         + tip_side_point_enforce_weight * tip_side_point_enforce_loss
         + tip_weight_boost_weight * tip_weight_boost_loss
