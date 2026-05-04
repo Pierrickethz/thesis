@@ -48,6 +48,8 @@ class DDM:
         decoded_thickness_weight: float = 0.0,
         decoded_thickness_le_weight: float = 1.0,
         decoded_thickness_le_x: float = 0.35,
+        decoded_upper_curvature_weight: float = 0.0,
+        decoded_upper_curvature_x: float = 0.6,
         loss_type: str = "mse",
         huber_delta: float = 1.0,
         opt_lr: float = 1e-3,
@@ -76,6 +78,8 @@ class DDM:
         self.decoded_thickness_weight = decoded_thickness_weight
         self.decoded_thickness_le_weight = decoded_thickness_le_weight
         self.decoded_thickness_le_x = decoded_thickness_le_x
+        self.decoded_upper_curvature_weight = decoded_upper_curvature_weight
+        self.decoded_upper_curvature_x = decoded_upper_curvature_x
         self.loss_type = loss_type
         self.huber_delta = huber_delta
         self.elapsed_time = 0.0
@@ -260,6 +264,21 @@ class DDM:
             thickness_active = torch.clamp(geom_mask.sum(), min=1.0)
             thickness_term = (thickness_per_sample * geom_mask).sum() / thickness_active
             reg_term = reg_term + self.decoded_thickness_weight * thickness_term
+
+        if self.decoded_upper_curvature_weight > 0 and target_decoded is not None:
+            x_mid = 0.5 * (x_decoded[:, 0, :] + torch.flip(x_decoded[:, 0, :], dims=[1]))
+            upper_y = x_decoded[:, 1, :]
+            upper_d2 = upper_y[:, 2:] - 2.0 * upper_y[:, 1:-1] + upper_y[:, :-2]
+            upper_x_mid = x_mid[:, 1:-1]
+            upper_mask = (upper_x_mid <= self.decoded_upper_curvature_x).float()
+            upper_per_sample = ((upper_d2 ** 2) * upper_mask).sum(dim=1) / torch.clamp(upper_mask.sum(dim=1), min=1.0)
+            geom_mask = (t < 0.15 * self.sampler.T).float()
+            if sample_weight is not None:
+                weight_norm = torch.clamp(sample_weight.mean(), min=1e-8)
+                upper_per_sample = upper_per_sample * sample_weight / weight_norm
+            upper_active = torch.clamp(geom_mask.sum(), min=1.0)
+            upper_term = (upper_per_sample * geom_mask).sum() / upper_active
+            reg_term = reg_term + self.decoded_upper_curvature_weight * upper_term
 
         if self.punish_tail_crossing:
             lead_slice = int(x_decoded.shape[2] / 8)
