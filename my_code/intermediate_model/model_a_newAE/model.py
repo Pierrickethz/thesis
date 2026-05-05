@@ -102,6 +102,8 @@ AE_HARD_TIP_FIXED_NOSE_ARC = False
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
+    "front_point_weight": 0.35,
+    "front_x_max": 0.15,
     "diff1_weight": 0.25,
     "diff2_weight": 0.3,
     "tip_structure": AE_TIP_STRATEGY,

@@ -683,6 +683,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         loss_config = {}
 
     point_weight = float(loss_config.get("point_weight", 1.0))
+    front_point_weight = float(loss_config.get("front_point_weight", 0.0))
+    front_x_max = float(loss_config.get("front_x_max", 0.15))
     diff1_weight = float(loss_config.get("diff1_weight", 0.0))
     diff2_weight = float(loss_config.get("diff2_weight", 0.0))
     tip_structure = str(loss_config.get("tip_structure", "soft"))
@@ -705,6 +707,19 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_curvature_symmetry_weight = float(loss_config.get("tip_curvature_symmetry_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
+    if front_point_weight > 0.0:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        front_mask = (x_norm <= front_x_max).unsqueeze(1).to(y.dtype)
+        if torch.count_nonzero(front_mask) > 0:
+            front_sq_error = ((y - x) ** 2) * front_mask
+            front_point_loss = front_sq_error.sum() / torch.clamp(front_mask.sum() * y.shape[1], min=1.0)
+        else:
+            front_point_loss = torch.zeros((), device=y.device)
+    else:
+        front_point_loss = torch.zeros((), device=y.device)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
     diff2_loss = _sequence_diff_loss(y, x, order=2) if diff2_weight > 0.0 else torch.zeros((), device=y.device)
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
@@ -843,6 +858,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
 
     return (
         point_weight * point_loss
+        + front_point_weight * front_point_loss
         + diff1_weight * diff1_loss
         + diff2_weight * diff2_loss
         + reg_fac * mean_reg
