@@ -185,9 +185,9 @@ DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
 UNET_CFG = {
     "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     "latent_channels": 4,
-    "down_channels": [32, 64, 128],
-    "middle_channel": 128,
-    "up_channels": [128, 64, 32],
+    "down_channels": [32, 64],
+    "middle_channel": 64,
+    "up_channels": [64, 32],
     "time_emb_dim": 64,
     "upsampling_factor": 2,
     "kernel_size": 3,
