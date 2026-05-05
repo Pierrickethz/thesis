@@ -176,6 +176,9 @@ DDM_DECODED_THICKNESS_LE_WEIGHT = 2.2
 DDM_DECODED_THICKNESS_LE_X = 0.35
 DDM_DECODED_UPPER_CURVATURE_WEIGHT = 0.20
 DDM_DECODED_UPPER_CURVATURE_X = 0.75
+DDM_DECODED_FRONT_CONTOUR_WEIGHT = 0.08
+DDM_DECODED_FRONT_CONTOUR_X = 0.30
+DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
 
 #UNET hyperparameters
 UNET_CFG = {
@@ -942,6 +945,9 @@ def train_ddm(
         decoded_thickness_le_x=DDM_DECODED_THICKNESS_LE_X,
         decoded_upper_curvature_weight=DDM_DECODED_UPPER_CURVATURE_WEIGHT,
         decoded_upper_curvature_x=DDM_DECODED_UPPER_CURVATURE_X,
+        decoded_front_contour_weight=DDM_DECODED_FRONT_CONTOUR_WEIGHT,
+        decoded_front_contour_x=DDM_DECODED_FRONT_CONTOUR_X,
+        decoded_front_contour_lower_weight=DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT,
         loss_type=DDM_LOSS_TYPE,
         huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
