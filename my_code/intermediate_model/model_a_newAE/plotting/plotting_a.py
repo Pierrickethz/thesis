@@ -108,6 +108,22 @@ def _plot_latent_heatmap(ax, latent, title="latent map"):
     return im
 
 
+def _plot_latent_overlay(ax, target_latent, ae_latent, gen_latent, title="latent reconstruction"):
+    target_arr = _latent_to_2d(target_latent).reshape(-1)
+    ae_arr = _latent_to_2d(ae_latent).reshape(-1)
+    gen_arr = _latent_to_2d(gen_latent).reshape(-1)
+    x = np.arange(target_arr.size, dtype=np.int32)
+
+    ax.plot(x, target_arr, color="black", linewidth=1.3, label="target latent")
+    ax.plot(x, ae_arr, color="#1f77b4", linewidth=1.1, alpha=0.9, label="AE roundtrip")
+    ax.plot(x, gen_arr, color="#9467bd", linewidth=1.1, alpha=0.9, label="generated latent")
+    ax.set_title(title)
+    ax.grid(True, alpha=0.2)
+    ax.tick_params(axis="both", labelsize=7)
+    ax.set_xlabel("latent index", fontsize=8)
+    ax.set_ylabel("value", fontsize=8)
+
+
 def train_test_loss_plot(
     train_csv_path,
     test_csv_path,
@@ -489,7 +505,7 @@ def plot_tip_diagnostic_airfoils_a_new(
     if not selected_indices:
         return
 
-    fig, ax = plt.subplots(len(selected_indices), 4, figsize=(16, 2.7 * len(selected_indices)))
+    fig, ax = plt.subplots(len(selected_indices), 5, figsize=(20, 2.7 * len(selected_indices)))
     if len(selected_indices) == 1:
         ax = np.asarray([ax])
 
@@ -503,6 +519,7 @@ def plot_tip_diagnostic_airfoils_a_new(
             ae_recon_xy, _, _ = bae_model.decode_z(
                 target_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
             )
+            ae_roundtrip_latent = bae_model.encode(ae_recon_xy, z_ae_mode=True, scale_input=True)
 
             init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
             noise_x = torch.randn_like(init_latent)
@@ -545,7 +562,20 @@ def plot_tip_diagnostic_airfoils_a_new(
                 fontsize=8,
             )
 
-            zoom_ax = ax[row, 3]
+            ae_latent_mse = float(np.mean((target_latent[0].detach().cpu().numpy() - ae_roundtrip_latent[0].detach().cpu().numpy()) ** 2))
+            gen_latent_mse = float(np.mean((target_latent[0].detach().cpu().numpy() - gen_latent[0].detach().cpu().numpy()) ** 2))
+            latent_ax = ax[row, 3]
+            _plot_latent_overlay(
+                latent_ax,
+                target_latent[0].detach().cpu().numpy(),
+                ae_roundtrip_latent[0].detach().cpu().numpy(),
+                gen_latent[0].detach().cpu().numpy(),
+                title=f"latent reconstruction\nae mse={ae_latent_mse:.4e}, gen mse={gen_latent_mse:.4e}",
+            )
+            if row == 0:
+                latent_ax.legend(loc="upper right", fontsize=7)
+
+            zoom_ax = ax[row, 4]
             if target_np is not None:
                 zoom_ax.plot(target_np[0], target_np[1], color="black", linewidth=1.6, label="target")
             if ae_np is not None:
