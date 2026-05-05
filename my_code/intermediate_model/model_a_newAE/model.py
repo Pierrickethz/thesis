@@ -104,6 +104,8 @@ AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "front_point_weight": 0.35,
     "front_x_max": 0.15,
+    "front_upper_curvature_weight": 0.20,
+    "front_upper_curvature_x_max": 0.20,
     "diff1_weight": 0.25,
     "diff2_weight": 0.3,
     "tip_structure": AE_TIP_STRATEGY,
