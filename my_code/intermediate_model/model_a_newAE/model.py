@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 try:
     if __package__:
-        from ..model_a.bezier_ae import BAE
+        from .bezier_ae import BAE
         from .ddm.ddms import DDM
         from .ddm.samplers import BaselineSampler_AoA
         from .ddm.unets import UNET
@@ -41,7 +41,7 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    from model_a.bezier_ae import BAE
+    from model_a_newAE.bezier_ae import BAE
     from model_a_newAE.ddm.ddms import DDM
     from model_a_newAE.ddm.samplers import BaselineSampler_AoA
     from model_a_newAE.ddm.unets import UNET
@@ -105,10 +105,10 @@ AE_LOSS_CONFIG = {
     "diff1_weight": 0.25,
     "diff2_weight": 0.3,
     "tip_structure": AE_TIP_STRATEGY,
-    "tip_x_alignment_weight": 0.05,
-    "tip_y_symmetry_weight": 0.05,
-    "tip_sharpness_weight": 0.05,
-    "tip_point_enforce_weight": 1.5,
+    "tip_x_alignment_weight": 0.12,
+    "tip_y_symmetry_weight": 0.12,
+    "tip_sharpness_weight": 0.0,
+    "tip_point_enforce_weight": 0.0,
     "tip_side_point_enforce_weight": 0.0,
     "tip_weight_boost_weight": 0.0,
     "tip_weight_symmetry_weight": 0.0,
@@ -132,6 +132,7 @@ AE_LOSS_CONFIG = {
     "tip_first_point_radius_weight": 0.0,
     "tip_first_point_radius_target": 0.010,
     "tip_first_point_tangent_weight": 0.0,
+    "tip_curvature_symmetry_weight": 0.12,
     "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
     "tip_weight_target": 1.6,
     "tip_weight_targets_hard": None,
@@ -768,11 +769,6 @@ def build_ae() -> BAE:
         w_min=AE_W_MIN,
         unrestricted=AE_UNRESTRICTED,
         tip_structure=AE_TIP_STRATEGY,
-        hard_tip_free_shoulders=AE_HARD_TIP_FREE_SHOULDERS,
-        hard_tip_duplicate_tip=AE_HARD_TIP_DUPLICATE_TIP,
-        hard_tip_use_neighbor_guides=AE_HARD_TIP_USE_NEIGHBOR_GUIDES,
-        hard_tip_nose_cap=AE_HARD_TIP_NOSE_CAP,
-        hard_tip_fixed_nose_arc=AE_HARD_TIP_FIXED_NOSE_ARC,
         decoder_mode=AE_DECODER_MODE,
         x_scaler=AE_X_SCALER,
         y_scaler=AE_Y_SCALER,

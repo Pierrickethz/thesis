@@ -702,6 +702,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
     tip_polygon_tangent_weight = float(loss_config.get("tip_polygon_tangent_weight", 0.0))
     tip_polygon_curvature_weight = float(loss_config.get("tip_polygon_curvature_weight", 0.0))
+    tip_curvature_symmetry_weight = float(loss_config.get("tip_curvature_symmetry_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
@@ -736,6 +737,17 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_sharpness_loss = (
         ((tip_upper_x - tip_x).pow(2) + (tip_lower_x - tip_x).pow(2)).mean() if tip_sharpness_weight > 0.0 else torch.zeros((), device=y.device)
     )
+    if tip_curvature_symmetry_weight > 0.0 and tip_upper_idx - 1 >= 0 and tip_lower_idx + 1 < cp.shape[2]:
+        tip_point = torch.stack((tip_x, tip_y), dim=1)
+        upper1 = cp[:, :, tip_upper_idx]
+        upper2 = cp[:, :, tip_upper_idx - 1]
+        lower1 = cp[:, :, tip_lower_idx]
+        lower2 = cp[:, :, tip_lower_idx + 1]
+        upper_curv = torch.norm(upper2 - 2.0 * upper1 + tip_point, dim=1)
+        lower_curv = torch.norm(tip_point - 2.0 * lower1 + lower2, dim=1)
+        tip_curvature_symmetry_loss = F.mse_loss(upper_curv, lower_curv)
+    else:
+        tip_curvature_symmetry_loss = torch.zeros((), device=y.device)
     if tip_point_enforce_weight > 0.0:
         x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
         x_tip = x[torch.arange(x.shape[0], device=x.device), :, x_tip_idx]
@@ -836,6 +848,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + reg_fac * mean_reg
         + tip_x_alignment_weight * tip_x_alignment_loss
         + tip_y_symmetry_weight * tip_y_symmetry_loss
+        + tip_curvature_symmetry_weight * tip_curvature_symmetry_loss
         + tip_sharpness_weight * tip_sharpness_loss
         + tip_point_enforce_weight * tip_point_enforce_loss
         + tip_side_point_enforce_weight * tip_side_point_enforce_loss
