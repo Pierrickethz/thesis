@@ -92,11 +92,11 @@ AE_W_MIN = 0.10
 AE_W_MULTIPLIER = 2.0
 AE_FREE_W_MULTIPLIER = 3.0
 AE_UNRESTRICTED = False
-AE_TIP_STRATEGY = "hard"
-AE_DECODER_MODE = "piecewise"
-AE_HARD_TIP_FREE_SHOULDERS = True
-AE_HARD_TIP_DUPLICATE_TIP = False
-AE_HARD_TIP_USE_NEIGHBOR_GUIDES = True
+AE_TIP_STRATEGY = "soft"
+AE_DECODER_MODE = "global"
+AE_HARD_TIP_FREE_SHOULDERS = False
+AE_HARD_TIP_DUPLICATE_TIP = True
+AE_HARD_TIP_USE_NEIGHBOR_GUIDES = False
 AE_HARD_TIP_NOSE_CAP = False
 AE_HARD_TIP_FIXED_NOSE_ARC = False
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
@@ -109,9 +109,9 @@ AE_LOSS_CONFIG = {
     "tip_y_symmetry_weight": 0.05,
     "tip_sharpness_weight": 0.05,
     "tip_point_enforce_weight": 1.5,
-    "tip_side_point_enforce_weight": 1.0,
-    "tip_weight_boost_weight": 0.04,
-    "tip_weight_symmetry_weight": 0.04,
+    "tip_side_point_enforce_weight": 0.0,
+    "tip_weight_boost_weight": 0.0,
+    "tip_weight_symmetry_weight": 0.0,
     "tip_weight_order_weight": 0.0,
     "tip_roundness_curvature_weight": 0.0,
     "tip_roundness_symmetry_weight": 0.0,
@@ -121,20 +121,20 @@ AE_LOSS_CONFIG = {
     "tip_curve_curvature_window": 2,
     "tip_min_radius_weight": 0.0,
     "tip_min_radius": 0.01,
-    "tip_local_convexity_weight": 0.08,
+    "tip_local_convexity_weight": 0.0,
     "tip_local_convexity_margin": 5e-4,
-    "tip_local_cp_laplacian_weight": 0.02,
-    "tip_local_min_spacing_weight": 0.03,
+    "tip_local_cp_laplacian_weight": 0.0,
+    "tip_local_min_spacing_weight": 0.0,
     "tip_local_min_spacing": 0.012,
     "tip_local_outlier_weight": 0.0,
     "tip_local_outlier_radius": 0.02,
-    "tip_first_point_symmetry_weight": 0.08,
-    "tip_first_point_radius_weight": 0.06,
+    "tip_first_point_symmetry_weight": 0.0,
+    "tip_first_point_radius_weight": 0.0,
     "tip_first_point_radius_target": 0.010,
-    "tip_first_point_tangent_weight": 0.06,
+    "tip_first_point_tangent_weight": 0.0,
     "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
     "tip_weight_target": 1.6,
-    "tip_weight_targets_hard": [2.0, 2.0],
+    "tip_weight_targets_hard": None,
     "middle_weight_boost_weight": 0.0,
     "middle_weight_target": 2.2,
     "middle_weight_x_start": 0.2,
