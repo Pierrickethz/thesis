@@ -99,6 +99,56 @@ def _save_target_generated_controlpoint_overlay(
     plt.close(fig)
 
 
+def _latent_to_cp_w(bae_model, latent: torch.Tensor):
+    w = latent[:, 0, :].unsqueeze(1)
+    cp = latent[:, 1:, :]
+    if (not bae_model.unrestricted) and cp.shape[2] != bae_model.n_control_points:
+        cp = bae_model._augment_restricted_cp(cp)
+        w = bae_model._augment_restricted_w(w)
+    cp_np = cp[0].detach().cpu().numpy().astype(np.float32).copy()
+    cp_np[0, :] = cp_np[0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    cp_np[1, :] = cp_np[1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    w_np = w[0, 0].detach().cpu().numpy().astype(np.float32)
+    return cp_np, w_np
+
+
+def _save_latent_vs_xy_diagnostic(
+    target_xy: np.ndarray,
+    ae_xy: np.ndarray,
+    gen_xy: np.ndarray,
+    ae_cp: np.ndarray,
+    ae_w: np.ndarray,
+    gen_cp: np.ndarray,
+    gen_w: np.ndarray,
+    output_path: Path,
+) -> None:
+    fig, ax = plt.subplots(2, 2, figsize=(11.5, 5.8))
+
+    ax[0, 0].plot(ae_cp[0], ae_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.9)
+    sc0 = ax[0, 0].scatter(ae_cp[0], ae_cp[1], c=ae_w, cmap="YlOrRd", s=28, zorder=4)
+    _plot_airfoil(ax[0, 0], target_xy, color="black")
+    ax[0, 0].set_title("AE Bezier latent (cp + w)")
+    fig.colorbar(sc0, ax=ax[0, 0], fraction=0.03, pad=0.02)
+
+    ax[0, 1].plot(gen_cp[0], gen_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.9)
+    sc1 = ax[0, 1].scatter(gen_cp[0], gen_cp[1], c=gen_w, cmap="YlOrRd", s=28, zorder=4)
+    _plot_airfoil(ax[0, 1], target_xy, color="black")
+    ax[0, 1].set_title("Generated Bezier latent (cp + w)")
+    fig.colorbar(sc1, ax=ax[0, 1], fraction=0.03, pad=0.02)
+
+    _plot_airfoil(ax[1, 0], target_xy, color="black")
+    _plot_airfoil(ax[1, 0], ae_xy, color="#1f77b4", linewidth=1.5)
+    ax[1, 0].set_title("AE xy reconstruction")
+
+    _plot_airfoil(ax[1, 1], target_xy, color="black")
+    _plot_airfoil(ax[1, 1], gen_xy, color="#9467bd", linewidth=1.5)
+    ax[1, 1].set_title("Generated xy reconstruction")
+
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=220)
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze whether a bad tip shape comes from the AE or the DDM.")
     parser.add_argument("--index", type=int, default=DEFAULT_INDEX, help="Test-set index to analyze.")
@@ -186,6 +236,8 @@ def main() -> None:
     cp_target_np[0, :] = cp_target_np[0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
     cp_target_np[1, :] = cp_target_np[1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
     w_target_np = w_target[0, 0].detach().cpu().numpy().astype(np.float32)
+    ae_cp_np, ae_w_np = _latent_to_cp_w(bae_model, target_latent)
+    gen_cp_np, gen_w_np = _latent_to_cp_w(bae_model, gen_latent)
 
     ae_tip_error = _tip_point_error(ae_r, target_r)
     gen_tip_error = _tip_point_error(gen_r, target_r)
@@ -246,6 +298,16 @@ def main() -> None:
         learned_w=w_target_np,
         output_path=tip_diag_dir / f"tip_origin_caseidx{idx:03d}_target_generated_controlpoint_overlay.png",
     )
+    _save_latent_vs_xy_diagnostic(
+        target_xy=target_r,
+        ae_xy=ae_r,
+        gen_xy=gen_r,
+        ae_cp=ae_cp_np,
+        ae_w=ae_w_np,
+        gen_cp=gen_cp_np,
+        gen_w=gen_w_np,
+        output_path=tip_diag_dir / f"tip_origin_caseidx{idx:03d}_latent_vs_xy.png",
+    )
 
     summary = {
         "case_index": int(idx),
@@ -267,6 +329,7 @@ def main() -> None:
         "control_points_only_file": f"tip_origin_caseidx{idx:03d}_control_points_only.png",
         "control_point_overlay_file": f"tip_origin_caseidx{idx:03d}_control_point_overlay.png",
         "target_generated_controlpoint_overlay_file": f"tip_origin_caseidx{idx:03d}_target_generated_controlpoint_overlay.png",
+        "latent_vs_xy_file": f"tip_origin_caseidx{idx:03d}_latent_vs_xy.png",
     }
     model.save_json(summary, tip_diag_dir / f"tip_origin_caseidx{idx:03d}.json")
     print(f"Saved tip-origin plot to {tip_diag_dir / f'tip_origin_caseidx{idx:03d}.png'}")
