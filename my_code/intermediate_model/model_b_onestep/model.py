@@ -21,7 +21,7 @@ try:
         from ..model_a import model as bezier_a
         from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
         from ..model_a.ddm.unets import UNET
-        from ..model_a.metrics import renorm_airfoil
+        from ..model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
     else:
         raise ImportError
 except Exception:
@@ -33,7 +33,7 @@ except Exception:
     from model_a import model as bezier_a
     from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
     from model_a.ddm.unets import UNET
-    from model_a.metrics import renorm_airfoil
+    from model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
 
 
 DATA_DIR = None
@@ -138,6 +138,12 @@ SMALL_STEP_DELTA_WEIGHT_REFERENCE = 0.4
 SMALL_STEP_DELTA_WEIGHT_MAX = 8.0
 ONE_STEP_XY_RECON_MAX_BATCH = 512
 MIN_TRAIN_STEP_NORM = 0.0
+
+CHAIN_CASE_SPECS = [
+    {"case_num": 84, "step_indices": (0, 3, 6, 9)},
+    {"case_num": 333, "step_indices": (0, 3, 6, 9)},
+    {"case_num": 110, "step_indices": (0, 3, 6, 9)},
+]
 
 DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
@@ -897,6 +903,9 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
 
     rows = []
     for local_i, pair_idx in enumerate(pair_indices):
+        stats_gen = airfoil_statistics(gen_xy_r[local_i])
+        stats_true = airfoil_statistics(target_xy_r[local_i])
+        shape_dist = shape_distance(gen_xy_r[local_i], target_xy_r[local_i])
         rows.append(
             {
                 "step_curr": int(pair_slice_curr[pair_idx]),
@@ -921,6 +930,26 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "aoa_abs_error": float(abs(aoa_err_per[local_i])),
                 "aoa_true": float(alpha_true[local_i, 0]),
                 "aoa_pred": float(alpha_pred[local_i, 0]),
+                "shape_mse": float(shape_dist["mse"]) if shape_dist is not None else float("nan"),
+                "shape_mae": float(shape_dist["mae"]) if shape_dist is not None else float("nan"),
+                "gen_max_thickness": float(stats_gen["max_thickness"]) if stats_gen is not None else float("nan"),
+                "true_max_thickness": float(stats_true["max_thickness"]) if stats_true is not None else float("nan"),
+                "gen_mean_thickness": float(stats_gen["mean_thickness"]) if stats_gen is not None else float("nan"),
+                "true_mean_thickness": float(stats_true["mean_thickness"]) if stats_true is not None else float("nan"),
+                "gen_x_max_thickness": float(stats_gen["x_max_thickness"]) if stats_gen is not None else float("nan"),
+                "true_x_max_thickness": float(stats_true["x_max_thickness"]) if stats_true is not None else float("nan"),
+                "gen_max_camber_abs": float(stats_gen["max_camber_abs"]) if stats_gen is not None else float("nan"),
+                "true_max_camber_abs": float(stats_true["max_camber_abs"]) if stats_true is not None else float("nan"),
+                "gen_mean_camber": float(stats_gen["mean_camber"]) if stats_gen is not None else float("nan"),
+                "true_mean_camber": float(stats_true["mean_camber"]) if stats_true is not None else float("nan"),
+                "gen_x_max_camber_abs": float(stats_gen["x_max_camber_abs"]) if stats_gen is not None else float("nan"),
+                "true_x_max_camber_abs": float(stats_true["x_max_camber_abs"]) if stats_true is not None else float("nan"),
+                "gen_le_thickness_mean": float(stats_gen["le_thickness_mean"]) if stats_gen is not None else float("nan"),
+                "true_le_thickness_mean": float(stats_true["le_thickness_mean"]) if stats_true is not None else float("nan"),
+                "gen_le_thickness_max": float(stats_gen["le_thickness_max"]) if stats_gen is not None else float("nan"),
+                "true_le_thickness_max": float(stats_true["le_thickness_max"]) if stats_true is not None else float("nan"),
+                "gen_le_camber_mean": float(stats_gen["le_camber_mean"]) if stats_gen is not None else float("nan"),
+                "true_le_camber_mean": float(stats_true["le_camber_mean"]) if stats_true is not None else float("nan"),
             }
         )
 
@@ -1225,6 +1254,152 @@ def export_case_step_metrics(
     return rows, f"csv/{csv_path.name}"
 
 
+def resolve_chain_case_specs(trajectory, preferred_specs=None):
+    preferred_specs = preferred_specs or CHAIN_CASE_SPECS
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
+    resolved = []
+    for spec in preferred_specs:
+        case_num = int(spec["case_num"])
+        requested_steps = [int(s) for s in spec.get("step_indices", (0, 3, 6, 9))]
+        mask = pair_case_nums == case_num
+        if not mask.any():
+            continue
+        available_steps = sorted(set(pair_slice_curr[mask].tolist()))
+        chosen_steps = [step for step in requested_steps if step in available_steps]
+        if not chosen_steps:
+            chosen_steps = available_steps[: min(4, len(available_steps))]
+        if not chosen_steps:
+            continue
+        resolved.append(
+            {
+                "case_num": case_num,
+                "step_indices": tuple(int(s) for s in chosen_steps),
+                "available_steps": [int(s) for s in available_steps],
+            }
+        )
+    return resolved
+
+
+def collect_selected_case_step_metrics(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    csv_dir: Path,
+    selected_specs,
+):
+    ensure_dir(csv_dir)
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
+
+    def _nanmean(rows_local, key):
+        vals = [float(r[key]) for r in rows_local if key in r and np.isfinite(r[key])]
+        return float(np.mean(vals)) if vals else float("nan")
+
+    rows = []
+    per_case = []
+    for spec in selected_specs:
+        case_num = int(spec["case_num"])
+        case_rows = []
+        for step_idx in spec["step_indices"]:
+            pair_indices = np.where((pair_slice_curr == int(step_idx)) & (pair_case_nums == case_num))[0]
+            if len(pair_indices) == 0:
+                continue
+            pair_idx = int(pair_indices[0])
+            set_seed(SEED + case_num + int(step_idx))
+            step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
+            if not step_rows:
+                continue
+            row = dict(step_rows[0])
+            row["requested_step_curr"] = int(step_idx)
+            rows.append(row)
+            case_rows.append(row)
+        if case_rows:
+            per_case.append(
+                {
+                    "case_num": case_num,
+                    "step_indices": [int(r["step_curr"]) for r in case_rows],
+                    "n_steps": int(len(case_rows)),
+                    "xy_mse_mean": float(np.mean([r["xy_mse"] for r in case_rows])),
+                    "xy_mae_mean": float(np.mean([r["xy_mae"] for r in case_rows])),
+                    "latent_mse_mean": float(np.mean([r["latent_mse"] for r in case_rows])),
+                    "delta_cosine_mean": float(np.mean([r["delta_cosine"] for r in case_rows])),
+                    "aoa_abs_error_mean": float(np.mean([r["aoa_abs_error"] for r in case_rows])),
+                    "shape_mse_mean": _nanmean(case_rows, "shape_mse"),
+                    "shape_mae_mean": _nanmean(case_rows, "shape_mae"),
+                    "gen_max_thickness_mean": _nanmean(case_rows, "gen_max_thickness"),
+                    "true_max_thickness_mean": _nanmean(case_rows, "true_max_thickness"),
+                    "gen_mean_thickness_mean": _nanmean(case_rows, "gen_mean_thickness"),
+                    "true_mean_thickness_mean": _nanmean(case_rows, "true_mean_thickness"),
+                    "gen_x_max_thickness_mean": _nanmean(case_rows, "gen_x_max_thickness"),
+                    "true_x_max_thickness_mean": _nanmean(case_rows, "true_x_max_thickness"),
+                    "gen_max_camber_abs_mean": _nanmean(case_rows, "gen_max_camber_abs"),
+                    "true_max_camber_abs_mean": _nanmean(case_rows, "true_max_camber_abs"),
+                    "gen_mean_camber_mean": _nanmean(case_rows, "gen_mean_camber"),
+                    "true_mean_camber_mean": _nanmean(case_rows, "true_mean_camber"),
+                    "gen_le_thickness_mean_mean": _nanmean(case_rows, "gen_le_thickness_mean"),
+                    "true_le_thickness_mean_mean": _nanmean(case_rows, "true_le_thickness_mean"),
+                    "gen_le_thickness_max_mean": _nanmean(case_rows, "gen_le_thickness_max"),
+                    "true_le_thickness_max_mean": _nanmean(case_rows, "true_le_thickness_max"),
+                    "gen_le_camber_mean_mean": _nanmean(case_rows, "gen_le_camber_mean"),
+                    "true_le_camber_mean_mean": _nanmean(case_rows, "true_le_camber_mean"),
+                }
+            )
+
+    csv_path = csv_dir / "selected_case_step_metrics.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+
+    readable_path = csv_dir / "selected_case_step_metrics_readable.md"
+    with open(readable_path, "w", encoding="utf-8") as f:
+        f.write("# Selected One-Step Case Metrics\n\n")
+        for case_summary in per_case:
+            f.write(
+                f"## Case {int(case_summary['case_num'])}\n"
+                f"- Steps: {', '.join(str(int(s)) for s in case_summary['step_indices'])}\n"
+                f"- Mean xy MSE: {case_summary['xy_mse_mean']:.2e}\n"
+                f"- Mean xy MAE: {case_summary['xy_mae_mean']:.2e}\n"
+                f"- Mean latent MSE: {case_summary['latent_mse_mean']:.2e}\n"
+                f"- Mean delta cosine: {case_summary['delta_cosine_mean']:.3f}\n"
+                f"- Mean |AoA error|: {case_summary['aoa_abs_error_mean']:.3f}\n\n"
+                f"- Mean shape MSE: {case_summary['shape_mse_mean']:.2e}\n"
+                f"- Mean shape MAE: {case_summary['shape_mae_mean']:.2e}\n"
+                f"- Mean max thickness: gen={case_summary['gen_max_thickness_mean']:.4f}, true={case_summary['true_max_thickness_mean']:.4f}\n"
+                f"- Mean thickness mean: gen={case_summary['gen_mean_thickness_mean']:.4f}, true={case_summary['true_mean_thickness_mean']:.4f}\n"
+                f"- Mean x(max thickness): gen={case_summary['gen_x_max_thickness_mean']:.4f}, true={case_summary['true_x_max_thickness_mean']:.4f}\n"
+                f"- Mean max |camber|: gen={case_summary['gen_max_camber_abs_mean']:.4f}, true={case_summary['true_max_camber_abs_mean']:.4f}\n"
+                f"- Mean camber mean: gen={case_summary['gen_mean_camber_mean']:.4f}, true={case_summary['true_mean_camber_mean']:.4f}\n"
+                f"- Mean LE thickness mean: gen={case_summary['gen_le_thickness_mean_mean']:.4f}, true={case_summary['true_le_thickness_mean_mean']:.4f}\n"
+                f"- Mean LE thickness max: gen={case_summary['gen_le_thickness_max_mean']:.4f}, true={case_summary['true_le_thickness_max_mean']:.4f}\n"
+                f"- Mean LE camber mean: gen={case_summary['gen_le_camber_mean_mean']:.4f}, true={case_summary['true_le_camber_mean_mean']:.4f}\n\n"
+            )
+            for row in [r for r in rows if int(r["case_num"]) == int(case_summary["case_num"])]:
+                f.write(
+                    f"- slice {int(row['step_curr'])} -> {int(row['step_next'])}: "
+                    f"xy_mse={row['xy_mse']:.2e}, "
+                    f"xy_mae={row['xy_mae']:.2e}, "
+                    f"latent_mse={row['latent_mse']:.2e}, "
+                    f"delta_cosine={row['delta_cosine']:.3f}, "
+                    f"aoa_err={row['aoa_error']:.3f}, "
+                    f"shape_mse={row['shape_mse']:.2e}, "
+                    f"shape_mae={row['shape_mae']:.2e}, "
+                    f"tmax(gen/true)={row['gen_max_thickness']:.4f}/{row['true_max_thickness']:.4f}, "
+                    f"x_tmax(gen/true)={row['gen_x_max_thickness']:.4f}/{row['true_x_max_thickness']:.4f}, "
+                    f"|camber|max(gen/true)={row['gen_max_camber_abs']:.4f}/{row['true_max_camber_abs']:.4f}, "
+                    f"LE_tmax(gen/true)={row['gen_le_thickness_max']:.4f}/{row['true_le_thickness_max']:.4f}\n"
+                )
+            f.write("\n")
+
+    return {
+        "selected_cases": per_case,
+        "csv": f"csv/{csv_path.name}",
+        "readable_md": f"csv/{readable_path.name}",
+        "rows": rows,
+    }
+
+
 def plot_model_b_step_chain(
     bae_model,
     unet,
@@ -1468,7 +1643,8 @@ def main(prepared):
         step_indices=(0, 3, 6, 9),
     )
     set_seed(SEED)
-    case333_step_rows, case333_step_csv = export_case_step_metrics(
+    selected_chain_specs = resolve_chain_case_specs(test_traj)
+    selected_case_step_metrics = collect_selected_case_step_metrics(
         bae_model=bae_model,
         unet=unet,
         sampler=sampler,
@@ -1476,43 +1652,47 @@ def main(prepared):
         norm_stats=norm_stats,
         device=device,
         csv_dir=csv_dir,
-        case_num=333,
-        step_indices=(0, 3, 6, 9),
+        selected_specs=selected_chain_specs,
     )
-    case333_debug_plot = plot_case_step_debug(
-        bae_model=bae_model,
-        unet=unet,
-        sampler=sampler,
-        trajectory=test_traj,
-        norm_stats=norm_stats,
-        device=device,
-        plot_dir=plot_dir,
-        case_num=333,
-        step_indices=(0, 3, 6, 9),
-        filename="case333_step_debug.png",
-    )
-    plot_model_b_step_chain(
-        bae_model=bae_model,
-        unet=unet,
-        sampler=sampler,
-        trajectory=test_traj,
-        norm_stats=norm_stats,
-        device=device,
-        plot_dir=plot_dir,
-    )
-    plot_model_b_step_chain(
-        bae_model=bae_model,
-        unet=unet,
-        sampler=sampler,
-        trajectory=test_traj,
-        norm_stats=norm_stats,
-        device=device,
-        plot_dir=plot_dir,
-        filename="bezier_model_b_onestep_case333_chain.png",
-        step_indices=(0, 3, 6, 9),
-        case_num=333,
-        step_metric_rows=case333_step_rows,
-    )
+    selected_chain_plots = []
+    selected_rows = selected_case_step_metrics["rows"]
+    for spec in selected_chain_specs:
+        case_num = int(spec["case_num"])
+        case_rows = [row for row in selected_rows if int(row["case_num"]) == case_num]
+        debug_plot = plot_case_step_debug(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            plot_dir=plot_dir,
+            case_num=case_num,
+            step_indices=spec["step_indices"],
+            filename=f"case{case_num}_step_debug.png",
+        )
+        chain_filename = f"bezier_model_b_onestep_case{case_num}_chain.png"
+        plot_model_b_step_chain(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            plot_dir=plot_dir,
+            filename=chain_filename,
+            step_indices=spec["step_indices"],
+            case_num=case_num,
+            step_metric_rows=case_rows,
+        )
+        selected_chain_plots.append(
+            {
+                "case_num": case_num,
+                "step_indices": [int(s) for s in spec["step_indices"]],
+                "chain_plot": f"plots/{chain_filename}",
+                "debug_plot": str(Path(debug_plot).relative_to(output_dir)) if debug_plot else None,
+            }
+        )
     summary = {
         "AE": {
             "model": MODEL_ALIAS,
@@ -1545,8 +1725,12 @@ def main(prepared):
             "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
             "generation_metrics": test_metrics,
             "one_step_transition_metrics": one_step_metrics,
-            "case333_step_metrics_csv": case333_step_csv,
-            "case333_step_debug_plot": str(Path(case333_debug_plot).relative_to(output_dir)) if case333_debug_plot else None,
+            "selected_case_step_metrics": {
+                "csv": selected_case_step_metrics["csv"],
+                "readable_md": selected_case_step_metrics["readable_md"],
+                "selected_cases": selected_case_step_metrics["selected_cases"],
+            },
+            "selected_chain_plots": selected_chain_plots,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
