@@ -675,3 +675,223 @@ At the same time, the **overall generation quality** improved:
 This is an important practical observation. The stronger lower/back curvature emphasis did not produce the best tip-only result, but it did improve the airfoil as a full shape. Since the objective is not only a single-point tip metric, but rather a physically and visually better contour overall, this version is currently the more useful compromise.
 
 The current decision is therefore to **keep this setting for now**. The latest increase in lower/back curvature pressure is accepted because it improves the global generated geometry even though it slightly degrades the isolated tip metrics.
+
+## Model B: Current `model_b_onestep` Status
+
+After the latest work on `model_a_newAE`, the focus shifted to the current one-step trajectory model in:
+
+- `my_code/intermediate_model/model_b_onestep/model.py`
+
+The goal was not yet to fully redesign Model B, but to put the current one-step system on a more reliable representation and then analyze where the DDM still fails.
+
+### 1. AE Basis Was Aligned to `model_a_newAE`
+
+The first major step was to align `model_b_onestep` to the newer AE philosophy that had emerged from the `model_a_newAE` experiments.
+
+Previously, the concern was that `model_b_onestep` still inherited an older and more rigid front/tip treatment, while the newer `model_a_newAE` had already moved toward:
+
+- a softer front design
+- a global decoder mode
+- more local front freedom
+- less dependence on a hard manually constructed tip structure
+
+Therefore `model_b_onestep` was migrated onto the newer AE basis:
+
+- `AE_N_CONTROL_POINTS = 80`
+- `AE_TIP_STRATEGY = "soft"`
+- `AE_DECODER_MODE = "global"`
+- local front/back/tail curvature and point losses were brought in from the current `model_a_newAE` configuration
+
+In addition, the current `model_b_onestep` now uses the newer local AE implementation rather than the older more rigid shared setup.
+
+This was an important structural decision, because the one-step DDM should not be optimized on top of an AE representation that had already become questionable for the front geometry.
+
+### 2. AE Reconstruction Quality in `model_b_onestep`
+
+After the AE alignment, the next question was whether `model_b_onestep` could already reconstruct a wide range of slices well enough in the first place.
+
+The resulting AE reconstructions showed a clear qualitative pattern:
+
+- thin airfoils were generally reconstructed quite well
+- thicker and more strongly curved airfoils were also often reconstructed reasonably well
+- the AE already captured many local oscillations and nontrivial shape variations
+- but in some cases the representation still appeared slightly too stiff or too smooth in local regions
+
+The most important practical interpretation was:
+
+- the AE is **already usable**
+- it is not perfect
+- but it is good enough that work on the one-step DDM can continue
+- the current bottleneck is no longer simply “the AE is too bad to proceed”
+
+This led to the conclusion that it was not necessary to stop and fully rework the AE before continuing. Instead, the more urgent question became whether the one-step DDM was learning the latent transition itself correctly.
+
+### 3. Main Training Principle for `model_b_onestep`
+
+An important conceptual clarification was made at this stage.
+
+The one-step model should mainly learn the transition in latent space:
+
+- `xy_t -> encode -> z_t`
+- `xy_(t+1) -> encode -> z_(t+1)`
+- DDM learns the step from `z_t` to `z_(t+1)`
+
+That means the **main driver** of the one-step model should be the latent transition, not the decoded geometry loss.
+
+This is important because otherwise the DDM would be forced too strongly toward what the AE happens to decode well, instead of learning the actual transition dynamics in latent space.
+
+The implementation was therefore adjusted so that:
+
+- latent step learning remains the main objective
+- decoded `xy` supervision is only a softer geometric auxiliary term
+
+Concretely, the decoded one-step loss was changed so that the predicted next latent is decoded and compared directly against the **true next `xy`**, not against the AE-reconstruction of the target latent. This reduces the risk of teaching the DDM to imitate AE reconstruction artifacts of the target step.
+
+### 4. Chain Plots and Selected-Step Diagnostics
+
+To inspect the one-step behavior qualitatively, the old fixed and somewhat uninformative special-case chain plot was removed. Instead, the current diagnostics now:
+
+- choose several mixed `case_num` examples
+- show chain plots for several selected steps
+- export selected one-step metrics for exactly those cases and steps
+
+For these selected cases, the metrics now include not only:
+
+- `xy_mse`
+- `xy_mae`
+- `latent_mse`
+- `delta_cosine`
+- `aoa_error`
+
+but also a set of geometric statistics analogous to the Model A evaluation:
+
+- `shape_mse`
+- `shape_mae`
+- max thickness
+- mean thickness
+- `x_max_thickness`
+- max camber magnitude
+- mean camber
+- `x_max_camber_abs`
+- leading-edge thickness mean
+- leading-edge thickness max
+- leading-edge camber mean
+
+This made the selected one-step plots much more useful, because failures can now be interpreted not only visually, but also in terms of how thickness, camber, and front geometry shift from one step to the next.
+
+### 5. Why the Next Analysis Step Focused on the Latent Transition
+
+At this point the central question became:
+
+> Is the one-step DDM already failing in latent space, or is the main problem only in the decoded geometry?
+
+The correct first analysis target was therefore the **latent transition itself**.
+
+Four quantities were identified as the most important first-step metrics:
+
+- `latent_mse`
+- `delta_cosine`
+- `delta_norm_l2_ratio`
+- `delta_raw_l2_ratio`
+
+Interpretation:
+
+- `latent_mse` measures the overall latent next-state error
+- `delta_cosine` measures whether the predicted step points in the same direction as the true step
+- `delta_norm_l2_ratio` measures whether the normalized step is too small or too large
+- `delta_raw_l2_ratio` measures the same in raw latent coordinates, but is more unstable for very small true steps
+
+The key intuition is:
+
+- `delta_cosine` asks whether the model even moves **toward** the correct next latent state
+- the norm ratios ask whether the size of that movement is calibrated
+
+### 6. Result of the Latent-Step Analysis
+
+The latent-step analysis over all one-step test pairs produced a surprisingly clear picture.
+
+Overall:
+
+- the mean `delta_cosine` is low, around `0.275`
+- the median is similarly low
+- this means the model often moves only weakly in the correct latent direction
+- a substantial fraction of steps fall into a “wrong direction” category
+
+This is the most important current finding:
+
+- the main weakness of the current one-step DDM is **not first the decoded geometry**
+- it is the fact that the latent step direction is often still too weak or partially wrong
+
+The analysis also showed a second systematic effect:
+
+- for **large true steps**, the model tends to step in roughly the right direction somewhat more often, but the step magnitude is too small
+- for **small true steps**, the model often overshoots strongly
+
+So the one-step model currently exhibits both:
+
+- **direction weakness**
+- **magnitude miscalibration**
+
+But the direction problem appears to be the more fundamental one.
+
+### 7. Geometric and Case-Type Patterns
+
+The bucketed analysis also showed that performance is not uniform across shape families.
+
+Compared to thinner and simpler cases, the model tends to perform worse for:
+
+- thicker airfoils
+- more strongly cambered airfoils
+- airfoils whose maximum thickness lies more toward the middle or rear
+
+This suggests that more complex geometries are still harder for the latent one-step dynamics.
+
+Another strong pattern is the dependence on `step_curr`:
+
+- some slice regions are clearly harder than others
+- the model quality varies systematically over the trajectory
+
+This is a strong hint that the current conditioning may still be insufficient with respect to the actual trajectory position.
+
+### 8. Direction Loss and Conditioning: Current Interpretation
+
+The current direction loss in `model_b_onestep` is already conceptually sensible:
+
+- it uses a cosine-based direction loss on flattened normalized latent deltas
+
+So the direction-loss definition itself is not obviously the wrong idea.
+
+However, the conditioning differs structurally from Model A:
+
+- `model_a` uses a `4D` condition vector
+- `model_b_onestep` currently uses `8D`, because it concatenates normalized current and next conditions
+
+This means the one-step model is not simply a direct copy of Model A conditioning. It already contains more information, but the latent-step analysis suggests that the current setup still does not encode trajectory position strongly enough.
+
+The most plausible next levers therefore are:
+
+- increase the weight of the direction loss
+- strengthen the calibration of step magnitude
+- consider explicitly conditioning on trajectory progress / slice position
+
+### 9. Current Overall Conclusion for Model B
+
+The current state of `model_b_onestep` can be summarized as follows:
+
+- the AE basis is now much more consistent with the newer `model_a_newAE` philosophy
+- the AE is already good enough to continue working on the one-step model
+- the one-step decoded geometry is not yet ideal, but the central bottleneck lies earlier
+- the strongest current weakness is the latent transition itself:
+  - direction is too weak
+  - small steps are often too large
+  - large steps are often too small
+
+In other words:
+
+- the next most useful improvements are likely **not** primarily more decoded geometric penalties
+- but better latent transition learning, especially with respect to:
+  - direction quality
+  - step-size calibration
+  - trajectory-aware conditioning
+
+This gives the next Model B iteration a much clearer target than before. Instead of generally “improving the one-step output”, the current evidence suggests that the most impactful next step is to improve the latent one-step dynamics first and only then judge the geometric decoding again.
