@@ -65,9 +65,9 @@ except Exception:
 FRACTION = 100
 AE_TEST_DIRNAME = "AE_test"
 CASE_SLICE_PLOT_SPECS = [
-    {"split_name": "test", "case_num": 110, "slices": [1, 3, 5, 7, 9]},
-    {"split_name": "test", "case_num": 333, "slices": [1, 2, 4, 6, 8]},
-    {"split_name": "test", "case_num": 934, "slices": [1, 3, 4, 6, 9]},
+    {"split_name": "test", "case_index": 3, "slices": [1, 3, 4, 5, 6]},
+    {"split_name": "test", "case_index": 8, "slices": [1, 2, 3, 4, 5]},
+    {"split_name": "test", "case_index": 12, "slices": [1, 3, 5, 7, 9]},
 ]
 
 
@@ -497,6 +497,12 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
         np.asarray(prepared["airfoils_val_np"], dtype=np.float32),
         device=device,
     )
+    if ae_stats is None:
+        internal_stats_path = Path("model_data") / "model_checkpoints" / "model_b_onestep_bezier_autoencoder_stats"
+        if internal_stats_path.exists():
+            ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False)
+        else:
+            ae_stats = {}
     torch.save(bae_model.state_dict(), ae_test_state_path)
     save_json(_serialize_stats(ae_stats), ae_test_stats_path)
     for param in bae_model.parameters():
@@ -591,12 +597,12 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     case_slice_plot_entries = []
     for spec in CASE_SLICE_PLOT_SPECS:
         split_name = str(spec["split_name"])
-        case_num = int(spec["case_num"])
+        case_index = int(spec["case_index"])
         requested_slices = [int(s) for s in spec["slices"]]
         case_xy_np, case_slices, case_num = load_case_slice_airfoils(
             split_name=split_name,
             slices=requested_slices,
-            case_num=case_num,
+            case_index=case_index,
         )
         prefix = _case_plot_prefix(split_name, case_num)
         plot_case_slice_reconstructions(
@@ -629,6 +635,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         case_slice_plot_entries.append(
             {
                 "split_name": split_name,
+                "case_index": case_index,
                 "case_num": int(case_num),
                 "requested_slices": requested_slices,
                 "available_slices": [int(s) for s in case_slices],
