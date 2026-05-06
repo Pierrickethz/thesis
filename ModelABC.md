@@ -258,6 +258,288 @@ Optional later additions:
 - constraint-aware correction
 - learned stopping signal
 
+## Bezier AE Tip Analysis and Current Model A NewAE Direction
+
+### Motivation
+
+During the development of the Bézier autoencoder and the latent diffusion model, the leading edge repeatedly turned out to be the most delicate geometric region. The trailing edge was comparatively easy to reconstruct, because even small latent or control-point deviations usually only produce small visible changes there. The leading edge behaved differently: very small differences in control points and weights often produced disproportionately large changes in the local curvature and in the perceived nose radius.
+
+This made it necessary to study not only reconstruction error in `xy`, but also the actual Bézier latent representation `cp + w`, because the main question became:
+
+- is the bad tip already present in the latent Bézier representation?
+- or is the latent representation reasonable and the error only appears when the rational Bézier curve is evaluated?
+
+To answer this, a dedicated diagnostic comparison was introduced with four views:
+
+- AE Bézier latent `(cp + w)`
+- generated Bézier latent `(cp + w)`
+- AE `xy` reconstruction
+- generated `xy` reconstruction
+
+This comparison was essential because it separated:
+
+- errors caused by the **autoencoder geometry representation**
+- from errors caused by the **DDM latent prediction**
+- from errors caused by the **analytic rational Bézier evaluation**
+
+### Why the Earlier Fixed Tip with `upper_tip_1` and `lower_tip_1` Was Not Satisfactory
+
+The earlier hard-tip strategy used a fixed leading-edge point and explicitly constructed neighboring side points such as:
+
+- `upper_tip_1`
+- `tip`
+- `tip`
+- `lower_tip_1`
+
+Later variations also added additional structures such as:
+
+- free shoulders
+- neighbor guides
+- nose cap points
+- fixed nose arc points
+
+The original idea behind this construction was sensible: if the leading edge is geometrically important and easy to deform in unrealistic ways, then introducing explicit control near the tip should stabilize the reconstruction.
+
+This indeed worked reasonably well for **thin airfoils**. For thin shapes the leading edge is narrow and the upper and lower nose branches leave the tip over a very short distance. In such cases, a strongly localized tip construction is often enough to capture the correct front shape. The hard structure reduces freedom and suppresses small local spikes or needle-like artifacts.
+
+However, the same construction performed much worse for **thicker airfoils**. The reason is that the nose of a thick airfoil is not well described by a tiny local structure around one fixed point. Instead, the correct shape is distributed over a larger front region:
+
+- the leading-edge radius is larger
+- the upper front arc extends over a longer distance
+- the lower front arc also needs a smoother transition into the mid-body
+- the curvature is not concentrated at a single point, but spread across a front zone
+
+As a result, the fixed tip plus `upper_tip_1` and `lower_tip_1` became too restrictive and too artificial. The model was pushed into reproducing the front shape with too few effective geometric degrees of freedom. In thin airfoils this sometimes matched the target well, but in thicker airfoils it caused several recurring problems:
+
+- the front bend was too weak or too localized
+- the lower front curve sometimes showed an artificial bump or dip
+- the upper front curvature often did not rise enough
+- the latent control polygon could look plausible, but the resulting rational Bézier curve still failed to bend sufficiently
+
+So the core issue was not that the fixed tip was always wrong. The issue was that the **entire hard tip-side construction was too local and too specialized**, especially for thick noses.
+
+### Why the Hard Tip Helped Thin Airfoils but Failed Thick Airfoils
+
+This difference can be summarized as follows:
+
+- thin airfoils need **stability** near the tip
+- thick airfoils need **expressivity** in a larger front zone
+
+The hard structure delivered stability, but not enough expressivity.
+
+For thin airfoils:
+
+- small leading-edge radius
+- small vertical distance between upper and lower side near the nose
+- strong local guidance is often enough
+
+For thick airfoils:
+
+- large leading-edge radius
+- larger front-side camber and thickness development
+- the shape is controlled over a larger front arc
+- forcing it through a tiny tip neighborhood underuses the available representation
+
+Thus, the hard-tip design was not uniformly bad. It simply matched one geometric regime better than the other.
+
+### What the Diagnostic Plots Revealed
+
+The later diagnostics comparing latent Bézier representations and decoded `xy` reconstructions led to an important interpretation.
+
+In several cases, especially in problematic thick airfoils, the following pattern appeared:
+
+- the AE latent `cp + w` and the generated latent `cp + w` looked already quite similar
+- but the final decoded `xy` curve still did not bend enough, especially in the front upper region
+
+This means the DDM was often **not the primary problem**. The latent prediction was already reasonably close. The difficulty appeared because the current rational Bézier parameterization and front-point distribution did not transform those latent differences into enough geometric bending in the front curve.
+
+This was a major insight:
+
+- the decoder here is not a free neural network
+- the “decoder” is simply the analytic rational Bézier evaluation
+
+Therefore, when the purple generated curve still failed to bend enough, this did not mean a weak neural decoder. Instead, it meant:
+
+- the Bézier latent did not provide enough effective front control
+- or the available front control was not placed where it had enough geometric leverage
+
+### Clarifying What “Decoder” Means Here
+
+In this project, “encoder” and “decoder” are used in the autoencoder sense:
+
+- encoder: `xy -> cp + w`
+- decoder: `cp + w -> xy`
+
+But the decoder is not an MLP that paints the final curve. It is the rational Bézier formula itself:
+
+\[
+C(t)=\frac{\sum_i B_i^n(t)\, w_i\, P_i}{\sum_i B_i^n(t)\, w_i}
+\]
+
+with:
+
+- `P_i` = control points
+- `w_i` = weights
+- `B_i^n(t)` = Bernstein basis polynomials
+
+This is why the project repeatedly saw the following behavior:
+
+- top latent plots looked nearly correct
+- bottom `xy` curves still looked too flat or insufficiently bent in front
+
+The leading edge is simply a highly sensitive region for rational Bézier evaluation.
+
+### Comparison Between `model_a` and `model_a_newAE`
+
+#### `model_a`
+
+The current baseline `model_a` remains the more compact and simpler model:
+
+- `AE_N_CONTROL_POINTS = 36`
+- DDM latent dimension derived from this smaller representation
+- uses the shared autoencoder implementation in `my_code/intermediate_model/model_a/bezier_ae.py`
+
+The shared AE in `model_a/bezier_ae.py` contains a relatively large amount of experimental tip logic:
+
+- `tip_structure="hard"` or `"soft"`
+- free shoulders
+- duplicated tip
+- neighbor guides
+- nose cap
+- fixed nose arc
+
+This makes it flexible as an experimentation environment, but also structurally more entangled.
+
+#### `model_a_newAE`
+
+The current `model_a_newAE` is a more expressive, more front-aware variant:
+
+- `AE_N_CONTROL_POINTS = 80`
+- local AE implementation in `my_code/intermediate_model/model_a_newAE/bezier_ae.py`
+- `AE_TIP_STRATEGY = "soft"`
+- `AE_DECODER_MODE = "global"`
+
+Compared with `model_a`, the important differences are:
+
+- more control points globally
+- more geometric freedom overall
+- less dependence on the old hard fixed-tip construction
+- more direct experimentation with front losses and front-local control distribution
+
+This makes `model_a_newAE` clearly better for:
+
+- wavy airfoils
+- more complex upper/lower surface shapes
+- richer front and mid-body geometry
+
+This is also why it is more attractive as the basis for `model_b`, where local geometry quality and latent expressivity matter more.
+
+### Current `model_a_newAE` Tip and Front Design
+
+The current `model_a_newAE` no longer uses the strongly fixed hard-tip side structure as the main approach. Instead:
+
+- the tip itself remains a fixed point
+- the tail remains a fixed loop point
+- the soft front zone is now locally densified
+
+At the current stage, the soft front neighborhood is effectively represented by:
+
+- `upper_2`
+- `upper_1`
+- `tip`
+- `lower_1`
+- `lower_2`
+
+This is important because it means the front is no longer forced through only one upper and one lower side point. Instead, the leading-edge neighborhood has gained additional local degrees of freedom.
+
+The corresponding weight augmentation has also been updated so that these additional front points are not only present, but actually influential in the rational curve evaluation.
+
+In other words:
+
+- the current `model_a_newAE` does not yet split the front into a separate segment
+- but it already moves in that direction by making the front zone denser and more effective
+
+### Why the Current Problem Is No Longer Purely “Tip”
+
+The latest experiments showed that for thick airfoils the main issue is no longer only the exact leading-edge point. The problem is better understood as a **front-zone expressivity problem**.
+
+In the problematic thick-airfoil cases, the recurring failure modes were:
+
+- the purple generated curve could not bend enough in the upper front region
+- the lower front sometimes remained too flat or showed a weak artificial dip
+- the latent control polygon looked nearly correct, but the final `xy` curve still lacked sufficient curvature
+
+This means the main bottleneck is not simply the tip point. It is the **ability of the front region to create the required distributed curvature**.
+
+### Interpretation of Thin and Thick Cases
+
+Across the diagnostic comparisons, a consistent distinction emerged between thin and thick airfoils.
+
+For thinner profiles, the generated latent representation and the AE latent representation were usually already very close, and the decoded curve remained acceptable as well. This implies:
+
+- the DDM predicts the latent reasonably well
+- the current front representation is often expressive enough for narrow noses
+- the shift from hard-tip fixation toward a softer front treatment is already beneficial
+
+For thicker profiles, the situation was different. Even when the generated latent control polygon looked close to the AE latent, the decoded `xy` curve often remained too flat in the upper front region or too weakly curved overall near the leading edge. This implies:
+
+- the DDM is often already close enough in latent space
+- the primary limitation is no longer raw latent prediction quality
+- the front-zone parameterization still does not provide enough effective geometric leverage to turn those latent differences into the required visible curvature
+
+This is why adding only very local tip losses did not solve the issue. The true missing ingredient was not a stricter point-wise tip condition, but a broader front-region mechanism.
+
+### Why the Earlier Local Tip Losses Were Not Enough
+
+Several attempts focused on:
+
+- tip symmetry
+- tip-local curvature symmetry
+- tip-local point weighting
+- front-point reconstruction only near the tip
+
+These helped marginally in some situations, but did not solve the thick-airfoil problem robustly. The reason is that they still treated the problem as “tip geometry”, whereas the actual deficiency was spread over the broader leading-edge neighborhood.
+
+The current approach therefore shifted toward:
+
+- front-point weighting
+- front-curvature weighting
+- and most importantly: more local front control points
+
+This is a more consistent response to what the observed behavior actually showed.
+
+### Practical Conclusion
+
+The earlier fixed-tip design with `upper_tip_1` and `lower_tip_1` was not fundamentally wrong. It was simply best suited to thin, sharp-nosed profiles. It provided stability where thin profiles needed stabilization.
+
+For thick airfoils, however, the same mechanism became too rigid. Their nose geometry is not a point phenomenon but a front-zone phenomenon. Therefore, a fixed tip plus tiny local side structure could not bend the resulting curve strongly enough in the desired region.
+
+The current `model_a_newAE` addresses this by:
+
+- keeping the representation fully Bézier-based
+- using many more control points overall
+- staying in a soft-tip regime instead of hard manual nose construction
+- increasing the local front-zone degrees of freedom through additional front-adjacent points
+- and applying softer front-aware losses instead of hard geometric fixation
+
+This is currently the more promising direction compared with the original hard-tip strategy, especially for:
+
+- thick airfoils
+- more wavy shapes
+- the geometry requirements of `model_b`
+
+### Next Logical Development Step
+
+If the new denser front zone is still not enough, the next logical step is not to return to the old hard-tip fixation. The next coherent step would be:
+
+- split the front into its own segment or sub-curve
+- so that the leading edge can be controlled over a dedicated local parameter block
+
+This would keep the philosophy of the current approach:
+
+- no brittle manual hard-tip construction
+- but more targeted expressivity where the geometry truly needs it
+
 ## Evaluation
 
 ### Block A - Reconstruction / Shape Evaluation
