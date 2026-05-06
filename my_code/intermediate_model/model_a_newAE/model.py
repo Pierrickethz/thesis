@@ -110,6 +110,8 @@ AE_LOSS_CONFIG = {
     "front_curvature_x_max": 0.45,
     "back_curvature_weight": 0.30,
     "back_curvature_x_min": 0.55,
+    "back_upper_curvature_weight": 0.45,
+    "back_upper_curvature_x_min": 0.55,
     "tail_point_weight": 0.35,
     "tail_x_min": 0.88,
     "diff1_weight": 0.25,

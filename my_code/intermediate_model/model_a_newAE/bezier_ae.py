@@ -732,6 +732,8 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     front_curvature_x_max = float(loss_config.get("front_curvature_x_max", 0.45))
     back_curvature_weight = float(loss_config.get("back_curvature_weight", 0.0))
     back_curvature_x_min = float(loss_config.get("back_curvature_x_min", 0.55))
+    back_upper_curvature_weight = float(loss_config.get("back_upper_curvature_weight", 0.0))
+    back_upper_curvature_x_min = float(loss_config.get("back_upper_curvature_x_min", 0.55))
     tail_point_weight = float(loss_config.get("tail_point_weight", 0.0))
     tail_x_min = float(loss_config.get("tail_x_min", 0.88))
     diff1_weight = float(loss_config.get("diff1_weight", 0.0))
@@ -835,6 +837,25 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
             back_curvature_loss = torch.zeros((), device=y.device)
     else:
         back_curvature_loss = torch.zeros((), device=y.device)
+    if back_upper_curvature_weight > 0.0 and y.shape[2] >= 3:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        tip_idx = torch.argmin(x_coord, dim=1, keepdim=True)
+        center_idx = torch.arange(1, y.shape[2] - 1, device=y.device).view(1, -1)
+        back_upper_mask = (center_idx < tip_idx) & (x_norm[:, 1:-1] >= back_upper_curvature_x_min)
+        if back_upper_mask.any():
+            y_second = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+            x_second = x[:, :, 2:] - 2.0 * x[:, :, 1:-1] + x[:, :, :-2]
+            back_upper_sq_error = ((y_second - x_second) ** 2) * back_upper_mask.unsqueeze(1).to(y.dtype)
+            back_upper_curvature_loss = back_upper_sq_error.sum() / torch.clamp(
+                back_upper_mask.sum() * y.shape[1], min=1
+            ).to(y.dtype)
+        else:
+            back_upper_curvature_loss = torch.zeros((), device=y.device)
+    else:
+        back_upper_curvature_loss = torch.zeros((), device=y.device)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
     diff2_loss = _sequence_diff_loss(y, x, order=2) if diff2_weight > 0.0 else torch.zeros((), device=y.device)
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
@@ -978,6 +999,7 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         + front_upper_curvature_weight * front_upper_curvature_loss
         + front_curvature_weight * front_curvature_loss
         + back_curvature_weight * back_curvature_loss
+        + back_upper_curvature_weight * back_upper_curvature_loss
         + diff1_weight * diff1_loss
         + diff2_weight * diff2_loss
         + reg_fac * mean_reg
