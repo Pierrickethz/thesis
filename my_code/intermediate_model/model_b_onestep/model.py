@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, Dataset
 
 try:
     if __package__:
-        from .bezier_ae import BAE
+        from ..model_a_newAE.bezier_ae import BAE
         from ..model_a import model as bezier_a
         from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
         from ..model_a.ddm.unets import UNET
@@ -29,7 +29,7 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    from model_b_onestep.bezier_ae import BAE
+    from model_a_newAE.bezier_ae import BAE
     from model_a import model as bezier_a
     from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
     from model_a.ddm.unets import UNET
@@ -62,26 +62,59 @@ AE_W_MIN = 0.10
 AE_W_MULTIPLIER = 2.0
 AE_FREE_W_MULTIPLIER = 3.0
 AE_UNRESTRICTED = False
-AE_TIP_STRATEGY = "hard"
-AE_DECODER_MODE = "piecewise"
+AE_TIP_STRATEGY = "soft"
+AE_DECODER_MODE = "global"
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
+    "front_point_weight": 0.35,
+    "front_x_max": 0.15,
+    "front_upper_curvature_weight": 0.0,
+    "front_upper_curvature_x_max": 0.20,
+    "front_curvature_weight": 1.20,
+    "front_curvature_x_max": 0.45,
+    "back_curvature_weight": 0.30,
+    "back_curvature_x_min": 0.55,
+    "back_upper_curvature_weight": 0.45,
+    "back_upper_curvature_x_min": 0.55,
+    "tail_point_weight": 0.35,
+    "tail_x_min": 0.88,
     "diff1_weight": 0.25,
     "diff2_weight": 0.3,
     "tip_structure": AE_TIP_STRATEGY,
-    "tip_x_alignment_weight": 0.05,
-    "tip_y_symmetry_weight": 0.05,
-    "tip_sharpness_weight": 0.05,
-    "tip_point_enforce_weight": 1.5,
-    "tip_side_point_enforce_weight": 1.0,
-    "tip_weight_boost_weight": 0.16,
-    "tip_weight_symmetry_weight": 0.12,
+    "tip_x_alignment_weight": 0.12,
+    "tip_y_symmetry_weight": 0.12,
+    "tip_sharpness_weight": 0.0,
+    "tip_point_enforce_weight": 0.0,
+    "tip_side_point_enforce_weight": 0.0,
+    "tip_weight_boost_weight": 0.0,
+    "tip_weight_symmetry_weight": 0.0,
     "tip_weight_order_weight": 0.0,
-    "tip_polygon_tangent_weight": 0.10,
-    "tip_polygon_curvature_weight": 0.05,
+    "tip_polygon_tangent_weight": 0.0,
+    "tip_polygon_curvature_weight": 0.0,
+    "tip_roundness_curvature_weight": 0.0,
+    "tip_roundness_symmetry_weight": 0.0,
+    "tip_exit_min_angle_weight": 0.0,
+    "tip_exit_min_angle_deg": 28.0,
+    "tip_curve_curvature_weight": 0.0,
+    "tip_curve_curvature_window": 2,
+    "tip_min_radius_weight": 0.0,
+    "tip_min_radius": 0.01,
+    "tip_local_convexity_weight": 0.0,
+    "tip_local_convexity_margin": 5e-4,
+    "tip_local_cp_laplacian_weight": 0.0,
+    "tip_local_min_spacing_weight": 0.0,
+    "tip_local_min_spacing": 0.012,
+    "tip_local_outlier_weight": 0.0,
+    "tip_local_outlier_radius": 0.02,
+    "tip_first_point_symmetry_weight": 0.0,
+    "tip_first_point_radius_weight": 0.0,
+    "tip_first_point_radius_target": 0.010,
+    "tip_first_point_tangent_weight": 0.0,
+    "tip_curvature_symmetry_weight": 0.12,
+    "tip_duplicate_point": True,
     "tip_weight_target": 1.6,
-    "tip_weight_targets_hard": [2.0, 2.0],
+    "tip_weight_targets_hard": None,
     "middle_weight_boost_weight": 0.0,
     "middle_weight_target": 2.2,
     "middle_weight_x_start": 0.2,
@@ -128,6 +161,9 @@ UNET_CFG.update(
         "c_dim": 8,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
+        "down_channels": [32, 64],
+        "middle_channel": 64,
+        "up_channels": [64, 32],
     }
 )
 

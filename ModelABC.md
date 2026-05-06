@@ -639,3 +639,39 @@ The best next implementation step is not to redesign everything, but to fork Mod
 - global step normalization
 
 That gives you a Model B that is clearly distinct in content, but still methodologically consistent with Model A
+
+## Addendum: Current `model_a_newAE` Lower/Back Curvature Result
+
+In the latest `model_a_newAE` iteration, the focus was shifted away from trying to improve only the nose point and instead toward improving the lower spline and the rear contour through stronger curvature-based losses. The reason for this change was that the remaining visible error was no longer dominated by one isolated tip defect. Instead, the problematic behavior was distributed over a broader region:
+
+- the lower side still looked too weak in several generated cases
+- the rear section did not always relax smoothly enough
+- the trailing-edge approach occasionally remained too flat or visually under-controlled
+
+To address this, the model was adjusted with stronger geometric regularization in the decoded contour, especially for:
+
+- front curvature over a broader front region
+- back curvature
+- tail-region point reconstruction
+- upper-back smoothing
+
+The outcome of this comparison was mixed in a very informative way.
+
+The **isolated tip metrics** became slightly worse:
+
+- `tip_error_l2`
+- `tip_upper_1_error_l2`
+- `tip_lower_1_error_l2`
+
+all increased slightly in the newer run.
+
+At the same time, the **overall generation quality** improved:
+
+- `xy_mse`, `xy_mae`, and `xy_rmse` improved
+- `shape_mse` and `shape_mae` improved
+- the generated thickness statistics moved closer to the true values
+- the leading-edge thickness metrics also improved
+
+This is an important practical observation. The stronger lower/back curvature emphasis did not produce the best tip-only result, but it did improve the airfoil as a full shape. Since the objective is not only a single-point tip metric, but rather a physically and visually better contour overall, this version is currently the more useful compromise.
+
+The current decision is therefore to **keep this setting for now**. The latest increase in lower/back curvature pressure is accepted because it improves the global generated geometry even though it slightly degrades the isolated tip metrics.
