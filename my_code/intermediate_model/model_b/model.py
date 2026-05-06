@@ -493,11 +493,10 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
             history[key].append(float(value))
         for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon"), val_vals):
             history[key].append(float(value))
-        if epoch == 1 or epoch % 100 == 0 or epoch == DDM_TRAIN_EPOCHS:
-            print(
-                f"Epoch {epoch}, train={train_vals[0]:.6f}, val={val_vals[0]:.6f}, "
-                f"noise={val_vals[1]:.6f}, alpha={val_vals[2]:.6f}, delta={val_vals[3]:.6f}"
-            )
+        print(
+            f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
+            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, delta={val_vals[3]:.2e}"
+        )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
     torch.save(unet.state_dict(), DDM_STATE_PATH)

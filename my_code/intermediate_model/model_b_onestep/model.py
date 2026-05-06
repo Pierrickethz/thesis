@@ -442,6 +442,21 @@ def decode_latents(bae_model, z_np: np.ndarray, device: str, batch_size: int = 5
     return np.concatenate(decoded, axis=0).astype(np.float32)
 
 
+def renorm_airfoil_batch(xy_batch: np.ndarray):
+    batch = np.asarray(xy_batch, dtype=np.float32)
+    valid_xy = []
+    valid_indices = []
+    for idx, xy in enumerate(batch):
+        xy_r = renorm_airfoil(xy)
+        if xy_r is None:
+            continue
+        valid_xy.append(np.asarray(xy_r, dtype=np.float32))
+        valid_indices.append(int(idx))
+    if not valid_xy:
+        return np.empty((0, 2, 0), dtype=np.float32), np.asarray([], dtype=np.int64)
+    return np.asarray(valid_xy, dtype=np.float32), np.asarray(valid_indices, dtype=np.int64)
+
+
 def normalize_xy_tensor(xy: torch.Tensor) -> torch.Tensor:
     xy_norm = xy.clone()
     xy_norm[:, 0, :] = (xy_norm[:, 0, :] - float(AE_X_SCALER[0])) * float(AE_X_SCALER[1])
@@ -685,13 +700,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             val_vals,
         ):
             history[key].append(float(value))
-        if epoch == 1 or epoch % 100 == 0 or epoch == DDM_TRAIN_EPOCHS:
-            print(
-                f"Epoch {epoch}, train={train_vals[0]:.6f}, val={val_vals[0]:.6f}, "
-                f"noise={val_vals[1]:.6f}, alpha={val_vals[2]:.6f}, "
-                f"delta={val_vals[3]:.6f}, dir={val_vals[4]:.6f}, norm={val_vals[5]:.6f}, "
-                f"xy={val_vals[6]:.6f}, harm={val_vals[7]:.6f}, guard={val_vals[8]:.6f}"
-            )
+        print(
+            f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
+            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
+            f"delta={val_vals[3]:.2e}, dir={val_vals[4]:.2e}, norm={val_vals[5]:.2e}, "
+            f"xy={val_vals[6]:.2e}, harm={val_vals[7]:.2e}, guard={val_vals[8]:.2e}"
+        )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b_onestep.csv", index=False)
     torch.save(unet.state_dict(), DDM_STATE_PATH)
@@ -762,29 +776,40 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
     target_latents = encode_airfoils(bae_model, target_xy, device=device)
 
-    gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
-    target_xy_r = np.asarray([renorm_airfoil(x) for x in target_xy], dtype=np.float32)
+    gen_xy_r, valid_idx = renorm_airfoil_batch(gen_xy)
+    target_xy_r, target_valid_idx = renorm_airfoil_batch(target_xy)
+    common_idx = np.intersect1d(valid_idx, target_valid_idx)
+    if len(common_idx) == 0:
+        raise RuntimeError("No valid renormalized generated/target airfoils available for evaluation.")
+    gen_xy_r = np.asarray([renorm_airfoil(gen_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    target_xy_r = np.asarray([renorm_airfoil(target_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    init_xy_r = np.asarray([renorm_airfoil(init_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    gen_alpha_valid = np.asarray(gen_alpha[common_idx], dtype=np.float32)
+    alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)[common_idx]
+    target_latents_valid = np.asarray(target_latents[common_idx], dtype=np.float32)
+    gen_latents_valid = np.asarray(gen_latents[common_idx], dtype=np.float32)
+
     diff = gen_xy_r - target_xy_r
     rollout_xy_mse = float(np.mean(diff**2))
     rollout_xy_mae = float(np.mean(np.abs(diff)))
     rollout_xy_rmse = float(np.sqrt(rollout_xy_mse))
-    alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
 
     metrics = {
         "metric_definition": "full iterative rollout generated final vs target final, renorm_airfoil same point order",
         "generated_cases": int(len(gen_xy_r)),
+        "dropped_invalid_cases": int(len(gen_xy) - len(gen_xy_r)),
         "rollout_xy_mse": rollout_xy_mse,
         "rollout_xy_mae": rollout_xy_mae,
         "rollout_xy_rmse": rollout_xy_rmse,
         "xy_mse": rollout_xy_mse,
         "xy_mae": rollout_xy_mae,
         "xy_rmse": rollout_xy_rmse,
-        "latent_mse": float(np.mean((gen_latents - target_latents) ** 2)),
-        "aoa_mae": float(np.mean(np.abs(gen_alpha - alpha_true))),
-        "aoa_rmse": float(np.sqrt(np.mean((gen_alpha - alpha_true) ** 2))),
-        "aoa_bias": float(np.mean(gen_alpha - alpha_true)),
+        "latent_mse": float(np.mean((gen_latents_valid - target_latents_valid) ** 2)),
+        "aoa_mae": float(np.mean(np.abs(gen_alpha_valid - alpha_true))),
+        "aoa_rmse": float(np.sqrt(np.mean((gen_alpha_valid - alpha_true) ** 2))),
+        "aoa_bias": float(np.mean(gen_alpha_valid - alpha_true)),
     }
-    plot_true_vs_generated(init_xy, target_xy_r, gen_xy_r, alpha_true, gen_alpha, plot_dir)
+    plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir)
     return metrics
 
 
@@ -817,11 +842,21 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
-    curr_xy_r = np.asarray([renorm_airfoil(x) for x in curr_xy_np], dtype=np.float32)
-    gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
-    target_xy_r = np.asarray([renorm_airfoil(x) for x in next_xy_np], dtype=np.float32)
-    alpha_pred = denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
-    alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
+    curr_valid, curr_idx = renorm_airfoil_batch(curr_xy_np)
+    gen_valid, gen_idx = renorm_airfoil_batch(gen_xy)
+    target_valid, target_idx = renorm_airfoil_batch(next_xy_np)
+    common_idx = np.intersect1d(np.intersect1d(curr_idx, gen_idx), target_idx)
+    if len(common_idx) == 0:
+        return [], {}
+    curr_xy_r = np.asarray([renorm_airfoil(curr_xy_np[int(i)]) for i in common_idx], dtype=np.float32)
+    gen_xy_r = np.asarray([renorm_airfoil(gen_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    target_xy_r = np.asarray([renorm_airfoil(next_xy_np[int(i)]) for i in common_idx], dtype=np.float32)
+    z_curr_np = np.asarray(z_curr_np[common_idx], dtype=np.float32)
+    z_next_np = np.asarray(z_next_np[common_idx], dtype=np.float32)
+    gen_latents = np.asarray(gen_latents[common_idx], dtype=np.float32)
+    alpha_pred = np.asarray(denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)[common_idx], dtype=np.float32)
+    alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)[common_idx]
+    pair_indices = np.asarray(pair_indices[common_idx], dtype=np.int64)
 
     xy_diff = gen_xy_r - target_xy_r
     xy_baseline_diff = curr_xy_r - target_xy_r
