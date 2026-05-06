@@ -490,15 +490,12 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
     elif ae_test_state_path.exists():
         print(f"Ignoring existing AE_test checkpoint because LOADING_AE=False: {ae_test_state_path}")
 
-    print("No AE_test checkpoint found. Training a fresh Model B Onestep AE for analysis without writing to model_data.")
+    print("No AE_test checkpoint found. Training a fresh Model B Onestep AE for analysis.")
     ae_stats = model.train_ae(
         bae_model,
         np.asarray(prepared["airfoils_train_np"], dtype=np.float32),
         np.asarray(prepared["airfoils_val_np"], dtype=np.float32),
         device=device,
-        save_autoencoder=False,
-        bezier_save_name="ae_test_unused",
-        bae_stats_save_name="ae_test_unused_stats",
     )
     torch.save(bae_model.state_dict(), ae_test_state_path)
     save_json(_serialize_stats(ae_stats), ae_test_stats_path)
