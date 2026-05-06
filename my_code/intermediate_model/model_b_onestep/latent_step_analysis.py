@@ -164,7 +164,7 @@ def run_analysis():
         labels=["wrong", "weak", "okay", "strong"],
     ).astype(str)
 
-    pair_csv = csv_dir / "latent_step_pair_metrics.csv"
+    pair_csv = csv_dir / "latent_step_pair_metrics_enriched.csv"
     df.to_csv(pair_csv, index=False)
 
     summaries = {
@@ -175,12 +175,6 @@ def run_analysis():
         "by_camber_bucket": summarize_group(df, "camber_bucket"),
         "by_direction_quality": summarize_group(df, "direction_quality"),
     }
-    summary_paths = {}
-    for name, sdf in summaries.items():
-        path = csv_dir / f"{name}.csv"
-        sdf.to_csv(path, index=False)
-        summary_paths[name] = f"csv/{path.name}"
-
     worst_latent = df.sort_values("latent_mse", ascending=False).head(20)
     worst_direction = df.sort_values("delta_cosine", ascending=True).head(20)
     worst_norm = (df.assign(delta_norm_deviation=np.abs(pd.to_numeric(df["delta_norm_l2_ratio"], errors="coerce") - 1.0))
@@ -256,7 +250,13 @@ def run_analysis():
     summary = {
         "pair_csv": f"csv/{pair_csv.name}",
         "readable_md": f"csv/{readable_path.name}",
-        "bucket_csvs": summary_paths,
+        "bucket_columns_in_pair_csv": [
+            "delta_size_bucket",
+            "thickness_bucket",
+            "x_tmax_bucket",
+            "camber_bucket",
+            "direction_quality",
+        ],
         "top_lists": {
             "worst_latent_mse": "csv/worst_latent_mse_pairs.csv",
             "worst_direction": "csv/worst_direction_pairs.csv",
