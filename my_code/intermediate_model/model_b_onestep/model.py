@@ -127,8 +127,8 @@ STEP_COMPRESSION = 3
 MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
-ONE_STEP_XY_RECON_LOSS_WEIGHT = 5.0
-ONE_STEP_DO_NO_HARM_LOSS_WEIGHT = 100.0
+ONE_STEP_XY_RECON_LOSS_WEIGHT = 1.0
+ONE_STEP_DO_NO_HARM_LOSS_WEIGHT = 10.0
 DELTA_DIRECTION_LOSS_WEIGHT = 1.0
 DELTA_NORM_LOSS_WEIGHT = 1.0
 DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT = 0.05
@@ -182,9 +182,11 @@ DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_step3_smallstep_stats
 
 
 class BezierStepLatentDataset(Dataset):
-    def __init__(self, z_curr, z_next, c_curr, c_next, alpha_curr, alpha_next):
+    def __init__(self, z_curr, z_next, x_curr, x_next, c_curr, c_next, alpha_curr, alpha_next):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
         self.z_next = np.asarray(z_next, dtype=np.float32)
+        self.x_curr = np.asarray(x_curr, dtype=np.float32)
+        self.x_next = np.asarray(x_next, dtype=np.float32)
         self.c_curr = np.asarray(c_curr, dtype=np.float32)
         self.c_next = np.asarray(c_next, dtype=np.float32)
         self.alpha_curr = np.asarray(alpha_curr, dtype=np.float32).reshape(-1, 1)
@@ -197,6 +199,8 @@ class BezierStepLatentDataset(Dataset):
         return (
             torch.from_numpy(self.z_curr[idx].copy()),
             torch.from_numpy(self.z_next[idx].copy()),
+            torch.from_numpy(self.x_curr[idx].copy()),
+            torch.from_numpy(self.x_next[idx].copy()),
             torch.from_numpy(self.c_curr[idx].copy()),
             torch.from_numpy(self.c_next[idx].copy()),
             torch.from_numpy(self.alpha_curr[idx].copy()),
@@ -447,34 +451,31 @@ def normalize_xy_tensor(xy: torch.Tensor) -> torch.Tensor:
 
 def one_step_xy_losses(
     bae_model,
-    z_curr: torch.Tensor,
     z_pred_next: torch.Tensor,
-    z_target_next: torch.Tensor,
+    x_curr_true: torch.Tensor,
+    x_target_next_true: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if ONE_STEP_XY_RECON_LOSS_WEIGHT <= 0.0 and ONE_STEP_DO_NO_HARM_LOSS_WEIGHT <= 0.0:
         zero = z_pred_next.new_tensor(0.0)
         return zero, zero
     if z_pred_next.shape[0] > ONE_STEP_XY_RECON_MAX_BATCH:
         idx = torch.randperm(z_pred_next.shape[0], device=z_pred_next.device)[:ONE_STEP_XY_RECON_MAX_BATCH]
-        z_curr = z_curr.index_select(0, idx)
         z_pred_next = z_pred_next.index_select(0, idx)
-        z_target_next = z_target_next.index_select(0, idx)
+        x_curr_true = x_curr_true.index_select(0, idx)
+        x_target_next_true = x_target_next_true.index_select(0, idx)
 
     old_auto_batch = getattr(bae_model, "auto_batch", False)
     if hasattr(bae_model, "change_auto_batch"):
         bae_model.change_auto_batch(True)
     try:
         pred_xy, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-        with torch.no_grad():
-            curr_xy, _, _ = bae_model.decode_z(z_curr, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-            target_xy, _, _ = bae_model.decode_z(z_target_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
     finally:
         if hasattr(bae_model, "change_auto_batch"):
             bae_model.change_auto_batch(old_auto_batch)
 
     pred_xy_norm = normalize_xy_tensor(pred_xy)
-    target_xy_norm = normalize_xy_tensor(target_xy)
-    curr_xy_norm = normalize_xy_tensor(curr_xy)
+    target_xy_norm = normalize_xy_tensor(x_target_next_true)
+    curr_xy_norm = normalize_xy_tensor(x_curr_true)
     pred_mse_per = torch.mean((pred_xy_norm - target_xy_norm) ** 2, dim=(1, 2))
     baseline_mse_per = torch.mean((curr_xy_norm - target_xy_norm) ** 2, dim=(1, 2))
     xy_recon_loss = torch.mean(pred_mse_per)
@@ -517,6 +518,8 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
     return {
         "z_curr": z_curr[keep],
         "z_next": z_next[keep],
+        "x_curr": np.asarray(trajectory["pair_curr_airfoils_np"][keep], dtype=np.float32),
+        "x_next": np.asarray(trajectory["pair_next_airfoils_np"][keep], dtype=np.float32),
         "c_curr": trajectory["pair_conditions_np"][keep],
         "c_next": trajectory["pair_next_conditions_np"][keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
@@ -530,6 +533,8 @@ def make_loader(split, shuffle: bool, batch_size: int):
     dataset = BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
+        split["x_curr"],
+        split["x_next"],
         normalize_conditions(split["c_curr"]),
         normalize_conditions(split["c_next"]),
         split["alpha_curr"],
@@ -582,9 +587,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
-            for z_curr, z_next, c_curr, c_next, alpha_curr, alpha_next in loader:
+            for z_curr, z_next, x_curr_true, x_next_true, c_curr, c_next, alpha_curr, alpha_next in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
+                x_curr_true = x_curr_true.to(device).float()
+                x_next_true = x_next_true.to(device).float()
                 c = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
@@ -603,7 +610,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_delta_direction, loss_delta_norm = delta_direction_norm_losses(delta_pred, delta)
                 loss_delta_magnitude_guard = delta_magnitude_guard_loss(delta_pred, delta)
                 z_pred_next = z_curr + denormalize_delta(torch.clamp(delta_pred, -1.0, 1.0), delta_mean, delta_scale)
-                loss_xy_recon, loss_do_no_harm = one_step_xy_losses(bae_model, z_curr, z_pred_next, z_next)
+                loss_xy_recon, loss_do_no_harm = one_step_xy_losses(
+                    bae_model,
+                    z_pred_next,
+                    x_curr_true,
+                    x_next_true,
+                )
                 total = (
                     loss_noise
                     + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
