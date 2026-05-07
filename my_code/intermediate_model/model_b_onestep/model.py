@@ -736,9 +736,14 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
     condition_paths = [
-        normalize_conditions(np.asarray(c_path, dtype=np.float32))
+        np.asarray(c_path, dtype=np.float32)
         for c_path in trajectory["case_rollout_conditions_list"]
     ]
+    slice_paths = [
+        np.asarray(s_path, dtype=np.int64)
+        for s_path in trajectory["case_rollout_slices_list"]
+    ]
+    max_slice = int(norm_stats.get("max_slice", 1))
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -761,12 +766,12 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
                 continue
             c_batch = np.concatenate(
                 [
-                    np.concatenate(
-                        [
-                            condition_paths[int(i)][step_idx : step_idx + 1],
-                            condition_paths[int(i)][step_idx + 1 : step_idx + 2],
-                        ],
-                        axis=1,
+                    build_condition_inputs(
+                        condition_paths[int(i)][step_idx : step_idx + 1],
+                        condition_paths[int(i)][step_idx + 1 : step_idx + 2],
+                        slice_paths[int(i)][step_idx : step_idx + 1],
+                        slice_paths[int(i)][step_idx + 1 : step_idx + 2],
+                        max_slice=max_slice,
                     )
                     for i in active_idx
                 ],
