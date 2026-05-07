@@ -164,7 +164,7 @@ SAMPLER_CFG = {
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
-        "c_dim": 8,
+        "c_dim": 10,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
         "down_channels": [32, 64],
@@ -188,13 +188,12 @@ DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_step3_smallstep_stats
 
 
 class BezierStepLatentDataset(Dataset):
-    def __init__(self, z_curr, z_next, x_curr, x_next, c_curr, c_next, alpha_curr, alpha_next):
+    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
         self.z_next = np.asarray(z_next, dtype=np.float32)
         self.x_curr = np.asarray(x_curr, dtype=np.float32)
         self.x_next = np.asarray(x_next, dtype=np.float32)
-        self.c_curr = np.asarray(c_curr, dtype=np.float32)
-        self.c_next = np.asarray(c_next, dtype=np.float32)
+        self.c_input = np.asarray(c_input, dtype=np.float32)
         self.alpha_curr = np.asarray(alpha_curr, dtype=np.float32).reshape(-1, 1)
         self.alpha_next = np.asarray(alpha_next, dtype=np.float32).reshape(-1, 1)
 
@@ -207,8 +206,7 @@ class BezierStepLatentDataset(Dataset):
             torch.from_numpy(self.z_next[idx].copy()),
             torch.from_numpy(self.x_curr[idx].copy()),
             torch.from_numpy(self.x_next[idx].copy()),
-            torch.from_numpy(self.c_curr[idx].copy()),
-            torch.from_numpy(self.c_next[idx].copy()),
+            torch.from_numpy(self.c_input[idx].copy()),
             torch.from_numpy(self.alpha_curr[idx].copy()),
             torch.from_numpy(self.alpha_next[idx].copy()),
         )
@@ -252,6 +250,19 @@ def resolve_device() -> str:
 def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
     mean, std = bezier_a.PARAMS_MEAN_STD
     return ((np.asarray(c_np, dtype=np.float32) - mean.reshape(1, -1)) / std.reshape(1, -1)).astype(np.float32)
+
+
+def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
+    denom = max(float(max_slice), 1.0)
+    return np.clip(np.asarray(slice_np, dtype=np.float32).reshape(-1, 1) / denom, 0.0, 1.0).astype(np.float32)
+
+
+def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_curr_np, slice_next_np, max_slice: int) -> np.ndarray:
+    c_curr_norm = normalize_conditions(c_curr_np)
+    c_next_norm = normalize_conditions(c_next_np)
+    progress_curr = normalize_progress(slice_curr_np, max_slice)
+    progress_next = normalize_progress(slice_next_np, max_slice)
+    return np.concatenate([c_curr_norm, progress_curr, c_next_norm, progress_next], axis=1).astype(np.float32)
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
@@ -543,6 +554,8 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "x_next": np.asarray(trajectory["pair_next_airfoils_np"][keep], dtype=np.float32),
         "c_curr": trajectory["pair_conditions_np"][keep],
         "c_next": trajectory["pair_next_conditions_np"][keep],
+        "slice_curr": np.asarray(trajectory["pair_slice_curr_np"][keep], dtype=np.int64),
+        "slice_next": np.asarray(trajectory["pair_slice_next_np"][keep], dtype=np.int64),
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
         "kept_pairs": int(keep.sum()),
@@ -550,14 +563,13 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
     }
 
 
-def make_loader(split, shuffle: bool, batch_size: int):
+def make_loader(split, shuffle: bool, batch_size: int, max_slice: int):
     dataset = BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
         split["x_curr"],
         split["x_next"],
-        normalize_conditions(split["c_curr"]),
-        normalize_conditions(split["c_next"]),
+        build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice),
         split["alpha_curr"],
         split["alpha_next"],
     )
@@ -608,12 +620,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
-            for z_curr, z_next, x_curr_true, x_next_true, c_curr, c_next, alpha_curr, alpha_next in loader:
+            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
                 x_curr_true = x_curr_true.to(device).float()
                 x_next_true = x_next_true.to(device).float()
-                c = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
+                c = c_input.to(device).float()
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
                 delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
@@ -833,9 +845,14 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
     z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
     z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-    c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_indices])
-    c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_indices])
-    c_np = np.concatenate([c_curr, c_next], axis=1)
+    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+    c_np = build_condition_inputs(
+        trajectory["pair_conditions_np"][pair_indices],
+        trajectory["pair_next_conditions_np"][pair_indices],
+        trajectory["pair_slice_curr_np"][pair_indices],
+        trajectory["pair_slice_next_np"][pair_indices],
+        max_slice=max_slice,
+    )
 
     with torch.no_grad():
         z_curr = torch.from_numpy(z_curr_np).to(device).float()
@@ -1421,6 +1438,7 @@ def plot_model_b_step_chain(
 
     delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
     columns_per_row = 2 + len(forward_steps) + len(backward_steps) + 2
     fig, ax = plt.subplots(
         2 * len(step_indices),
@@ -1443,9 +1461,14 @@ def plot_model_b_step_chain(
             pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
             curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
             next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_idx:pair_idx + 1])
-            c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1])
-            c = torch.from_numpy(np.concatenate([c_curr, c_next], axis=1)).to(device).float()
+            c_np = build_condition_inputs(
+                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
+                max_slice=max_slice,
+            )
+            c = torch.from_numpy(c_np).to(device).float()
 
             with torch.no_grad():
                 curr_xy = torch.from_numpy(curr_xy_np).to(device)
@@ -1597,6 +1620,13 @@ def main(prepared):
 
     train_split = build_latent_split(bae_model, train_traj, device, filter_small_steps=True)
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
+    max_slice = int(
+        max(
+            np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
+            np.max(val_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
+            np.max(test_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
+        )
+    )
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
@@ -1604,6 +1634,7 @@ def main(prepared):
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
         "alpha_scale": alpha_scale,
+        "max_slice": max_slice,
     }
     save_json(
         {
@@ -1615,6 +1646,7 @@ def main(prepared):
             "delta_scale_mean": float(delta_scale.mean()),
             "alpha_mean": alpha_mean.tolist(),
             "alpha_scale": alpha_scale.tolist(),
+            "max_slice": max_slice,
         },
         output_dir / "metrics" / "bezier_model_b_normalization.json",
     )
@@ -1623,8 +1655,8 @@ def main(prepared):
         torch.cuda.empty_cache()
     batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, BATCH_SIZE, len(train_split["z_curr"]))
     batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(val_split["z_curr"]))
-    train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train)
-    val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val)
+    train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train, max_slice=max_slice)
+    val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val, max_slice=max_slice)
 
     unet = UNET(**UNET_CFG).to(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
