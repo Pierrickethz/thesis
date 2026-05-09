@@ -895,3 +895,122 @@ In other words:
   - trajectory-aware conditioning
 
 This gives the next Model B iteration a much clearer target than before. Instead of generally “improving the one-step output”, the current evidence suggests that the most impactful next step is to improve the latent one-step dynamics first and only then judge the geometric decoding again.
+
+### 10. Direction Weighting and Explicit Progress Conditioning
+
+After this diagnosis, two targeted changes were tested before moving on to more structural changes.
+
+First, the direction loss weight was increased:
+
+- `delta_direction_loss_weight` was raised from `1.0` to `2.5`
+
+This improved the latent direction behavior measurably. In particular:
+
+- one-step `delta_cosine` increased
+- the generated rollouts improved
+- the later one-step transitions became more stable
+
+This confirmed that the direction term was not just theoretically sensible, but also practically under-weighted in the previous setup.
+
+Second, explicit trajectory progress was added to the condition input. Instead of conditioning only on current and next parameter vectors, the one-step model now also receives:
+
+- `progress_curr = slice_curr / max_slice`
+- `progress_next = slice_next / max_slice`
+
+This extended the conditioning from `8D` to `10D`:
+
+- normalized `c_curr`
+- normalized `c_next`
+- current progress
+- next progress
+
+The effect of this change was again positive:
+
+- latent direction quality improved further
+- the dependence on `step_curr` became more structured and more interpretable
+- global latent and decoded metrics both improved modestly
+
+At this stage the model reached a substantially better regime than the earlier one-step baseline. However, a remaining weakness became clearer:
+
+- the model was still too conservative for large true latent steps
+- large steps were often underpredicted in magnitude
+
+### 11. A Failed Detour: Stronger Norm Pressure and Min-Max Delta Normalization
+
+The next idea was to improve step-size calibration by:
+
+- increasing the norm-related pressure
+- and testing a global min-max normalization for `delta` and `alpha`
+
+This turned out not to be helpful.
+
+The resulting latent-step analysis showed a clear deterioration:
+
+- `delta_cosine` dropped markedly
+- `delta_norm_l2_ratio` increased strongly
+- small steps began to overshoot much more
+- several previously improved latent-direction patterns became worse again
+
+In practice, this meant:
+
+- direction quality was damaged
+- magnitude calibration did not improve in a useful way
+- the decoded geometry also stopped benefiting
+
+This experiment was therefore rolled back.
+
+The rollback restored:
+
+- the previous centered train-based normalization for latent deltas and alpha
+- the lower norm-loss emphasis
+
+This was an important negative result. It showed that for this one-step latent diffusion setup, a naive global min-max normalization and stronger global norm pressure are not automatically beneficial. In this case they interfered with the latent transition learning rather than stabilizing it.
+
+### 12. Large-Step-Weighted Delta Reconstruction as the Best Current Improvement
+
+Once the failed normalization detour had been removed, the next step was chosen much more locally and deliberately.
+
+Instead of globally increasing all magnitude-related penalties, only the latent delta reconstruction loss was reweighted sample-wise:
+
+- larger true latent steps received larger weight
+- small steps kept their normal importance
+- the rest of the loss terms were left unchanged
+
+The motivation was precise:
+
+- the current model was still too cautious on large true steps
+- global penalties had already shown that they can easily destabilize small-step behavior
+- therefore large-step support should be introduced in a targeted way rather than as a blanket scaling
+
+This turned out to be the strongest Model B improvement so far.
+
+Compared with the previous stable progress-conditioned model:
+
+- `latent_mse` improved from about `3.31e-02` to `3.13e-02`
+- `delta_cosine` improved from about `0.273` to `0.318`
+- median `delta_cosine` also increased
+- the number of `okay` and `strong` direction cases increased noticeably
+- the number of `wrong` direction cases decreased
+- global decoded `xy_mse` stayed essentially stable while remaining slightly improved over older baselines
+
+Most importantly, the large-step bucket improved in exactly the intended way:
+
+- large true steps obtained better direction quality
+- their magnitude ratio moved closer to a useful range
+- the model understepped large transitions less severely than before
+
+This was not entirely free of trade-offs. Very small steps could still remain slightly more delicate. However, compared with the previous experiments, the balance was clearly better:
+
+- latent direction improved
+- hard cases improved
+- difficult geometric families also improved
+- decoded performance did not collapse
+
+The current best interpretation is therefore:
+
+- explicit direction weighting was necessary
+- explicit progress conditioning was necessary
+- global norm/normalization changes were harmful
+- targeted large-step weighting on the delta reconstruction loss is currently the most successful additional refinement
+
+At the moment, this large-step-weighted configuration is the best `model_b_onestep` variant tested so far and should be treated as the current reference point for further Model B work.
