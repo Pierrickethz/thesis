@@ -137,8 +137,15 @@ SMALL_STEP_DELTA_RECON_LOSS_WEIGHT = 2.0
 SMALL_STEP_DELTA_WEIGHT_REFERENCE = 0.4
 SMALL_STEP_DELTA_WEIGHT_MAX = 8.0
 LARGE_STEP_WEIGHT_ENABLE = True
-LARGE_STEP_WEIGHT_STRENGTH = 0.75
+LARGE_STEP_WEIGHT_STRENGTH = 1.0
 LARGE_STEP_WEIGHT_POWER = 1.0
+EVAL_DELTA_SCALING_ENABLE = True
+EVAL_DELTA_SCALING_MODE = "pred_norm_bucket"
+EVAL_DELTA_SCALING_SMALL_FACTOR = 0.90
+EVAL_DELTA_SCALING_MEDIUM_FACTOR = 1.00
+EVAL_DELTA_SCALING_LARGE_FACTOR = 1.10
+EVAL_DELTA_SCALING_SMALL_REL_THRESHOLD = 0.85
+EVAL_DELTA_SCALING_LARGE_REL_THRESHOLD = 1.15
 ONE_STEP_XY_RECON_MAX_BATCH = 512
 MIN_TRAIN_STEP_NORM = 0.0
 
@@ -302,6 +309,32 @@ def normalize_delta(delta_raw, mean, scale):
 
 def denormalize_delta(delta_norm, mean, scale):
     return delta_norm * scale + mean
+
+
+def apply_eval_delta_scaling(delta_norm: torch.Tensor, c: torch.Tensor | None = None) -> torch.Tensor:
+    if (not EVAL_DELTA_SCALING_ENABLE) or delta_norm.numel() == 0:
+        return delta_norm
+    if EVAL_DELTA_SCALING_MODE != "pred_norm_bucket":
+        return delta_norm
+
+    flat = delta_norm.flatten(1)
+    pred_l2 = torch.linalg.vector_norm(flat, dim=1)
+    mean_l2 = torch.clamp(pred_l2.mean(), min=1e-6)
+    relative_norm = pred_l2 / mean_l2
+
+    factors = torch.full_like(pred_l2, float(EVAL_DELTA_SCALING_MEDIUM_FACTOR))
+    factors = torch.where(
+        relative_norm <= float(EVAL_DELTA_SCALING_SMALL_REL_THRESHOLD),
+        factors.new_full(factors.shape, float(EVAL_DELTA_SCALING_SMALL_FACTOR)),
+        factors,
+    )
+    factors = torch.where(
+        relative_norm >= float(EVAL_DELTA_SCALING_LARGE_REL_THRESHOLD),
+        factors.new_full(factors.shape, float(EVAL_DELTA_SCALING_LARGE_FACTOR)),
+        factors,
+    )
+    view_shape = (delta_norm.shape[0],) + (1,) * (delta_norm.ndim - 1)
+    return delta_norm * factors.view(view_shape)
 
 
 def resolve_loader_batch_size(config_value, fallback: int, n_items: int) -> int:
@@ -798,6 +831,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             noise_delta = torch.randn(z_active.shape, generator=rng, device=device)
             alpha_noise = torch.randn((len(active_idx), 1), generator=rng, device=device)
             delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
+            delta_norm = apply_eval_delta_scaling(delta_norm, c)
             delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
             z[active_tensor_idx] = z_active + delta_raw
             alpha_pred_all[active_tensor_idx] = alpha_pred
@@ -880,6 +914,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         noise_delta = torch.randn_like(z_curr)
         alpha_noise = torch.randn((len(pair_indices), 1), device=device)
         delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        delta_norm = apply_eval_delta_scaling(delta_norm, c)
         delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
         z_gen = z_curr + delta_raw
 
@@ -1518,6 +1553,7 @@ def plot_model_b_step_chain(
                     requested_steps=backward_steps,
                     device=device,
                 )
+                delta_pred_norm = apply_eval_delta_scaling(delta_pred_norm, c)
                 z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
 
                 backward_items = []
@@ -1526,7 +1562,7 @@ def plot_model_b_step_chain(
                     snap = reverse_snapshots.get(t_i)
                     if snap is None:
                         continue
-                    delta_snap = snap["delta"]
+                    delta_snap = apply_eval_delta_scaling(snap["delta"], c)
                     z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
                     snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
                     backward_items.append(

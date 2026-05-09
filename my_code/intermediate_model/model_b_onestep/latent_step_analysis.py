@@ -191,6 +191,14 @@ def run_analysis():
     with open(readable_path, "w", encoding="utf-8") as f:
         f.write("# Latent Step Analysis\n\n")
         f.write("## Overall\n")
+        f.write(f"- eval_delta_scaling_enable: {bool(model.EVAL_DELTA_SCALING_ENABLE)}\n")
+        f.write(f"- eval_delta_scaling_mode: {model.EVAL_DELTA_SCALING_MODE}\n")
+        f.write(
+            f"- eval_delta_scaling_factors: "
+            f"small={float(model.EVAL_DELTA_SCALING_SMALL_FACTOR):.2f}, "
+            f"medium={float(model.EVAL_DELTA_SCALING_MEDIUM_FACTOR):.2f}, "
+            f"large={float(model.EVAL_DELTA_SCALING_LARGE_FACTOR):.2f}\n"
+        )
         f.write(f"- n_pairs: {len(df)}\n")
         f.write(f"- mean latent_mse: {_safe_mean(df['latent_mse']):.2e}\n")
         f.write(f"- mean delta_cosine: {_safe_mean(df['delta_cosine']):.3f}\n")
@@ -265,8 +273,17 @@ def run_analysis():
         },
         "conditioning_note": {
             "model_b_onestep_c_dim": int(model.UNET_CFG["c_dim"]),
-            "explanation": "model_b_onestep concatenates current and next normalized conditions, so c_dim=8.",
+            "explanation": "model_b_onestep concatenates current and next normalized conditions plus current/next progress scalars, so c_dim=10.",
             "direction_loss_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",
+        },
+        "eval_delta_scaling": {
+            "enabled": bool(model.EVAL_DELTA_SCALING_ENABLE),
+            "mode": model.EVAL_DELTA_SCALING_MODE,
+            "small_factor": float(model.EVAL_DELTA_SCALING_SMALL_FACTOR),
+            "medium_factor": float(model.EVAL_DELTA_SCALING_MEDIUM_FACTOR),
+            "large_factor": float(model.EVAL_DELTA_SCALING_LARGE_FACTOR),
+            "small_rel_threshold": float(model.EVAL_DELTA_SCALING_SMALL_REL_THRESHOLD),
+            "large_rel_threshold": float(model.EVAL_DELTA_SCALING_LARGE_REL_THRESHOLD),
         },
     }
     summary_path = output_dir / "metrics" / "latent_step_analysis_summary.json"
