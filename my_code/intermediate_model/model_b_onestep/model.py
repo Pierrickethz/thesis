@@ -136,6 +136,9 @@ DELTA_MAGNITUDE_MAX_RATIO = 1.25
 SMALL_STEP_DELTA_RECON_LOSS_WEIGHT = 2.0
 SMALL_STEP_DELTA_WEIGHT_REFERENCE = 0.4
 SMALL_STEP_DELTA_WEIGHT_MAX = 8.0
+LARGE_STEP_WEIGHT_ENABLE = True
+LARGE_STEP_WEIGHT_STRENGTH = 1.0
+LARGE_STEP_WEIGHT_POWER = 1.0
 ONE_STEP_XY_RECON_MAX_BATCH = 512
 MIN_TRAIN_STEP_NORM = 0.0
 
@@ -538,6 +541,18 @@ def delta_direction_norm_losses(delta_pred: torch.Tensor, delta_true: torch.Tens
     return direction_loss, norm_loss
 
 
+def weighted_delta_recon_loss(delta_pred: torch.Tensor, delta_true: torch.Tensor) -> torch.Tensor:
+    per_sample_mse = torch.mean((delta_pred - delta_true) ** 2, dim=tuple(range(1, delta_true.ndim)))
+    if not LARGE_STEP_WEIGHT_ENABLE or LARGE_STEP_WEIGHT_STRENGTH <= 0.0:
+        return torch.mean(per_sample_mse)
+    true_norm = torch.linalg.vector_norm(delta_true.flatten(1), dim=1)
+    norm_scale = torch.clamp(torch.mean(true_norm.detach()), min=1e-6)
+    relative_norm = torch.clamp(true_norm / norm_scale, min=0.0)
+    weights = 1.0 + float(LARGE_STEP_WEIGHT_STRENGTH) * torch.pow(relative_norm, float(LARGE_STEP_WEIGHT_POWER))
+    weights = weights / torch.clamp(torch.mean(weights.detach()), min=1e-6)
+    return torch.mean(per_sample_mse * weights)
+
+
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
     z_curr = encode_airfoils(bae_model, trajectory["pair_curr_airfoils_np"], device=device, batch_size=batch_size)
     z_next = encode_airfoils(bae_model, trajectory["pair_next_airfoils_np"], device=device, batch_size=batch_size)
@@ -639,7 +654,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_noise = base_loss(noise_pred, delta_noise)
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
                 delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
-                loss_delta_recon = F.mse_loss(delta_pred, delta)
+                loss_delta_recon = weighted_delta_recon_loss(delta_pred, delta)
                 loss_delta_direction, loss_delta_norm = delta_direction_norm_losses(delta_pred, delta)
                 loss_delta_magnitude_guard = delta_magnitude_guard_loss(delta_pred, delta)
                 z_pred_next = z_curr + denormalize_delta(torch.clamp(delta_pred, -1.0, 1.0), delta_mean, delta_scale)
@@ -1749,6 +1764,10 @@ def main(prepared):
             "delta_direction_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",
             "delta_norm_loss_weight": DELTA_NORM_LOSS_WEIGHT,
             "delta_norm_definition": "Huber loss between log(1 + ||delta_pred||_2) and log(1 + ||delta_true||_2)",
+            "large_step_weight_enable": LARGE_STEP_WEIGHT_ENABLE,
+            "large_step_weight_strength": LARGE_STEP_WEIGHT_STRENGTH,
+            "large_step_weight_power": LARGE_STEP_WEIGHT_POWER,
+            "large_step_weight_definition": "sample-wise weighting on delta reconstruction loss using relative ||delta_true||_2",
             "one_step_xy_recon_loss_weight": ONE_STEP_XY_RECON_LOSS_WEIGHT,
             "one_step_do_no_harm_loss_weight": ONE_STEP_DO_NO_HARM_LOSS_WEIGHT,
             "do_no_harm_definition": "mean relu(pred_next_xy_mse - current_to_target_next_xy_mse), using AE-normalized decoded xy",
