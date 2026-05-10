@@ -1444,6 +1444,14 @@ def main(prepared):
         elif case_nums_test_np is not None:
             generation_sample_source = "full model_on_step_new test set (duplicate case_num values due to curriculum pairs)"
 
+        ae_generation_subset_metrics = evaluate_bezier_autoencoder(
+            bae_model,
+            target_airfoils_test_np[generation_case_indices],
+            device=device,
+        )
+        ae_generation_subset_metrics["sample_source"] = generation_sample_source
+        ae_generation_subset_metrics["evaluated_samples"] = int(len(generation_case_indices))
+
         #Evaluation metrics and plotting for DDM ----------------------------------------------------------------------------------------------    
         history = {
             "train_loss": ddm_stats["train_loss"].tolist() if isinstance(ddm_stats["train_loss"], np.ndarray) else list(ddm_stats["train_loss"]),
@@ -1558,6 +1566,7 @@ def main(prepared):
         metrics_summary = {
             "AE": {
                 "test_metrics": ae_test_metrics,
+                "generation_subset_roundtrip_metrics": ae_generation_subset_metrics,
                 "plateau": ae_plateau,
                 "history": ae_history_meta,
             },
@@ -1605,6 +1614,14 @@ def main(prepared):
                 plot_dir=bezier_test_plot_dir,
                 device=device,
                 filename="bezier_ae_reconstructions_a_new.png",
+                seed=SEED,
+            )
+            plot_bezier_autoencoder_reconstructions(
+                x_batch=target_airfoils_test_np[generation_case_indices],
+                bae_model=bae_model,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="bezier_ae_reconstructions_generation_subset_a_new.png",
                 seed=SEED,
             )
             plot_bezier_test_samples(
