@@ -124,6 +124,7 @@ AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 
 STEP_COMPRESSION = 3
+TRAJECTORY_PAIR_MODE = "init_to_final"
 MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
@@ -842,6 +843,64 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     return gen_xy, gen_latents, gen_alpha
 
 
+def mean_stat_dicts(dict_list, key):
+    vals = [float(d[key]) for d in dict_list if d is not None and key in d and np.isfinite(d[key])]
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> dict:
+    pred = np.asarray(pred_xy, dtype=np.float32)
+    true = np.asarray(true_xy, dtype=np.float32)
+    if pred.shape != true.shape or pred.ndim != 3 or pred.shape[1] != 2:
+        return {
+            "point_error_mean_l2": float("nan"),
+            "point_error_p95_l2": float("nan"),
+            "point_error_max_l2": float("nan"),
+            "middle_band_point_error_mean_l2": float("nan"),
+            "middle_band_point_error_p95_l2": float("nan"),
+            "middle_band_point_error_max_l2": float("nan"),
+            "tip_error_l2": float("nan"),
+            "tip_upper_1_error_l2": float("nan"),
+            "tip_lower_1_error_l2": float("nan"),
+        }
+
+    point_l2 = np.linalg.norm(pred - true, axis=1)
+    flat_l2 = point_l2.reshape(-1)
+    x_ref = true[:, 0, :]
+    middle_mask = (x_ref >= 0.15) & (x_ref <= 0.85)
+    middle_vals = point_l2[middle_mask]
+    tip_upper = np.linalg.norm(pred[:, :, 1] - true[:, :, 1], axis=1) if pred.shape[2] > 1 else np.full(pred.shape[0], np.nan, dtype=np.float32)
+    tip_lower = np.linalg.norm(pred[:, :, -2] - true[:, :, -2], axis=1) if pred.shape[2] > 2 else np.full(pred.shape[0], np.nan, dtype=np.float32)
+    tip_main = np.linalg.norm(pred[:, :, 0] - true[:, :, 0], axis=1)
+
+    def _safe_percentile(arr, q):
+        arr = np.asarray(arr, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        return float(np.percentile(arr, q)) if arr.size else float("nan")
+
+    def _safe_mean(arr):
+        arr = np.asarray(arr, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        return float(np.mean(arr)) if arr.size else float("nan")
+
+    def _safe_max(arr):
+        arr = np.asarray(arr, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        return float(np.max(arr)) if arr.size else float("nan")
+
+    return {
+        "point_error_mean_l2": _safe_mean(flat_l2),
+        "point_error_p95_l2": _safe_percentile(flat_l2, 95),
+        "point_error_max_l2": _safe_max(flat_l2),
+        "middle_band_point_error_mean_l2": _safe_mean(middle_vals),
+        "middle_band_point_error_p95_l2": _safe_percentile(middle_vals, 95),
+        "middle_band_point_error_max_l2": _safe_max(middle_vals),
+        "tip_error_l2": _safe_mean(tip_main),
+        "tip_upper_1_error_l2": _safe_mean(tip_upper),
+        "tip_lower_1_error_l2": _safe_mean(tip_lower),
+    }
+
+
 def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
     gen_xy, gen_latents, gen_alpha = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED)
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
@@ -856,6 +915,7 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     gen_xy_r = np.asarray([renorm_airfoil(gen_xy[int(i)]) for i in common_idx], dtype=np.float32)
     target_xy_r = np.asarray([renorm_airfoil(target_xy[int(i)]) for i in common_idx], dtype=np.float32)
     init_xy_r = np.asarray([renorm_airfoil(init_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    case_nums_valid = np.asarray(trajectory.get("case_nums_np", np.arange(len(gen_xy), dtype=np.int64)), dtype=np.int64)[common_idx]
     gen_alpha_valid = np.asarray(gen_alpha[common_idx], dtype=np.float32)
     alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)[common_idx]
     target_latents_valid = np.asarray(target_latents[common_idx], dtype=np.float32)
@@ -865,6 +925,15 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     rollout_xy_mse = float(np.mean(diff**2))
     rollout_xy_mae = float(np.mean(np.abs(diff)))
     rollout_xy_rmse = float(np.sqrt(rollout_xy_mse))
+    xy_mse_per = np.mean(diff**2, axis=(1, 2))
+    xy_mae_per = np.mean(np.abs(diff), axis=(1, 2))
+    geometry_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
+    gen_stats = [airfoil_statistics(xy) for xy in gen_xy_r]
+    true_stats = [airfoil_statistics(xy) for xy in target_xy_r]
+    shape_dists = [shape_distance(gen_xy_r[i], target_xy_r[i]) for i in range(len(gen_xy_r))]
+    shape_mse_vals = [float(d["mse"]) for d in shape_dists if d is not None and np.isfinite(d["mse"])]
+    shape_mae_vals = [float(d["mae"]) for d in shape_dists if d is not None and np.isfinite(d["mae"])]
+    worst_idx = int(np.argmax(xy_mse_per)) if len(xy_mse_per) else 0
 
     metrics = {
         "metric_definition": "full iterative rollout generated final vs target final, renorm_airfoil same point order",
@@ -876,10 +945,51 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
         "xy_mse": rollout_xy_mse,
         "xy_mae": rollout_xy_mae,
         "xy_rmse": rollout_xy_rmse,
+        "xy_mse_sample_mean": float(np.mean(xy_mse_per)),
+        "xy_mse_sample_median": float(np.median(xy_mse_per)),
+        "xy_mse_sample_p90": float(np.percentile(xy_mse_per, 90)),
+        "xy_mse_sample_p95": float(np.percentile(xy_mse_per, 95)),
+        "xy_mse_sample_max": float(np.max(xy_mse_per)),
+        "xy_mae_sample_mean": float(np.mean(xy_mae_per)),
+        "xy_mae_sample_median": float(np.median(xy_mae_per)),
+        "xy_worst_sample_index": int(worst_idx),
+        "xy_worst_case_num": int(case_nums_valid[worst_idx]),
+        "shape_mse": float(np.mean(shape_mse_vals)) if shape_mse_vals else float("nan"),
+        "shape_mae": float(np.mean(shape_mae_vals)) if shape_mae_vals else float("nan"),
         "latent_mse": float(np.mean((gen_latents_valid - target_latents_valid) ** 2)),
         "aoa_mae": float(np.mean(np.abs(gen_alpha_valid - alpha_true))),
         "aoa_rmse": float(np.sqrt(np.mean((gen_alpha_valid - alpha_true) ** 2))),
         "aoa_bias": float(np.mean(gen_alpha_valid - alpha_true)),
+        "point_error_mean_l2": geometry_metrics["point_error_mean_l2"],
+        "point_error_p95_l2": geometry_metrics["point_error_p95_l2"],
+        "point_error_max_l2": geometry_metrics["point_error_max_l2"],
+        "middle_band_point_error_mean_l2": geometry_metrics["middle_band_point_error_mean_l2"],
+        "middle_band_point_error_p95_l2": geometry_metrics["middle_band_point_error_p95_l2"],
+        "middle_band_point_error_max_l2": geometry_metrics["middle_band_point_error_max_l2"],
+        "tip_error_l2": geometry_metrics["tip_error_l2"],
+        "tip_upper_1_error_l2": geometry_metrics["tip_upper_1_error_l2"],
+        "tip_lower_1_error_l2": geometry_metrics["tip_lower_1_error_l2"],
+        "contour_extraction_success_rate": 1.0,
+        "airfoil_statistics_generated_vs_true": {
+            "max_thickness_generated": mean_stat_dicts(gen_stats, "max_thickness"),
+            "max_thickness_true": mean_stat_dicts(true_stats, "max_thickness"),
+            "mean_thickness_generated": mean_stat_dicts(gen_stats, "mean_thickness"),
+            "mean_thickness_true": mean_stat_dicts(true_stats, "mean_thickness"),
+            "x_max_thickness_generated": mean_stat_dicts(gen_stats, "x_max_thickness"),
+            "x_max_thickness_true": mean_stat_dicts(true_stats, "x_max_thickness"),
+            "max_camber_abs_generated": mean_stat_dicts(gen_stats, "max_camber_abs"),
+            "max_camber_abs_true": mean_stat_dicts(true_stats, "max_camber_abs"),
+            "mean_camber_generated": mean_stat_dicts(gen_stats, "mean_camber"),
+            "mean_camber_true": mean_stat_dicts(true_stats, "mean_camber"),
+            "x_max_camber_abs_generated": mean_stat_dicts(gen_stats, "x_max_camber_abs"),
+            "x_max_camber_abs_true": mean_stat_dicts(true_stats, "x_max_camber_abs"),
+            "le_thickness_mean_generated": mean_stat_dicts(gen_stats, "le_thickness_mean"),
+            "le_thickness_mean_true": mean_stat_dicts(true_stats, "le_thickness_mean"),
+            "le_thickness_max_generated": mean_stat_dicts(gen_stats, "le_thickness_max"),
+            "le_thickness_max_true": mean_stat_dicts(true_stats, "le_thickness_max"),
+            "le_camber_mean_generated": mean_stat_dicts(gen_stats, "le_camber_mean"),
+            "le_camber_mean_true": mean_stat_dicts(true_stats, "le_camber_mean"),
+        },
     }
     plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir)
     return metrics
@@ -939,6 +1049,30 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     xy_diff = gen_xy_r - target_xy_r
     xy_baseline_diff = curr_xy_r - target_xy_r
     latent_diff = gen_latents - z_next_np
+    geometry_pair_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
+    point_l2_per_point = np.linalg.norm(xy_diff, axis=1)
+    point_error_mean_l2_per = np.mean(point_l2_per_point, axis=1)
+    point_error_max_l2_per = np.max(point_l2_per_point, axis=1)
+    x_ref = target_xy_r[:, 0, :]
+    middle_mask = (x_ref >= 0.15) & (x_ref <= 0.85)
+    middle_band_point_error_mean_l2_per = np.asarray(
+        [
+            float(np.mean(point_l2_per_point[i][middle_mask[i]])) if np.any(middle_mask[i]) else float("nan")
+            for i in range(len(point_l2_per_point))
+        ],
+        dtype=np.float32,
+    )
+    tip_error_l2_per = np.linalg.norm(gen_xy_r[:, :, 0] - target_xy_r[:, :, 0], axis=1)
+    tip_upper_1_error_l2_per = (
+        np.linalg.norm(gen_xy_r[:, :, 1] - target_xy_r[:, :, 1], axis=1)
+        if gen_xy_r.shape[2] > 1
+        else np.full(len(gen_xy_r), np.nan, dtype=np.float32)
+    )
+    tip_lower_1_error_l2_per = (
+        np.linalg.norm(gen_xy_r[:, :, -2] - target_xy_r[:, :, -2], axis=1)
+        if gen_xy_r.shape[2] > 2
+        else np.full(len(gen_xy_r), np.nan, dtype=np.float32)
+    )
     true_delta_norm = normalize_delta(
         torch.from_numpy(z_next_np).to(device).float() - torch.from_numpy(z_curr_np).to(device).float(),
         delta_mean,
@@ -989,6 +1123,12 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "xy_baseline_mse": float(xy_baseline_mse_per[local_i]),
                 "xy_improvement": float(xy_improvement_per[local_i]),
                 "xy_improvement_ratio": float(xy_improvement_ratio_per[local_i]),
+                "point_error_mean_l2": float(point_error_mean_l2_per[local_i]),
+                "point_error_max_l2": float(point_error_max_l2_per[local_i]),
+                "middle_band_point_error_mean_l2": float(middle_band_point_error_mean_l2_per[local_i]),
+                "tip_error_l2": float(tip_error_l2_per[local_i]),
+                "tip_upper_1_error_l2": float(tip_upper_1_error_l2_per[local_i]),
+                "tip_lower_1_error_l2": float(tip_lower_1_error_l2_per[local_i]),
                 "latent_mse": float(latent_mse_per[local_i]),
                 "delta_norm_mse": float(delta_norm_mse_per[local_i]),
                 "true_delta_norm_l2": float(true_delta_norm_l2_per[local_i]),
@@ -1041,12 +1181,19 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         "xy_mae_per": xy_mae_per,
         "xy_baseline_mse_per": xy_baseline_mse_per,
         "xy_improvement_ratio_per": xy_improvement_ratio_per,
+        "point_error_mean_l2_per": point_error_mean_l2_per,
+        "point_error_max_l2_per": point_error_max_l2_per,
+        "middle_band_point_error_mean_l2_per": middle_band_point_error_mean_l2_per,
+        "tip_error_l2_per": tip_error_l2_per,
+        "tip_upper_1_error_l2_per": tip_upper_1_error_l2_per,
+        "tip_lower_1_error_l2_per": tip_lower_1_error_l2_per,
         "latent_mse_per": latent_mse_per,
         "delta_norm_mse_per": delta_norm_mse_per,
         "delta_norm_l2_ratio_per": delta_norm_l2_ratio_per,
         "delta_raw_l2_ratio_per": delta_raw_l2_ratio_per,
         "delta_cosine_per": delta_cosine_per,
         "aoa_err_per": aoa_err_per,
+        "geometry_summary": geometry_pair_metrics,
     }
     return rows, arrays
 
@@ -1695,6 +1842,7 @@ def main(prepared):
     save_json(
         {
             "step_compression": STEP_COMPRESSION,
+            "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
             "kept_pairs": train_split["kept_pairs"],
             "dropped_pairs": train_split["dropped_pairs"],
             "delta_scale_min": float(delta_scale.min()),
@@ -1795,6 +1943,7 @@ def main(prepared):
         "DDM_Model_B_Onestep": {
             "model": MODEL_ALIAS,
             "step_compression": STEP_COMPRESSION,
+            "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
             "epochs": DDM_TRAIN_EPOCHS,
             "delta_direction_loss_weight": DELTA_DIRECTION_LOSS_WEIGHT,
             "delta_direction_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",

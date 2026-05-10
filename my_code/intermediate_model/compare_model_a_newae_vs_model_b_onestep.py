@@ -190,7 +190,7 @@ def main():
             },
             "shape_mse": {
                 "model_a_newAE": _safe_float(model_a_gen.get("shape_mse")),
-                "model_b_onestep": None,
+                "model_b_onestep": _safe_float(model_b_gen.get("shape_mse")),
             },
             "latent_mse": {
                 "model_a_newAE": _safe_float(model_a_gen.get("latent_mse")),
@@ -232,7 +232,12 @@ def main():
         f"- `xy_mse`: `model_a_newAE = {model_a_gen.get('xy_mse'):.6e}`, "
         f"`model_b_onestep = {model_b_gen.get('xy_mse'):.6e}`"
     )
-    if model_a_gen.get("shape_mse") is not None:
+    if model_a_gen.get("shape_mse") is not None and model_b_gen.get("shape_mse") is not None:
+        lines.append(
+            f"- `shape_mse`: `model_a_newAE = {model_a_gen.get('shape_mse'):.6e}`, "
+            f"`model_b_onestep = {model_b_gen.get('shape_mse'):.6e}`"
+        )
+    elif model_a_gen.get("shape_mse") is not None:
         lines.append(f"- `shape_mse` (`model_a_newAE` only here): `{model_a_gen.get('shape_mse'):.6e}`")
     lines.append(
         f"- `latent_mse`: `model_a_newAE = {model_a_gen.get('latent_mse'):.6e}`, "
@@ -242,6 +247,22 @@ def main():
         f"- `aoa_mae`: `model_a_newAE = {model_a_gen.get('aoa_mae'):.6f}`, "
         f"`model_b_onestep = {model_b_gen.get('aoa_mae'):.6f}`"
     )
+    for metric_key in (
+        "point_error_mean_l2",
+        "point_error_p95_l2",
+        "point_error_max_l2",
+        "middle_band_point_error_mean_l2",
+        "middle_band_point_error_p95_l2",
+        "middle_band_point_error_max_l2",
+        "tip_error_l2",
+        "tip_upper_1_error_l2",
+        "tip_lower_1_error_l2",
+    ):
+        if model_a_gen.get(metric_key) is not None and model_b_gen.get(metric_key) is not None:
+            lines.append(
+                f"- `{metric_key}`: `model_a_newAE = {model_a_gen.get(metric_key):.6e}`, "
+                f"`model_b_onestep = {model_b_gen.get(metric_key):.6e}`"
+            )
     lines.append("")
     if latent_b.get("available"):
         lines.append("## Model B One-Step Transition Metrics")

@@ -95,6 +95,8 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     case_rollout_slices = []
     case_nums = []
 
+    pair_mode = getattr(model, "TRAJECTORY_PAIR_MODE", "local_step")
+
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num")
         slice_to_row = {}
@@ -102,16 +104,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
             slice_to_row.setdefault(int(row["slice_num"]), int(row["_row_idx"]))
         if not slice_to_row:
             continue
-
         slices = sorted(slice_to_row.keys())
-        for slice_curr in slices:
-            slice_next = slice_curr + step_compression
-            if slice_next in slice_to_row:
-                pair_curr_idx.append(slice_to_row[slice_curr])
-                pair_next_idx.append(slice_to_row[slice_next])
-                pair_case_nums.append(int(case_num))
-                pair_slice_curr.append(slice_curr)
-                pair_slice_next.append(slice_next)
 
         start_rows = case_df.loc[case_df["initial"] == 1]
         start_slice = int(start_rows["slice_num"].min()) if not start_rows.empty else int(slices[0])
@@ -119,12 +112,45 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         final_rows = case_df.loc[case_df["final"] == 1].sort_values("slice_num")
         final_slice = int(final_rows.iloc[-1]["slice_num"]) if not final_rows.empty else int(slices[-1])
 
-        if start_slice not in slice_to_row or first_next_slice not in slice_to_row or final_slice not in slice_to_row:
+        if start_slice not in slice_to_row or final_slice not in slice_to_row:
             continue
 
-        rollout_slices = [slice_num for slice_num in range(start_slice, final_slice + 1, step_compression) if slice_num in slice_to_row]
-        if not rollout_slices or rollout_slices[-1] != final_slice:
-            rollout_slices.append(final_slice)
+        if pair_mode == "init_to_final":
+            if final_slice <= start_slice:
+                continue
+            pair_curr_idx.append(slice_to_row[start_slice])
+            pair_next_idx.append(slice_to_row[final_slice])
+            pair_case_nums.append(int(case_num))
+            pair_slice_curr.append(start_slice)
+            pair_slice_next.append(final_slice)
+        elif pair_mode == "curr_to_final":
+            for slice_curr in slices:
+                if slice_curr >= final_slice:
+                    continue
+                pair_curr_idx.append(slice_to_row[slice_curr])
+                pair_next_idx.append(slice_to_row[final_slice])
+                pair_case_nums.append(int(case_num))
+                pair_slice_curr.append(slice_curr)
+                pair_slice_next.append(final_slice)
+        else:
+            for slice_curr in slices:
+                slice_next = slice_curr + step_compression
+                if slice_next in slice_to_row:
+                    pair_curr_idx.append(slice_to_row[slice_curr])
+                    pair_next_idx.append(slice_to_row[slice_next])
+                    pair_case_nums.append(int(case_num))
+                    pair_slice_curr.append(slice_curr)
+                    pair_slice_next.append(slice_next)
+
+        if first_next_slice not in slice_to_row:
+            first_next_slice = final_slice
+
+        if pair_mode in {"init_to_final", "curr_to_final"}:
+            rollout_slices = [start_slice, final_slice]
+        else:
+            rollout_slices = [slice_num for slice_num in range(start_slice, final_slice + 1, step_compression) if slice_num in slice_to_row]
+            if not rollout_slices or rollout_slices[-1] != final_slice:
+                rollout_slices.append(final_slice)
         rollout_rows = [slice_to_row[slice_num] for slice_num in rollout_slices]
         if len(rollout_rows) < 2:
             continue
@@ -170,6 +196,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         "case_nums_np": np.asarray(case_nums, dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),
         "num_cases": int(len(case_nums)),
+        "pair_mode": str(pair_mode),
     }
 
 
