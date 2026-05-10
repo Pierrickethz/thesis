@@ -181,6 +181,16 @@ def prepare_data_a():
         "case_nums_train_np": train_pairs["pair_case_nums"],
         "case_nums_val_np": val_pairs["pair_case_nums"],
         "case_nums_test_np": test_pairs["pair_case_nums"],
+        "pair_stage_train_np": train_pairs["pair_stage"],
+        "pair_stage_val_np": val_pairs["pair_stage"],
+        "pair_stage_test_np": test_pairs["pair_stage"],
+        "pair_start_slice_train_np": train_pairs["pair_start_slice"],
+        "pair_start_slice_val_np": val_pairs["pair_start_slice"],
+        "pair_start_slice_test_np": test_pairs["pair_start_slice"],
+        "pair_target_slice_train_np": train_pairs["pair_target_slice"],
+        "pair_target_slice_val_np": val_pairs["pair_target_slice"],
+        "pair_target_slice_test_np": test_pairs["pair_target_slice"],
+        "pair_mode": train_pairs["pair_mode"],
     }
 
 

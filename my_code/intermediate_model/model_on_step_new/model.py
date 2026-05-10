@@ -914,6 +914,7 @@ def train_ddm(
     alpha_test_np: np.ndarray,
     device: str,
     case_nums_test_np: np.ndarray | None = None,
+    pair_stage_test_np: np.ndarray | None = None,
     metrics_dir: Path | None = None,
     csv_dir: Path | None = None,
 ):
@@ -993,6 +994,21 @@ def train_ddm(
     )
     test_loader_eval = DataLoader(dataset_test_eval, batch_size=DDM_BATCH_TEST, shuffle=False, drop_last=False)
     snapshot_rows = []
+    pair_stage_test_arr = np.asarray(pair_stage_test_np, dtype=object) if pair_stage_test_np is not None else None
+
+    def _subset_test_loader(indices_np: np.ndarray):
+        return DataLoader(
+            TensorDataset(
+                torch.from_numpy(np.asarray(init_test_np[indices_np], dtype=np.float32)),
+                torch.from_numpy(np.asarray(target_test_np[indices_np], dtype=np.float32)),
+                torch.from_numpy(normalize_with_stats(np.asarray(c_test_np[indices_np], dtype=np.float32), PARAMS_MEAN_STD)),
+                torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np[indices_np], dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
+                torch.from_numpy(np.asarray(alpha_test_np[indices_np], dtype=np.float32).reshape(-1, 1)),
+            ),
+            batch_size=DDM_BATCH_TEST,
+            shuffle=False,
+            drop_last=False,
+        )
 
     def snapshot_callback(epoch: int, ddm_obj):
         set_seed(GENERATION_METRIC_SEED)
@@ -1056,6 +1072,47 @@ def train_ddm(
             "gen_xy_mse_sample_max": float(generation_metrics["xy_mse_sample_max"]),
             "gen_contour_success_rate": float(generation_metrics["contour_extraction_success_rate"]),
         }
+        if pair_stage_test_arr is not None and len(pair_stage_test_arr) == len(init_test_np):
+            for stage_name in sorted(np.unique(pair_stage_test_arr).tolist()):
+                stage_mask = (pair_stage_test_arr == stage_name)
+                if not np.any(stage_mask):
+                    continue
+                stage_indices = np.where(stage_mask)[0].astype(np.int64)
+                stage_noise = test_evaluation_latent_new(
+                    unet=ddm_obj.unet,
+                    sampler=ddm_obj.sampler,
+                    bae_model=bae_model,
+                    test_loader=_subset_test_loader(stage_indices),
+                    device=device,
+                    weights=DDM_WEIGHTS,
+                    apply_reg=DDM_APPLY_REG,
+                    reg_factor=DDM_REG_FACTOR,
+                    reg_exp=DDM_REG_EXP,
+                    punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+                    loss_type=DDM_LOSS_TYPE,
+                    huber_delta=DDM_HUBER_DELTA,
+                )
+                stage_generation, _ = evaluate_generation(
+                    bae_model=bae_model,
+                    unet=ddm_obj.unet,
+                    sampler=ddm_obj.sampler,
+                    init_xy_np=init_test_np[stage_indices],
+                    target_xy_np=target_test_np[stage_indices],
+                    c_np=c_test_np[stage_indices],
+                    alpha_true_np=alpha_test_np[stage_indices],
+                    device=device,
+                    case_nums_np=None,
+                )
+                stage_key = str(stage_name)
+                row[f"{stage_key}_n"] = int(len(stage_indices))
+                row[f"{stage_key}_noise_total_loss"] = float(stage_noise["test_total_loss"])
+                row[f"{stage_key}_noise_latent_loss"] = float(stage_noise["test_latent_noise_loss"])
+                row[f"{stage_key}_noise_aoa_loss"] = float(stage_noise["test_aoa_noise_loss"])
+                row[f"{stage_key}_gen_xy_mse"] = float(stage_generation["xy_mse"])
+                row[f"{stage_key}_gen_shape_mse"] = float(stage_generation["shape_mse"])
+                row[f"{stage_key}_gen_latent_mse"] = float(stage_generation["latent_mse"])
+                row[f"{stage_key}_gen_aoa_mae"] = float(stage_generation["aoa_mae"])
+                row[f"{stage_key}_gen_tip_error_l2"] = float(stage_generation["tip_error_l2"])
         snapshot_rows.append(row)
         if csv_dir is not None:
             pd.DataFrame(snapshot_rows).to_csv(csv_dir / "ddm_metric_snapshots.csv", index=False)
@@ -1102,6 +1159,7 @@ def train_or_load_ddm(
     device: str,
     ae_loaded_from_checkpoint: bool,
     case_nums_test_np: np.ndarray | None = None,
+    pair_stage_test_np: np.ndarray | None = None,
     metrics_dir: Path | None = None,
     csv_dir: Path | None = None,
 ):
@@ -1130,12 +1188,13 @@ def train_or_load_ddm(
         init_test_np=init_test_np,
         target_test_np=target_test_np,
         c_test_np=c_test_np,
-        alpha_test_np=alpha_test_np,
-        device=device,
-        case_nums_test_np=case_nums_test_np,
-        metrics_dir=metrics_dir,
-        csv_dir=csv_dir,
-    )
+            alpha_test_np=alpha_test_np,
+            device=device,
+            case_nums_test_np=case_nums_test_np,
+            pair_stage_test_np=pair_stage_test_np,
+            metrics_dir=metrics_dir,
+            csv_dir=csv_dir,
+        )
     torch.save(unet.state_dict(), DDM_STATE_PATH)
     torch.save(ddm_stats, DDM_STATS_PATH)
     return unet, sampler, ddm_stats, False
@@ -1499,6 +1558,70 @@ def main(prepared):
             loss_type=DDM_LOSS_TYPE,
             huber_delta=DDM_HUBER_DELTA,
         )
+        pair_stage_test_np = prepared.get("pair_stage_test_np")
+        stage_noise_metrics = {}
+        stage_generation_metrics = {}
+        if pair_stage_test_np is not None and len(pair_stage_test_np) == len(init_airfoils_test_np):
+            pair_stage_test_arr = np.asarray(pair_stage_test_np, dtype=object)
+            for stage_name in sorted(np.unique(pair_stage_test_arr).tolist()):
+                stage_mask = (pair_stage_test_arr == stage_name)
+                if not np.any(stage_mask):
+                    continue
+                stage_indices = np.where(stage_mask)[0].astype(np.int64)
+                stage_dataset = TensorDataset(
+                    torch.from_numpy(np.asarray(init_airfoils_test_np[stage_indices], dtype=np.float32)),
+                    torch.from_numpy(np.asarray(target_airfoils_test_np[stage_indices], dtype=np.float32)),
+                    torch.from_numpy(np.asarray(c_test_scaled_np[stage_indices], dtype=np.float32)),
+                    torch.from_numpy(np.asarray(alpha_test_scaled_np[stage_indices], dtype=np.float32).reshape(-1, 1)),
+                    torch.from_numpy(np.asarray(alpha_test_true_np[stage_indices], dtype=np.float32).reshape(-1, 1)),
+                )
+                stage_loader = DataLoader(stage_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+                stage_noise = test_evaluation_latent_new(
+                    unet=unet,
+                    sampler=sampler,
+                    bae_model=bae_model,
+                    test_loader=stage_loader,
+                    device=device,
+                    weights=DDM_WEIGHTS,
+                    apply_reg=DDM_APPLY_REG,
+                    reg_factor=DDM_REG_FACTOR,
+                    reg_exp=DDM_REG_EXP,
+                    punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+                    loss_type=DDM_LOSS_TYPE,
+                    huber_delta=DDM_HUBER_DELTA,
+                )
+                stage_gen, _ = evaluate_generation(
+                    bae_model=bae_model,
+                    unet=unet,
+                    sampler=sampler,
+                    init_xy_np=init_airfoils_test_np[stage_indices],
+                    target_xy_np=target_airfoils_test_np[stage_indices],
+                    c_np=c_test_np[stage_indices],
+                    alpha_true_np=alpha_test_np[stage_indices],
+                    device=device,
+                    case_nums_np=None,
+                )
+                stage_noise_metrics[str(stage_name)] = {
+                    "n_test": int(len(stage_indices)),
+                    "test_total_loss": float(stage_noise["test_total_loss"]),
+                    "test_latent_noise_loss": float(stage_noise["test_latent_noise_loss"]),
+                    "test_aoa_noise_loss": float(stage_noise["test_aoa_noise_loss"]),
+                }
+                stage_generation_metrics[str(stage_name)] = {
+                    "generated_samples": int(stage_gen.get("generated_samples", len(stage_indices))),
+                    "xy_mse": float(stage_gen["xy_mse"]),
+                    "xy_mae": float(stage_gen["xy_mae"]),
+                    "shape_mse": float(stage_gen["shape_mse"]),
+                    "shape_mae": float(stage_gen["shape_mae"]),
+                    "latent_mse": float(stage_gen["latent_mse"]),
+                    "aoa_mae": float(stage_gen["aoa_mae"]),
+                    "tip_error_l2": float(stage_gen["tip_error_l2"]),
+                    "tip_upper_1_error_l2": float(stage_gen["tip_upper_1_error_l2"]),
+                    "tip_lower_1_error_l2": float(stage_gen["tip_lower_1_error_l2"]),
+                    "xy_mse_sample_p95": float(stage_gen["xy_mse_sample_p95"]),
+                    "xy_mse_sample_max": float(stage_gen["xy_mse_sample_max"]),
+                    "contour_extraction_success_rate": float(stage_gen["contour_extraction_success_rate"]),
+                }
         test_metrics["latent_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
         test_metrics["aoa_mse_loss"] = float(test_metrics["test_aoa_noise_loss"])
@@ -1572,7 +1695,9 @@ def main(prepared):
             },
             "DDM": {
                 "test_noise_metrics": test_metrics,
+                "test_noise_metrics_by_stage": stage_noise_metrics,
                 "generation_metrics": block_a_metrics,
+                "generation_metrics_by_stage": stage_generation_metrics,
                 "plateau": ddm_plateau,
                 "history": {
                     "train_loss_csv": "csv/train_loss_ddm.csv",
