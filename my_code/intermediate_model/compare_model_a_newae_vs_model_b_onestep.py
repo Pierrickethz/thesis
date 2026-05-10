@@ -8,7 +8,7 @@ import math
 import statistics
 
 
-ROOT = Path("/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model")
+ROOT = Path(__file__).resolve().parent
 MODEL_A_DIR = ROOT / "model_a_newAE"
 MODEL_B_DIR = ROOT / "model_b_onestep"
 MODEL_A_METRICS = MODEL_A_DIR / "outputs" / "frac100" / "metrics" / "metrics_summary.json"
@@ -119,6 +119,22 @@ def _latent_summary_from_pair_csv(path: Path) -> dict:
 
 def _build_reference_config_from_file(path: Path) -> dict:
     text = path.read_text(encoding="utf-8")
+    unet_c_dim = 10
+    if '"c_dim":' in text:
+        marker = '"c_dim":'
+        raw = text.split(marker, 1)[1].split(",", 1)[0].strip()
+        try:
+            unet_c_dim = int(raw)
+        except Exception:
+            unet_c_dim = 10
+    sampler_t = 150
+    if '"T":' in text:
+        marker = '"T":'
+        raw = text.split(marker, 1)[1].split(",", 1)[0].strip()
+        try:
+            sampler_t = int(raw)
+        except Exception:
+            sampler_t = 150
     return {
         "status": "current_frozen_reference",
         "model": "model_b_onestep",
@@ -136,8 +152,8 @@ def _build_reference_config_from_file(path: Path) -> dict:
             "large_step_weight_strength": _extract_simple_assignment(text, "LARGE_STEP_WEIGHT_STRENGTH", float),
             "large_step_weight_power": _extract_simple_assignment(text, "LARGE_STEP_WEIGHT_POWER", float),
             "eval_delta_scaling_enable": _extract_simple_assignment(text, "EVAL_DELTA_SCALING_ENABLE", bool),
-            "unet_c_dim": _extract_simple_assignment(text, '"c_dim"', int) if '"c_dim" = ' in text else 10,
-            "sampler_T": _extract_simple_assignment(text, '"T"', int) if '"T" = ' in text else 150,
+            "unet_c_dim": unet_c_dim,
+            "sampler_T": sampler_t,
         },
     }
 
