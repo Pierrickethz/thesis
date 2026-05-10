@@ -120,6 +120,7 @@ class DDM:
             "test_loss_mean_reg": np.array([]),
             "test_loss_epoch": np.array([]),
             "train_loss_epoch": np.array([]),
+            "metric_snapshots": [],
         }
 
     def _build_scheduler(self, scheduler_name: str, **kwargs):
@@ -408,6 +409,8 @@ class DDM:
     def train(self,dataset_train,dataset_test,device,epochs,save,save_intvl,save_dir,save_plots,plot_intvl,stats_intvl,batch_train="full",batch_test="full",**kwargs,):
         if isinstance(save_dir, list):
             save_dir = os.path.join(*save_dir)
+        epoch_callback = kwargs.pop("epoch_callback", None)
+        epoch_callback_intvl = int(kwargs.pop("epoch_callback_intvl", 0) or 0)
 
         save_dir_plots = os.path.join(save_dir, self.name + "_plots")
         if save_plots and not os.path.exists(save_dir_plots):
@@ -528,6 +531,12 @@ class DDM:
             if save and (epoch % save_intvl == 0 or epoch == epochs - 1):
                 print(f"Saving model at epoch {epoch}")
                 self.save(save_dir, **kwargs)
+
+            if epoch_callback is not None and epoch_callback_intvl > 0:
+                if epoch > 0 and (epoch % epoch_callback_intvl == 0 or epoch == epochs - 1):
+                    snapshot = epoch_callback(epoch, self)
+                    if snapshot is not None:
+                        self.stats.setdefault("metric_snapshots", []).append(snapshot)
 
             self._plot_samples(
                 epoch=epoch,

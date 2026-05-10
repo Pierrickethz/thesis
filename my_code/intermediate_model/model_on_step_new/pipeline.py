@@ -52,57 +52,91 @@ def calc_polygon_area(points_xy: np.ndarray) -> float:
     return float(0.5 * abs(np.sum(x[:-1] * y[1:]) + x[-1] * y[0] - np.sum(y[:-1] * x[1:]) - y[-1] * x[0]))
 
 
+def _pair_conditions_for_rows(df_split, start_idx: np.ndarray, target_idx: np.ndarray, airfoils_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    start_airfoils_np = airfoils_np[start_idx]
+    area_start = np.asarray([calc_polygon_area(start_airfoils_np[i]) for i in range(len(start_airfoils_np))], dtype=np.float32)
+    area_target_ratio = df_split.loc[target_idx, "area_target"].to_numpy(dtype=np.float32)
+    min_area = (area_target_ratio * area_start).astype(np.float32)
+    conditions_np = np.column_stack(
+        [
+            df_split.loc[target_idx, "mach"].to_numpy(dtype=np.float32),
+            df_split.loc[target_idx, "reynolds"].to_numpy(dtype=np.float32),
+            df_split.loc[target_idx, "cl_target"].to_numpy(dtype=np.float32),
+            min_area,
+        ]
+    ).astype(np.float32)
+    return conditions_np, min_area
+
+
 def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     df_split = df_split.reset_index(drop=True).copy()
     airfoils_np = np.asarray(airfoils_split, dtype=np.float32)
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
 
-    init_rows = (
-        df_split.loc[df_split["initial"] == 1]
-        .sort_values(["case_num", "slice_num"])
-        .drop_duplicates(subset=["case_num"], keep="first")
-    )
-    final_rows = (
-        df_split.loc[df_split["final"] == 1]
-        .sort_values(["case_num", "slice_num"])
-        .drop_duplicates(subset=["case_num"], keep="first")
-    )
+    pair_mode = getattr(model, "PAIR_MODE", "init_to_final")
+    pair_start_idx = []
+    pair_target_idx = []
+    pair_case_nums = []
+    pair_stage = []
+    pair_start_slice = []
+    pair_target_slice = []
 
-    pair_rows = init_rows[["case_num", "_row_idx"]].merge(
-        final_rows[["case_num", "_row_idx"]],
-        on="case_num",
-        how="inner",
-        suffixes=("_init", "_final"),
-    ).sort_values("case_num")
+    for case_num, case_df in df_split.groupby("case_num", sort=True):
+        case_df = case_df.sort_values("slice_num").reset_index(drop=True)
+        if case_df.empty:
+            continue
+        init_candidates = case_df.index[case_df["initial"] == 1].tolist()
+        final_candidates = case_df.index[case_df["final"] == 1].tolist()
+        init_pos = int(init_candidates[0]) if init_candidates else 0
+        final_pos = int(final_candidates[-1]) if final_candidates else int(len(case_df) - 1)
+        if final_pos <= init_pos:
+            continue
 
-    if pair_rows.empty:
+        if pair_mode == "init_half_half_final":
+            half_pos = int((init_pos + final_pos) // 2)
+            if half_pos <= init_pos or half_pos >= final_pos:
+                stages = [(init_pos, final_pos, "init_to_final_fallback")]
+            else:
+                stages = [
+                    (init_pos, half_pos, "init_to_half"),
+                    (half_pos, final_pos, "half_to_final"),
+                ]
+        else:
+            stages = [(init_pos, final_pos, "init_to_final")]
+
+        for start_pos, target_pos, stage_name in stages:
+            start_row = case_df.iloc[start_pos]
+            target_row = case_df.iloc[target_pos]
+            pair_start_idx.append(int(start_row["_row_idx"]))
+            pair_target_idx.append(int(target_row["_row_idx"]))
+            pair_case_nums.append(int(case_num))
+            pair_stage.append(stage_name)
+            pair_start_slice.append(int(start_row["slice_num"]))
+            pair_target_slice.append(int(target_row["slice_num"]))
+
+    if not pair_start_idx:
         raise RuntimeError(f"No Model A pairs found in split '{split_name}'.")
 
-    init_idx = pair_rows["_row_idx_init"].to_numpy(dtype=np.int64)
-    final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
-    init_airfoils_np = airfoils_np[init_idx]
-    target_airfoils_np = airfoils_np[final_idx]
+    start_idx = np.asarray(pair_start_idx, dtype=np.int64)
+    target_idx = np.asarray(pair_target_idx, dtype=np.int64)
+    init_airfoils_np = airfoils_np[start_idx]
+    target_airfoils_np = airfoils_np[target_idx]
+    conditions_np, min_area = _pair_conditions_for_rows(df_split, start_idx, target_idx, airfoils_np)
     area_initial = np.asarray([calc_polygon_area(init_airfoils_np[i]) for i in range(len(init_airfoils_np))], dtype=np.float32)
-    area_target_ratio = df_split.loc[final_idx, "area_target"].to_numpy(dtype=np.float32)
-    min_area = (area_target_ratio * area_initial).astype(np.float32)
-    conditions_np = np.column_stack(
-        [
-            df_split.loc[final_idx, "mach"].to_numpy(dtype=np.float32),
-            df_split.loc[final_idx, "reynolds"].to_numpy(dtype=np.float32),
-            df_split.loc[final_idx, "cl_target"].to_numpy(dtype=np.float32),
-            min_area,
-        ]
-    ).astype(np.float32)
 
     return {
         "init_airfoils_np": init_airfoils_np,
         "target_airfoils_np": target_airfoils_np,
         "conditions_np": conditions_np,
-        "alpha_np": df_split.loc[final_idx, ["alpha"]].to_numpy(dtype=np.float32),
+        "alpha_np": df_split.loc[target_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "area_initial_np": area_initial,
         "min_area_np": min_area,
-        "pair_case_nums": pair_rows["case_num"].to_numpy(dtype=np.int64),
-        "num_pairs": int(len(pair_rows)),
+        "pair_case_nums": np.asarray(pair_case_nums, dtype=np.int64),
+        "pair_stage": np.asarray(pair_stage, dtype=object),
+        "pair_start_slice": np.asarray(pair_start_slice, dtype=np.int64),
+        "pair_target_slice": np.asarray(pair_target_slice, dtype=np.int64),
+        "pair_mode": str(pair_mode),
+        "num_pairs": int(len(start_idx)),
     }
 
 

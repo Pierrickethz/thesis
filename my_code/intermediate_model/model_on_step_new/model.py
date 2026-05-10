@@ -74,6 +74,8 @@ GENERATION_METRIC_SEED = 42
 BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
+PAIR_MODE = "init_half_half_final"
+DDM_METRIC_SNAPSHOT_INTERVAL = 500
 
 #AE hyperparameters
 AE_N_CONTROL_POINTS = 80
@@ -558,8 +560,18 @@ def ensure_dir(path: Path) -> Path:
 
 
 def save_json(obj, path: Path) -> None:
+    def _default(value):
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, (np.floating,)):
+            return float(value)
+        if isinstance(value, (np.integer,)):
+            return int(value)
+        if isinstance(value, (np.bool_,)):
+            return bool(value)
+        raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
+        json.dump(obj, f, indent=2, default=_default)
 
 
 def _format_metric_float(value: float):
@@ -901,6 +913,9 @@ def train_ddm(
     c_test_np: np.ndarray,
     alpha_test_np: np.ndarray,
     device: str,
+    case_nums_test_np: np.ndarray | None = None,
+    metrics_dir: Path | None = None,
+    csv_dir: Path | None = None,
 ):
     latent_train = encode_airfoils(bae_model, target_train_np, device=device)
     latent_init_train = encode_airfoils(bae_model, init_train_np, device=device)
@@ -968,6 +983,83 @@ def train_ddm(
         checkpoint=None,
         train_mode=True,
     )
+
+    test_loader_eval = DataLoader(dataset_test, batch_size=DDM_BATCH_TEST, shuffle=False, drop_last=False)
+    snapshot_rows = []
+
+    def snapshot_callback(epoch: int, ddm_obj):
+        set_seed(GENERATION_METRIC_SEED)
+        eval_case_indices = np.arange(len(init_test_np), dtype=np.int64)
+        eval_case_nums = np.asarray(case_nums_test_np, dtype=np.int64) if case_nums_test_np is not None else None
+        sample_source = "full model_on_step_new test set"
+        if eval_case_nums is not None and len(np.unique(eval_case_nums)) == len(eval_case_nums):
+            try:
+                eval_case_indices, eval_case_nums = common_model_a_b_test_indices(eval_case_nums)
+                sample_source = "common case_num intersection with model_b test_trajectory"
+            except Exception:
+                eval_case_indices = np.arange(len(init_test_np), dtype=np.int64)
+                eval_case_nums = np.asarray(case_nums_test_np, dtype=np.int64)
+
+        noise_metrics = test_evaluation_latent_new(
+            unet=ddm_obj.unet,
+            sampler=ddm_obj.sampler,
+            bae_model=bae_model,
+            test_loader=test_loader_eval,
+            device=device,
+            weights=DDM_WEIGHTS,
+            apply_reg=DDM_APPLY_REG,
+            reg_factor=DDM_REG_FACTOR,
+            reg_exp=DDM_REG_EXP,
+            punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
+            loss_type=DDM_LOSS_TYPE,
+            huber_delta=DDM_HUBER_DELTA,
+        )
+        generation_metrics, _ = evaluate_generation(
+            bae_model=bae_model,
+            unet=ddm_obj.unet,
+            sampler=ddm_obj.sampler,
+            init_xy_np=init_test_np[eval_case_indices],
+            target_xy_np=target_test_np[eval_case_indices],
+            c_np=c_test_np[eval_case_indices],
+            alpha_true_np=alpha_test_np[eval_case_indices],
+            device=device,
+            case_nums_np=eval_case_nums,
+        )
+        row = {
+            "epoch": int(epoch),
+            "pair_mode": str(PAIR_MODE),
+            "sample_source": sample_source,
+            "train_loss": float(ddm_obj.stats["train_loss"][-1]) if len(ddm_obj.stats["train_loss"]) else float("nan"),
+            "val_loss": float(ddm_obj.stats["test_loss"][-1]) if len(ddm_obj.stats["test_loss"]) else float("nan"),
+            "val_loss_x": float(ddm_obj.stats["test_loss_x"][-1]) if len(ddm_obj.stats["test_loss_x"]) else float("nan"),
+            "val_loss_aoa": float(ddm_obj.stats["test_loss_AoA"][-1]) if len(ddm_obj.stats["test_loss_AoA"]) else float("nan"),
+            "noise_test_total_loss": float(noise_metrics["test_total_loss"]),
+            "noise_test_latent_loss": float(noise_metrics["test_latent_noise_loss"]),
+            "noise_test_aoa_loss": float(noise_metrics["test_aoa_noise_loss"]),
+            "gen_xy_mse": float(generation_metrics["xy_mse"]),
+            "gen_xy_mae": float(generation_metrics["xy_mae"]),
+            "gen_shape_mse": float(generation_metrics["shape_mse"]),
+            "gen_shape_mae": float(generation_metrics["shape_mae"]),
+            "gen_latent_mse": float(generation_metrics["latent_mse"]),
+            "gen_aoa_mae": float(generation_metrics["aoa_mae"]),
+            "gen_tip_error_l2": float(generation_metrics["tip_error_l2"]),
+            "gen_tip_upper_1_error_l2": float(generation_metrics["tip_upper_1_error_l2"]),
+            "gen_tip_lower_1_error_l2": float(generation_metrics["tip_lower_1_error_l2"]),
+            "gen_xy_mse_sample_p95": float(generation_metrics["xy_mse_sample_p95"]),
+            "gen_xy_mse_sample_max": float(generation_metrics["xy_mse_sample_max"]),
+            "gen_contour_success_rate": float(generation_metrics["contour_extraction_success_rate"]),
+        }
+        snapshot_rows.append(row)
+        if csv_dir is not None:
+            pd.DataFrame(snapshot_rows).to_csv(csv_dir / "ddm_metric_snapshots.csv", index=False)
+        if metrics_dir is not None:
+            save_json(snapshot_rows, metrics_dir / "ddm_metric_snapshots.json")
+        print(
+            f"DDM snapshot[{epoch}] xy_mse={row['gen_xy_mse']:.6e} | "
+            f"latent_mse={row['gen_latent_mse']:.6e} | aoa_mae={row['gen_aoa_mae']:.6f}"
+        )
+        return row
+
     ddm.train(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
@@ -983,6 +1075,8 @@ def train_ddm(
         batch_test=DDM_BATCH_TEST,
         plot_images=3,
         plot_seed=0,
+        epoch_callback=snapshot_callback,
+        epoch_callback_intvl=DDM_METRIC_SNAPSHOT_INTERVAL,
     )
     ddm.unet.eval()
     return ddm.unet, ddm.sampler, ddm.stats
@@ -1000,6 +1094,9 @@ def train_or_load_ddm(
     alpha_test_np: np.ndarray,
     device: str,
     ae_loaded_from_checkpoint: bool,
+    case_nums_test_np: np.ndarray | None = None,
+    metrics_dir: Path | None = None,
+    csv_dir: Path | None = None,
 ):
     ensure_dir(DDM_CHECKPOINT_DIR)
     #load form checkpoint
@@ -1028,6 +1125,9 @@ def train_or_load_ddm(
         c_test_np=c_test_np,
         alpha_test_np=alpha_test_np,
         device=device,
+        case_nums_test_np=case_nums_test_np,
+        metrics_dir=metrics_dir,
+        csv_dir=csv_dir,
     )
     torch.save(unet.state_dict(), DDM_STATE_PATH)
     torch.save(ddm_stats, DDM_STATS_PATH)
@@ -1262,6 +1362,9 @@ def main(prepared):
             alpha_test_np=alpha_test_np,
             device=device,
             ae_loaded_from_checkpoint=ae_loaded_from_checkpoint,
+            case_nums_test_np=_prepared_get(prepared, "case_nums_test_np"),
+            metrics_dir=metrics_dir,
+            csv_dir=csv_dir,
         )
 
         #scale the conditions for the test set
@@ -1322,13 +1425,15 @@ def main(prepared):
         generation_case_nums = None #amount of cases
         generation_sample_source = "full model_a test set"
         #only take the one model b will as well to compare fairly. 
-        if case_nums_test_np is not None:
+        if case_nums_test_np is not None and len(np.unique(case_nums_test_np)) == len(case_nums_test_np):
             generation_case_indices, generation_case_nums = common_model_a_b_test_indices(case_nums_test_np)
             generation_sample_source = "common case_num intersection with model_b test_trajectory"
             print(
                 f"Generation metrics use {len(generation_case_indices)} common Model-B test cases "
                 f"out of {len(test_dataset)} Model-A test cases."
             )
+        elif case_nums_test_np is not None:
+            generation_sample_source = "full model_on_step_new test set (duplicate case_num values due to curriculum pairs)"
 
         #Evaluation metrics and plotting for DDM ----------------------------------------------------------------------------------------------    
         history = {
@@ -1361,6 +1466,7 @@ def main(prepared):
         )
         ddm_plateau = plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=200, future_window=200)
         pd.DataFrame(history).to_csv(csv_dir / "training_history_a_new.csv", index=False)
+        snapshot_history = ddm_stats.get("metric_snapshots", []) if isinstance(ddm_stats, dict) else []
 
         test_metrics = test_evaluation_latent_new(
             unet=unet,
@@ -1455,6 +1561,8 @@ def main(prepared):
                     "test_loss_csv": "csv/test_loss_ddm.csv",
                     "training_history_csv": "csv/training_history_a_new.csv",
                     "airfoil_statistics_per_sample_csv": "csv/block_a_airfoil_statistics_per_sample_a_new.csv",
+                    "metric_snapshots_csv": "csv/ddm_metric_snapshots.csv" if snapshot_history else None,
+                    "metric_snapshots_json": "ddm_metric_snapshots.json" if snapshot_history else None,
                 },
             },
         }
@@ -1474,6 +1582,7 @@ def main(prepared):
                 "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
                 "min_area_definition": "area_target * area_initial",
                 "aoa_target_column": "alpha",
+                "pair_mode": PAIR_MODE,
                 "ae_match_source": "checkpoint architecture + supervisor settings",
                 "ddm_match_source": "checkpoint normalization values + ddm_baseline config",
             },
