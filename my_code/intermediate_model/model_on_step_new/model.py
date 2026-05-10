@@ -74,7 +74,7 @@ GENERATION_METRIC_SEED = 42
 BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
-PAIR_MODE = "init_half_half_final"
+PAIR_MODE = "init_to_final"
 DDM_METRIC_SNAPSHOT_INTERVAL = 500
 
 #AE hyperparameters
@@ -1333,6 +1333,8 @@ def main(prepared):
             _prepared_get(prepared, "c_train_np"),
             _prepared_get(recovered_alpha or prepared, "alpha_train_np", "aoa_train_np"),
         )
+        all_airfoils_train_np = _prepared_get(prepared, "all_airfoils_train_np")
+        all_airfoils_test_np = _prepared_get(prepared, "all_airfoils_test_np")
 
         #use the full test set for evaluation
         init_airfoils_test_np = _prepared_get(prepared, "init_airfoils_test_np")
@@ -1344,8 +1346,8 @@ def main(prepared):
         bae_model = build_ae()
         bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(
             bae_model,
-            target_airfoils_train_np,
-            target_airfoils_test_np,
+            all_airfoils_train_np,
+            all_airfoils_test_np,
             device=device,
         )
 
@@ -1373,7 +1375,7 @@ def main(prepared):
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
         #test the AE reconstructions and save metrics and plots
-        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
+        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, all_airfoils_test_np, device=device)
         ae_train_loss = as_list(ae_stats.get("train_loss", []))
         ae_test_loss = as_list(ae_stats.get("test_loss", []))
         ae_test_epochs = list(range(len(ae_test_loss)))
