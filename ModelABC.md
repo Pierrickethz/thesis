@@ -1014,3 +1014,19 @@ The current best interpretation is therefore:
 - targeted large-step weighting on the delta reconstruction loss is currently the most successful additional refinement
 
 At the moment, this large-step-weighted configuration is the best `model_b_onestep` variant tested so far and should be treated as the current reference point for further Model B work.
+
+### 7. Frozen Reference Configuration
+
+The current `model_b_onestep` reference should now be treated as frozen until a clearly better successor is established. In practice this means:
+
+- keep explicit progress conditioning enabled
+- keep stronger direction weighting enabled
+- keep centered train-based delta/alpha normalization
+- keep large-step-weighted delta reconstruction enabled with strength `1.0`
+- keep eval-only delta scaling disabled
+
+This is important because the later follow-up tweaks after this point repeatedly showed the same pattern:
+
+- a small local calibration gain was sometimes possible
+- but overall latent direction quality and stability usually became worse
+- therefore further Model B iteration should start from this frozen reference and be compared against it explicitly rather than replacing it informally
