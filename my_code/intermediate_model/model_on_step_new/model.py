@@ -984,7 +984,14 @@ def train_ddm(
         train_mode=True,
     )
 
-    test_loader_eval = DataLoader(dataset_test, batch_size=DDM_BATCH_TEST, shuffle=False, drop_last=False)
+    dataset_test_eval = TensorDataset(
+        torch.from_numpy(np.asarray(init_test_np, dtype=np.float32)),
+        torch.from_numpy(np.asarray(target_test_np, dtype=np.float32)),
+        torch.from_numpy(normalize_with_stats(np.asarray(c_test_np, dtype=np.float32), PARAMS_MEAN_STD)),
+        torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
+        torch.from_numpy(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1)),
+    )
+    test_loader_eval = DataLoader(dataset_test_eval, batch_size=DDM_BATCH_TEST, shuffle=False, drop_last=False)
     snapshot_rows = []
 
     def snapshot_callback(epoch: int, ddm_obj):

@@ -123,6 +123,9 @@ def prepare_data_a():
     target_airfoils_test_np = test_pairs["target_airfoils_np"]
 
     return {
+        "all_airfoils_train_np": np.asarray(airfoils_train, dtype=np.float32),
+        "all_airfoils_val_np": np.asarray(airfoils_val, dtype=np.float32),
+        "all_airfoils_test_np": np.asarray(airfoils_test, dtype=np.float32),
         "init_airfoils_train_np": init_airfoils_train_np,
         "target_airfoils_train_np": target_airfoils_train_np,
         "init_airfoils_val_np": init_airfoils_val_np,
