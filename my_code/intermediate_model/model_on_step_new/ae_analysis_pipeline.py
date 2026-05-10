@@ -501,7 +501,14 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
 
 def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     model.set_seed(data_pipeline.seed)
-    device = model.resolve_device()
+    if model.DEVICE == "cpu":
+        device = "cpu"
+    elif model.DEVICE == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Requested cuda for model_on_step_new AE analysis, but CUDA is not available.")
+        device = "cuda"
+    else:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     output_dir = ensure_dir(Path(model.OUTPUT_DIR) if model.OUTPUT_DIR else (data_pipeline.local_root / AE_TEST_DIRNAME))
     plot_dir = ensure_dir(output_dir / "plots")
