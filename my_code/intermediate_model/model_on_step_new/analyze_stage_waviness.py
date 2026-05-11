@@ -363,6 +363,24 @@ def plot_stage_hist(df: pd.DataFrame, out_path: Path) -> None:
 
 
 def write_report(out_path: Path, summaries: dict[str, dict], stage_tables: dict[str, pd.DataFrame]) -> None:
+    def _table_to_markdown_fallback(table: pd.DataFrame) -> str:
+        cols = [str(c) for c in table.columns]
+        header = "| " + " | ".join(cols) + " |"
+        sep = "| " + " | ".join(["---"] * len(cols)) + " |"
+        rows = []
+        for _, row in table.iterrows():
+            vals = []
+            for col in table.columns:
+                val = row[col]
+                if pd.isna(val):
+                    vals.append("")
+                elif isinstance(val, (float, np.floating)):
+                    vals.append(f"{float(val):.6g}")
+                else:
+                    vals.append(str(val))
+            rows.append("| " + " | ".join(vals) + " |")
+        return "\n".join([header, sep] + rows)
+
     lines = ["# Stage Waviness Analysis", ""]
     for stage_name, summary in summaries.items():
         lines.append(f"## {stage_name}")
@@ -384,7 +402,10 @@ def write_report(out_path: Path, summaries: dict[str, dict], stage_tables: dict[
             ] if c in table.columns]
             if cols:
                 top = table.sort_values("target_global_waviness_score", ascending=False).head(10)[cols]
-                lines.append(top.to_markdown(index=False))
+                try:
+                    lines.append(top.to_markdown(index=False))
+                except Exception:
+                    lines.append(_table_to_markdown_fallback(top))
                 lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
