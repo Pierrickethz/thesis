@@ -117,6 +117,7 @@ def rebuild_test_pairs_from_raw() -> dict[str, np.ndarray]:
     stage_list = []
     start_slice_list = []
     target_slice_list = []
+    final_slice_list = []
 
     def _polygon_area(points_xy: np.ndarray) -> float:
         pts = np.asarray(points_xy, dtype=np.float32)
@@ -179,6 +180,7 @@ def rebuild_test_pairs_from_raw() -> dict[str, np.ndarray]:
             stage_list.append(str(stage_name))
             start_slice_list.append(int(start_row["slice_num"]))
             target_slice_list.append(int(end_row["slice_num"]))
+            final_slice_list.append(int(case_df.iloc[final_pos]["slice_num"]))
 
     if not init_list:
         raise RuntimeError("No test pairs could be rebuilt from raw test data.")
@@ -192,6 +194,7 @@ def rebuild_test_pairs_from_raw() -> dict[str, np.ndarray]:
         "pair_stage_test_np": np.asarray(stage_list, dtype=object),
         "pair_start_slice_test_np": np.asarray(start_slice_list, dtype=np.int64),
         "pair_target_slice_test_np": np.asarray(target_slice_list, dtype=np.int64),
+        "pair_final_slice_test_np": np.asarray(final_slice_list, dtype=np.int64),
     }
 
 
@@ -257,9 +260,17 @@ def _device_batch_generate(
     init_xy_np: np.ndarray,
     c_np: np.ndarray,
     alpha_true_np: np.ndarray,
+    start_slices_np: np.ndarray | None,
+    target_slices_np: np.ndarray | None,
+    final_slices_np: np.ndarray | None,
     device: str,
 ) -> np.ndarray:
-    c_scaled = model.normalize_with_stats(c_np, model.PARAMS_MEAN_STD)
+    c_scaled = model.build_condition_input(
+        c_np,
+        start_slices=start_slices_np,
+        target_slices=target_slices_np,
+        final_slices=final_slices_np,
+    )
     with torch.no_grad():
         old_auto_batch = getattr(bae_model, "auto_batch", False)
         try:
@@ -532,6 +543,9 @@ def main():
             init_xy_np=np.asarray(prepared["init_airfoils_test_np"], dtype=np.float32),
             c_np=np.asarray(prepared["c_test_np"], dtype=np.float32),
             alpha_true_np=np.asarray(prepared["alpha_test_np"], dtype=np.float32),
+            start_slices_np=np.asarray(prepared["pair_start_slice_test_np"], dtype=np.int64),
+            target_slices_np=np.asarray(prepared["pair_target_slice_test_np"], dtype=np.int64),
+            final_slices_np=np.asarray(prepared["pair_final_slice_test_np"], dtype=np.int64),
             device=device,
         )
 
