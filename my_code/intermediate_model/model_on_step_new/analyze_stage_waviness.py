@@ -218,8 +218,10 @@ def _waviness_metrics(points_xy: np.ndarray) -> dict[str, float] | None:
     def _side_metrics(y: np.ndarray, label: str) -> dict[str, float]:
         slope = np.gradient(y, x)
         curvature = np.gradient(slope, x)
-        smooth = np.convolve(y, np.ones(9, dtype=np.float32) / 9.0, mode="same")
-        residual = y - smooth
+        smooth_short = np.convolve(y, np.ones(9, dtype=np.float32) / 9.0, mode="same")
+        smooth_long = np.convolve(y, np.ones(21, dtype=np.float32) / 21.0, mode="same")
+        residual = y - smooth_short
+        local_residual = y - smooth_long
         sign_changes = int(np.sum(np.diff(np.signbit(curvature)) != 0))
         return {
             f"{label}_slope_tv": float(np.sum(np.abs(np.diff(slope)))),
@@ -227,6 +229,8 @@ def _waviness_metrics(points_xy: np.ndarray) -> dict[str, float] | None:
             f"{label}_curvature_abs_p95": float(np.percentile(np.abs(curvature), 95)),
             f"{label}_curvature_sign_changes": sign_changes,
             f"{label}_smooth_residual_rms": float(np.sqrt(np.mean(residual ** 2))),
+            f"{label}_local_residual_rms": float(np.sqrt(np.mean(local_residual ** 2))),
+            f"{label}_local_residual_p95": float(np.percentile(np.abs(local_residual), 95)),
             f"{label}_highfreq_energy": float(np.mean(np.diff(y, n=2) ** 2)),
         }
 
@@ -238,6 +242,10 @@ def _waviness_metrics(points_xy: np.ndarray) -> dict[str, float] | None:
     out["global_waviness_score"] = float(
         0.5 * (out["upper_curvature_abs_mean"] + out["lower_curvature_abs_mean"])
         + 2.0 * (out["upper_smooth_residual_rms"] + out["lower_smooth_residual_rms"])
+    )
+    out["local_wiggle_score"] = float(
+        500.0 * (out["upper_local_residual_rms"] + out["lower_local_residual_rms"])
+        + 50.0 * (out["upper_highfreq_energy"] + out["lower_highfreq_energy"])
     )
     return out
 
@@ -343,7 +351,7 @@ def summarize_stage(df: pd.DataFrame, prefix: str) -> dict[str, float]:
 
 
 def plot_stage_hist(df: pd.DataFrame, out_path: Path) -> None:
-    metric = "target_global_waviness_score"
+    metric = "target_local_wiggle_score"
     if metric not in df.columns or df.empty:
         return
     stages = [s for s in df["pair_stage"].drop_duplicates().tolist() if s]
@@ -353,8 +361,8 @@ def plot_stage_hist(df: pd.DataFrame, out_path: Path) -> None:
         if len(vals) == 0:
             continue
         ax.hist(vals, bins=20, alpha=0.5, label=stage)
-    ax.set_title("Target waviness by stage")
-    ax.set_xlabel("global_waviness_score")
+    ax.set_title("Target local wiggle score by stage")
+    ax.set_xlabel("local_wiggle_score")
     ax.set_ylabel("count")
     ax.legend()
     fig.tight_layout()
@@ -394,7 +402,7 @@ def plot_half_stage_examples(
     if df_stage is None or df_stage.empty:
         return
 
-    ranked = df_stage.sort_values("target_global_waviness_score", ascending=False).head(n_examples)
+        ranked = df_stage.sort_values("target_local_wiggle_score", ascending=False).head(n_examples)
     nrows = len(ranked)
     ncols = 3 if generated_xy_np is not None else 2
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.8 * ncols, 2.4 * nrows), squeeze=False)
