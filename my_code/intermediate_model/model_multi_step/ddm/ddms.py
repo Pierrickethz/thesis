@@ -423,6 +423,8 @@ class DDM:
             save_dir = os.path.join(*save_dir)
         epoch_callback = kwargs.pop("epoch_callback", None)
         epoch_callback_intvl = int(kwargs.pop("epoch_callback_intvl", 0) or 0)
+        early_stop_min_epochs = int(kwargs.pop("early_stop_min_epochs", 0) or 0)
+        early_stop_patience = int(kwargs.pop("early_stop_patience", 0) or 0)
 
         save_dir_plots = os.path.join(save_dir, self.name + "_plots")
         if save_plots and not os.path.exists(save_dir_plots):
@@ -433,6 +435,11 @@ class DDM:
 
         train_loader = DataLoader(dataset_train, batch_size=batch_size_train, shuffle=True)
         test_loader = DataLoader(dataset_test, batch_size=batch_size_test, shuffle=False)
+        best_val_loss = float(self.stats.get("best_val_loss", np.inf))
+        best_val_epoch = self.stats.get("best_val_epoch", None)
+        epochs_since_improvement = int(self.stats.get("epochs_since_improvement", 0) or 0)
+        best_state_dict = None
+        should_stop = False
 
         #for each epoches
         for epoch in range(self.stats["epoch"], epochs):
@@ -540,6 +547,35 @@ class DDM:
                     f"reg={reg_loss.item():.6f} | t_mean={val_t_mean:.2f}"
                 )
 
+                current_val_loss = float(total_loss.item())
+                if current_val_loss < best_val_loss:
+                    best_val_loss = current_val_loss
+                    best_val_epoch = int(epoch)
+                    epochs_since_improvement = 0
+                    best_state_dict = {
+                        key: value.detach().cpu().clone()
+                        for key, value in self.unet.state_dict().items()
+                    }
+                else:
+                    epochs_since_improvement += 1
+
+                self.stats["best_val_loss"] = float(best_val_loss)
+                self.stats["best_val_epoch"] = None if best_val_epoch is None else int(best_val_epoch)
+                self.stats["epochs_since_improvement"] = int(epochs_since_improvement)
+
+                if (
+                    early_stop_patience > 0
+                    and epoch >= early_stop_min_epochs
+                    and epochs_since_improvement >= early_stop_patience
+                ):
+                    print(
+                        f"Early stopping DDM at epoch {epoch}: "
+                        f"no val improvement for {epochs_since_improvement} epochs "
+                        f"after min_epochs={early_stop_min_epochs}. "
+                        f"Best epoch={best_val_epoch}, best val={best_val_loss:.6f}"
+                    )
+                    should_stop = True
+
             if save and (epoch % save_intvl == 0 or epoch == epochs - 1):
                 print(f"Saving model at epoch {epoch}")
                 self.save(save_dir, **kwargs)
@@ -558,6 +594,18 @@ class DDM:
                 save_dir_plots=save_dir_plots,
                 device=device,
                 **kwargs,
+            )
+
+            if should_stop:
+                break
+
+        if best_state_dict is not None:
+            self.unet.load_state_dict(best_state_dict)
+            self.stats["restored_best_val_epoch"] = None if best_val_epoch is None else int(best_val_epoch)
+            self.stats["restored_best_val_loss"] = float(best_val_loss)
+            print(
+                f"Restored best DDM checkpoint from epoch {best_val_epoch} "
+                f"with val total={best_val_loss:.6f}"
             )
 
     def __call__(self, noise_list, params, encoded_init, output_decoded=False, T=None):

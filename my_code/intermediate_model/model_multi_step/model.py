@@ -81,6 +81,8 @@ MULTI_HORIZON_RANDOM_ONE_PER_START = True
 DDM_METRIC_SNAPSHOT_INTERVAL = 500
 ROLLOUT_STRATEGIES = ("medium_st", "short_st", "long_st", "adapt_st")
 ROLLOUT_MAX_STEPS = 12
+DDM_EARLY_STOP_MIN_EPOCHS = 500
+DDM_EARLY_STOP_PATIENCE = 150
 
 #AE hyperparameters
 AE_N_CONTROL_POINTS = 80
@@ -1815,6 +1817,8 @@ def train_ddm(
         plot_seed=0,
         epoch_callback=snapshot_callback,
         epoch_callback_intvl=DDM_METRIC_SNAPSHOT_INTERVAL,
+        early_stop_min_epochs=DDM_EARLY_STOP_MIN_EPOCHS,
+        early_stop_patience=DDM_EARLY_STOP_PATIENCE,
     )
     ddm.unet.eval()
     return ddm.unet, ddm.sampler, ddm.stats
