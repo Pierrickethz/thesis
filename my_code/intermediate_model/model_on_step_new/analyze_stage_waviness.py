@@ -61,6 +61,44 @@ def resolve_output_dir(fraction: int, output_dir: Path | None) -> Path:
     return ensure_dir(pipeline.output_root_a / f"frac{fraction}" / "waviness_analysis")
 
 
+def recover_alpha_arrays() -> dict[str, np.ndarray]:
+    data_dir = Path(pipeline.data_dir_a)
+    df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
+
+    def _build_alpha_pairs_from_df(df_split: pd.DataFrame) -> np.ndarray:
+        df_split = df_split.reset_index(drop=True).copy()
+        df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
+        pair_stage = getattr(model, "PAIR_MODE", "init_to_final")
+        alpha_vals = []
+        for _, case_df in df_split.groupby("case_num", sort=True):
+            case_df = case_df.sort_values("slice_num").reset_index(drop=True)
+            if case_df.empty:
+                continue
+            init_candidates = case_df.index[case_df["initial"] == 1].tolist()
+            final_candidates = case_df.index[case_df["final"] == 1].tolist()
+            init_pos = int(init_candidates[0]) if init_candidates else 0
+            final_pos = int(final_candidates[-1]) if final_candidates else int(len(case_df) - 1)
+            if final_pos <= init_pos:
+                continue
+            if pair_stage == "init_half_half_final":
+                half_pos = int((init_pos + final_pos) // 2)
+                if half_pos <= init_pos or half_pos >= final_pos:
+                    target_positions = [final_pos]
+                else:
+                    target_positions = [half_pos, final_pos]
+            else:
+                target_positions = [final_pos]
+            for target_pos in target_positions:
+                alpha_vals.append(float(case_df.iloc[target_pos]["alpha"]))
+        return np.asarray(alpha_vals, dtype=np.float32).reshape(-1, 1)
+
+    return {
+        "alpha_train_np": _build_alpha_pairs_from_df(df_train),
+        "alpha_val_np": _build_alpha_pairs_from_df(df_val),
+        "alpha_test_np": _build_alpha_pairs_from_df(df_test),
+    }
+
+
 def _normalized_xy(points_xy: np.ndarray) -> np.ndarray | None:
     pts = renorm_airfoil(points_xy)
     if pts is None:
@@ -266,6 +304,8 @@ def main():
     device = resolve_device()
     output_dir = resolve_output_dir(args.fraction, args.output_dir)
     prepared = pipeline.prepare_data_a()
+    if "alpha_test_np" not in prepared:
+        prepared.update(recover_alpha_arrays())
 
     generated_xy_np = None
     if not args.skip_generation:
