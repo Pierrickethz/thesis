@@ -6,6 +6,7 @@ import random
 import socket
 import sys
 from pathlib import Path
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
@@ -75,8 +76,11 @@ BATCH_SIZE = 32
 FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 PAIR_MODE = "multi_horizon"
-MULTI_HORIZON_FRACTIONS = (1.0, 0.5, 0.25, 0.125)
+MULTI_HORIZON_FRACTIONS = (0.5, 0.25, 0.125)
+MULTI_HORIZON_RANDOM_ONE_PER_START = True
 DDM_METRIC_SNAPSHOT_INTERVAL = 500
+ROLLOUT_STRATEGIES = ("medium_st", "short_st", "long_st", "adapt_st")
+ROLLOUT_MAX_STEPS = 12
 
 #AE hyperparameters
 AE_N_CONTROL_POINTS = 80
@@ -427,6 +431,517 @@ def common_model_a_b_test_indices(case_nums_test_np):
         raise RuntimeError("No common test case_num values found between model_a and model_b.")
     indices = np.asarray([int(np.where(case_nums_a == case_num)[0][0]) for case_num in common_cases], dtype=np.int64)
     return indices, common_cases
+
+
+def calc_polygon_area(points_xy: np.ndarray) -> float:
+    pts = np.asarray(points_xy, dtype=np.float32)
+    x = pts[0]
+    y = pts[1]
+    return float(0.5 * abs(np.sum(x[:-1] * y[1:]) + x[-1] * y[0] - np.sum(y[:-1] * x[1:]) - y[-1] * x[0]))
+
+
+def geometry_context_from_airfoils(xy_batch: np.ndarray) -> np.ndarray:
+    rows = []
+    for xy in np.asarray(xy_batch, dtype=np.float32):
+        xy_r = renorm_airfoil(xy)
+        stats = airfoil_statistics(xy_r) if xy_r is not None else None
+        if stats is None:
+            rows.append([np.nan] * len(GEOM_CONTEXT_KEYS))
+            continue
+        rows.append(
+            [
+                float(stats.get("max_thickness", np.nan)),
+                float(stats.get("x_max_thickness", np.nan)),
+                float(stats.get("max_camber_abs", np.nan)),
+                float(stats.get("x_max_camber_abs", np.nan)),
+                float(stats.get("le_thickness_mean", np.nan)),
+                calc_polygon_area(np.asarray(xy_r, dtype=np.float32)),
+            ]
+        )
+    geom = np.asarray(rows, dtype=np.float32)
+    if geom.size == 0:
+        return geom.reshape(0, len(GEOM_CONTEXT_KEYS))
+    col_means = np.nanmean(geom, axis=0)
+    col_means = np.where(np.isfinite(col_means), col_means, 0.0).astype(np.float32)
+    nan_mask = ~np.isfinite(geom)
+    if np.any(nan_mask):
+        geom[nan_mask] = np.take(col_means, np.where(nan_mask)[1])
+    return geom.astype(np.float32)
+
+
+def summarize_generated_vs_target(
+    gen_xy_np,
+    gen_latent_np,
+    target_xy_np,
+    target_latent_np,
+    alpha_pred_np,
+    alpha_true_np,
+    case_nums_np=None,
+    metric_definition="model a",
+    extra_columns: dict[str, np.ndarray] | None = None,
+):
+    gen_xy_np = np.asarray(gen_xy_np, dtype=np.float32)
+    gen_latent_np = np.asarray(gen_latent_np, dtype=np.float32)
+    target_xy_np_arr = np.asarray(target_xy_np, dtype=np.float32)
+    target_latent_np = np.asarray(target_latent_np, dtype=np.float32)
+    alpha_pred_np = np.asarray(alpha_pred_np, dtype=np.float32).reshape(-1, 1)
+    alpha_true_arr = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
+
+    gen_xy_r_list = []
+    target_xy_r_list = []
+    kept_indices = []
+    dropped_indices = []
+    for i, (gen_xy_i, target_xy_i) in enumerate(zip(gen_xy_np, target_xy_np_arr)):
+        gen_xy_ri = renorm_airfoil(gen_xy_i)
+        target_xy_ri = renorm_airfoil(target_xy_i)
+        if (
+            gen_xy_ri is None
+            or target_xy_ri is None
+            or np.asarray(gen_xy_ri).ndim != 2
+            or np.asarray(target_xy_ri).ndim != 2
+            or np.asarray(gen_xy_ri).shape != np.asarray(target_xy_ri).shape
+            or not np.all(np.isfinite(gen_xy_ri))
+            or not np.all(np.isfinite(target_xy_ri))
+        ):
+            dropped_indices.append(int(i))
+            continue
+        gen_xy_r_list.append(np.asarray(gen_xy_ri, dtype=np.float32))
+        target_xy_r_list.append(np.asarray(target_xy_ri, dtype=np.float32))
+        kept_indices.append(int(i))
+
+    if not kept_indices:
+        raise RuntimeError(
+            "No valid generated airfoils after renorm in summary. "
+            f"generated_shape={gen_xy_np.shape}, "
+            f"generated_has_nan={bool(np.isnan(gen_xy_np).any())}, "
+            f"generated_has_inf={bool(np.isinf(gen_xy_np).any())}"
+        )
+
+    gen_xy_r = np.stack(gen_xy_r_list, axis=0).astype(np.float32)
+    target_xy_r = np.stack(target_xy_r_list, axis=0).astype(np.float32)
+    diff = gen_xy_r - target_xy_r
+    sample_xy_mse = np.mean(diff ** 2, axis=(1, 2))
+    sample_xy_mae = np.mean(np.abs(diff), axis=(1, 2))
+    tip_l2_vals = []
+    tip_upper_1_l2_vals = []
+    tip_lower_1_l2_vals = []
+
+    def _nearest_side_point_error(gen_xy_i: np.ndarray, target_xy_i: np.ndarray, side: str) -> float:
+        tip_idx_i = int(np.argmin(target_xy_i[0]))
+        tip_x_i = float(target_xy_i[0, tip_idx_i])
+        tip_y_i = float(target_xy_i[1, tip_idx_i])
+        front_mask = target_xy_i[0] <= (tip_x_i + 0.12)
+        if side == "upper":
+            side_mask = front_mask & (target_xy_i[1] >= tip_y_i)
+        else:
+            side_mask = front_mask & (target_xy_i[1] <= tip_y_i)
+        candidate_idx = np.where(side_mask)[0]
+        if candidate_idx.size == 0:
+            return float("nan")
+        candidate_idx = candidate_idx[np.argsort(target_xy_i[0, candidate_idx])]
+        shoulder_idx = int(candidate_idx[min(1, len(candidate_idx) - 1)])
+        target_point = target_xy_i[:, shoulder_idx]
+        gen_points = np.transpose(gen_xy_i, (1, 0))
+        return float(np.min(np.linalg.norm(gen_points - target_point[None, :], axis=1)))
+
+    for gen_xy_i, target_xy_i in zip(gen_xy_r, target_xy_r):
+        tip_idx_i = int(np.argmin(target_xy_i[0]))
+        tip_l2_vals.append(float(np.linalg.norm(gen_xy_i[:, tip_idx_i] - target_xy_i[:, tip_idx_i])))
+        tip_upper_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="upper"))
+        tip_lower_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="lower"))
+
+    geom_gen_list = []
+    geom_true_list = []
+    rows = []
+    shape_mse_sum = 0.0
+    shape_mae_sum = 0.0
+    shape_pair_count = 0
+    contour_ok = 0
+    case_nums_arr = None if case_nums_np is None else np.asarray(case_nums_np)
+    case_nums_valid = None if case_nums_arr is None else case_nums_arr[kept_indices]
+    alpha_true_valid = alpha_true_arr[kept_indices]
+    alpha_pred_valid = alpha_pred_np[kept_indices]
+    gen_latent_valid = gen_latent_np[kept_indices]
+    target_latent_valid = target_latent_np[kept_indices]
+    extra_valid = {}
+    if extra_columns:
+        for key, values in extra_columns.items():
+            extra_valid[key] = np.asarray(values)[kept_indices]
+
+    for i in range(len(gen_xy_r)):
+        stats_gen = airfoil_statistics(gen_xy_r[i])
+        stats_true = airfoil_statistics(target_xy_r[i])
+        if stats_gen is not None:
+            contour_ok += 1
+            geom_gen_list.append(stats_gen)
+        if stats_true is not None:
+            geom_true_list.append(stats_true)
+        shape_dist = shape_distance(gen_xy_r[i], target_xy_r[i])
+        if shape_dist is not None:
+            shape_mse_sum += shape_dist["mse"] * shape_dist["numel"]
+            shape_mae_sum += shape_dist["mae"] * shape_dist["numel"]
+            shape_pair_count += shape_dist["numel"]
+
+        row = {
+            "sample_index": int(kept_indices[i]),
+            "case_num": int(case_nums_valid[i]) if case_nums_valid is not None and i < len(case_nums_valid) else None,
+            "xy_mse": float(sample_xy_mse[i]),
+            "xy_mae": float(sample_xy_mae[i]),
+            "aoa_true": float(alpha_true_valid[i, 0]),
+            "aoa_pred": float(alpha_pred_valid[i, 0]),
+            "latent_l2": float(np.mean((gen_latent_valid[i] - target_latent_valid[i]) ** 2)),
+            "geom_gen_ok": stats_gen is not None,
+            "geom_true_ok": stats_true is not None,
+            "contour_extraction_ok": stats_gen is not None,
+        }
+        for key, values in extra_valid.items():
+            value = values[i]
+            if np.isscalar(value):
+                row[key] = value.item() if hasattr(value, "item") else value
+            else:
+                row[key] = value.tolist()
+        if stats_gen is not None:
+            row.update({f"gen_{k}": float(v) for k, v in stats_gen.items()})
+        if stats_true is not None:
+            row.update({f"true_{k}": float(v) for k, v in stats_true.items()})
+        rows.append(row)
+
+    worst_xy_idx = int(np.nanargmax(sample_xy_mse)) if len(sample_xy_mse) else None
+    alpha_err = alpha_pred_valid - alpha_true_valid
+    metrics = {
+        "metric_definition": metric_definition,
+        "generated_samples": int(len(gen_xy_r)),
+        "dropped_invalid_samples": int(len(dropped_indices)),
+        "xy_mse": float(np.mean(diff ** 2)),
+        "xy_mae": float(np.mean(np.abs(diff))),
+        "xy_rmse": float(np.sqrt(np.mean(diff ** 2))),
+        "xy_mse_sample_mean": float(np.nanmean(sample_xy_mse)),
+        "xy_mse_sample_median": float(np.nanmedian(sample_xy_mse)),
+        "xy_mse_sample_p90": float(np.nanpercentile(sample_xy_mse, 90)),
+        "xy_mse_sample_p95": float(np.nanpercentile(sample_xy_mse, 95)),
+        "xy_mse_sample_max": float(np.nanmax(sample_xy_mse)),
+        "xy_mae_sample_mean": float(np.nanmean(sample_xy_mae)),
+        "xy_mae_sample_median": float(np.nanmedian(sample_xy_mae)),
+        "xy_worst_sample_index": worst_xy_idx,
+        "xy_worst_case_num": int(case_nums_valid[worst_xy_idx]) if case_nums_valid is not None and worst_xy_idx is not None else None,
+        "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "tip_error_l2": float(np.nanmean(np.asarray(tip_l2_vals, dtype=np.float32))) if tip_l2_vals else float("nan"),
+        "tip_upper_1_error_l2": float(np.nanmean(np.asarray(tip_upper_1_l2_vals, dtype=np.float32))) if tip_upper_1_l2_vals else float("nan"),
+        "tip_lower_1_error_l2": float(np.nanmean(np.asarray(tip_lower_1_l2_vals, dtype=np.float32))) if tip_lower_1_l2_vals else float("nan"),
+        "latent_mse": float(np.mean((gen_latent_valid - target_latent_valid) ** 2)),
+        "aoa_mae": float(np.mean(np.abs(alpha_err))),
+        "aoa_rmse": float(np.sqrt(np.mean(alpha_err ** 2))),
+        "aoa_true_mean": float(np.mean(alpha_true_valid)),
+        "aoa_true_std": float(np.std(alpha_true_valid)),
+        "aoa_pred_mean": float(np.mean(alpha_pred_valid)),
+        "aoa_pred_std": float(np.std(alpha_pred_valid)),
+        "aoa_bias": float(np.mean(alpha_err)),
+        "aoa_corr": float(np.corrcoef(alpha_true_valid.reshape(-1), alpha_pred_valid.reshape(-1))[0, 1]) if len(alpha_true_valid) > 1 else float("nan"),
+        "contour_extraction_success_rate": float(contour_ok / len(gen_xy_r)) if len(gen_xy_r) else float("nan"),
+        "airfoil_statistics_generated_vs_true": {
+            "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
+            "max_thickness_true": mean_stat(geom_true_list, "max_thickness"),
+            "mean_thickness_generated": mean_stat(geom_gen_list, "mean_thickness"),
+            "mean_thickness_true": mean_stat(geom_true_list, "mean_thickness"),
+            "x_max_thickness_generated": mean_stat(geom_gen_list, "x_max_thickness"),
+            "x_max_thickness_true": mean_stat(geom_true_list, "x_max_thickness"),
+            "max_camber_abs_generated": mean_stat(geom_gen_list, "max_camber_abs"),
+            "max_camber_abs_true": mean_stat(geom_true_list, "max_camber_abs"),
+            "mean_camber_generated": mean_stat(geom_gen_list, "mean_camber"),
+            "mean_camber_true": mean_stat(geom_true_list, "mean_camber"),
+            "x_max_camber_abs_generated": mean_stat(geom_gen_list, "x_max_camber_abs"),
+            "x_max_camber_abs_true": mean_stat(geom_true_list, "x_max_camber_abs"),
+            "le_thickness_mean_generated": mean_stat(geom_gen_list, "le_thickness_mean"),
+            "le_thickness_mean_true": mean_stat(geom_true_list, "le_thickness_mean"),
+            "le_thickness_max_generated": mean_stat(geom_gen_list, "le_thickness_max"),
+            "le_thickness_max_true": mean_stat(geom_true_list, "le_thickness_max"),
+            "le_camber_mean_generated": mean_stat(geom_gen_list, "le_camber_mean"),
+            "le_camber_mean_true": mean_stat(geom_true_list, "le_camber_mean"),
+        },
+    }
+    if dropped_indices:
+        print(
+            "summary dropped invalid samples after renorm:",
+            dropped_indices[:20],
+            "(truncated)" if len(dropped_indices) > 20 else "",
+        )
+    return metrics, pd.DataFrame(rows), np.asarray(kept_indices, dtype=np.int64), gen_xy_r, target_xy_r
+
+
+def _choose_rollout_target_pos(strategy: str, current_pos: int, final_pos: int, step_idx: int) -> int:
+    remaining = final_pos - current_pos
+    if remaining <= 0:
+        return final_pos
+    if step_idx >= (ROLLOUT_MAX_STEPS - 1):
+        return final_pos
+    if strategy == "long_st":
+        frac = 0.5
+        offset = max(1, int(round(remaining * frac)))
+    elif strategy == "medium_st":
+        frac = 0.25
+        offset = max(1, int(round(remaining * frac)))
+    elif strategy == "short_st":
+        frac = 0.125
+        offset = max(1, int(round(remaining * frac)))
+    elif strategy == "adapt_st":
+        if remaining > 24:
+            offset = max(1, int(round(remaining * 0.5)))
+        elif remaining > 8:
+            offset = max(1, int(round(remaining * 0.25)))
+        elif remaining > 3:
+            offset = max(1, int(round(remaining * 0.125)))
+        else:
+            offset = 1
+    else:
+        raise ValueError(f"Unknown rollout strategy: {strategy}")
+    return min(final_pos, current_pos + offset)
+
+
+def load_rollout_test_cases():
+    if DATA_DIR is None:
+        raise RuntimeError("DATA_DIR must be set to build rollout cases.")
+    data_dir = Path(DATA_DIR)
+    df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
+    del df_train, df_val
+    _, airfoils_test, _ = pd.read_pickle(data_dir / "train_test_val_airfoils.pkl")
+    df_test = df_test.reset_index(drop=True).copy()
+    df_test["_row_idx"] = np.arange(len(df_test), dtype=np.int64)
+    airfoils_test = np.asarray(airfoils_test, dtype=np.float32)
+    cases = []
+    for case_num, case_df in df_test.groupby("case_num", sort=True):
+        case_df = case_df.sort_values("slice_num").reset_index(drop=True)
+        init_candidates = case_df.index[case_df["initial"] == 1].tolist()
+        final_candidates = case_df.index[case_df["final"] == 1].tolist()
+        if not final_candidates:
+            continue
+        init_pos = int(init_candidates[0]) if init_candidates else 0
+        final_pos = int(final_candidates[-1])
+        if final_pos <= init_pos:
+            continue
+        row_indices = case_df["_row_idx"].to_numpy(dtype=np.int64)
+        case_airfoils = airfoils_test[row_indices]
+        cases.append(
+            {
+                "case_num": int(case_num),
+                "slices": case_df["slice_num"].to_numpy(dtype=np.int64),
+                "airfoils": np.asarray(case_airfoils, dtype=np.float32),
+                "mach": case_df["mach"].to_numpy(dtype=np.float32),
+                "reynolds": case_df["reynolds"].to_numpy(dtype=np.float32),
+                "cl_target": case_df["cl_target"].to_numpy(dtype=np.float32),
+                "area_target": case_df["area_target"].to_numpy(dtype=np.float32),
+                "alpha": case_df["alpha"].to_numpy(dtype=np.float32),
+                "init_pos": int(init_pos),
+                "final_pos": int(final_pos),
+            }
+        )
+    return cases
+
+
+def plot_rollout_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None):
+    ensure_dir(plot_dir)
+    if selected_indices is None:
+        selected_indices = list(range(min(5, len(target_xy))))
+    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.5 * len(selected_indices)))
+    if len(selected_indices) == 1:
+        ax = np.asarray([ax])
+    for row, idx in enumerate(selected_indices):
+        for col, (xy, title, color) in enumerate(
+            [
+                (init_xy[idx], "initial", "black"),
+                (target_xy[idx], "target final", "black"),
+                (gen_xy[idx], "generated final", "#9467bd"),
+            ]
+        ):
+            axis = ax[row, col]
+            axis.plot(xy[0], xy[1], color=color, linewidth=1.2)
+            axis.set_title(title)
+            axis.set_aspect("equal", adjustable="box")
+            axis.axis("off")
+        ax[row, 2].text(
+            0.02,
+            0.95,
+            f"alpha true={float(alpha_true[idx]):.3f}\nalpha gen={float(alpha_pred[idx]):.3f}",
+            transform=ax[row, 2].transAxes,
+            ha="left",
+            va="top",
+            fontsize=8,
+        )
+    plt.tight_layout()
+    plt.savefig(plot_dir / "true_vs_generated_bezier_model_b.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_rollout_step_chain(rollout_records, plot_dir: Path, selected_indices=None):
+    ensure_dir(plot_dir)
+    if not rollout_records:
+        return
+    if selected_indices is None:
+        selected_indices = list(range(min(4, len(rollout_records))))
+    n_rows = len(selected_indices)
+    n_chain_cols = 5
+    fig, ax = plt.subplots(n_rows, n_chain_cols + 1, figsize=(2.8 * (n_chain_cols + 1), 2.4 * n_rows))
+    if n_rows == 1:
+        ax = np.asarray([ax])
+    for row, idx in enumerate(selected_indices):
+        record = rollout_records[idx]
+        chain_xy = record["chain_xy"]
+        chain_slices = record["chain_slices"]
+        chain_show_idx = np.linspace(0, len(chain_xy) - 1, num=min(n_chain_cols, len(chain_xy)), dtype=int)
+        titles = [f"s{int(chain_slices[j])}" for j in chain_show_idx]
+        xys = [chain_xy[j] for j in chain_show_idx]
+        while len(xys) < n_chain_cols:
+            xys.append(chain_xy[-1])
+            titles.append(f"s{int(chain_slices[-1])}")
+        for col in range(n_chain_cols):
+            axis = ax[row, col]
+            xy = xys[col]
+            axis.plot(xy[0], xy[1], color="#9467bd" if col > 0 else "black", linewidth=1.2)
+            axis.set_title(titles[col])
+            axis.set_aspect("equal", adjustable="box")
+            axis.axis("off")
+        final_axis = ax[row, n_chain_cols]
+        final_axis.plot(record["target_final_xy"][0], record["target_final_xy"][1], color="black", linewidth=1.2)
+        final_axis.set_title(f"target s{int(record['target_final_slice'])}")
+        final_axis.set_aspect("equal", adjustable="box")
+        final_axis.axis("off")
+        ax[row, 0].text(
+            0.0,
+            1.18,
+            f"case {int(record['case_num'])} | steps={int(record['n_steps'])}",
+            transform=ax[row, 0].transAxes,
+            ha="left",
+            va="bottom",
+            fontsize=8,
+        )
+    plt.tight_layout()
+    plt.savefig(plot_dir / "bezier_model_b_step_chain.png", dpi=200)
+    plt.close(fig)
+
+
+def evaluate_rollout_strategy(
+    bae_model,
+    unet,
+    sampler,
+    rollout_cases,
+    strategy: str,
+    geom_context_mean_std,
+    device: str,
+):
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    records = []
+    final_generated_xy = []
+    final_target_xy = []
+    final_init_xy = []
+    final_generated_alpha = []
+    final_target_alpha = []
+    final_case_nums = []
+    final_generated_latents = []
+    final_target_latents = []
+    step_counts = []
+
+    try:
+        with torch.no_grad():
+            for case in rollout_cases:
+                case_num = int(case["case_num"])
+                slices = np.asarray(case["slices"], dtype=np.int64)
+                airfoils = np.asarray(case["airfoils"], dtype=np.float32)
+                init_pos = int(case["init_pos"])
+                final_pos = int(case["final_pos"])
+                current_pos = init_pos
+                current_xy = np.asarray(airfoils[current_pos], dtype=np.float32)
+                current_xy_r = renorm_airfoil(current_xy)
+                if current_xy_r is not None:
+                    current_xy = np.asarray(current_xy_r, dtype=np.float32)
+                chain_xy = [current_xy.copy()]
+                chain_slices = [int(slices[current_pos])]
+                alpha_pred_last = float(case["alpha"][current_pos])
+
+                for step_idx in range(ROLLOUT_MAX_STEPS):
+                    if current_pos >= final_pos:
+                        break
+                    target_pos = _choose_rollout_target_pos(strategy, current_pos, final_pos, step_idx)
+                    target_xy = np.asarray(airfoils[target_pos], dtype=np.float32)
+                    current_area = calc_polygon_area(current_xy)
+                    min_area = float(case["area_target"][target_pos]) * float(current_area)
+                    c_np = np.asarray(
+                        [[
+                            float(case["mach"][target_pos]),
+                            float(case["reynolds"][target_pos]),
+                            float(case["cl_target"][target_pos]),
+                            float(min_area),
+                        ]],
+                        dtype=np.float32,
+                    )
+                    geom_context_np = geometry_context_from_airfoils(current_xy[None, ...])
+                    c_scaled = build_condition_input(
+                        c_np,
+                        start_slices=np.asarray([slices[current_pos]], dtype=np.int64),
+                        target_slices=np.asarray([slices[target_pos]], dtype=np.int64),
+                        final_slices=np.asarray([slices[final_pos]], dtype=np.int64),
+                        geom_context_np=geom_context_np,
+                        geom_context_mean_std=geom_context_mean_std,
+                    )
+                    init_t = torch.from_numpy(current_xy[None, ...].astype(np.float32)).to(device)
+                    init_latent = bae_model.encode(init_t, z_ae_mode=True, scale_input=True)
+                    noise_x = torch.randn_like(init_latent)
+                    noise_alpha = torch.randn((1, 1), device=device)
+                    c_t = torch.from_numpy(c_scaled).to(device).float()
+                    gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent, T=sampler.T)
+                    gen_xy_t, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                    alpha_pred = denormalize_tensor_with_stats(alpha_scaled, AOAS_MEAN_STD).detach().cpu().numpy().astype(np.float32)
+                    current_xy = gen_xy_t.detach().cpu().numpy().astype(np.float32)[0]
+                    current_xy_r = renorm_airfoil(current_xy)
+                    if current_xy_r is not None:
+                        current_xy = np.asarray(current_xy_r, dtype=np.float32)
+                    alpha_pred_last = float(alpha_pred.reshape(-1)[0])
+                    current_pos = int(target_pos)
+                    chain_xy.append(current_xy.copy())
+                    chain_slices.append(int(slices[current_pos]))
+
+                final_generated_xy.append(current_xy.copy())
+                final_target_xy.append(np.asarray(airfoils[final_pos], dtype=np.float32))
+                final_init_xy.append(np.asarray(airfoils[init_pos], dtype=np.float32))
+                final_generated_alpha.append(alpha_pred_last)
+                final_target_alpha.append(float(case["alpha"][final_pos]))
+                final_case_nums.append(case_num)
+                final_generated_latents.append(encode_airfoils(bae_model, current_xy[None, ...], device=device)[0])
+                final_target_latents.append(encode_airfoils(bae_model, airfoils[final_pos:final_pos + 1], device=device)[0])
+                step_counts.append(len(chain_xy) - 1)
+                records.append(
+                    {
+                        "case_num": case_num,
+                        "chain_xy": [np.asarray(xy, dtype=np.float32) for xy in chain_xy],
+                        "chain_slices": [int(v) for v in chain_slices],
+                        "n_steps": int(len(chain_xy) - 1),
+                        "target_final_slice": int(slices[final_pos]),
+                        "target_final_xy": np.asarray(airfoils[final_pos], dtype=np.float32),
+                    }
+                )
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+
+    metrics, per_case_df, kept_idx, gen_xy_r, target_xy_r = summarize_generated_vs_target(
+        np.asarray(final_generated_xy, dtype=np.float32),
+        np.asarray(final_generated_latents, dtype=np.float32),
+        np.asarray(final_target_xy, dtype=np.float32),
+        np.asarray(final_target_latents, dtype=np.float32),
+        np.asarray(final_generated_alpha, dtype=np.float32).reshape(-1, 1),
+        np.asarray(final_target_alpha, dtype=np.float32).reshape(-1, 1),
+        case_nums_np=np.asarray(final_case_nums, dtype=np.int64),
+        metric_definition=f"multi-step rollout final vs target final ({strategy})",
+        extra_columns={"rollout_steps": np.asarray(step_counts, dtype=np.int64)},
+    )
+    metrics["strategy"] = str(strategy)
+    metrics["rollout_cases"] = int(len(rollout_cases))
+    metrics["rollout_steps_mean"] = float(np.mean(step_counts)) if step_counts else float("nan")
+    metrics["rollout_steps_median"] = float(np.median(step_counts)) if step_counts else float("nan")
+    metrics["rollout_steps_max"] = int(np.max(step_counts)) if step_counts else 0
+
+    return metrics, per_case_df, records, kept_idx, gen_xy_r, target_xy_r, np.asarray(final_init_xy, dtype=np.float32), np.asarray(final_target_alpha, dtype=np.float32).reshape(-1, 1), np.asarray(final_generated_alpha, dtype=np.float32).reshape(-1, 1)
 
 
 def evaluate_generation(
@@ -1863,6 +2378,62 @@ def main(prepared):
             index=False,
         )
 
+        rollout_summary = {}
+        rollout_cases = load_rollout_test_cases()
+        geom_context_train_stats = geometry_context_mean_std(geom_context_train_np)
+        rollout_root = ensure_dir(output_dir / "rollout")
+        for strategy in ROLLOUT_STRATEGIES:
+            set_seed(GENERATION_METRIC_SEED)
+            strategy_dir = ensure_dir(rollout_root / strategy)
+            strategy_metrics_dir = ensure_dir(strategy_dir / "metrics")
+            strategy_plots_dir = ensure_dir(strategy_dir / "plots")
+            (
+                rollout_metrics,
+                rollout_per_case_df,
+                rollout_records,
+                rollout_kept_idx,
+                rollout_gen_xy_r,
+                rollout_target_xy_r,
+                rollout_init_xy,
+                rollout_target_alpha,
+                rollout_pred_alpha,
+            ) = evaluate_rollout_strategy(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                rollout_cases=rollout_cases,
+                strategy=strategy,
+                geom_context_mean_std=geom_context_train_stats,
+                device=device,
+            )
+            rollout_per_case_df.to_csv(strategy_metrics_dir / "rollout_per_case_metrics.csv", index=False)
+            save_json(rollout_metrics, strategy_metrics_dir / "metrics_summary.json")
+            save_json(
+                format_metrics_for_readability(rollout_metrics),
+                strategy_metrics_dir / "metrics_summary_readable.json",
+            )
+            plot_rollout_true_vs_generated(
+                rollout_init_xy[rollout_kept_idx],
+                rollout_target_xy_r,
+                rollout_gen_xy_r,
+                rollout_target_alpha[rollout_kept_idx],
+                rollout_pred_alpha[rollout_kept_idx],
+                strategy_plots_dir,
+            )
+            kept_case_nums = set(int(v) for v in rollout_per_case_df["case_num"].dropna().tolist())
+            plot_records = [record for record in rollout_records if int(record["case_num"]) in kept_case_nums]
+            plot_rollout_step_chain(plot_records, strategy_plots_dir)
+            rollout_summary[strategy] = {
+                "metrics": rollout_metrics,
+                "history": {
+                    "metrics_summary_json": "metrics/metrics_summary.json",
+                    "metrics_summary_readable_json": "metrics/metrics_summary_readable.json",
+                    "rollout_per_case_metrics_csv": "metrics/rollout_per_case_metrics.csv",
+                    "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b.png",
+                    "step_chain_plot": "plots/bezier_model_b_step_chain.png",
+                },
+            }
+
         ae_summary = {
             "xy_recon_mse": ae_test_metrics["xy_recon_mse"],
             "xy_recon_mae": ae_test_metrics["xy_recon_mae"],
@@ -1912,6 +2483,7 @@ def main(prepared):
                 "test_noise_metrics_by_stage": stage_noise_metrics,
                 "generation_metrics": block_a_metrics,
                 "generation_metrics_by_stage": stage_generation_metrics,
+                "rollout_metrics": rollout_summary,
                 "plateau": ddm_plateau,
                 "history": {
                     "train_loss_csv": "csv/train_loss_ddm.csv",
@@ -1920,6 +2492,7 @@ def main(prepared):
                     "airfoil_statistics_per_sample_csv": "csv/block_a_airfoil_statistics_per_sample_a_new.csv",
                     "metric_snapshots_csv": "csv/ddm_metric_snapshots.csv" if snapshot_history else None,
                     "metric_snapshots_json": "ddm_metric_snapshots.json" if snapshot_history else None,
+                    "rollout_root": "rollout",
                 },
             },
         }

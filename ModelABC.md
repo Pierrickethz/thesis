@@ -1605,7 +1605,7 @@ Conceptually, the model now sees examples such as:
 
 and similarly from many other starting points along the same trajectory.
 
-In implementation terms, the current setup uses several fractions of the remaining path:
+In implementation terms, the first multi-horizon version used several fractions of the remaining path:
 
 - full remaining jump
 - half remaining jump
@@ -1613,15 +1613,54 @@ In implementation terms, the current setup uses several fractions of the remaini
 - eighth remaining jump
 - plus the local next step as a minimum fallback
 
-These are grouped into shared horizon buckets:
+This first version was useful because it showed a clean horizon ordering:
 
-- `horizon_full`
-- `horizon_long`
-- `horizon_medium`
-- `horizon_short`
-- `horizon_local`
+- long/full jumps were easiest
+- medium jumps were harder
+- short/local jumps were hardest
 
-So the model is no longer trained on just one special intermediate target definition. It is trained on a **family of jump sizes** inside one shared model.
+However, it also revealed that the very local regime can destabilize training if it is mixed too aggressively with larger jumps. In addition, the full jump is conceptually too close to Model A.
+
+Therefore the **current** `model_multi_step` setup was simplified:
+
+- `full` jump removed from training
+- random **one valid jump per start position**
+- only three active rollout/training scales kept:
+  - `medium`
+  - `short`
+  - `local`
+
+So the model is still shared and non-case-specific, but it is now biased toward the more relevant regime of **actual delta learning**, instead of learning too many A-like direct final jumps.
+
+### 14. Planned Rollout Comparison
+
+To evaluate whether the shared multi-step model can actually be used as an optimizer-like generator, the next comparison is no longer only one-step metrics. We now evaluate several rollout policies that all end at the final target but choose different jump sizes along the way.
+
+The rollout outputs are written under:
+
+- `my_code/intermediate_model/model_multi_step/outputs/frac100/rollout/long_st`
+- `my_code/intermediate_model/model_multi_step/outputs/frac100/rollout/medium_st`
+- `my_code/intermediate_model/model_multi_step/outputs/frac100/rollout/short_st`
+- `my_code/intermediate_model/model_multi_step/outputs/frac100/rollout/adapt_st`
+
+These policies mean:
+
+- `long_st`: always use the largest currently trained jump size
+- `medium_st`: use a medium jump size
+- `short_st`: use the small jump regime
+- `adapt_st`: start with larger jumps and switch to smaller jumps as the final slice is approached
+
+Each rollout directory stores the same type of outputs as the Model B evaluation:
+
+- `metrics/metrics_summary.json`
+- `metrics/metrics_summary_readable.json`
+- `plots/true_vs_generated_bezier_model_b.png`
+- `plots/bezier_model_b_step_chain.png`
+
+This gives us a much clearer answer to the actual question:
+
+- not just whether one delta prediction is good,
+- but whether repeated use of the model produces a sensible final rollout behavior.
 
 The conditioning idea stays the same in spirit:
 

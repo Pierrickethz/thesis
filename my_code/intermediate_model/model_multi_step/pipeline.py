@@ -133,34 +133,46 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
                     (half_pos, final_pos, "half_to_final"),
                 ]
         elif pair_mode == "multi_horizon":
-            fractions = tuple(float(v) for v in getattr(model, "MULTI_HORIZON_FRACTIONS", (1.0, 0.5, 0.25)))
+            fractions = tuple(float(v) for v in getattr(model, "MULTI_HORIZON_FRACTIONS", (0.5, 0.25, 0.125)))
+            use_random_one = bool(getattr(model, "MULTI_HORIZON_RANDOM_ONE_PER_START", True))
             stages = []
+            rng_case = np.random.default_rng(seed=int(case_num))
             for start_pos in range(init_pos, final_pos):
                 remaining = final_pos - start_pos
-                target_specs = []
+                candidates = []
                 for frac in fractions:
                     offset = max(1, int(round(remaining * frac)))
                     target_pos = min(final_pos, start_pos + offset)
                     if target_pos <= start_pos:
                         continue
-                    target_specs.append((target_pos, frac))
-                target_specs.append((min(final_pos, start_pos + 1), 0.0))
-                seen_targets = set()
-                for target_pos, frac in sorted(target_specs, key=lambda x: x[0]):
-                    if target_pos in seen_targets or target_pos <= start_pos:
-                        continue
-                    seen_targets.add(target_pos)
-                    if target_pos == final_pos:
-                        stage_name = "horizon_full"
-                    elif frac >= 0.75:
-                        stage_name = "horizon_long"
-                    elif frac >= 0.375:
+                    if frac >= 0.375:
                         stage_name = "horizon_medium"
                     elif frac >= 0.1875:
                         stage_name = "horizon_short"
                     else:
                         stage_name = "horizon_local"
-                    stages.append((start_pos, target_pos, stage_name))
+                    candidates.append((start_pos, target_pos, stage_name))
+                local_target = min(final_pos, start_pos + 1)
+                if local_target > start_pos:
+                    candidates.append((start_pos, local_target, "horizon_local"))
+
+                dedup = {}
+                for s_pos, t_pos, stage_name in candidates:
+                    dedup[(t_pos, stage_name)] = (s_pos, t_pos, stage_name)
+                candidates = sorted(dedup.values(), key=lambda x: (x[1], x[2]))
+                if not candidates:
+                    continue
+
+                if use_random_one:
+                    bucket_order = ["horizon_medium", "horizon_short", "horizon_local"]
+                    available = [c for c in candidates if c[2] in bucket_order]
+                    if not available:
+                        continue
+                    start_rng = np.random.default_rng(seed=int(rng_case.integers(0, 2**31 - 1) + start_pos))
+                    choice_idx = int(start_rng.integers(0, len(available)))
+                    stages.append(available[choice_idx])
+                else:
+                    stages.extend(candidates)
         else:
             stages = [(init_pos, final_pos, "init_to_final")]
 
