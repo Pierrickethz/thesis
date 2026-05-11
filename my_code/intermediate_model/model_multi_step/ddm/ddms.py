@@ -329,15 +329,17 @@ class DDM:
 
         self.unet.eval()
         try:
+            plot_images = kwargs.get("plot_images", 3)
+            modeled = kwargs.get("modeled", False)
+            batch = next(iter(dataloader_test))
+            batch_len = int(batch[0].shape[0])
             idx = kwargs.get("idx")
             if idx is None:
                 plot_seed = kwargs.get("plot_seed", 0)
                 np.random.seed(plot_seed)
-                idx = np.random.randint(0, len(dataloader_test))
-
-            plot_images = kwargs.get("plot_images", 3)
-            modeled = kwargs.get("modeled", False)
-            batch = next(iter(dataloader_test))
+                idx = np.random.randint(0, batch_len)
+            else:
+                idx = int(idx) % max(batch_len, 1)
             save_path_plots = os.path.join(save_dir_plots, f"epoch_{epoch}")
 
             with torch.no_grad():
