@@ -401,8 +401,10 @@ def plot_half_stage_examples(
     df_stage = stage_tables[stage_name]
     if df_stage is None or df_stage.empty:
         return
-
-        ranked = df_stage.sort_values("target_local_wiggle_score", ascending=False).head(n_examples)
+    rank_col = "target_local_wiggle_score" if "target_local_wiggle_score" in df_stage.columns else "target_global_waviness_score"
+    ranked = df_stage.sort_values(rank_col, ascending=False).head(n_examples)
+    if ranked.empty:
+        return
     nrows = len(ranked)
     ncols = 3 if generated_xy_np is not None else 2
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.8 * ncols, 2.4 * nrows), squeeze=False)
