@@ -205,7 +205,7 @@ UNET_CFG = {
     "time_emb_dim": 64,
     "upsampling_factor": 2,
     "kernel_size": 3,
-    "c_dim": 4,
+    "c_dim": 8,
     "c_dim_latent": 16,
     "c_net_hidden_layers": [16, 16],
     "c_net_activation": "GELU",
@@ -261,6 +261,51 @@ class Tee:
     def flush(self):
         for stream in self.streams:
             stream.flush()
+
+
+def build_trajectory_condition_features(
+    start_slices: np.ndarray | None,
+    target_slices: np.ndarray | None,
+    final_slices: np.ndarray | None,
+):
+    if start_slices is None or target_slices is None or final_slices is None:
+        return None
+    start_arr = np.asarray(start_slices, dtype=np.float32).reshape(-1)
+    target_arr = np.asarray(target_slices, dtype=np.float32).reshape(-1)
+    final_arr = np.asarray(final_slices, dtype=np.float32).reshape(-1)
+    if not (len(start_arr) == len(target_arr) == len(final_arr)):
+        raise ValueError("Trajectory conditioning arrays must have equal length.")
+    denom = np.maximum(final_arr, 1.0)
+    start_progress = start_arr / denom
+    target_progress = target_arr / denom
+    delta_progress = (target_arr - start_arr) / denom
+    remaining_progress = np.clip((final_arr - target_arr) / denom, 0.0, 1.0)
+    return np.stack(
+        [
+            start_progress,
+            target_progress,
+            delta_progress,
+            remaining_progress,
+        ],
+        axis=1,
+    ).astype(np.float32)
+
+
+def build_condition_input(
+    c_np: np.ndarray,
+    start_slices: np.ndarray | None = None,
+    target_slices: np.ndarray | None = None,
+    final_slices: np.ndarray | None = None,
+):
+    c_arr = np.asarray(c_np, dtype=np.float32)
+    base_scaled = normalize_with_stats(c_arr, PARAMS_MEAN_STD)
+    traj_features = build_trajectory_condition_features(start_slices, target_slices, final_slices)
+    if traj_features is None:
+        zeros = np.zeros((len(base_scaled), 4), dtype=np.float32)
+        traj_features = zeros
+    if len(traj_features) != len(base_scaled):
+        raise ValueError("Condition features and trajectory features must have equal batch length.")
+    return np.concatenate([base_scaled, traj_features], axis=1).astype(np.float32)
 
 def normalize_with_stats(x, mean_std) -> np.ndarray:
     mean, std = mean_std
@@ -347,8 +392,26 @@ def common_model_a_b_test_indices(case_nums_test_np):
     return indices, common_cases
 
 
-def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alpha_true_np,device: str,case_nums_np=None,):
-    c_scaled = normalize_with_stats(c_np, PARAMS_MEAN_STD)
+def evaluate_generation(
+    bae_model,
+    unet,
+    sampler,
+    init_xy_np,
+    target_xy_np,
+    c_np,
+    alpha_true_np,
+    device: str,
+    case_nums_np=None,
+    start_slices_np=None,
+    target_slices_np=None,
+    final_slices_np=None,
+):
+    c_scaled = build_condition_input(
+        c_np,
+        start_slices=start_slices_np,
+        target_slices=target_slices_np,
+        final_slices=final_slices_np,
+    )
 
     unet.eval()
     bae_model.eval()
@@ -908,10 +971,16 @@ def train_ddm(
     target_train_np: np.ndarray,
     c_train_np: np.ndarray,
     alpha_train_np: np.ndarray,
+    pair_start_slice_train_np: np.ndarray | None,
+    pair_target_slice_train_np: np.ndarray | None,
+    pair_final_slice_train_np: np.ndarray | None,
     init_test_np: np.ndarray,
     target_test_np: np.ndarray,
     c_test_np: np.ndarray,
     alpha_test_np: np.ndarray,
+    pair_start_slice_test_np: np.ndarray | None,
+    pair_target_slice_test_np: np.ndarray | None,
+    pair_final_slice_test_np: np.ndarray | None,
     device: str,
     case_nums_test_np: np.ndarray | None = None,
     pair_stage_test_np: np.ndarray | None = None,
@@ -937,14 +1006,28 @@ def train_ddm(
     dataset_train = TensorDataset(
         torch.from_numpy(latent_train.astype(np.float32)),
         torch.from_numpy(normalize_with_stats(np.asarray(alpha_train_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
-        torch.from_numpy(normalize_with_stats(np.asarray(c_train_np, dtype=np.float32), PARAMS_MEAN_STD)),
+        torch.from_numpy(
+            build_condition_input(
+                np.asarray(c_train_np, dtype=np.float32),
+                start_slices=pair_start_slice_train_np,
+                target_slices=pair_target_slice_train_np,
+                final_slices=pair_final_slice_train_np,
+            )
+        ),
         torch.from_numpy(latent_init_train.astype(np.float32)),
         torch.from_numpy(train_sample_weights_np.astype(np.float32)),
     )
     dataset_test = TensorDataset(
         torch.from_numpy(latent_test.astype(np.float32)),
         torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
-        torch.from_numpy(normalize_with_stats(np.asarray(c_test_np, dtype=np.float32), PARAMS_MEAN_STD)),
+        torch.from_numpy(
+            build_condition_input(
+                np.asarray(c_test_np, dtype=np.float32),
+                start_slices=pair_start_slice_test_np,
+                target_slices=pair_target_slice_test_np,
+                final_slices=pair_final_slice_test_np,
+            )
+        ),
         torch.from_numpy(latent_init_test.astype(np.float32)),
     )
 
@@ -988,7 +1071,14 @@ def train_ddm(
     dataset_test_eval = TensorDataset(
         torch.from_numpy(np.asarray(init_test_np, dtype=np.float32)),
         torch.from_numpy(np.asarray(target_test_np, dtype=np.float32)),
-        torch.from_numpy(normalize_with_stats(np.asarray(c_test_np, dtype=np.float32), PARAMS_MEAN_STD)),
+        torch.from_numpy(
+            build_condition_input(
+                np.asarray(c_test_np, dtype=np.float32),
+                start_slices=pair_start_slice_test_np,
+                target_slices=pair_target_slice_test_np,
+                final_slices=pair_final_slice_test_np,
+            )
+        ),
         torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
         torch.from_numpy(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1)),
     )
@@ -1001,7 +1091,14 @@ def train_ddm(
             TensorDataset(
                 torch.from_numpy(np.asarray(init_test_np[indices_np], dtype=np.float32)),
                 torch.from_numpy(np.asarray(target_test_np[indices_np], dtype=np.float32)),
-                torch.from_numpy(normalize_with_stats(np.asarray(c_test_np[indices_np], dtype=np.float32), PARAMS_MEAN_STD)),
+                torch.from_numpy(
+                    build_condition_input(
+                        np.asarray(c_test_np[indices_np], dtype=np.float32),
+                        start_slices=None if pair_start_slice_test_np is None else np.asarray(pair_start_slice_test_np, dtype=np.int64)[indices_np],
+                        target_slices=None if pair_target_slice_test_np is None else np.asarray(pair_target_slice_test_np, dtype=np.int64)[indices_np],
+                        final_slices=None if pair_final_slice_test_np is None else np.asarray(pair_final_slice_test_np, dtype=np.int64)[indices_np],
+                    )
+                ),
                 torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np[indices_np], dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
                 torch.from_numpy(np.asarray(alpha_test_np[indices_np], dtype=np.float32).reshape(-1, 1)),
             ),
@@ -1047,6 +1144,9 @@ def train_ddm(
             alpha_true_np=alpha_test_np[eval_case_indices],
             device=device,
             case_nums_np=eval_case_nums,
+            start_slices_np=None if pair_start_slice_test_np is None else np.asarray(pair_start_slice_test_np, dtype=np.int64)[eval_case_indices],
+            target_slices_np=None if pair_target_slice_test_np is None else np.asarray(pair_target_slice_test_np, dtype=np.int64)[eval_case_indices],
+            final_slices_np=None if pair_final_slice_test_np is None else np.asarray(pair_final_slice_test_np, dtype=np.int64)[eval_case_indices],
         )
         row = {
             "epoch": int(epoch),
@@ -1102,6 +1202,9 @@ def train_ddm(
                     alpha_true_np=alpha_test_np[stage_indices],
                     device=device,
                     case_nums_np=None,
+                    start_slices_np=None if pair_start_slice_test_np is None else np.asarray(pair_start_slice_test_np, dtype=np.int64)[stage_indices],
+                    target_slices_np=None if pair_target_slice_test_np is None else np.asarray(pair_target_slice_test_np, dtype=np.int64)[stage_indices],
+                    final_slices_np=None if pair_final_slice_test_np is None else np.asarray(pair_final_slice_test_np, dtype=np.int64)[stage_indices],
                 )
                 stage_key = str(stage_name)
                 row[f"{stage_key}_n"] = int(len(stage_indices))
@@ -1152,10 +1255,16 @@ def train_or_load_ddm(
     target_train_np: np.ndarray,
     c_train_np: np.ndarray,
     alpha_train_np: np.ndarray,
+    pair_start_slice_train_np: np.ndarray | None,
+    pair_target_slice_train_np: np.ndarray | None,
+    pair_final_slice_train_np: np.ndarray | None,
     init_test_np: np.ndarray,
     target_test_np: np.ndarray,
     c_test_np: np.ndarray,
     alpha_test_np: np.ndarray,
+    pair_start_slice_test_np: np.ndarray | None,
+    pair_target_slice_test_np: np.ndarray | None,
+    pair_final_slice_test_np: np.ndarray | None,
     device: str,
     ae_loaded_from_checkpoint: bool,
     case_nums_test_np: np.ndarray | None = None,
@@ -1183,18 +1292,24 @@ def train_or_load_ddm(
         bae_model=bae_model,
         init_train_np=init_train_np,
         target_train_np=target_train_np,
-            c_train_np=c_train_np,
-            alpha_train_np=alpha_train_np,
-            init_test_np=init_test_np,
-            target_test_np=target_test_np,
-            c_test_np=c_test_np,
-            alpha_test_np=alpha_test_np,
-            device=device,
-            case_nums_test_np=case_nums_test_np,
-            pair_stage_test_np=pair_stage_test_np,
-            metrics_dir=metrics_dir,
-            csv_dir=csv_dir,
-        )
+        c_train_np=c_train_np,
+        alpha_train_np=alpha_train_np,
+        pair_start_slice_train_np=pair_start_slice_train_np,
+        pair_target_slice_train_np=pair_target_slice_train_np,
+        pair_final_slice_train_np=pair_final_slice_train_np,
+        init_test_np=init_test_np,
+        target_test_np=target_test_np,
+        c_test_np=c_test_np,
+        alpha_test_np=alpha_test_np,
+        pair_start_slice_test_np=pair_start_slice_test_np,
+        pair_target_slice_test_np=pair_target_slice_test_np,
+        pair_final_slice_test_np=pair_final_slice_test_np,
+        device=device,
+        case_nums_test_np=case_nums_test_np,
+        pair_stage_test_np=pair_stage_test_np,
+        metrics_dir=metrics_dir,
+        csv_dir=csv_dir,
+    )
     torch.save(unet.state_dict(), DDM_STATE_PATH)
     torch.save(ddm_stats, DDM_STATS_PATH)
     return unet, sampler, ddm_stats, False
@@ -1393,11 +1508,22 @@ def main(prepared):
             recovered_alpha = _recover_alpha_arrays_from_data_dir()
 
         #only train with the fraction (100, 75, 50, 25)%
-        init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
+        (
+            init_airfoils_train_np,
+            target_airfoils_train_np,
+            c_train_np,
+            alpha_train_np,
+            pair_start_slice_train_np,
+            pair_target_slice_train_np,
+            pair_final_slice_train_np,
+        ) = subset_fraction(
             _prepared_get(prepared, "init_airfoils_train_np"),
             _prepared_get(prepared, "target_airfoils_train_np"),
             _prepared_get(prepared, "c_train_np"),
             _prepared_get(recovered_alpha or prepared, "alpha_train_np", "aoa_train_np"),
+            _prepared_get(prepared, "pair_start_slice_train_np"),
+            _prepared_get(prepared, "pair_target_slice_train_np"),
+            _prepared_get(prepared, "pair_final_slice_train_np"),
         )
         all_airfoils_train_np = _prepared_get(prepared, "all_airfoils_train_np")
         all_airfoils_test_np = _prepared_get(prepared, "all_airfoils_test_np")
@@ -1424,10 +1550,16 @@ def main(prepared):
             target_train_np=target_airfoils_train_np,
             c_train_np=c_train_np,
             alpha_train_np=alpha_train_np,
+            pair_start_slice_train_np=pair_start_slice_train_np,
+            pair_target_slice_train_np=pair_target_slice_train_np,
+            pair_final_slice_train_np=pair_final_slice_train_np,
             init_test_np=init_airfoils_test_np,
             target_test_np=target_airfoils_test_np,
             c_test_np=c_test_np,
             alpha_test_np=alpha_test_np,
+            pair_start_slice_test_np=prepared.get("pair_start_slice_test_np"),
+            pair_target_slice_test_np=prepared.get("pair_target_slice_test_np"),
+            pair_final_slice_test_np=prepared.get("pair_final_slice_test_np"),
             device=device,
             ae_loaded_from_checkpoint=ae_loaded_from_checkpoint,
             case_nums_test_np=_prepared_get(prepared, "case_nums_test_np"),
@@ -1437,7 +1569,12 @@ def main(prepared):
         )
 
         #scale the conditions for the test set
-        c_test_scaled_np = normalize_with_stats(np.asarray(c_test_np, dtype=np.float32), PARAMS_MEAN_STD)
+        c_test_scaled_np = build_condition_input(
+            np.asarray(c_test_np, dtype=np.float32),
+            start_slices=prepared.get("pair_start_slice_test_np"),
+            target_slices=prepared.get("pair_target_slice_test_np"),
+            final_slices=prepared.get("pair_final_slice_test_np"),
+        )
         alpha_test_scaled_np = normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32), AOAS_MEAN_STD)
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
@@ -1601,6 +1738,9 @@ def main(prepared):
                     alpha_true_np=alpha_test_np[stage_indices],
                     device=device,
                     case_nums_np=None,
+                    start_slices_np=np.asarray(prepared.get("pair_start_slice_test_np"), dtype=np.int64)[stage_indices],
+                    target_slices_np=np.asarray(prepared.get("pair_target_slice_test_np"), dtype=np.int64)[stage_indices],
+                    final_slices_np=np.asarray(prepared.get("pair_final_slice_test_np"), dtype=np.int64)[stage_indices],
                 )
                 stage_noise_metrics[str(stage_name)] = {
                     "n_test": int(len(stage_indices)),
@@ -1637,6 +1777,9 @@ def main(prepared):
             alpha_true_np=alpha_test_np[generation_case_indices],
             device=device,
             case_nums_np=generation_case_nums,
+            start_slices_np=None if prepared.get("pair_start_slice_test_np") is None else np.asarray(prepared.get("pair_start_slice_test_np"), dtype=np.int64)[generation_case_indices],
+            target_slices_np=None if prepared.get("pair_target_slice_test_np") is None else np.asarray(prepared.get("pair_target_slice_test_np"), dtype=np.int64)[generation_case_indices],
+            final_slices_np=None if prepared.get("pair_final_slice_test_np") is None else np.asarray(prepared.get("pair_final_slice_test_np"), dtype=np.int64)[generation_case_indices],
         )
         block_a_metrics["sample_source"] = generation_sample_source
         block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)

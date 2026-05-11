@@ -80,6 +80,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     pair_stage = []
     pair_start_slice = []
     pair_target_slice = []
+    pair_final_slice = []
 
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num").reset_index(drop=True)
@@ -113,6 +114,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
             pair_stage.append(stage_name)
             pair_start_slice.append(int(start_row["slice_num"]))
             pair_target_slice.append(int(target_row["slice_num"]))
+            pair_final_slice.append(int(case_df.iloc[final_pos]["slice_num"]))
 
     if not pair_start_idx:
         raise RuntimeError(f"No Model A pairs found in split '{split_name}'.")
@@ -135,6 +137,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
         "pair_stage": np.asarray(pair_stage, dtype=object),
         "pair_start_slice": np.asarray(pair_start_slice, dtype=np.int64),
         "pair_target_slice": np.asarray(pair_target_slice, dtype=np.int64),
+        "pair_final_slice": np.asarray(pair_final_slice, dtype=np.int64),
         "pair_mode": str(pair_mode),
         "num_pairs": int(len(start_idx)),
     }
@@ -190,6 +193,9 @@ def prepare_data_a():
         "pair_target_slice_train_np": train_pairs["pair_target_slice"],
         "pair_target_slice_val_np": val_pairs["pair_target_slice"],
         "pair_target_slice_test_np": test_pairs["pair_target_slice"],
+        "pair_final_slice_train_np": train_pairs["pair_final_slice"],
+        "pair_final_slice_val_np": val_pairs["pair_final_slice"],
+        "pair_final_slice_test_np": test_pairs["pair_final_slice"],
         "pair_mode": train_pairs["pair_mode"],
     }
 

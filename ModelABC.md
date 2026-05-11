@@ -1194,6 +1194,47 @@ This means:
 
 This supports the interpretation that the optimizer trajectory is not simply a smooth interpolation from initial to final. Instead, the first intermediate optimizer state often contains more local structure, and only later does the trajectory relax again toward a smoother final geometry.
 
+### 6b. Corrected Local-Wiggle Analysis
+
+The first waviness analysis was still somewhat dominated by global curvature and large-scale bending. Visually, however, the most striking difference was not only global curvature, but the clearly more local ripple-like structure in many true `half` states.
+
+Therefore the analysis was refined by adding explicitly more local measures:
+
+- `local_residual_rms`
+- `local_residual_p95`
+- `highfreq_energy`
+- and a combined `local_wiggle_score`
+
+This gave a more faithful picture of what was visible in the plots.
+
+For `half_to_final` targets, the local wiggle level was:
+
+- `target_local_wiggle_score_mean = 20.88`
+- `target_upper_local_residual_rms_mean = 0.02035`
+- `target_lower_local_residual_rms_mean = 0.02034`
+- `target_upper_local_residual_p95_mean = 0.04085`
+- `target_lower_local_residual_p95_mean = 0.04077`
+- `target_upper_highfreq_energy_mean = 0.00537`
+- `target_lower_highfreq_energy_mean = 0.00537`
+
+For `init_to_half` targets, the local wiggle level was higher:
+
+- `target_local_wiggle_score_mean = 22.15`
+- `target_upper_local_residual_rms_mean = 0.02160`
+- `target_lower_local_residual_rms_mean = 0.02154`
+- `target_upper_local_residual_p95_mean = 0.04297`
+- `target_lower_local_residual_p95_mean = 0.04290`
+- `target_upper_highfreq_energy_mean = 0.00581`
+- `target_lower_highfreq_energy_mean = 0.00582`
+
+So the local analysis confirmed the same directional conclusion as the earlier global analysis, but in a way that matched the qualitative plots much better:
+
+- `init_to_half` is not only globally harder
+- it is also locally more wiggly
+- the true intermediate optimizer states contain more short-scale structure than the later `half_to_final` targets
+
+This was important because it aligned the metrics with the actual visual impression from the examples.
+
 ### 7. What the DDM Does with These Wavy Targets
 
 The waviness analysis also showed that the DDM does not simply “oversmooth away” these difficult intermediate targets.
@@ -1213,6 +1254,24 @@ So the model is not just failing by producing shapes that are too smooth. Instea
 - too much waviness in the wrong places
 - too much thickness variation
 - and worse latent and AoA alignment
+
+The corrected local analysis sharpened this point further.
+
+For `half_to_final`:
+
+- `generated_local_wiggle_score_mean = 22.04`
+- vs. `target_local_wiggle_score_mean = 20.88`
+
+For `init_to_half`:
+
+- `generated_local_wiggle_score_mean = 23.37`
+- vs. `target_local_wiggle_score_mean = 22.15`
+
+So the generated shapes are not simply too smooth. In both stages, and especially for `init_to_half`, the DDM tends to produce the wrong local oscillation pattern:
+
+- not smooth enough in the right way
+- not wiggly in the same places as the optimizer target
+- and generally with excess local structure compared with the true target
 
 This is an important nuance:
 
