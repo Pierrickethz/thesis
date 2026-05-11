@@ -343,11 +343,21 @@ class DDM:
             with torch.no_grad():
                 cond = batch[2][idx].unsqueeze(0).to(device).float()
                 x_init = batch[3][idx].unsqueeze(0).to(device)
-                cond_raw = denormalize_array(cond.cpu().numpy(), self.params_mean_std)
+                cond_np = cond.cpu().numpy()
+                phys_dim = len(np.asarray(self.params_mean_std[0], dtype=np.float32))
+                cond_phys = cond_np[:, :phys_dim]
+                cond_raw = denormalize_array(cond_phys, self.params_mean_std)
                 print(
                     f"Parameters: Mach = {cond_raw[0,0]:.2f}, Re = {cond_raw[0,1]:.2f}, "
                     f"Cl = {cond_raw[0,2]:.2f}, Area = {cond_raw[0,3]:.2f}"
                 )
+                if cond_np.shape[1] > phys_dim:
+                    traj = cond_np[0, phys_dim:]
+                    print(
+                        "Trajectory conditioning: "
+                        f"start_prog = {traj[0]:.3f}, target_prog = {traj[1]:.3f}, "
+                        f"delta_prog = {traj[2]:.3f}, remaining_prog = {traj[3]:.3f}"
+                    )
                 sample_plot_image(
                     self.unet,
                     epoch,

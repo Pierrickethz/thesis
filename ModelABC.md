@@ -1311,3 +1311,60 @@ So yes, it is reasonable to believe that the difficult optimizer intermediate st
 - stage-aware modeling
 - richer conditioning for transition type
 - or alternative intermediate targets if the true optimizer half-step is too irregular for a stable first curriculum
+
+### 10. Generalized Progress Conditioning
+
+The next implementation step was therefore to add explicit trajectory-progress information to `model_on_step_new`. However, this was deliberately not formulated as a narrow one-hot encoding only for:
+
+- `init_to_half`
+- `half_to_final`
+
+That would have been too specific to the current two-stage curriculum and would not generalize well once the trajectory is split into finer segments.
+
+Instead, the new conditioning was defined as a **general progress embedding** based on the optimizer slice positions of each pair. For every pair, the model now receives four additional normalized trajectory descriptors:
+
+- `start_progress = start_slice / final_slice`
+- `target_progress = target_slice / final_slice`
+- `delta_progress = (target_slice - start_slice) / final_slice`
+- `remaining_progress = (final_slice - target_slice) / final_slice`
+
+These features are concatenated to the existing 4 physical condition values:
+
+- Mach
+- Reynolds
+- target lift coefficient
+- minimum allowed area
+
+So the condition dimensionality changes from:
+
+- `c_dim = 4`
+
+to:
+
+- `c_dim = 8`
+
+This is conceptually more useful than a hard stage flag, because it remains meaningful for later curriculum extensions such as:
+
+- `init -> half`
+- `half -> final`
+- `quarter -> half`
+- `half -> three-quarter`
+- or eventually very small local delta segments
+
+In other words, the model is no longer told only **which discrete curriculum stage** it is in. It is also told:
+
+- where the transition starts along the trajectory
+- where it should land
+- how large the transition is relative to the full run
+- and how much of the trajectory is still left afterward
+
+This is intended to make the DDM more trajectory-aware in a way that can scale naturally from global jumps to much smaller local optimizer updates.
+
+Practically, this means the current experiment after the corrected local-wiggle analysis is:
+
+- keep the same `init_half_half_final` curriculum
+- keep the same AE
+- keep the same DDM backbone
+- but augment the condition input with explicit normalized progress information
+
+Since the U-Net condition dimensionality changes, old DDM checkpoints are not compatible with this version and the DDM must be retrained from scratch for a fair evaluation.
