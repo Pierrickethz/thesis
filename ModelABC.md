@@ -1478,3 +1478,162 @@ This remains a **single shared model**, not a stage-specific or case-specific mo
 - and what geometric state it is currently departing from
 
 The hope is that this richer but still general conditioning will especially help the difficult `init_to_half` transitions, where progress alone was not informative enough.
+
+### 11b. Result of Geometry-Aware Conditioning
+
+The geometry-aware conditioning experiment again produced a mixed outcome rather than a full breakthrough.
+
+Overall, the model changed only slightly compared with the progress-aware version:
+
+- `xy_mse = 6.54e-05` (vs. `6.66e-05`)
+- `shape_mse = 1.43e-03` (vs. `1.42e-03`)
+- `latent_mse = 2.25e-02` (vs. `2.26e-02`)
+- `aoa_mae = 0.625` (vs. `0.607`)
+
+So the total result remained roughly sideways.
+
+At stage level, the pattern again split:
+
+For `half_to_final`:
+
+- `xy_mse = 4.39e-05` (improved from `4.70e-05`)
+- `latent_mse = 7.14e-03` (slightly worse than `6.78e-03`)
+- `aoa_mae = 0.493` (slightly worse than `0.468`)
+
+For `init_to_half`:
+
+- `xy_mse = 9.49e-05` (slightly worse than `9.28e-05`)
+- `latent_mse = 3.85e-02` (slightly better than `3.87e-02`)
+- `aoa_mae = 0.804` (slightly worse than `0.791`)
+
+So geometry-aware conditioning did not solve the main bottleneck either.
+
+However, it still revealed something useful:
+
+- the generated `init_to_half` shapes became a bit less excessively wiggly than in the previous progress-aware run
+
+Specifically, for `init_to_half`:
+
+- `generated_local_wiggle_score_mean = 23.93` (down from `24.30`)
+- `generated_global_waviness_score_mean = 452.72` (down from `460.48`)
+
+This suggests that start-state geometry descriptors are directionally meaningful, but the effect is too weak to fix the central learning problem.
+
+### 11c. What Was Learned from Geometry-Aware Conditioning
+
+The geometry-aware experiment therefore led to an important conceptual conclusion.
+
+The failure is likely not just that the model lacks enough context. It may also be that the current **two-stage curriculum itself is too specific**.
+
+The current setup only teaches two kinds of transitions:
+
+- `init -> half`
+- `half -> final`
+
+But these are still relatively special macro-transitions, not general local optimizer deltas.
+
+This raises a serious concern:
+
+- the model may be learning how to move between two particular coarse trajectory phases
+- instead of learning a broadly reusable delta law across many step sizes
+
+In other words, the latent behavior required for:
+
+- `init -> half`
+
+does not necessarily resemble the latent behavior required for:
+
+- true small local optimizer steps
+
+So while the two-stage curriculum was very useful diagnostically, it may not be the best long-term training logic if the goal is a general step model.
+
+### 12. New Direction: Multi-Horizon Shared Delta Model
+
+The next direction is therefore to move away from the special two-step curriculum as the main learning setup and instead train a **single shared model on multiple jump sizes**.
+
+The core idea is:
+
+- keep one common DDM
+- keep general conditioning
+- but expose the model to many horizon lengths instead of only one coarse split
+
+Conceptually, this means training on a mixture such as:
+
+- short jumps
+- medium jumps
+- long jumps
+
+rather than only:
+
+- `init -> half`
+- `half -> final`
+
+This should be closer to the actual goal:
+
+- learn a general optimizer-delta model
+- not a model specialized to one particular intermediate state definition
+
+The rationale for this new direction is:
+
+- the two-step curriculum was excellent for diagnosing the problem
+- it revealed that early optimizer states are structurally harder and locally wigglier
+- progress-conditioning helped only partly
+- geometry-aware conditioning helped only weakly
+- therefore the next bottleneck may be the **choice of training horizons itself**
+
+So the next planned experiment is to build a **multi-horizon Model B** in which different jump sizes are learned jointly, while keeping the model shared and non-case-specific.
+
+### 13. Concrete Multi-Horizon Training Logic
+
+This new direction is implemented in the renamed branch:
+
+- `my_code/intermediate_model/model_multi_step`
+
+The key change is that the dataset no longer provides only one or two special transitions such as:
+
+- `init -> half`
+- `half -> final`
+
+Instead, for each valid current trajectory position `z_t`, several future targets are generated from the remaining path to the final state.
+
+Conceptually, the model now sees examples such as:
+
+- `z_2 + c_final -> z_10`
+- `z_2 + c_final -> z_6`
+- `z_2 + c_final -> z_4`
+- `z_2 + c_final -> z_3`
+
+and similarly from many other starting points along the same trajectory.
+
+In implementation terms, the current setup uses several fractions of the remaining path:
+
+- full remaining jump
+- half remaining jump
+- quarter remaining jump
+- eighth remaining jump
+- plus the local next step as a minimum fallback
+
+These are grouped into shared horizon buckets:
+
+- `horizon_full`
+- `horizon_long`
+- `horizon_medium`
+- `horizon_short`
+- `horizon_local`
+
+So the model is no longer trained on just one special intermediate target definition. It is trained on a **family of jump sizes** inside one shared model.
+
+The conditioning idea stays the same in spirit:
+
+- current state `z_t`
+- physical target conditions
+- normalized trajectory progress
+- and the geometry-aware start-state descriptors
+
+This should be a better bridge between:
+
+- global A-like jumps
+- medium optimizer transitions
+- and eventually very small local step prediction
+
+The main reason for this redesign is that the previous two-step setup was valuable as a diagnostic tool, but likely too specific as the actual training logic for a general delta model.
