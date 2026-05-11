@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+
+try:
+    if __package__:
+        from . import model
+        from . import pipeline
+        from .metrics import split_upper_lower, renorm_airfoil
+    else:
+        raise ImportError
+except Exception:
+    import sys
+
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    import model
+    import pipeline
+    from metrics import split_upper_lower, renorm_airfoil
+
+
+DEFAULT_FRACTION = 100
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_json(obj, path: Path) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
+
+def resolve_device() -> str:
+    if model.DEVICE == "cpu":
+        return "cpu"
+    if model.DEVICE == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Requested cuda, but CUDA is not available.")
+        return "cuda"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def resolve_output_dir(fraction: int, output_dir: Path | None) -> Path:
+    if output_dir is not None:
+        return ensure_dir(output_dir)
+    return ensure_dir(pipeline.output_root_a / f"frac{fraction}" / "waviness_analysis")
+
+
+def _normalized_xy(points_xy: np.ndarray) -> np.ndarray | None:
+    pts = renorm_airfoil(points_xy)
+    if pts is None:
+        return None
+    return np.asarray(pts, dtype=np.float32)
+
+
+def _waviness_metrics(points_xy: np.ndarray) -> dict[str, float] | None:
+    pts = _normalized_xy(points_xy)
+    if pts is None:
+        return None
+    split = split_upper_lower(pts, n_grid=240)
+    if split is None:
+        return None
+
+    x, y_upper, y_lower = split
+    dx = float(np.mean(np.diff(x)))
+    if not np.isfinite(dx) or dx <= 1e-8:
+        return None
+
+    def _side_metrics(y: np.ndarray, label: str) -> dict[str, float]:
+        slope = np.gradient(y, x)
+        curvature = np.gradient(slope, x)
+        smooth = np.convolve(y, np.ones(9, dtype=np.float32) / 9.0, mode="same")
+        residual = y - smooth
+        sign_changes = int(np.sum(np.diff(np.signbit(curvature)) != 0))
+        return {
+            f"{label}_slope_tv": float(np.sum(np.abs(np.diff(slope)))),
+            f"{label}_curvature_abs_mean": float(np.mean(np.abs(curvature))),
+            f"{label}_curvature_abs_p95": float(np.percentile(np.abs(curvature), 95)),
+            f"{label}_curvature_sign_changes": sign_changes,
+            f"{label}_smooth_residual_rms": float(np.sqrt(np.mean(residual ** 2))),
+            f"{label}_highfreq_energy": float(np.mean(np.diff(y, n=2) ** 2)),
+        }
+
+    out = {}
+    out.update(_side_metrics(y_upper, "upper"))
+    out.update(_side_metrics(y_lower, "lower"))
+    out["thickness_std"] = float(np.std(y_upper - y_lower))
+    out["camber_std"] = float(np.std(0.5 * (y_upper + y_lower)))
+    out["global_waviness_score"] = float(
+        0.5 * (out["upper_curvature_abs_mean"] + out["lower_curvature_abs_mean"])
+        + 2.0 * (out["upper_smooth_residual_rms"] + out["lower_smooth_residual_rms"])
+    )
+    return out
+
+
+def _device_batch_generate(
+    bae_model,
+    unet,
+    sampler,
+    init_xy_np: np.ndarray,
+    c_np: np.ndarray,
+    alpha_true_np: np.ndarray,
+    device: str,
+) -> np.ndarray:
+    c_scaled = model.normalize_with_stats(c_np, model.PARAMS_MEAN_STD)
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        init_t = torch.from_numpy(np.asarray(init_xy_np, dtype=np.float32)).to(device)
+        c_t = torch.from_numpy(np.asarray(c_scaled, dtype=np.float32)).to(device)
+        alpha_t = torch.from_numpy(np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)).to(device)
+        init_latent = bae_model.encode(init_t, z_ae_mode=True, scale_input=True)
+        noise_x = torch.randn_like(init_latent)
+        noise_alpha = torch.randn_like(alpha_t)
+        gen_latent, _ = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent, T=sampler.T)
+        gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+    return gen_xy.detach().cpu().numpy().astype(np.float32)
+
+
+def load_models(device: str):
+    bae_model = model.build_ae().to(device)
+    if not model.AE_STATE_PATH.exists():
+        raise FileNotFoundError(f"AE checkpoint not found: {model.AE_STATE_PATH}")
+    bae_model.load_state_dict(torch.load(model.AE_STATE_PATH, map_location=device, weights_only=False))
+    bae_model.eval()
+
+    unet = model.build_unet().to(device)
+    if not model.DDM_STATE_PATH.exists():
+        raise FileNotFoundError(f"DDM checkpoint not found: {model.DDM_STATE_PATH}")
+    unet.load_state_dict(torch.load(model.DDM_STATE_PATH, map_location=device, weights_only=False))
+    unet.eval()
+
+    sampler = model.build_sampler()
+    return bae_model, unet, sampler
+
+
+def build_stage_dataframe(prepared: dict, stage_key: str, generated_xy_np: np.ndarray | None = None) -> pd.DataFrame:
+    pair_stage = np.asarray(prepared["pair_stage_test_np"], dtype=object)
+    mask = (pair_stage == stage_key)
+    indices = np.where(mask)[0].astype(np.int64)
+    if len(indices) == 0:
+        return pd.DataFrame()
+
+    rows = []
+    target_xy = np.asarray(prepared["target_airfoils_test_np"], dtype=np.float32)[indices]
+    init_xy = np.asarray(prepared["init_airfoils_test_np"], dtype=np.float32)[indices]
+    case_nums = np.asarray(prepared["case_nums_test_np"], dtype=np.int64)[indices]
+    start_slices = np.asarray(prepared["pair_start_slice_test_np"], dtype=np.int64)[indices]
+    target_slices = np.asarray(prepared["pair_target_slice_test_np"], dtype=np.int64)[indices]
+
+    for local_i, global_i in enumerate(indices):
+        target_metrics = _waviness_metrics(target_xy[local_i])
+        init_metrics = _waviness_metrics(init_xy[local_i])
+        if target_metrics is None or init_metrics is None:
+            continue
+        row = {
+            "pair_stage": str(stage_key),
+            "pair_index": int(global_i),
+            "case_num": int(case_nums[local_i]),
+            "start_slice": int(start_slices[local_i]),
+            "target_slice": int(target_slices[local_i]),
+        }
+        row.update({f"target_{k}": v for k, v in target_metrics.items()})
+        row.update({f"init_{k}": v for k, v in init_metrics.items()})
+        row["target_minus_init_global_waviness"] = float(
+            target_metrics["global_waviness_score"] - init_metrics["global_waviness_score"]
+        )
+        if generated_xy_np is not None:
+            gen_metrics = _waviness_metrics(generated_xy_np[global_i])
+            if gen_metrics is not None:
+                row.update({f"generated_{k}": v for k, v in gen_metrics.items()})
+                row["generated_minus_target_global_waviness"] = float(
+                    gen_metrics["global_waviness_score"] - target_metrics["global_waviness_score"]
+                )
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def summarize_stage(df: pd.DataFrame, prefix: str) -> dict[str, float]:
+    cols = [c for c in df.columns if c.startswith(prefix)]
+    out = {"n": int(len(df))}
+    for col in cols:
+        series = pd.to_numeric(df[col], errors="coerce")
+        out[f"{col}_mean"] = float(series.mean())
+        out[f"{col}_median"] = float(series.median())
+    return out
+
+
+def plot_stage_hist(df: pd.DataFrame, out_path: Path) -> None:
+    metric = "target_global_waviness_score"
+    if metric not in df.columns or df.empty:
+        return
+    stages = [s for s in df["pair_stage"].drop_duplicates().tolist() if s]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for stage in stages:
+        vals = pd.to_numeric(df.loc[df["pair_stage"] == stage, metric], errors="coerce").dropna().to_numpy()
+        if len(vals) == 0:
+            continue
+        ax.hist(vals, bins=20, alpha=0.5, label=stage)
+    ax.set_title("Target waviness by stage")
+    ax.set_xlabel("global_waviness_score")
+    ax.set_ylabel("count")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+
+
+def write_report(out_path: Path, summaries: dict[str, dict], stage_tables: dict[str, pd.DataFrame]) -> None:
+    lines = ["# Stage Waviness Analysis", ""]
+    for stage_name, summary in summaries.items():
+        lines.append(f"## {stage_name}")
+        lines.append("")
+        for key, value in summary.items():
+            lines.append(f"- {key}: {value}")
+        lines.append("")
+        table = stage_tables.get(stage_name)
+        if table is not None and not table.empty:
+            cols = [c for c in [
+                "case_num",
+                "start_slice",
+                "target_slice",
+                "target_global_waviness_score",
+                "init_global_waviness_score",
+                "target_minus_init_global_waviness",
+                "generated_global_waviness_score",
+                "generated_minus_target_global_waviness",
+            ] if c in table.columns]
+            if cols:
+                top = table.sort_values("target_global_waviness_score", ascending=False).head(10)[cols]
+                lines.append(top.to_markdown(index=False))
+                lines.append("")
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Checkpoint-based stage waviness analysis for model_on_step_new.")
+    parser.add_argument("--fraction", type=int, default=DEFAULT_FRACTION)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--skip-generation", action="store_true", help="Only analyze target/init waviness, skip DDM generation.")
+    args = parser.parse_args()
+
+    model.set_seed(model.SEED)
+    device = resolve_device()
+    output_dir = resolve_output_dir(args.fraction, args.output_dir)
+    prepared = pipeline.prepare_data_a()
+
+    generated_xy_np = None
+    if not args.skip_generation:
+        bae_model, unet, sampler = load_models(device)
+        generated_xy_np = _device_batch_generate(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            init_xy_np=np.asarray(prepared["init_airfoils_test_np"], dtype=np.float32),
+            c_np=np.asarray(prepared["c_test_np"], dtype=np.float32),
+            alpha_true_np=np.asarray(prepared["alpha_test_np"], dtype=np.float32),
+            device=device,
+        )
+
+    stage_names = sorted(np.unique(np.asarray(prepared["pair_stage_test_np"], dtype=object)).tolist())
+    stage_tables = {}
+    summaries = {}
+    all_rows = []
+    for stage_name in stage_names:
+        df_stage = build_stage_dataframe(prepared, stage_name, generated_xy_np=generated_xy_np)
+        stage_tables[stage_name] = df_stage
+        summary = summarize_stage(df_stage, "target_")
+        if any(c.startswith("generated_") for c in df_stage.columns):
+            summary.update(summarize_stage(df_stage, "generated_"))
+        summaries[stage_name] = summary
+        if not df_stage.empty:
+            all_rows.append(df_stage)
+            df_stage.to_csv(output_dir / f"waviness_{stage_name}.csv", index=False)
+
+    all_df = pd.concat(all_rows, ignore_index=True) if all_rows else pd.DataFrame()
+    if not all_df.empty:
+        all_df.to_csv(output_dir / "waviness_all_stages.csv", index=False)
+        plot_stage_hist(all_df, output_dir / "waviness_target_hist_by_stage.png")
+
+    save_json({"stage_summaries": summaries}, output_dir / "waviness_summary.json")
+    write_report(output_dir / "waviness_report.md", summaries, stage_tables)
+    print(f"Waviness analysis written to: {output_dir}")
+
+
+if __name__ == "__main__":
+    main()
