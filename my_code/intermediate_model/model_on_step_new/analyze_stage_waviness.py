@@ -24,9 +24,12 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
+    _PARENT = _THIS_DIR.parent
+    if str(_PARENT) not in sys.path:
+        sys.path.insert(0, str(_PARENT))
     import model
     import pipeline
-    from metrics import split_upper_lower, renorm_airfoil
+    from model_on_step_new.metrics import split_upper_lower, renorm_airfoil
 
 
 DEFAULT_FRACTION = 100
