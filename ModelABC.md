@@ -1368,3 +1368,113 @@ Practically, this means the current experiment after the corrected local-wiggle 
 - but augment the condition input with explicit normalized progress information
 
 Since the U-Net condition dimensionality changes, old DDM checkpoints are not compatible with this version and the DDM must be retrained from scratch for a fair evaluation.
+
+### 10b. What the Progress-Conditioning Actually Did
+
+This conditioning was not case-specific and not implemented as a separate model per stage. The same shared DDM was still trained on all curriculum pairs together. The only change was that the condition vector was augmented with normalized trajectory-position metadata derived from:
+
+- `pair_start_slice`
+- `pair_target_slice`
+- `pair_final_slice`
+
+So the model received the same global physical conditions as before, but additionally learned from:
+
+- how early or late the current transition starts
+- how early or late it should end
+- how large the step is relative to the full optimization run
+- how much trajectory is still left after the target state
+
+This was therefore a **trajectory-aware shared model**, not a separate `init_to_half` model and not a hand-coded stage router.
+
+### 10c. Result of Progress-Conditioning
+
+The result of the first generalized progress-conditioning experiment was mixed.
+
+Overall generation became slightly worse or only sideways:
+
+- `xy_mse = 6.66e-05` (previously `5.91e-05`)
+- `shape_mse = 1.42e-03` (previously `1.36e-03`)
+- `latent_mse = 2.26e-02` (previously `1.95e-02`)
+- `aoa_mae = 0.607` (previously `0.633`)
+
+The important detail is that the two stages reacted very differently.
+
+For `half_to_final`, progress-conditioning helped:
+
+- `xy_mse = 4.70e-05` (previously `5.14e-05`)
+- `latent_mse = 6.78e-03` (previously `1.09e-02`)
+- `aoa_mae = 0.468` (previously `0.494`)
+
+So the later, smoother stage clearly benefited from knowing where it is along the trajectory.
+
+For `init_to_half`, however, progress-conditioning made the difficult stage worse:
+
+- `xy_mse = 9.28e-05` (previously `7.37e-05`)
+- `latent_mse = 3.87e-02` (previously `3.09e-02`)
+- `aoa_mae = 0.791` (previously `0.773`)
+
+This means the added progress information was useful, but not sufficient. It helped the model exploit trajectory position for the easier late-stage transitions, but it did not yet allow the model to reconstruct the structurally difficult early optimizer states correctly.
+
+### 10d. Progress-Conditioning and the Waviness Error
+
+The corrected local-wiggle analysis also showed that this progress-aware model still did not solve the early-stage local-geometry problem.
+
+For `half_to_final`:
+
+- `generated_local_wiggle_score_mean = 22.26`
+- vs. `target_local_wiggle_score_mean = 20.88`
+
+For `init_to_half`:
+
+- `generated_local_wiggle_score_mean = 24.30`
+- vs. `target_local_wiggle_score_mean = 22.15`
+
+So the model still generated excess local structure, especially in the first difficult stage. The failure mode was therefore not removed by progress-conditioning alone.
+
+The practical conclusion was:
+
+- explicit trajectory progress is useful
+- it should be kept
+- but it is not enough by itself to resolve the `init_to_half` bottleneck
+
+### 11. Next Attempt: Add Geometric Context of the Current State
+
+The next planned experiment is therefore to keep the same shared progress-aware DDM, but augment it with **geometry-aware conditioning of the start state**.
+
+The intuition is:
+
+- progress tells the model **where** the transition is along the optimizer path
+- but it still does not tell the model **what kind of geometry it is currently starting from**
+
+This matters because two transitions at similar normalized progress can still correspond to very different airfoil states:
+
+- thin vs. thick
+- front-loaded vs. rear-loaded thickness
+- large vs. small camber
+- smooth vs. already locally irregular front region
+
+So the next version adds a small set of robust current-state geometric descriptors computed from the start airfoil of each pair:
+
+- `current_max_thickness`
+- `current_x_max_thickness`
+- `current_max_camber_abs`
+- `current_x_max_camber_abs`
+- `current_le_thickness_mean`
+- `current_area`
+
+These are concatenated in addition to:
+
+- the 4 physical condition features
+- the 4 normalized trajectory-progress features
+
+So the next condition dimensionality becomes:
+
+- `c_dim = 14`
+
+This remains a **single shared model**, not a stage-specific or case-specific model. The goal is that the model can learn:
+
+- where the current transition lies in the trajectory
+- how large the requested delta is
+- and what geometric state it is currently departing from
+
+The hope is that this richer but still general conditioning will especially help the difficult `init_to_half` transitions, where progress alone was not informative enough.

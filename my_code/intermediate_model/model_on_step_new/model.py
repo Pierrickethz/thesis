@@ -205,7 +205,7 @@ UNET_CFG = {
     "time_emb_dim": 64,
     "upsampling_factor": 2,
     "kernel_size": 3,
-    "c_dim": 8,
+    "c_dim": 14,
     "c_dim_latent": 16,
     "c_net_hidden_layers": [16, 16],
     "c_net_activation": "GELU",
@@ -234,6 +234,14 @@ PARAMS_MEAN_STD = (
 AOAS_MEAN_STD = (
     float(2.4129385890973016),
     float(1.479307173256286),
+)
+GEOM_CONTEXT_KEYS = (
+    "current_max_thickness",
+    "current_x_max_thickness",
+    "current_max_camber_abs",
+    "current_x_max_camber_abs",
+    "current_le_thickness_mean",
+    "current_area",
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -291,11 +299,31 @@ def build_trajectory_condition_features(
     ).astype(np.float32)
 
 
+def geometry_context_mean_std(geom_np: np.ndarray):
+    geom_arr = np.asarray(geom_np, dtype=np.float32)
+    if geom_arr.ndim != 2:
+        raise ValueError("Geometry context array must be 2D.")
+    mean = np.nanmean(geom_arr, axis=0).astype(np.float32)
+    std = np.nanstd(geom_arr, axis=0).astype(np.float32)
+    mean = np.where(np.isfinite(mean), mean, 0.0).astype(np.float32)
+    std = np.where(np.isfinite(std) & (std > 1e-8), std, 1.0).astype(np.float32)
+    return mean, std
+
+
+def normalize_geometry_context(geom_np: np.ndarray, mean_std):
+    mean, std = mean_std
+    geom_arr = np.asarray(geom_np, dtype=np.float32)
+    geom_arr = np.where(np.isfinite(geom_arr), geom_arr, np.asarray(mean, dtype=np.float32))
+    return ((geom_arr - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)).astype(np.float32)
+
+
 def build_condition_input(
     c_np: np.ndarray,
     start_slices: np.ndarray | None = None,
     target_slices: np.ndarray | None = None,
     final_slices: np.ndarray | None = None,
+    geom_context_np: np.ndarray | None = None,
+    geom_context_mean_std=None,
 ):
     c_arr = np.asarray(c_np, dtype=np.float32)
     base_scaled = normalize_with_stats(c_arr, PARAMS_MEAN_STD)
@@ -305,7 +333,15 @@ def build_condition_input(
         traj_features = zeros
     if len(traj_features) != len(base_scaled):
         raise ValueError("Condition features and trajectory features must have equal batch length.")
-    return np.concatenate([base_scaled, traj_features], axis=1).astype(np.float32)
+    if geom_context_np is None:
+        geom_scaled = np.zeros((len(base_scaled), len(GEOM_CONTEXT_KEYS)), dtype=np.float32)
+    else:
+        if geom_context_mean_std is None:
+            raise ValueError("geom_context_mean_std is required when geom_context_np is provided.")
+        geom_scaled = normalize_geometry_context(geom_context_np, geom_context_mean_std)
+    if len(geom_scaled) != len(base_scaled):
+        raise ValueError("Condition features and geometry features must have equal batch length.")
+    return np.concatenate([base_scaled, traj_features, geom_scaled], axis=1).astype(np.float32)
 
 def normalize_with_stats(x, mean_std) -> np.ndarray:
     mean, std = mean_std
@@ -405,12 +441,16 @@ def evaluate_generation(
     start_slices_np=None,
     target_slices_np=None,
     final_slices_np=None,
+    geom_context_np=None,
+    geom_context_mean_std=None,
 ):
     c_scaled = build_condition_input(
         c_np,
         start_slices=start_slices_np,
         target_slices=target_slices_np,
         final_slices=final_slices_np,
+        geom_context_np=geom_context_np,
+        geom_context_mean_std=geom_context_mean_std,
     )
 
     unet.eval()
@@ -971,6 +1011,7 @@ def train_ddm(
     target_train_np: np.ndarray,
     c_train_np: np.ndarray,
     alpha_train_np: np.ndarray,
+    geom_context_train_np: np.ndarray | None,
     pair_start_slice_train_np: np.ndarray | None,
     pair_target_slice_train_np: np.ndarray | None,
     pair_final_slice_train_np: np.ndarray | None,
@@ -978,6 +1019,7 @@ def train_ddm(
     target_test_np: np.ndarray,
     c_test_np: np.ndarray,
     alpha_test_np: np.ndarray,
+    geom_context_test_np: np.ndarray | None,
     pair_start_slice_test_np: np.ndarray | None,
     pair_target_slice_test_np: np.ndarray | None,
     pair_final_slice_test_np: np.ndarray | None,
@@ -992,6 +1034,7 @@ def train_ddm(
     latent_test = encode_airfoils(bae_model, target_test_np, device=device)
     latent_init_test = encode_airfoils(bae_model, init_test_np, device=device)
     train_sample_weights_np = compute_thickness_sample_weights(target_train_np) if DDM_USE_THICKNESS_SAMPLE_WEIGHTING else np.ones(len(target_train_np), dtype=np.float32)
+    geom_context_train_stats = geometry_context_mean_std(geom_context_train_np) if geom_context_train_np is not None else None
 
     if DDM_USE_THICKNESS_SAMPLE_WEIGHTING:
         finite_weights = train_sample_weights_np[np.isfinite(train_sample_weights_np)]
@@ -1012,6 +1055,8 @@ def train_ddm(
                 start_slices=pair_start_slice_train_np,
                 target_slices=pair_target_slice_train_np,
                 final_slices=pair_final_slice_train_np,
+                geom_context_np=geom_context_train_np,
+                geom_context_mean_std=geom_context_train_stats,
             )
         ),
         torch.from_numpy(latent_init_train.astype(np.float32)),
@@ -1026,6 +1071,8 @@ def train_ddm(
                 start_slices=pair_start_slice_test_np,
                 target_slices=pair_target_slice_test_np,
                 final_slices=pair_final_slice_test_np,
+                geom_context_np=geom_context_test_np,
+                geom_context_mean_std=geom_context_train_stats,
             )
         ),
         torch.from_numpy(latent_init_test.astype(np.float32)),
@@ -1077,6 +1124,8 @@ def train_ddm(
                 start_slices=pair_start_slice_test_np,
                 target_slices=pair_target_slice_test_np,
                 final_slices=pair_final_slice_test_np,
+                geom_context_np=geom_context_test_np,
+                geom_context_mean_std=geom_context_train_stats,
             )
         ),
         torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
@@ -1097,6 +1146,8 @@ def train_ddm(
                         start_slices=None if pair_start_slice_test_np is None else np.asarray(pair_start_slice_test_np, dtype=np.int64)[indices_np],
                         target_slices=None if pair_target_slice_test_np is None else np.asarray(pair_target_slice_test_np, dtype=np.int64)[indices_np],
                         final_slices=None if pair_final_slice_test_np is None else np.asarray(pair_final_slice_test_np, dtype=np.int64)[indices_np],
+                        geom_context_np=None if geom_context_test_np is None else np.asarray(geom_context_test_np, dtype=np.float32)[indices_np],
+                        geom_context_mean_std=geom_context_train_stats,
                     )
                 ),
                 torch.from_numpy(normalize_with_stats(np.asarray(alpha_test_np[indices_np], dtype=np.float32).reshape(-1, 1), AOAS_MEAN_STD)),
@@ -1147,6 +1198,8 @@ def train_ddm(
             start_slices_np=None if pair_start_slice_test_np is None else np.asarray(pair_start_slice_test_np, dtype=np.int64)[eval_case_indices],
             target_slices_np=None if pair_target_slice_test_np is None else np.asarray(pair_target_slice_test_np, dtype=np.int64)[eval_case_indices],
             final_slices_np=None if pair_final_slice_test_np is None else np.asarray(pair_final_slice_test_np, dtype=np.int64)[eval_case_indices],
+            geom_context_np=None if geom_context_test_np is None else np.asarray(geom_context_test_np, dtype=np.float32)[eval_case_indices],
+            geom_context_mean_std=geom_context_train_stats,
         )
         row = {
             "epoch": int(epoch),
@@ -1205,6 +1258,8 @@ def train_ddm(
                     start_slices_np=None if pair_start_slice_test_np is None else np.asarray(pair_start_slice_test_np, dtype=np.int64)[stage_indices],
                     target_slices_np=None if pair_target_slice_test_np is None else np.asarray(pair_target_slice_test_np, dtype=np.int64)[stage_indices],
                     final_slices_np=None if pair_final_slice_test_np is None else np.asarray(pair_final_slice_test_np, dtype=np.int64)[stage_indices],
+                    geom_context_np=None if geom_context_test_np is None else np.asarray(geom_context_test_np, dtype=np.float32)[stage_indices],
+                    geom_context_mean_std=geom_context_train_stats,
                 )
                 stage_key = str(stage_name)
                 row[f"{stage_key}_n"] = int(len(stage_indices))
@@ -1255,6 +1310,7 @@ def train_or_load_ddm(
     target_train_np: np.ndarray,
     c_train_np: np.ndarray,
     alpha_train_np: np.ndarray,
+    geom_context_train_np: np.ndarray | None,
     pair_start_slice_train_np: np.ndarray | None,
     pair_target_slice_train_np: np.ndarray | None,
     pair_final_slice_train_np: np.ndarray | None,
@@ -1262,6 +1318,7 @@ def train_or_load_ddm(
     target_test_np: np.ndarray,
     c_test_np: np.ndarray,
     alpha_test_np: np.ndarray,
+    geom_context_test_np: np.ndarray | None,
     pair_start_slice_test_np: np.ndarray | None,
     pair_target_slice_test_np: np.ndarray | None,
     pair_final_slice_test_np: np.ndarray | None,
@@ -1294,6 +1351,7 @@ def train_or_load_ddm(
         target_train_np=target_train_np,
         c_train_np=c_train_np,
         alpha_train_np=alpha_train_np,
+        geom_context_train_np=geom_context_train_np,
         pair_start_slice_train_np=pair_start_slice_train_np,
         pair_target_slice_train_np=pair_target_slice_train_np,
         pair_final_slice_train_np=pair_final_slice_train_np,
@@ -1301,6 +1359,7 @@ def train_or_load_ddm(
         target_test_np=target_test_np,
         c_test_np=c_test_np,
         alpha_test_np=alpha_test_np,
+        geom_context_test_np=geom_context_test_np,
         pair_start_slice_test_np=pair_start_slice_test_np,
         pair_target_slice_test_np=pair_target_slice_test_np,
         pair_final_slice_test_np=pair_final_slice_test_np,
@@ -1513,6 +1572,7 @@ def main(prepared):
             target_airfoils_train_np,
             c_train_np,
             alpha_train_np,
+            geom_context_train_np,
             pair_start_slice_train_np,
             pair_target_slice_train_np,
             pair_final_slice_train_np,
@@ -1521,6 +1581,7 @@ def main(prepared):
             _prepared_get(prepared, "target_airfoils_train_np"),
             _prepared_get(prepared, "c_train_np"),
             _prepared_get(recovered_alpha or prepared, "alpha_train_np", "aoa_train_np"),
+            _prepared_get(prepared, "geom_context_train_np"),
             _prepared_get(prepared, "pair_start_slice_train_np"),
             _prepared_get(prepared, "pair_target_slice_train_np"),
             _prepared_get(prepared, "pair_final_slice_train_np"),
@@ -1550,6 +1611,7 @@ def main(prepared):
             target_train_np=target_airfoils_train_np,
             c_train_np=c_train_np,
             alpha_train_np=alpha_train_np,
+            geom_context_train_np=geom_context_train_np,
             pair_start_slice_train_np=pair_start_slice_train_np,
             pair_target_slice_train_np=pair_target_slice_train_np,
             pair_final_slice_train_np=pair_final_slice_train_np,
@@ -1557,6 +1619,7 @@ def main(prepared):
             target_test_np=target_airfoils_test_np,
             c_test_np=c_test_np,
             alpha_test_np=alpha_test_np,
+            geom_context_test_np=prepared.get("geom_context_test_np"),
             pair_start_slice_test_np=prepared.get("pair_start_slice_test_np"),
             pair_target_slice_test_np=prepared.get("pair_target_slice_test_np"),
             pair_final_slice_test_np=prepared.get("pair_final_slice_test_np"),
@@ -1574,6 +1637,8 @@ def main(prepared):
             start_slices=prepared.get("pair_start_slice_test_np"),
             target_slices=prepared.get("pair_target_slice_test_np"),
             final_slices=prepared.get("pair_final_slice_test_np"),
+            geom_context_np=prepared.get("geom_context_test_np"),
+            geom_context_mean_std=geometry_context_mean_std(geom_context_train_np),
         )
         alpha_test_scaled_np = normalize_with_stats(np.asarray(alpha_test_np, dtype=np.float32), AOAS_MEAN_STD)
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
@@ -1741,6 +1806,8 @@ def main(prepared):
                     start_slices_np=np.asarray(prepared.get("pair_start_slice_test_np"), dtype=np.int64)[stage_indices],
                     target_slices_np=np.asarray(prepared.get("pair_target_slice_test_np"), dtype=np.int64)[stage_indices],
                     final_slices_np=np.asarray(prepared.get("pair_final_slice_test_np"), dtype=np.int64)[stage_indices],
+                    geom_context_np=np.asarray(prepared.get("geom_context_test_np"), dtype=np.float32)[stage_indices],
+                    geom_context_mean_std=geometry_context_mean_std(geom_context_train_np),
                 )
                 stage_noise_metrics[str(stage_name)] = {
                     "n_test": int(len(stage_indices)),
@@ -1780,6 +1847,8 @@ def main(prepared):
             start_slices_np=None if prepared.get("pair_start_slice_test_np") is None else np.asarray(prepared.get("pair_start_slice_test_np"), dtype=np.int64)[generation_case_indices],
             target_slices_np=None if prepared.get("pair_target_slice_test_np") is None else np.asarray(prepared.get("pair_target_slice_test_np"), dtype=np.int64)[generation_case_indices],
             final_slices_np=None if prepared.get("pair_final_slice_test_np") is None else np.asarray(prepared.get("pair_final_slice_test_np"), dtype=np.int64)[generation_case_indices],
+            geom_context_np=None if prepared.get("geom_context_test_np") is None else np.asarray(prepared.get("geom_context_test_np"), dtype=np.float32)[generation_case_indices],
+            geom_context_mean_std=geometry_context_mean_std(geom_context_train_np),
         )
         block_a_metrics["sample_source"] = generation_sample_source
         block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)

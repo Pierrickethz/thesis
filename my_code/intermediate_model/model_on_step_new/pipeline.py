@@ -68,6 +68,36 @@ def _pair_conditions_for_rows(df_split, start_idx: np.ndarray, target_idx: np.nd
     return conditions_np, min_area
 
 
+def _geometry_context_for_airfoils(airfoils_np: np.ndarray) -> np.ndarray:
+    rows = []
+    for xy in np.asarray(airfoils_np, dtype=np.float32):
+        xy_r = model.renorm_airfoil(xy)
+        stats = model.airfoil_statistics(xy_r) if xy_r is not None else None
+        if stats is None:
+            rows.append([np.nan, np.nan, np.nan, np.nan, np.nan, np.nan])
+            continue
+        area = calc_polygon_area(np.asarray(xy_r, dtype=np.float32))
+        rows.append(
+            [
+                float(stats.get("max_thickness", np.nan)),
+                float(stats.get("x_max_thickness", np.nan)),
+                float(stats.get("max_camber_abs", np.nan)),
+                float(stats.get("x_max_camber_abs", np.nan)),
+                float(stats.get("le_thickness_mean", np.nan)),
+                float(area),
+            ]
+        )
+    geom = np.asarray(rows, dtype=np.float32)
+    if len(geom) == 0:
+        return geom
+    col_means = np.nanmean(geom, axis=0)
+    col_means = np.where(np.isfinite(col_means), col_means, 0.0).astype(np.float32)
+    nan_mask = ~np.isfinite(geom)
+    if np.any(nan_mask):
+        geom[nan_mask] = np.take(col_means, np.where(nan_mask)[1])
+    return geom.astype(np.float32)
+
+
 def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     df_split = df_split.reset_index(drop=True).copy()
     airfoils_np = np.asarray(airfoils_split, dtype=np.float32)
@@ -125,11 +155,13 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     target_airfoils_np = airfoils_np[target_idx]
     conditions_np, min_area = _pair_conditions_for_rows(df_split, start_idx, target_idx, airfoils_np)
     area_initial = np.asarray([calc_polygon_area(init_airfoils_np[i]) for i in range(len(init_airfoils_np))], dtype=np.float32)
+    geometry_context_np = _geometry_context_for_airfoils(init_airfoils_np)
 
     return {
         "init_airfoils_np": init_airfoils_np,
         "target_airfoils_np": target_airfoils_np,
         "conditions_np": conditions_np,
+        "geometry_context_np": geometry_context_np,
         "alpha_np": df_split.loc[target_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "area_initial_np": area_initial,
         "min_area_np": min_area,
@@ -175,6 +207,9 @@ def prepare_data_a():
         "alpha_train_np": train_pairs["alpha_np"],
         "alpha_val_np": val_pairs["alpha_np"],
         "alpha_test_np": test_pairs["alpha_np"],
+        "geom_context_train_np": train_pairs["geometry_context_np"],
+        "geom_context_val_np": val_pairs["geometry_context_np"],
+        "geom_context_test_np": test_pairs["geometry_context_np"],
         "area_initial_train_np": train_pairs["area_initial_np"],
         "area_initial_val_np": val_pairs["area_initial_np"],
         "area_initial_test_np": test_pairs["area_initial_np"],
