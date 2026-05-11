@@ -101,65 +101,97 @@ def recover_alpha_arrays() -> dict[str, np.ndarray]:
 
 def rebuild_test_pairs_from_raw() -> dict[str, np.ndarray]:
     data_dir = Path(pipeline.data_dir_a)
-    df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
-    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir / "train_test_val_airfoils.pkl")
-    _ = (df_train, df_val, airfoils_train, airfoils_val)  # keep read pattern explicit
-    test_pairs = pipeline.build_model_a_pairs(df_test, airfoils_test, "test")
-    if "alpha_np" not in test_pairs:
-        df_test_local = df_test.reset_index(drop=True).copy()
-        df_test_local["_row_idx"] = np.arange(len(df_test_local), dtype=np.int64)
-        pair_mode = getattr(model, "PAIR_MODE", "init_to_final")
-        alpha_vals = []
-        pair_stage = []
-        pair_start_slice = []
-        pair_target_slice = []
-        pair_case_nums = []
-        for case_num, case_df in df_test_local.groupby("case_num", sort=True):
-            case_df = case_df.sort_values("slice_num").reset_index(drop=True)
-            if case_df.empty:
-                continue
-            init_candidates = case_df.index[case_df["initial"] == 1].tolist()
-            final_candidates = case_df.index[case_df["final"] == 1].tolist()
-            init_pos = int(init_candidates[0]) if init_candidates else 0
-            final_pos = int(final_candidates[-1]) if final_candidates else int(len(case_df) - 1)
-            if final_pos <= init_pos:
-                continue
-            if pair_mode == "init_half_half_final":
-                half_pos = int((init_pos + final_pos) // 2)
-                if half_pos <= init_pos or half_pos >= final_pos:
-                    stages = [(init_pos, final_pos, "init_to_final_fallback")]
-                else:
-                    stages = [
-                        (init_pos, half_pos, "init_to_half"),
-                        (half_pos, final_pos, "half_to_final"),
-                    ]
-            else:
-                stages = [(init_pos, final_pos, "init_to_final")]
-            for start_pos, target_pos, stage_name in stages:
-                pair_case_nums.append(int(case_num))
-                pair_stage.append(stage_name)
-                pair_start_slice.append(int(case_df.iloc[start_pos]["slice_num"]))
-                pair_target_slice.append(int(case_df.iloc[target_pos]["slice_num"]))
-                alpha_vals.append(float(case_df.iloc[target_pos]["alpha"]))
+    _, df_test, _ = pd.read_pickle(data_dir / "train_test_val.pkl")
+    _, airfoils_test, _ = pd.read_pickle(data_dir / "train_test_val_airfoils.pkl")
 
-        test_pairs["alpha_np"] = np.asarray(alpha_vals, dtype=np.float32).reshape(-1, 1)
-        if "pair_case_nums" not in test_pairs:
-            test_pairs["pair_case_nums"] = np.asarray(pair_case_nums, dtype=np.int64)
-        if "pair_stage" not in test_pairs:
-            test_pairs["pair_stage"] = np.asarray(pair_stage, dtype=object)
-        if "pair_start_slice" not in test_pairs:
-            test_pairs["pair_start_slice"] = np.asarray(pair_start_slice, dtype=np.int64)
-        if "pair_target_slice" not in test_pairs:
-            test_pairs["pair_target_slice"] = np.asarray(pair_target_slice, dtype=np.int64)
+    df_test = df_test.reset_index(drop=True).copy()
+    airfoils_test = np.asarray(airfoils_test, dtype=np.float32)
+    df_test["_row_idx"] = np.arange(len(df_test), dtype=np.int64)
+
+    pair_mode = getattr(model, "PAIR_MODE", "init_to_final")
+    init_list = []
+    target_list = []
+    c_list = []
+    alpha_list = []
+    case_num_list = []
+    stage_list = []
+    start_slice_list = []
+    target_slice_list = []
+
+    def _polygon_area(points_xy: np.ndarray) -> float:
+        pts = np.asarray(points_xy, dtype=np.float32)
+        x = pts[0]
+        y = pts[1]
+        return float(
+            0.5
+            * abs(
+                np.sum(x[:-1] * y[1:]) + x[-1] * y[0]
+                - np.sum(y[:-1] * x[1:]) - y[-1] * x[0]
+            )
+        )
+
+    for case_num, case_df in df_test.groupby("case_num", sort=True):
+        case_df = case_df.sort_values("slice_num").reset_index(drop=True)
+        if case_df.empty:
+            continue
+        init_candidates = case_df.index[case_df["initial"] == 1].tolist()
+        final_candidates = case_df.index[case_df["final"] == 1].tolist()
+        init_pos = int(init_candidates[0]) if init_candidates else 0
+        final_pos = int(final_candidates[-1]) if final_candidates else int(len(case_df) - 1)
+        if final_pos <= init_pos:
+            continue
+
+        if pair_mode == "init_half_half_final":
+            half_pos = int((init_pos + final_pos) // 2)
+            if half_pos <= init_pos or half_pos >= final_pos:
+                stages = [(init_pos, final_pos, "init_to_final_fallback")]
+            else:
+                stages = [
+                    (init_pos, half_pos, "init_to_half"),
+                    (half_pos, final_pos, "half_to_final"),
+                ]
+        else:
+            stages = [(init_pos, final_pos, "init_to_final")]
+
+        for start_pos, end_pos, stage_name in stages:
+            start_row = case_df.iloc[start_pos]
+            end_row = case_df.iloc[end_pos]
+            init_xy = airfoils_test[int(start_row["_row_idx"])]
+            target_xy = airfoils_test[int(end_row["_row_idx"])]
+            area_initial = _polygon_area(init_xy)
+            min_area = float(end_row["area_target"]) * area_initial
+
+            init_list.append(init_xy.astype(np.float32))
+            target_list.append(target_xy.astype(np.float32))
+            c_list.append(
+                np.asarray(
+                    [
+                        float(end_row["mach"]),
+                        float(end_row["reynolds"]),
+                        float(end_row["cl_target"]),
+                        min_area,
+                    ],
+                    dtype=np.float32,
+                )
+            )
+            alpha_list.append(float(end_row["alpha"]))
+            case_num_list.append(int(case_num))
+            stage_list.append(str(stage_name))
+            start_slice_list.append(int(start_row["slice_num"]))
+            target_slice_list.append(int(end_row["slice_num"]))
+
+    if not init_list:
+        raise RuntimeError("No test pairs could be rebuilt from raw test data.")
+
     return {
-        "init_airfoils_test_np": test_pairs["init_airfoils_np"],
-        "target_airfoils_test_np": test_pairs["target_airfoils_np"],
-        "c_test_np": test_pairs["conditions_np"],
-        "alpha_test_np": test_pairs["alpha_np"],
-        "case_nums_test_np": test_pairs["pair_case_nums"],
-        "pair_stage_test_np": test_pairs["pair_stage"],
-        "pair_start_slice_test_np": test_pairs["pair_start_slice"],
-        "pair_target_slice_test_np": test_pairs["pair_target_slice"],
+        "init_airfoils_test_np": np.asarray(init_list, dtype=np.float32),
+        "target_airfoils_test_np": np.asarray(target_list, dtype=np.float32),
+        "c_test_np": np.asarray(c_list, dtype=np.float32),
+        "alpha_test_np": np.asarray(alpha_list, dtype=np.float32).reshape(-1, 1),
+        "case_nums_test_np": np.asarray(case_num_list, dtype=np.int64),
+        "pair_stage_test_np": np.asarray(stage_list, dtype=object),
+        "pair_start_slice_test_np": np.asarray(start_slice_list, dtype=np.int64),
+        "pair_target_slice_test_np": np.asarray(target_slice_list, dtype=np.int64),
     }
 
 
@@ -371,6 +403,17 @@ def main():
     prepared.update(rebuild_test_pairs_from_raw())
     if "alpha_test_np" not in prepared:
         prepared.update(recover_alpha_arrays())
+
+    lengths = {
+        "init_airfoils_test_np": len(prepared["init_airfoils_test_np"]),
+        "target_airfoils_test_np": len(prepared["target_airfoils_test_np"]),
+        "c_test_np": len(prepared["c_test_np"]),
+        "alpha_test_np": len(prepared["alpha_test_np"]),
+        "case_nums_test_np": len(prepared["case_nums_test_np"]),
+        "pair_stage_test_np": len(prepared["pair_stage_test_np"]),
+    }
+    if len(set(lengths.values())) != 1:
+        raise RuntimeError(f"Inconsistent rebuilt test pair lengths: {lengths}")
 
     generated_xy_np = None
     if not args.skip_generation:
