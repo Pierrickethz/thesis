@@ -99,6 +99,24 @@ def recover_alpha_arrays() -> dict[str, np.ndarray]:
     }
 
 
+def rebuild_test_pairs_from_raw() -> dict[str, np.ndarray]:
+    data_dir = Path(pipeline.data_dir_a)
+    df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
+    airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir / "train_test_val_airfoils.pkl")
+    _ = (df_train, df_val, airfoils_train, airfoils_val)  # keep read pattern explicit
+    test_pairs = pipeline.build_model_a_pairs(df_test, airfoils_test, "test")
+    return {
+        "init_airfoils_test_np": test_pairs["init_airfoils_np"],
+        "target_airfoils_test_np": test_pairs["target_airfoils_np"],
+        "c_test_np": test_pairs["conditions_np"],
+        "alpha_test_np": test_pairs["alpha_np"],
+        "case_nums_test_np": test_pairs["pair_case_nums"],
+        "pair_stage_test_np": test_pairs["pair_stage"],
+        "pair_start_slice_test_np": test_pairs["pair_start_slice"],
+        "pair_target_slice_test_np": test_pairs["pair_target_slice"],
+    }
+
+
 def _normalized_xy(points_xy: np.ndarray) -> np.ndarray | None:
     pts = renorm_airfoil(points_xy)
     if pts is None:
@@ -304,6 +322,7 @@ def main():
     device = resolve_device()
     output_dir = resolve_output_dir(args.fraction, args.output_dir)
     prepared = pipeline.prepare_data_a()
+    prepared.update(rebuild_test_pairs_from_raw())
     if "alpha_test_np" not in prepared:
         prepared.update(recover_alpha_arrays())
 
