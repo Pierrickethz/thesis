@@ -362,6 +362,82 @@ def plot_stage_hist(df: pd.DataFrame, out_path: Path) -> None:
     plt.close(fig)
 
 
+def _plot_airfoil(ax, xy: np.ndarray | None, color: str, title: str) -> None:
+    if xy is None:
+        ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
+    else:
+        pts = np.asarray(xy, dtype=np.float32)
+        if pts.ndim == 2 and pts.shape[0] != 2 and pts.shape[1] == 2:
+            pts = pts.T
+        if pts.ndim == 2 and pts.shape[0] == 2:
+            ax.plot(pts[0], pts[1], color=color, linewidth=1.4)
+        else:
+            ax.text(0.5, 0.5, "invalid", transform=ax.transAxes, ha="center", va="center")
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.18, 0.18)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title(title, fontsize=10)
+
+
+def plot_half_stage_examples(
+    prepared: dict,
+    generated_xy_np: np.ndarray | None,
+    stage_tables: dict[str, pd.DataFrame],
+    out_path: Path,
+    n_examples: int = 4,
+) -> None:
+    stage_name = "init_to_half"
+    if stage_name not in stage_tables:
+        return
+    df_stage = stage_tables[stage_name]
+    if df_stage is None or df_stage.empty:
+        return
+
+    ranked = df_stage.sort_values("target_global_waviness_score", ascending=False).head(n_examples)
+    nrows = len(ranked)
+    ncols = 3 if generated_xy_np is not None else 2
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.8 * ncols, 2.4 * nrows), squeeze=False)
+
+    init_all = np.asarray(prepared["init_airfoils_test_np"], dtype=np.float32)
+    target_all = np.asarray(prepared["target_airfoils_test_np"], dtype=np.float32)
+
+    for row_idx, (_, row) in enumerate(ranked.iterrows()):
+        pair_idx = int(row["pair_index"])
+        case_num = int(row["case_num"])
+        start_slice = int(row["start_slice"])
+        target_slice = int(row["target_slice"])
+
+        init_xy = _normalized_xy(init_all[pair_idx])
+        target_xy = _normalized_xy(target_all[pair_idx])
+        gen_xy = _normalized_xy(generated_xy_np[pair_idx]) if generated_xy_np is not None else None
+
+        _plot_airfoil(
+            axes[row_idx, 0],
+            init_xy,
+            color="black",
+            title=f"case {case_num} init s{start_slice}",
+        )
+        _plot_airfoil(
+            axes[row_idx, 1],
+            target_xy,
+            color="#1f77b4",
+            title=f"true half s{target_slice}",
+        )
+        if generated_xy_np is not None:
+            _plot_airfoil(
+                axes[row_idx, 2],
+                gen_xy,
+                color="#9467bd",
+                title="generated half",
+            )
+
+    fig.suptitle("Init-to-half examples: initial vs true half vs generated half", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+
+
 def write_report(out_path: Path, summaries: dict[str, dict], stage_tables: dict[str, pd.DataFrame]) -> None:
     def _table_to_markdown_fallback(table: pd.DataFrame) -> str:
         cols = [str(c) for c in table.columns]
@@ -468,6 +544,13 @@ def main():
     if not all_df.empty:
         all_df.to_csv(output_dir / "waviness_all_stages.csv", index=False)
         plot_stage_hist(all_df, output_dir / "waviness_target_hist_by_stage.png")
+    plot_half_stage_examples(
+        prepared=prepared,
+        generated_xy_np=generated_xy_np,
+        stage_tables=stage_tables,
+        out_path=output_dir / "init_to_half_examples.png",
+        n_examples=4,
+    )
 
     save_json({"stage_summaries": summaries}, output_dir / "waviness_summary.json")
     write_report(output_dir / "waviness_report.md", summaries, stage_tables)

@@ -1030,3 +1030,225 @@ This is important because the later follow-up tweaks after this point repeatedly
 - a small local calibration gain was sometimes possible
 - but overall latent direction quality and stability usually became worse
 - therefore further Model B iteration should start from this frozen reference and be compared against it explicitly rather than replacing it informally
+
+## Model B New: `model_on_step_new` Curriculum Analysis
+
+### 1. Motivation
+
+After the original `model_b_onestep` remained clearly behind `model_a_newAE` on final-generation quality, a new line was started:
+
+- copy the modern `model_a_newAE` architecture and training setup
+- keep the same AE / DDM capacity and epoch budget
+- then reinterpret Model B as a curriculum over transition size
+
+The intended sequence was:
+
+- first `init -> final`
+- then `init -> half` and `half -> final`
+- later finer subdivisions
+- only much later true local optimizer steps
+
+This new branch was implemented as:
+
+- `my_code/intermediate_model/model_on_step_new`
+
+### 2. Global Control Stage: `init -> final`
+
+The first stage was designed as a near-control experiment:
+
+- same broad architecture as `model_a_newAE`
+- same AE epoch count (`2000`)
+- same DDM epoch count (`4500`)
+- same major optimizer and scheduler settings
+- but trained in the new branch and monitored with richer checkpoint logging
+
+This made the task of Model B almost identical in spirit to Model A:
+
+- current state = initial state
+- next state = final state
+
+The point of this stage was not novelty, but diagnosis:
+
+- if this already failed badly, the problem would lie deeper than local step size
+- if this worked, then smaller horizons could be introduced gradually
+
+### 3. Added Diagnostics
+
+To make later curriculum steps interpretable, the new branch was instrumented with:
+
+- periodic DDM metric snapshots every `500` epochs
+- AE roundtrip metrics on the same evaluation subset as generation
+- stage-aware bookkeeping for later curriculum variants
+
+This allowed a clean separation between:
+
+- AE roundtrip quality (`xy -> latent -> xy`)
+- DDM transition quality (`init -> target`)
+
+The AE roundtrip results on the generation-relevant subset were reasonably good:
+
+- `xy_recon_mse = 6.39e-05`
+- `shape_recon_mse = 8.48e-04`
+- `tip_error_l2 = 7.16e-03`
+
+This did not indicate a collapsed latent space. The AE was not perfect, but it was clearly usable. Therefore the larger later failures were interpreted primarily as DDM transition problems rather than AE reconstruction failures.
+
+### 4. First Curriculum Step: `init -> half`, `half -> final`
+
+The next experiment introduced a two-stage curriculum:
+
+- `init -> half`
+- `half -> final`
+
+This was motivated by the hope that a coarse-to-fine factorization would be easier than forcing the model to learn all local optimizer structure at once.
+
+However, the resulting mixed model was clearly worse than the global `init -> final` version.
+
+At the full-run endpoint, the combined `init_half_half_final` setup reached approximately:
+
+- `xy_mse = 5.91e-05`
+- `shape_mse = 1.36e-03`
+- `latent_mse = 1.95e-02`
+- `aoa_mae = 0.633`
+
+This was still geometrically plausible, but much worse in latent fidelity and AoA than the earlier global stage.
+
+### 5. Stage-Separated DDM Analysis
+
+To understand where the curriculum failed, the DDM metrics were split by stage.
+
+The result was very clear.
+
+For `half_to_final`:
+
+- `test_total_loss = 0.00798`
+- `test_latent_noise_loss = 0.00558`
+- `test_aoa_noise_loss = 0.01196`
+- `xy_mse = 5.14e-05`
+- `shape_mse = 1.29e-03`
+- `latent_mse = 1.09e-02`
+- `aoa_mae = 0.494`
+
+For `init_to_half`:
+
+- `test_total_loss = 0.01000`
+- `test_latent_noise_loss = 0.00727`
+- `test_aoa_noise_loss = 0.01362`
+- `xy_mse = 7.37e-05`
+- `shape_mse = 1.46e-03`
+- `latent_mse = 3.09e-02`
+- `aoa_mae = 0.773`
+
+So the problem was not evenly distributed:
+
+- `half_to_final` was clearly easier
+- `init_to_half` was the dominant failure mode
+
+This was a very important finding, because it showed that the curriculum did not mainly break on the refinement step. It broke on the first intermediate transition.
+
+### 6. Waviness Analysis of the Intermediate Targets
+
+The next hypothesis was that the optimizer-derived `half` states are not simple smooth intermediate shapes, but often visibly more wavy and irregular than either the initial or final states. Since the Bezier latent space and the diffusion model both favor relatively smooth compact structure, such intermediate targets might be intrinsically harder to represent and predict.
+
+To test this, a dedicated checkpoint-based waviness analysis was added. The analysis compared:
+
+- `init_to_half` targets
+- `half_to_final` targets
+- and also the generated stage outputs
+
+The metrics included:
+
+- slope total variation
+- mean absolute curvature
+- high-frequency energy
+- smoothing residual RMS
+- a combined `global_waviness_score`
+
+The stage means strongly supported the hypothesis.
+
+For `half_to_final` targets:
+
+- `target_global_waviness_score_mean = 380.35`
+- `target_upper_curvature_abs_mean_mean = 377.83`
+- `target_lower_curvature_abs_mean_mean = 382.68`
+- `target_upper_highfreq_energy_mean = 0.00537`
+- `target_lower_highfreq_energy_mean = 0.00537`
+- `target_thickness_std_mean = 0.0150`
+- `target_minus_init_global_waviness_mean = -21.49`
+
+For `init_to_half` targets:
+
+- `target_global_waviness_score_mean = 401.84`
+- `target_upper_curvature_abs_mean_mean = 399.75`
+- `target_lower_curvature_abs_mean_mean = 403.74`
+- `target_upper_highfreq_energy_mean = 0.00581`
+- `target_lower_highfreq_energy_mean = 0.00582`
+- `target_thickness_std_mean = 0.0194`
+- `target_minus_init_global_waviness_mean = +48.73`
+
+This means:
+
+- `init_to_half` targets are, on average, more wavy than `half_to_final` targets
+- the first intermediate step tends to become more irregular relative to the initial shape
+- the second step tends to become smoother again on average
+
+This supports the interpretation that the optimizer trajectory is not simply a smooth interpolation from initial to final. Instead, the first intermediate optimizer state often contains more local structure, and only later does the trajectory relax again toward a smoother final geometry.
+
+### 7. What the DDM Does with These Wavy Targets
+
+The waviness analysis also showed that the DDM does not simply “oversmooth away” these difficult intermediate targets.
+
+For `half_to_final`:
+
+- `generated_global_waviness_score_mean = 411.73`
+- `generated_minus_target_global_waviness_mean = +31.39`
+
+For `init_to_half`:
+
+- `generated_global_waviness_score_mean = 437.42`
+- `generated_minus_target_global_waviness_mean = +35.58`
+
+So the model is not just failing by producing shapes that are too smooth. Instead, it tends to produce shapes with the wrong kind of local structure:
+
+- too much waviness in the wrong places
+- too much thickness variation
+- and worse latent and AoA alignment
+
+This is an important nuance:
+
+- the intermediate targets really are harder
+- but the failure mode is not “simple smoothing”
+- it is “incorrect reconstruction of complex local geometry”
+
+### 8. Current Interpretation
+
+The strongest current interpretation for `model_on_step_new` is therefore:
+
+- the AE is not the main bottleneck
+- the DDM is the main bottleneck
+- within the DDM, `init_to_half` is substantially harder than `half_to_final`
+- one major reason is that true optimizer intermediate states are structurally more wavy and less Bezier-friendly than the final targets
+
+### 9. Open Question: Can a Stronger DDM Still Learn These Difficult Optimizer States?
+
+Yes, this remains very plausible.
+
+The current results do **not** imply that such difficult optimizer intermediate states are fundamentally unlearnable. They imply only that the **current DDM formulation** struggles with them.
+
+There are at least three reasons to remain optimistic:
+
+- the model already learns `half_to_final` substantially better than `init_to_half`
+- the generated shapes remain geometrically plausible rather than collapsing
+- the observed failure mode looks structured, not random
+
+This suggests that the problem is not hopelessness, but model mismatch:
+
+- the current DDM may not yet have enough stage-awareness
+- it may not have enough capacity for locally irregular transitions
+- and it may still implicitly prefer smoother latent trajectories than the real optimizer path provides
+
+So yes, it is reasonable to believe that the difficult optimizer intermediate states can still be learned with a stronger or better-structured DDM. The next improvements should probably focus on:
+
+- stage-aware modeling
+- richer conditioning for transition type
+- or alternative intermediate targets if the true optimizer half-step is too irregular for a stable first curriculum
