@@ -1,5 +1,8 @@
 from pathlib import Path
 
+LOAD_AE = True
+LOAD_DDM = True
+
 try:
     if __package__:
         from . import pipeline
@@ -19,6 +22,8 @@ except Exception:
 
 
 def main():
+    pipeline.model.LOADING_AE = bool(LOAD_AE)
+    pipeline.model.LOADING_DDM = bool(LOAD_DDM)
     pipeline.main()
 
 
