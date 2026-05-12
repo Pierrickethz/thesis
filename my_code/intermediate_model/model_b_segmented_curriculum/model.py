@@ -115,24 +115,24 @@ DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_segmented_curriculum_stats.pt
 
 SEGMENTED_SURFACE_LOSS_WEIGHT = 2.0
 TIP_TAIL_CURVATURE_LOSS_WEIGHT = 1.25
-FRONT_BACK_CURVATURE_LOSS_WEIGHT = 1.0
+FRONT_BACK_CURVATURE_LOSS_WEIGHT = 0.5
 SEGMENT_POINT_FRACTION = 0.10
 SEGMENT_TAIL_FRACTION = 0.12
 SEGMENT_REGION_WEIGHTS = {
     "tip_core": 2.0,
-    "tail_core": 2.75,
-    "front_upper": 3.0,
-    "front_lower": 2.25,
-    "back_upper": 2.0,
-    "back_lower": 2.0,
+    "tail_core": 1.5,
+    "front_upper": 2.75,
+    "front_lower": 1.5,
+    "back_upper": 1.25,
+    "back_lower": 1.25,
 }
 CURRICULUM_PHASES = [
     ("tip_core", 90),
-    ("front_upper", 100),
-    ("back_upper", 85),
-    ("tail_core", 110),
-    ("back_lower", 85),
-    ("front_lower", 100),
+    ("front_upper", 85),
+    ("back_upper", 60),
+    ("tail_core", 75),
+    ("back_lower", 60),
+    ("front_lower", 75),
     ("joint", None),
 ]
 SEGMENT_PLOT_COLORS = {
@@ -171,16 +171,16 @@ LOCAL_SEGMENT_FEATURE_SCALES = np.asarray(
         2.0,  # tip_radius
         2.0,  # tip_curvature
         2.0,  # tip_thickness
-        2.25,  # front_upper_curvature
+        1.5,  # front_upper_curvature
         1.0,  # front_upper_thickness
-        2.0,  # front_lower_curvature
+        1.0,  # front_lower_curvature
         1.0,  # front_lower_thickness
-        2.0,  # back_upper_curvature
+        1.0,  # back_upper_curvature
         1.0,  # back_upper_thickness
-        2.0,  # back_lower_curvature
+        1.0,  # back_lower_curvature
         1.0,  # back_lower_thickness
-        3.0,  # tail_angle
-        3.0,  # tail_thickness
+        1.75,  # tail_angle
+        1.75,  # tail_thickness
     ],
     dtype=np.float32,
 )

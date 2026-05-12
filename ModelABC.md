@@ -1920,3 +1920,256 @@ So the two variants test two different hypotheses:
 
 - `model_b_segmented`: simultaneous region-aware supervision is already enough
 - `model_b_segmented_curriculum`: local regions need to be learned sequentially before they can be combined globally
+
+#### 18.3 Current Segmented-Curriculum Design
+
+The current `model_b_segmented_curriculum` is now explicitly treated as a **current-conditioned delta model**:
+
+- input state: `z_current`
+- input conditions: current operating conditions only
+- input local context: current segment-local features only
+- target: `delta_z_t = z_next - z_current`
+- rollout update: `z_next_hat = z_current + delta_z_pred`
+
+So the current logic is no longer interpreted as a “next-state model with mixed current/next conditioning,” but as:
+
+- a **step-prediction model**
+- where the predicted object is the optimizer-like latent update
+- while the learning mechanism is still diffusion-based
+
+The current segment-local feature set is:
+
+- `tip_radius`
+- `tip_curvature`
+- `tip_thickness`
+- `front_upper_curvature`
+- `front_upper_thickness`
+- `front_lower_curvature`
+- `front_lower_thickness`
+- `back_upper_curvature`
+- `back_upper_thickness`
+- `back_lower_curvature`
+- `back_lower_thickness`
+- `tail_angle`
+- `tail_thickness`
+
+These are appended to the normalized current global condition vector:
+
+- `mach`
+- `reynolds`
+- `cl_target`
+- `min_area`
+
+This gives the current segmented curriculum model a condition vector of:
+
+- `4` global current conditions
+- `13` local segment features
+- total `c_dim = 17`
+
+In the curriculum phase logic, only the local features corresponding to the active region are kept nonzero during that region’s phase:
+
+- `tip_core -> [tip_radius, tip_curvature, tip_thickness]`
+- `front_upper -> [front_upper_curvature, front_upper_thickness]`
+- `front_lower -> [front_lower_curvature, front_lower_thickness]`
+- `back_upper -> [back_upper_curvature, back_upper_thickness]`
+- `back_lower -> [back_lower_curvature, back_lower_thickness]`
+- `tail_core -> [tail_angle, tail_thickness]`
+
+#### 18.4 Plotting and Diagnostics
+
+The segmented curriculum branch now has several dedicated visual diagnostics.
+
+1. **Latent segment visualization**
+
+This plot shows:
+
+- colored segment control-point groupings
+- for `current`
+- and `target next`
+
+Purpose:
+
+- verify that the chosen segment definitions visually match the intended airfoil regions
+- especially for:
+  - `tip_core`
+  - `tail_core`
+  - `front_upper`
+  - `front_lower`
+  - `back_upper`
+  - `back_lower`
+
+2. **Single segment chain example**
+
+This plot shows one `(current -> next)` transition and visualizes for each segment:
+
+- `current`
+- `current + noise_t`
+- `current + denoise_t`
+- `generated`
+- `target`
+
+Important interpretation rule:
+
+- the plotted intermediate states are **states**, not raw deltas
+- for example:
+  - `current + noise_t_10`
+  means the current state plus a noisy version of the true delta
+
+This is why:
+
+- `t = 0` is still close to the target state
+- because `t = 0` means almost no forward diffusion noise has been added yet
+
+3. **Per-segment case galleries**
+
+For each region there is now a dedicated gallery image:
+
+- `tip_core_gallery.png`
+- `front_upper_gallery.png`
+- `back_upper_gallery.png`
+- `tail_core_gallery.png`
+- `back_lower_gallery.png`
+- `front_lower_gallery.png`
+
+Each gallery contains:
+
+- multiple different `case_num`
+- multiple different `slice_curr -> slice_next` transitions
+- the full forward/reverse/generation chain for that region
+
+This makes it much easier to inspect systematic segment-specific failure modes such as:
+
+- tail too thick
+- lower tail bends too early
+- front upper fails on high curvature cases
+- back lower relaxes incorrectly
+
+4. **Current zoom rule**
+
+The zoom window for each segment plot is now defined primarily from the **target segment itself**:
+
+- `min x`
+- `max x`
+- `min y`
+- `max y`
+
+of the target segment determine the visible frame.
+
+Then only small region-specific minimum spans and paddings are applied so the plot does not collapse.
+
+This was introduced because previous zoom logic based on intermediate noisy states or global min/max often produced misleading views, especially for:
+
+- `tip_core`
+- `tail_core`
+- and high-curvature front/back cases
+
+#### 18.5 Current Segment-Specific Strengthening
+
+Based on repeated inspection of the segment galleries, the current curriculum model has been intentionally biased toward the most problematic local regions.
+
+Current segmented surface weights:
+
+- `tip_core = 2.0`
+- `tail_core = 2.75`
+- `front_upper = 3.0`
+- `front_lower = 2.25`
+- `back_upper = 2.0`
+- `back_lower = 2.0`
+
+Current curriculum durations:
+
+- `tip_core = 90`
+- `front_upper = 100`
+- `back_upper = 85`
+- `tail_core = 110`
+- `back_lower = 85`
+- `front_lower = 100`
+- then `joint`
+
+Current local feature scaling:
+
+- `tip_radius = 2.0`
+- `tip_curvature = 2.0`
+- `tip_thickness = 2.0`
+- `front_upper_curvature = 2.25`
+- `front_upper_thickness = 1.0`
+- `front_lower_curvature = 2.0`
+- `front_lower_thickness = 1.0`
+- `back_upper_curvature = 2.0`
+- `back_upper_thickness = 1.0`
+- `back_lower_curvature = 2.0`
+- `back_lower_thickness = 1.0`
+- `tail_angle = 3.0`
+- `tail_thickness = 3.0`
+
+So the model is currently being told much more strongly to pay attention to:
+
+- tip local shape
+- tail opening / tail thickness
+- and strong curvature behavior in front/back regions
+
+#### 18.6 Current Qualitative Findings by Segment
+
+From the current galleries, the following visual hypotheses are the most important:
+
+**Tail**
+
+- the lower tail often bends too early and too steeply
+- the model captures the rough tail direction
+- but not yet the correct curvature progression along the lower branch
+
+This suggests that the missing information is not only “tail angle,” but also:
+
+- where along the tail the bending should happen
+
+**Tip**
+
+- the rough tip orientation is usually correct
+- but the local nose opening and the upper/lower balance are often still too simple
+- the model tends to keep the tip too close to a linear wedge-like shape
+
+This suggests that the model still underfits:
+
+- tip opening
+- tip thickness
+- and local upper/lower curvature balance
+
+**Front Upper / Front Lower / Back Upper / Back Lower**
+
+- moderate curvature cases can already look acceptable
+- but once curvature becomes stronger, these regions degrade quickly
+- the model then tends to flatten or misplace the strong bend
+
+This is why front/back curvature was strengthened both:
+
+- in the condition scaling
+- and in the explicit curvature supervision
+
+#### 18.7 Current Extra Curvature Losses
+
+In addition to the segmented surface loss, the current curriculum branch now includes:
+
+- `TIP_TAIL_CURVATURE_LOSS_WEIGHT = 1.25`
+- `FRONT_BACK_CURVATURE_LOSS_WEIGHT = 1.0`
+
+These losses compare discrete second-difference curvature structure inside the corresponding segment.
+
+So the current model is no longer only penalized for:
+
+- wrong segment position
+- wrong segment thickness
+
+but also explicitly for:
+
+- wrong segment curvature profile
+
+This is especially important for:
+
+- `tail_core`
+- `tip_core`
+- `front_upper`
+- `front_lower`
+- `back_upper`
+- `back_lower`
+
+because many of the remaining visible errors are not just translational, but **shape-of-bend** errors.
