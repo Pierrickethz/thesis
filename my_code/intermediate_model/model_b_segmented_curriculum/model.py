@@ -133,6 +133,14 @@ CURRICULUM_PHASES = [
     ("front_lower", 75),
     ("joint", None),
 ]
+SEGMENT_PLOT_COLORS = {
+    "tip_core": "#e15759",
+    "front_upper": "#f28e2b",
+    "back_upper": "#59a14f",
+    "tail_core": "#4e79a7",
+    "back_lower": "#76b7b2",
+    "front_lower": "#b07aa1",
+}
 LOCAL_SEGMENT_FEATURE_NAMES = [
     "tip_radius",
     "tip_curvature",
@@ -1130,6 +1138,142 @@ def _find_pair_index_for_step(trajectory, step_idx: int):
     return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
 
 
+def _plot_segment_focus(ax, full_xy, segment_idx, title: str, color: str):
+    xy = np.asarray(full_xy, dtype=np.float32)
+    if xy.ndim == 2 and xy.shape[1] == 2:
+        xy = xy.T
+    ax.plot(xy[0], xy[1], color="#bdbdbd", linewidth=1.0, alpha=0.8)
+    if segment_idx is not None and len(segment_idx):
+        idx = np.asarray(segment_idx, dtype=np.int64)
+        ax.plot(xy[0, idx], xy[1, idx], color=color, linewidth=2.0)
+        ax.scatter(xy[0, idx], xy[1, idx], color=color, s=18, zorder=3)
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title(title)
+
+
+def plot_segment_chain_example(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    filename: str = "segment_chain_example.png",
+    step_idx: int = 0,
+    forward_t: int = 100,
+    reverse_t: int = 50,
+):
+    ensure_dir(plot_dir)
+    if len(trajectory["pair_curr_airfoils_np"]) == 0:
+        return
+
+    pair_idx = _find_pair_index_for_step(trajectory, step_idx)
+    curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+    next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+    local_mean = np.asarray(norm_stats["local_mean"], dtype=np.float32)
+    local_std = np.asarray(norm_stats["local_std"], dtype=np.float32)
+    c_np = build_condition_vector(
+        trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+        trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+        trajectory["pair_local_features_np"][pair_idx:pair_idx + 1],
+        local_mean,
+        local_std,
+    )
+    c = torch.from_numpy(c_np).to(device).float()
+
+    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(True)
+        curr_xy = torch.from_numpy(curr_xy_np).to(device)
+        next_xy = torch.from_numpy(next_xy_np).to(device)
+        z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
+        z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+        delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+
+    t_forward = torch.tensor([min(max(int(forward_t), 0), sampler.T - 1)], device=device, dtype=torch.long)
+    with torch.no_grad():
+        noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t_forward, device=device)
+        noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
+    noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
+
+    with torch.no_grad():
+        delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
+            unet=unet,
+            sampler=sampler,
+            c=c,
+            z_curr=z_curr,
+            requested_steps=(reverse_t,),
+            device=device,
+        )
+        z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
+
+    snap = reverse_snapshots.get(min(max(int(reverse_t), 0), sampler.T - 1))
+    if snap is not None:
+        delta_snap = snap["delta"]
+        z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
+        denoised_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
+    else:
+        denoised_xy = noisy_xy
+
+    generated_xy = decode_latents(bae_model, z_generated.detach().cpu().numpy(), device=device)
+
+    current_r = renorm_airfoil(curr_xy_np[0])
+    noisy_r = renorm_airfoil(noisy_xy[0])
+    denoised_r = renorm_airfoil(denoised_xy[0])
+    generated_r = renorm_airfoil(generated_xy[0])
+    target_r = renorm_airfoil(next_xy_np[0])
+
+    segment_map = _surface_segment_indices(int(current_r.shape[1]))
+    region_names = ["tip_core", "front_upper", "back_upper", "tail_core", "back_lower", "front_lower"]
+    col_titles = [
+        f"current s{int(trajectory['pair_slice_curr_np'][pair_idx])}",
+        f"noise t={int(forward_t)}",
+        f"denoise t={int(reverse_t)}",
+        f"generated s{int(trajectory['pair_slice_next_np'][pair_idx])}",
+        f"target s{int(trajectory['pair_slice_next_np'][pair_idx])}",
+    ]
+    states = [current_r, noisy_r, denoised_r, generated_r, target_r]
+
+    fig, axes = plt.subplots(len(region_names), len(states), figsize=(15, 2.5 * len(region_names)))
+    for row, region_name in enumerate(region_names):
+        seg_idx = segment_map.get(region_name, np.array([], dtype=np.int64))
+        color = SEGMENT_PLOT_COLORS.get(region_name, "#333333")
+        for col, (state_xy, col_title) in enumerate(zip(states, col_titles)):
+            _plot_segment_focus(
+                axes[row, col],
+                state_xy,
+                seg_idx,
+                title=col_title if row == 0 else "",
+                color=color,
+            )
+            if col == 0:
+                axes[row, col].text(
+                    -0.12,
+                    0.5,
+                    region_name,
+                    transform=axes[row, col].transAxes,
+                    ha="right",
+                    va="center",
+                    fontsize=10,
+                    color=color,
+                    fontweight="bold",
+                )
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
 def plot_model_b_step_chain(
     bae_model,
     unet,
@@ -1381,6 +1525,18 @@ def main(prepared):
         device=device,
         plot_dir=plot_dir,
     )
+    plot_segment_chain_example(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        plot_dir=plot_dir,
+        step_idx=0,
+        forward_t=min(100, sampler.T - 1),
+        reverse_t=min(50, sampler.T - 1),
+    )
     rollout_per_case_df.to_csv(csv_dir / "rollout_per_case_metrics.csv", index=False)
     save_json(test_metrics, output_dir / "metrics" / "metrics_summary.json")
     save_json(format_metrics_for_readability(test_metrics), output_dir / "metrics" / "metrics_summary_readable.json")
@@ -1398,6 +1554,7 @@ def main(prepared):
             "rollout_per_case_metrics_csv": "csv/rollout_per_case_metrics.csv",
             "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b_segmented_curriculum.png",
             "step_chain_plot": "plots/bezier_model_b_segmented_curriculum_step_chain.png",
+            "segment_chain_example_plot": "plots/segment_chain_example.png",
             "train_latent_mse_plot": "plots/train_latent_mse_plot_ddm.png",
             "segment_region_mse_plot": "plots/segment_region_mse_plot_ddm.png",
             "sampler": SAMPLER_CFG,
