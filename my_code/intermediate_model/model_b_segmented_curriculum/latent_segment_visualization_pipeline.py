@@ -167,7 +167,7 @@ def run_visualization(prepared: dict, fraction: int = FRACTION) -> Path:
     plot_dir = ensure_dir(output_dir / "segment_viz")
 
     bae_model = model.build_ae(device)
-    bae_model, _, _, _ = model.train_or_load_ae(
+    bae_model, _, _ = model.train_or_load_ae(
         bae_model,
         np.asarray(prepared["airfoils_train_np"], dtype=np.float32),
         np.asarray(prepared["airfoils_val_np"], dtype=np.float32),
