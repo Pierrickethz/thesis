@@ -1877,12 +1877,12 @@ Here the model is still rolled out globally at inference time, but during traini
 
 The current curriculum is:
 
-- `front_upper`
-- `front_lower`
-- `back_upper`
-- `back_lower`
-- `tail_core`
 - `tip_core`
+- `front_upper`
+- `back_upper`
+- `tail_core`
+- `back_lower`
+- `front_lower`
 - and finally a `joint` phase
 
 So the logic is:
@@ -1900,6 +1900,21 @@ Important:
 - the rollout itself still produces one global next state
 - we are not yet summing separately generated region-wise rollout states at inference time
 - what is region-wise for now is the **training supervision schedule**
+
+To make this curriculum variant more useful diagnostically, it now also records and plots the loss behavior of each segment separately during training:
+
+- `tip_core`
+- `tail_core`
+- `front_upper`
+- `front_lower`
+- `back_upper`
+- `back_lower`
+
+So after training we can directly inspect which local region is learned well and which one remains problematic, before deciding on a more aggressive follow-up such as:
+
+- region-specific delta heads
+- segment-conditioned rollout substeps
+- or a truly multi-spline AE decoder
 
 So the two variants test two different hypotheses:
 

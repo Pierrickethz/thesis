@@ -94,7 +94,7 @@ SAMPLER_CFG = {
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
-        "c_dim": 8,
+        "c_dim": 21,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     }
@@ -125,14 +125,37 @@ SEGMENT_REGION_WEIGHTS = {
     "back_lower": 1.25,
 }
 CURRICULUM_PHASES = [
+    ("tip_core", 60),
     ("front_upper", 75),
+    ("back_upper", 60),
+    ("tail_core", 60),
+    ("back_lower", 60),
     ("front_lower", 75),
-    ("back_upper", 50),
-    ("back_lower", 50),
-    ("tail_core", 50),
-    ("tip_core", 50),
     ("joint", None),
 ]
+LOCAL_SEGMENT_FEATURE_NAMES = [
+    "tip_radius",
+    "tip_curvature",
+    "tip_thickness",
+    "front_upper_curvature",
+    "front_upper_thickness",
+    "front_lower_curvature",
+    "front_lower_thickness",
+    "back_upper_curvature",
+    "back_upper_thickness",
+    "back_lower_curvature",
+    "back_lower_thickness",
+    "tail_angle",
+    "tail_thickness",
+]
+PHASE_TO_FEATURE_INDICES = {
+    "tip_core": [0, 1, 2],
+    "front_upper": [3, 4],
+    "back_upper": [7, 8],
+    "tail_core": [11, 12],
+    "back_lower": [9, 10],
+    "front_lower": [5, 6],
+}
 
 
 class BezierStepLatentDataset(Dataset):
@@ -217,6 +240,41 @@ def resolve_device() -> str:
 def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
     mean, std = bezier_a.PARAMS_MEAN_STD
     return ((np.asarray(c_np, dtype=np.float32) - mean.reshape(1, -1)) / std.reshape(1, -1)).astype(np.float32)
+
+
+def compute_local_feature_normalization(local_np: np.ndarray):
+    arr = np.asarray(local_np, dtype=np.float32)
+    mean = arr.mean(axis=0).astype(np.float32)
+    std = np.maximum(arr.std(axis=0).astype(np.float32), 1e-6)
+    return mean, std
+
+
+def normalize_local_features(local_np: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    return ((np.asarray(local_np, dtype=np.float32) - mean.reshape(1, -1)) / std.reshape(1, -1)).astype(np.float32)
+
+
+def build_condition_vector(c_curr_np: np.ndarray, c_next_np: np.ndarray, local_curr_np: np.ndarray, local_mean=None, local_std=None):
+    c_curr_n = normalize_conditions(c_curr_np)
+    c_next_n = normalize_conditions(c_next_np)
+    local = np.asarray(local_curr_np, dtype=np.float32)
+    if local_mean is not None and local_std is not None:
+        local = normalize_local_features(local, local_mean, local_std)
+    return np.concatenate([c_curr_n, c_next_n, local], axis=1).astype(np.float32)
+
+
+def mask_condition_for_phase(c_tensor: torch.Tensor, phase_name: str):
+    if phase_name == "joint":
+        return c_tensor
+    idx = PHASE_TO_FEATURE_INDICES.get(phase_name, [])
+    if not idx:
+        return c_tensor
+    c_out = c_tensor.clone()
+    local_start = 8
+    keep = {local_start + int(i) for i in idx}
+    for col in range(local_start, c_out.shape[1]):
+        if col not in keep:
+            c_out[:, col] = 0.0
+    return c_out
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
@@ -356,6 +414,42 @@ def compute_curriculum_surface_loss(pred_xy: torch.Tensor, true_xy: torch.Tensor
     return region_loss, {phase_name: region_loss}, phase_name
 
 
+def compute_all_region_surface_losses(pred_xy: torch.Tensor, true_xy: torch.Tensor):
+    if pred_xy.ndim != 3 or true_xy.ndim != 3 or pred_xy.shape != true_xy.shape:
+        return {name: pred_xy.sum() * 0.0 for name in SEGMENT_REGION_WEIGHTS}
+
+    segment_map = _surface_segment_indices(int(pred_xy.shape[2]))
+    region_losses = {}
+    for region_name in SEGMENT_REGION_WEIGHTS:
+        idx = segment_map.get(region_name)
+        if idx is None or len(idx) == 0:
+            region_losses[region_name] = pred_xy.sum() * 0.0
+            continue
+        idx_t = torch.as_tensor(idx, dtype=torch.long, device=pred_xy.device)
+        pred_region = pred_xy.index_select(2, idx_t)
+        true_region = true_xy.index_select(2, idx_t)
+        region_losses[region_name] = F.smooth_l1_loss(pred_region, true_region, beta=0.01)
+    return region_losses
+
+
+def compute_all_region_surface_mse(pred_xy: torch.Tensor, true_xy: torch.Tensor):
+    if pred_xy.ndim != 3 or true_xy.ndim != 3 or pred_xy.shape != true_xy.shape:
+        return {name: pred_xy.sum() * 0.0 for name in SEGMENT_REGION_WEIGHTS}
+
+    segment_map = _surface_segment_indices(int(pred_xy.shape[2]))
+    region_mse = {}
+    for region_name in SEGMENT_REGION_WEIGHTS:
+        idx = segment_map.get(region_name)
+        if idx is None or len(idx) == 0:
+            region_mse[region_name] = pred_xy.sum() * 0.0
+            continue
+        idx_t = torch.as_tensor(idx, dtype=torch.long, device=pred_xy.device)
+        pred_region = pred_xy.index_select(2, idx_t)
+        true_region = true_xy.index_select(2, idx_t)
+        region_mse[region_name] = F.mse_loss(pred_region, true_region)
+    return region_mse
+
+
 def reconstruct_clean_delta(delta_noisy, noise_pred, t, schedule_x):
     alpha_bar_t = get_index_from_list(schedule_x.alphas_cumprod, t, delta_noisy.shape)
     return (delta_noisy - torch.sqrt(1.0 - alpha_bar_t) * noise_pred) / torch.sqrt(alpha_bar_t)
@@ -490,6 +584,7 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "z_next": z_next[keep],
         "c_curr": trajectory["pair_conditions_np"][keep],
         "c_next": trajectory["pair_next_conditions_np"][keep],
+        "local_curr": trajectory["pair_local_features_np"][keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
         "kept_pairs": int(keep.sum()),
@@ -497,12 +592,12 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
     }
 
 
-def make_loader(split, shuffle: bool, batch_size: int):
+def make_loader(split, shuffle: bool, batch_size: int, local_mean: np.ndarray, local_std: np.ndarray):
     dataset = BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
-        normalize_conditions(split["c_curr"]),
-        normalize_conditions(split["c_next"]),
+        build_condition_vector(split["c_curr"], split["c_next"], split["local_curr"], local_mean, local_std),
+        np.zeros((len(split["z_curr"]), 0), dtype=np.float32),
         split["alpha_curr"],
         split["alpha_next"],
     )
@@ -538,19 +633,25 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
         "train_noise": [],
         "train_alpha": [],
         "train_delta_recon": [],
+        "train_latent_mse": [],
         "train_segment_surface": [],
         "train_curriculum_phase": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
         "val_delta_recon": [],
+        "val_latent_mse": [],
         "val_segment_surface": [],
         "val_curriculum_phase": [],
     }
+    for region_name in SEGMENT_REGION_WEIGHTS:
+        history[f"train_region_{region_name}"] = []
+        history[f"val_region_{region_name}"] = []
 
     def run_epoch(loader, training: bool, epoch: int):
         unet.train(training)
         totals = np.zeros(5, dtype=np.float64)
+        region_totals = {region_name: 0.0 for region_name in SEGMENT_REGION_WEIGHTS}
         n_items = 0
         last_phase_name = get_curriculum_phase(epoch)
         context = torch.enable_grad() if training else torch.no_grad()
@@ -558,7 +659,7 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
             for z_curr, z_next, c_curr, c_next, alpha_curr, alpha_next in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
-                c = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
+                c = mask_condition_for_phase(c_curr.to(device).float(), last_phase_name)
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
                 delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
@@ -590,6 +691,8 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                     if hasattr(bae_model, "change_auto_batch"):
                         bae_model.change_auto_batch(old_auto_batch)
                 loss_segment_surface, _, last_phase_name = compute_curriculum_surface_loss(pred_xy, true_xy, epoch)
+                all_region_losses = compute_all_region_surface_losses(pred_xy, true_xy)
+                all_region_mse = compute_all_region_surface_mse(pred_xy, true_xy)
                 total = (
                     loss_noise
                     + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
@@ -613,23 +716,31 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                     ],
                     dtype=np.float64,
                 ) * bs
+                for region_name, region_loss in all_region_mse.items():
+                    region_totals[region_name] += float(region_loss.item()) * bs
                 n_items += bs
 
-        return totals / max(1, n_items), last_phase_name
+        region_means = {region_name: value / max(1, n_items) for region_name, value in region_totals.items()}
+        return totals / max(1, n_items), region_means, last_phase_name
 
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
-        train_vals, train_phase_name = run_epoch(train_loader, training=True, epoch=epoch)
-        val_vals, val_phase_name = run_epoch(val_loader, training=False, epoch=epoch)
+        train_vals, train_region_means, train_phase_name = run_epoch(train_loader, training=True, epoch=epoch)
+        val_vals, val_region_means, val_phase_name = run_epoch(val_loader, training=False, epoch=epoch)
         history["epoch"].append(epoch)
         for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_segment_surface"), train_vals):
             history[key].append(float(value))
         for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_segment_surface"), val_vals):
             history[key].append(float(value))
+        history["train_latent_mse"].append(float(train_vals[3]))
+        history["val_latent_mse"].append(float(val_vals[3]))
         history["train_curriculum_phase"].append(str(train_phase_name))
         history["val_curriculum_phase"].append(str(val_phase_name))
+        for region_name in SEGMENT_REGION_WEIGHTS:
+            history[f"train_region_{region_name}"].append(float(train_region_means[region_name]))
+            history[f"val_region_{region_name}"].append(float(val_region_means[region_name]))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
-            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, delta={val_vals[3]:.2e}, seg={val_vals[4]:.2e}, phase={train_phase_name}"
+            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, latent_mse={val_vals[3]:.2e}, seg={val_vals[4]:.2e}, phase={train_phase_name}"
         )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
@@ -642,9 +753,17 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
+    local_mean = np.asarray(norm_stats["local_mean"], dtype=np.float32)
+    local_std = np.asarray(norm_stats["local_std"], dtype=np.float32)
     condition_paths = [
-        normalize_conditions(np.asarray(c_path, dtype=np.float32))
-        for c_path in trajectory["case_rollout_conditions_list"]
+        build_condition_vector(
+            np.asarray(c_path[:-1], dtype=np.float32),
+            np.asarray(c_path[1:], dtype=np.float32),
+            np.asarray(local_path[:-1], dtype=np.float32),
+            local_mean,
+            local_std,
+        )
+        for c_path, local_path in zip(trajectory["case_rollout_conditions_list"], trajectory["case_rollout_local_features_list"])
     ]
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -655,7 +774,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     z = torch.from_numpy(z_curr).to(device).float()
     alpha_pred_all = torch.zeros((len(z_curr), 1), device=device)
     n_steps_per_case = np.asarray(
-        [min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths],
+        [min(MAX_INFERENCE_STEPS, max(1, len(c_path))) for c_path in condition_paths],
         dtype=np.int64,
     )
     max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
@@ -671,9 +790,8 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
                     np.concatenate(
                         [
                             condition_paths[int(i)][step_idx : step_idx + 1],
-                            condition_paths[int(i)][step_idx + 1 : step_idx + 2],
                         ],
-                        axis=1,
+                        axis=0,
                     )
                     for i in active_idx
                 ],
@@ -847,6 +965,7 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
         "segmented_surface_loss_weight": float(SEGMENTED_SURFACE_LOSS_WEIGHT),
         "segment_region_weights": dict(SEGMENT_REGION_WEIGHTS),
         "curriculum_phases": [(str(name), None if duration is None else int(duration)) for name, duration in CURRICULUM_PHASES],
+        "local_segment_feature_names": list(LOCAL_SEGMENT_FEATURE_NAMES),
     }
     metrics.update(region_metric_means)
     per_case_df = pd.DataFrame(
@@ -931,6 +1050,58 @@ def plot_model_b_loss_history(history, plot_dir: Path):
     plt.close(fig)
 
 
+def plot_latent_mse_history(history, plot_dir: Path):
+    ensure_dir(plot_dir)
+    if not history or "epoch" not in history or len(history["epoch"]) == 0:
+        return
+
+    epochs = np.asarray(history["epoch"], dtype=np.float32)
+    fig, ax = plt.subplots(figsize=(8, 5))
+    if "train_latent_mse" in history:
+        ax.plot(epochs, history["train_latent_mse"], label="train latent_mse", color="#1f77b4", linewidth=1.6)
+    if "val_latent_mse" in history:
+        ax.plot(epochs, history["val_latent_mse"], label="val latent_mse", color="#d62728", linewidth=1.6)
+    ax.set_title("Bezier Model B Segmented Curriculum Latent MSE")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Latent MSE")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+    plt.tight_layout()
+    plt.savefig(plot_dir / "train_latent_mse_plot_ddm.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_segment_region_loss_history(history, plot_dir: Path):
+    ensure_dir(plot_dir)
+    if not history or "epoch" not in history or len(history["epoch"]) == 0:
+        return
+
+    epochs = np.asarray(history["epoch"], dtype=np.float32)
+    region_names = list(SEGMENT_REGION_WEIGHTS.keys())
+    fig, axes = plt.subplots(3, 2, figsize=(12, 12), sharex=True)
+    axes = np.asarray(axes).reshape(-1)
+
+    for ax, region_name in zip(axes, region_names):
+        train_key = f"train_region_{region_name}"
+        val_key = f"val_region_{region_name}"
+        if train_key in history:
+            ax.plot(epochs, history[train_key], label="train", color="#1f77b4", linewidth=1.4)
+        if val_key in history:
+            ax.plot(epochs, history[val_key], label="val", color="#d62728", linewidth=1.4)
+        ax.set_title(region_name)
+        ax.grid(True, alpha=0.25)
+        ax.set_ylabel("Region MSE")
+
+    for ax in axes[-2:]:
+        ax.set_xlabel("Epoch")
+    if len(axes) > 0:
+        axes[0].legend()
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / "segment_region_mse_plot_ddm.png", dpi=200)
+    plt.close(fig)
+
+
 def _sample_delta_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device):
     requested = {int(s) for s in requested_steps}
     delta = torch.randn_like(z_curr)
@@ -988,9 +1159,16 @@ def plot_model_b_step_chain(
         pair_idx = _find_pair_index_for_step(trajectory, step_idx)
         curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
         next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-        c_curr = normalize_conditions(trajectory["pair_conditions_np"][pair_idx:pair_idx + 1])
-        c_next = normalize_conditions(trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1])
-        c = torch.from_numpy(np.concatenate([c_curr, c_next], axis=1)).to(device).float()
+        local_mean = np.asarray(norm_stats["local_mean"], dtype=np.float32)
+        local_std = np.asarray(norm_stats["local_std"], dtype=np.float32)
+        c_np = build_condition_vector(
+            trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+            trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+            trajectory["pair_local_features_np"][pair_idx:pair_idx + 1],
+            local_mean,
+            local_std,
+        )
+        c = torch.from_numpy(c_np).to(device).float()
 
         with torch.no_grad():
             old_auto_batch = getattr(bae_model, "auto_batch", False)
@@ -1135,11 +1313,14 @@ def main(prepared):
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
+    local_mean, local_std = compute_local_feature_normalization(train_split["local_curr"])
     norm_stats = {
         "delta_mean": delta_mean,
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
         "alpha_scale": alpha_scale,
+        "local_mean": local_mean,
+        "local_std": local_std,
     }
     save_json(
         {
@@ -1151,6 +1332,9 @@ def main(prepared):
             "delta_scale_mean": float(delta_scale.mean()),
             "alpha_mean": alpha_mean.tolist(),
             "alpha_scale": alpha_scale.tolist(),
+            "local_feature_names": list(LOCAL_SEGMENT_FEATURE_NAMES),
+            "local_mean": local_mean.tolist(),
+            "local_std": local_std.tolist(),
         },
         output_dir / "metrics" / "bezier_model_b_segmented_curriculum_normalization.json",
     )
@@ -1160,13 +1344,26 @@ def main(prepared):
 
     batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, len(train_split["z_curr"]))
     batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, len(val_split["z_curr"]))
-    train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train)
-    val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val)
+    train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train, local_mean=local_mean, local_std=local_std)
+    val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val, local_mean=local_mean, local_std=local_std)
 
     unet = UNET(**UNET_CFG).to(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
     unet, history, loaded_ddm = train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir, bae_model)
     plot_model_b_loss_history(history, plot_dir)
+    plot_latent_mse_history(history, plot_dir)
+    plot_segment_region_loss_history(history, plot_dir)
+    history_df = pd.DataFrame(history)
+    history_df.to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
+    history_df.loc[:, ["epoch", "train_latent_mse", "val_latent_mse", "train_curriculum_phase", "val_curriculum_phase"]].to_csv(
+        csv_dir / "latent_mse_history.csv",
+        index=False,
+    )
+    segment_csv_cols = ["epoch", "train_curriculum_phase", "val_curriculum_phase"]
+    for region_name in SEGMENT_REGION_WEIGHTS:
+        segment_csv_cols.append(f"train_region_{region_name}")
+        segment_csv_cols.append(f"val_region_{region_name}")
+    history_df.loc[:, segment_csv_cols].to_csv(csv_dir / "segment_region_mse_history.csv", index=False)
 
     test_metrics, rollout_per_case_df = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
     set_seed(SEED)
@@ -1191,9 +1388,13 @@ def main(prepared):
             "loaded_ae_from_checkpoint": bool(ae_loaded_from_checkpoint),
             "loaded_ddm_from_checkpoint": bool(loaded_ddm),
             "history_csv": "csv/training_history_bezier_model_b.csv",
+            "latent_mse_history_csv": "csv/latent_mse_history.csv",
+            "segment_region_mse_history_csv": "csv/segment_region_mse_history.csv",
             "rollout_per_case_metrics_csv": "csv/rollout_per_case_metrics.csv",
             "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b_segmented_curriculum.png",
             "step_chain_plot": "plots/bezier_model_b_segmented_curriculum_step_chain.png",
+            "train_latent_mse_plot": "plots/train_latent_mse_plot_ddm.png",
+            "segment_region_mse_plot": "plots/segment_region_mse_plot_ddm.png",
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "ae_checkpoint": str(AE_STATE_PATH),
@@ -1201,6 +1402,7 @@ def main(prepared):
             "segmented_surface_loss_weight": float(SEGMENTED_SURFACE_LOSS_WEIGHT),
             "segment_region_weights": dict(SEGMENT_REGION_WEIGHTS),
             "curriculum_phases": [(str(name), None if duration is None else int(duration)) for name, duration in CURRICULUM_PHASES],
+            "local_segment_feature_names": list(LOCAL_SEGMENT_FEATURE_NAMES),
             "ae_stats": ae_stats,
         },
         output_dir / "metrics" / "run_metadata.json",
