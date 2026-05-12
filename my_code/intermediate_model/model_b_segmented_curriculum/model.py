@@ -575,8 +575,20 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                 loss_delta_recon = F.mse_loss(delta_pred, delta)
                 delta_pred_raw = denormalize_delta(torch.clamp(delta_pred, -1.0, 1.0), delta_mean, delta_scale)
                 z_pred = z_curr + delta_pred_raw
-                pred_xy, _, _ = bae_model.decode_z(z_pred, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-                true_xy, _, _ = bae_model.decode_z(z_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                old_auto_batch = getattr(bae_model, "auto_batch", False)
+                old_batch_size = getattr(bae_model, "batch_size", None)
+                if hasattr(bae_model, "change_auto_batch"):
+                    bae_model.change_auto_batch(True)
+                if hasattr(bae_model, "change_batch_size"):
+                    bae_model.change_batch_size(bs)
+                try:
+                    pred_xy, _, _ = bae_model.decode_z(z_pred, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                    true_xy, _, _ = bae_model.decode_z(z_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                finally:
+                    if hasattr(bae_model, "change_batch_size") and old_batch_size is not None:
+                        bae_model.change_batch_size(int(old_batch_size))
+                    if hasattr(bae_model, "change_auto_batch"):
+                        bae_model.change_auto_batch(old_auto_batch)
                 loss_segment_surface, _, last_phase_name = compute_curriculum_surface_loss(pred_xy, true_xy, epoch)
                 total = (
                     loss_noise
