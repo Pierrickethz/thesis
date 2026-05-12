@@ -94,7 +94,7 @@ SAMPLER_CFG = {
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
-        "c_dim": 21,
+        "c_dim": 17,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     }
@@ -261,13 +261,12 @@ def normalize_local_features(local_np: np.ndarray, mean: np.ndarray, std: np.nda
     return ((np.asarray(local_np, dtype=np.float32) - mean.reshape(1, -1)) / std.reshape(1, -1)).astype(np.float32)
 
 
-def build_condition_vector(c_curr_np: np.ndarray, c_next_np: np.ndarray, local_curr_np: np.ndarray, local_mean=None, local_std=None):
+def build_condition_vector(c_curr_np: np.ndarray, local_curr_np: np.ndarray, local_mean=None, local_std=None):
     c_curr_n = normalize_conditions(c_curr_np)
-    c_next_n = normalize_conditions(c_next_np)
     local = np.asarray(local_curr_np, dtype=np.float32)
     if local_mean is not None and local_std is not None:
         local = normalize_local_features(local, local_mean, local_std)
-    return np.concatenate([c_curr_n, c_next_n, local], axis=1).astype(np.float32)
+    return np.concatenate([c_curr_n, local], axis=1).astype(np.float32)
 
 
 def mask_condition_for_phase(c_tensor: torch.Tensor, phase_name: str):
@@ -277,7 +276,7 @@ def mask_condition_for_phase(c_tensor: torch.Tensor, phase_name: str):
     if not idx:
         return c_tensor
     c_out = c_tensor.clone()
-    local_start = 8
+    local_start = 4
     keep = {local_start + int(i) for i in idx}
     for col in range(local_start, c_out.shape[1]):
         if col not in keep:
@@ -604,7 +603,7 @@ def make_loader(split, shuffle: bool, batch_size: int, local_mean: np.ndarray, l
     dataset = BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
-        build_condition_vector(split["c_curr"], split["c_next"], split["local_curr"], local_mean, local_std),
+        build_condition_vector(split["c_curr"], split["local_curr"], local_mean, local_std),
         np.zeros((len(split["z_curr"]), 0), dtype=np.float32),
         split["alpha_curr"],
         split["alpha_next"],
@@ -771,7 +770,6 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     condition_paths = [
         build_condition_vector(
             np.asarray(c_path[:-1], dtype=np.float32),
-            np.asarray(c_path[1:], dtype=np.float32),
             np.asarray(local_path[:-1], dtype=np.float32),
             local_mean,
             local_std,
@@ -1183,6 +1181,226 @@ def _segment_zoom_limits(states, segment_idx, pad_x: float = 0.025, pad_y: float
     return (x_min - pad_x, x_max + pad_x), (y_min - pad_y, y_max + pad_y)
 
 
+def _prepare_segment_chain_states(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_idx: int,
+    forward_steps,
+    reverse_steps,
+):
+    curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+    next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+    local_mean = np.asarray(norm_stats["local_mean"], dtype=np.float32)
+    local_std = np.asarray(norm_stats["local_std"], dtype=np.float32)
+    c_np = build_condition_vector(
+        trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+        trajectory["pair_local_features_np"][pair_idx:pair_idx + 1],
+        local_mean,
+        local_std,
+    )
+    c = torch.from_numpy(c_np).to(device).float()
+
+    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(True)
+        curr_xy = torch.from_numpy(curr_xy_np).to(device)
+        next_xy = torch.from_numpy(next_xy_np).to(device)
+        z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
+        z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+        delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+
+    forward_items = []
+    for t_value in forward_steps:
+        t_i = min(max(int(t_value), 0), sampler.T - 1)
+        t_forward = torch.tensor([t_i], device=device, dtype=torch.long)
+        with torch.no_grad():
+            noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t_forward, device=device)
+            noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
+        noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
+        forward_items.append((f"noise t={t_i}", renorm_airfoil(noisy_xy[0]), "noise"))
+
+    with torch.no_grad():
+        delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
+            unet=unet,
+            sampler=sampler,
+            c=c,
+            z_curr=z_curr,
+            requested_steps=tuple(reverse_steps),
+            device=device,
+        )
+        z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
+
+    reverse_items = []
+    for t_value in reverse_steps:
+        t_i = min(max(int(t_value), 0), sampler.T - 1)
+        snap = reverse_snapshots.get(t_i)
+        if snap is None:
+            continue
+        delta_snap = snap["delta"]
+        z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
+        denoised_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
+        reverse_items.append((f"reverse t={t_i}", renorm_airfoil(denoised_xy[0]), "denoise"))
+
+    generated_xy = decode_latents(bae_model, z_generated.detach().cpu().numpy(), device=device)
+    current_r = renorm_airfoil(curr_xy_np[0])
+    generated_r = renorm_airfoil(generated_xy[0])
+    target_r = renorm_airfoil(next_xy_np[0])
+
+    states = [(f"current s{int(trajectory['pair_slice_curr_np'][pair_idx])}", current_r, "current")]
+    states.extend(forward_items)
+    states.extend(reverse_items)
+    states.append((f"generated s{int(trajectory['pair_slice_next_np'][pair_idx])}", generated_r, "generated"))
+    states.append((f"target s{int(trajectory['pair_slice_next_np'][pair_idx])}", target_r, "target"))
+    return states
+
+
+def _plot_segment_state_cell(ax, state_xy, current_ref, target_ref, idx, xlim, ylim, state_key, title="", show_title=True):
+    state_colors = {
+        "current": "#4e79a7",
+        "noise": "#e15759",
+        "denoise": "#76b7b2",
+        "generated": "#59a14f",
+        "target": "#111111",
+    }
+    state_arr = np.asarray(state_xy, dtype=np.float32)
+    if state_arr.ndim == 2 and state_arr.shape[1] == 2:
+        state_arr = state_arr.T
+    target_arr = np.asarray(target_ref, dtype=np.float32)
+    if target_arr.ndim == 2 and target_arr.shape[1] == 2:
+        target_arr = target_arr.T
+    current_arr = np.asarray(current_ref, dtype=np.float32)
+    if current_arr.ndim == 2 and current_arr.shape[1] == 2:
+        current_arr = current_arr.T
+
+    ax.plot(target_arr[0], target_arr[1], color="#d9d9d9", linewidth=0.9, alpha=0.9)
+    ax.plot(current_arr[0, idx], current_arr[1, idx], color=state_colors["current"], linewidth=1.0, alpha=0.45, linestyle=":")
+    ax.plot(target_arr[0, idx], target_arr[1, idx], color=state_colors["target"], linewidth=1.1, alpha=0.8, linestyle="--")
+    if idx.size:
+        line_width = 1.5 if state_key in {"noise", "denoise", "generated"} else 1.9
+        marker_size = 6 if state_key in {"noise", "denoise", "generated"} else 9
+        ax.plot(state_arr[0, idx], state_arr[1, idx], color=state_colors[state_key], linewidth=line_width, alpha=0.98)
+        ax.scatter(state_arr[0, idx], state_arr[1, idx], color=state_colors[state_key], s=marker_size, zorder=3)
+    ax.set_xlim(*xlim)
+    ax.set_ylim(*ylim)
+    ax.set_aspect("equal")
+    ax.grid(alpha=0.15, linewidth=0.5)
+    ax.tick_params(labelsize=6, length=2)
+    if show_title:
+        ax.set_title(title, fontsize=9)
+
+
+def plot_segment_case_galleries(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    max_examples: int = 6,
+    forward_steps=(0, 10, 50, 100, 149),
+    reverse_steps=(149, 100, 50, 10, 0),
+):
+    ensure_dir(plot_dir)
+    pair_count = len(trajectory["pair_curr_airfoils_np"])
+    if pair_count == 0:
+        return
+
+    selected_pair_indices = np.linspace(0, pair_count - 1, num=min(max_examples, pair_count), dtype=int)
+    segment_gallery_dir = ensure_dir(plot_dir / "segment_case_galleries")
+    region_names = ["tip_core", "front_upper", "back_upper", "tail_core", "back_lower", "front_lower"]
+    segment_map = _surface_segment_indices(int(np.asarray(trajectory["pair_curr_airfoils_np"][0]).shape[1]))
+
+    for region_name in region_names:
+        region_color = SEGMENT_PLOT_COLORS.get(region_name, "#333333")
+        example_payload = []
+        for pair_idx in selected_pair_indices:
+            states = _prepare_segment_chain_states(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=trajectory,
+                norm_stats=norm_stats,
+                device=device,
+                pair_idx=int(pair_idx),
+                forward_steps=forward_steps,
+                reverse_steps=reverse_steps,
+            )
+            example_payload.append(
+                {
+                    "pair_idx": int(pair_idx),
+                    "case_num": int(np.asarray(trajectory["pair_case_nums_np"])[pair_idx]),
+                    "slice_curr": int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx]),
+                    "slice_next": int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx]),
+                    "states": states,
+                }
+            )
+
+        n_cols = len(example_payload[0]["states"])
+        fig, axes = plt.subplots(len(example_payload), n_cols, figsize=(2.0 * n_cols, 2.35 * len(example_payload)))
+        if len(example_payload) == 1:
+            axes = np.asarray([axes])
+        idx = np.asarray(segment_map.get(region_name, np.array([], dtype=np.int64)), dtype=np.int64)
+
+        for row, payload in enumerate(example_payload):
+            current_ref = payload["states"][0][1]
+            target_ref = payload["states"][-1][1]
+            xlim, ylim = _segment_zoom_limits([state_xy for _, state_xy, _ in payload["states"]], idx)
+            for col, (title, state_xy, state_key) in enumerate(payload["states"]):
+                ax = axes[row, col]
+                _plot_segment_state_cell(
+                    ax=ax,
+                    state_xy=state_xy,
+                    current_ref=current_ref,
+                    target_ref=target_ref,
+                    idx=idx,
+                    xlim=xlim,
+                    ylim=ylim,
+                    state_key=state_key,
+                    title=title,
+                    show_title=(row == 0),
+                )
+                if col == 0:
+                    ax.text(
+                        -0.22,
+                        0.5,
+                        f"case {payload['case_num']}\ns{payload['slice_curr']}->{payload['slice_next']}",
+                        transform=ax.transAxes,
+                        ha="right",
+                        va="center",
+                        fontsize=8,
+                        color=region_color,
+                        fontweight="bold",
+                    )
+                if col > 0:
+                    ax.set_yticklabels([])
+                if row < len(example_payload) - 1:
+                    ax.set_xticklabels([])
+
+        legend_lines = [
+            plt.Line2D([0], [0], color="#4e79a7", linestyle=":", linewidth=2, alpha=0.7, label="current ref"),
+            plt.Line2D([0], [0], color="#111111", linestyle="--", linewidth=2, alpha=0.8, label="target ref"),
+            plt.Line2D([0], [0], color="#e15759", linewidth=2.0, label="noise"),
+            plt.Line2D([0], [0], color="#76b7b2", linewidth=2.0, label="denoise"),
+            plt.Line2D([0], [0], color="#59a14f", linewidth=2.0, label="generated"),
+        ]
+        fig.legend(handles=legend_lines, loc="upper center", ncol=5, frameon=False, bbox_to_anchor=(0.5, 0.995))
+        fig.suptitle(f"{region_name}: segment evolution across cases and steps", y=1.02, fontsize=13, color=region_color)
+        plt.tight_layout(rect=(0, 0, 1, 0.98))
+        plt.savefig(segment_gallery_dir / f"{region_name}_gallery.png", dpi=220)
+        plt.close(fig)
+
+
 def plot_segment_chain_example(
     bae_model,
     unet,
@@ -1207,7 +1425,6 @@ def plot_segment_chain_example(
     local_std = np.asarray(norm_stats["local_std"], dtype=np.float32)
     c_np = build_condition_vector(
         trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-        trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
         trajectory["pair_local_features_np"][pair_idx:pair_idx + 1],
         local_mean,
         local_std,
@@ -1306,8 +1523,10 @@ def plot_segment_chain_example(
             ax.plot(current_arr[0, idx], current_arr[1, idx], color=state_colors["current"], linewidth=1.2, alpha=0.45, linestyle=":")
             ax.plot(target_arr[0, idx], target_arr[1, idx], color=state_colors["target"], linewidth=1.4, alpha=0.8, linestyle="--")
             if idx.size:
-                ax.plot(state_arr[0, idx], state_arr[1, idx], color=state_colors[state_key], linewidth=2.8, alpha=0.98)
-                ax.scatter(state_arr[0, idx], state_arr[1, idx], color=state_colors[state_key], s=14, zorder=3)
+                line_width = 1.6 if state_key in {"noise", "denoise", "generated"} else 2.0
+                marker_size = 7 if state_key in {"noise", "denoise", "generated"} else 10
+                ax.plot(state_arr[0, idx], state_arr[1, idx], color=state_colors[state_key], linewidth=line_width, alpha=0.98)
+                ax.scatter(state_arr[0, idx], state_arr[1, idx], color=state_colors[state_key], s=marker_size, zorder=3)
             ax.set_xlim(*xlim)
             ax.set_ylim(*ylim)
             ax.set_aspect("equal")
@@ -1386,7 +1605,6 @@ def plot_model_b_step_chain(
         local_std = np.asarray(norm_stats["local_std"], dtype=np.float32)
         c_np = build_condition_vector(
             trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-            trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
             trajectory["pair_local_features_np"][pair_idx:pair_idx + 1],
             local_mean,
             local_std,
@@ -1611,6 +1829,18 @@ def main(prepared):
         forward_steps=tuple(min(t, sampler.T - 1) for t in (0, 10, 50, 100, 149)),
         reverse_steps=tuple(min(t, sampler.T - 1) for t in (149, 100, 50, 10, 0)),
     )
+    plot_segment_case_galleries(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        plot_dir=plot_dir,
+        max_examples=6,
+        forward_steps=tuple(min(t, sampler.T - 1) for t in (0, 10, 50, 100, 149)),
+        reverse_steps=tuple(min(t, sampler.T - 1) for t in (149, 100, 50, 10, 0)),
+    )
     rollout_per_case_df.to_csv(csv_dir / "rollout_per_case_metrics.csv", index=False)
     save_json(test_metrics, output_dir / "metrics" / "metrics_summary.json")
     save_json(format_metrics_for_readability(test_metrics), output_dir / "metrics" / "metrics_summary_readable.json")
@@ -1629,6 +1859,7 @@ def main(prepared):
             "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b_segmented_curriculum.png",
             "step_chain_plot": "plots/bezier_model_b_segmented_curriculum_step_chain.png",
             "segment_chain_example_plot": "plots/segment_chain_example.png",
+            "segment_case_gallery_dir": "plots/segment_case_galleries",
             "train_latent_mse_plot": "plots/train_latent_mse_plot_ddm.png",
             "segment_region_mse_plot": "plots/segment_region_mse_plot_ddm.png",
             "sampler": SAMPLER_CFG,
