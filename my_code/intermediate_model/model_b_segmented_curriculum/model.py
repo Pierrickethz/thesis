@@ -616,9 +616,14 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
     ensure_dir(DDM_CHECKPOINT_DIR)
     if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
         print(f"Loading Bezier Model B Segmented Curriculum DDM checkpoint: {DDM_STATE_PATH}")
-        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
-        stats = torch.load(DDM_STATS_PATH, map_location=device)
-        return unet, stats.get("history", {"train_total": [], "val_total": []}), True
+        try:
+            unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
+            stats = torch.load(DDM_STATS_PATH, map_location=device)
+            return unet, stats.get("history", {"train_total": [], "val_total": []}), True
+        except RuntimeError as exc:
+            print("DDM checkpoint is incompatible with the current model architecture.")
+            print(f"Reason: {exc}")
+            print("Falling back to training Bezier Model B Segmented Curriculum DDM from scratch.")
 
     print("Training Bezier Model B Segmented Curriculum DDM from scratch.")
     opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
