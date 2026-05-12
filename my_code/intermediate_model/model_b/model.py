@@ -20,7 +20,7 @@ try:
         from ..model_a import model as bezier_a
         from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
         from ..model_a.ddm.unets import UNET
-        from ..model_a.metrics import renorm_airfoil
+        from ..model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
     else:
         raise ImportError
 except Exception:
@@ -31,15 +31,15 @@ except Exception:
     from model_a import model as bezier_a
     from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
     from model_a.ddm.unets import UNET
-    from model_a.metrics import renorm_airfoil
+    from model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
 
 
 DATA_DIR = None
 OUTPUT_DIR = None
 DEVICE = "auto"
 
-LOADING_AE = False
-LOADING_DDM = False
+LOADING_AE = True
+LOADING_DDM = True
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
@@ -198,6 +198,27 @@ def save_json(obj, path: Path) -> None:
 
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2, default=_json_default)
+
+
+def _format_metric_float(value: float):
+    if not np.isfinite(value):
+        return value
+    abs_value = abs(float(value))
+    if abs_value != 0.0 and abs_value < 1e-3:
+        return f"{float(value):.6e}"
+    return value
+
+
+def format_metrics_for_readability(obj):
+    if isinstance(obj, dict):
+        return {key: format_metrics_for_readability(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [format_metrics_for_readability(value) for value in obj]
+    if isinstance(obj, tuple):
+        return [format_metrics_for_readability(value) for value in obj]
+    if isinstance(obj, (float, np.floating)):
+        return _format_metric_float(float(obj))
+    return obj
 
 
 def resolve_device() -> str:
@@ -558,32 +579,164 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     gen_latents = z.detach().cpu().numpy().astype(np.float32)
     gen_alpha = denormalize_alpha(alpha_pred_all.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
-    return gen_xy, gen_latents, gen_alpha
+    return gen_xy, gen_latents, gen_alpha, n_steps_per_case
+
+
+def mean_stat_dicts(dict_list, key):
+    vals = [float(d[key]) for d in dict_list if d is not None and key in d and np.isfinite(d[key])]
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> dict:
+    pred = np.asarray(pred_xy, dtype=np.float32)
+    true = np.asarray(true_xy, dtype=np.float32)
+    if pred.shape != true.shape or pred.ndim != 3 or pred.shape[1] != 2:
+        return {
+            "point_error_mean_l2": float("nan"),
+            "point_error_p95_l2": float("nan"),
+            "point_error_max_l2": float("nan"),
+            "middle_band_point_error_mean_l2": float("nan"),
+            "middle_band_point_error_p95_l2": float("nan"),
+            "middle_band_point_error_max_l2": float("nan"),
+            "tip_error_l2": float("nan"),
+            "tip_upper_1_error_l2": float("nan"),
+            "tip_lower_1_error_l2": float("nan"),
+        }
+
+    point_l2 = np.linalg.norm(pred - true, axis=1)
+    flat_l2 = point_l2.reshape(-1)
+    x_ref = true[:, 0, :]
+    middle_mask = (x_ref >= 0.15) & (x_ref <= 0.85)
+    middle_vals = point_l2[middle_mask]
+    tip_upper = np.linalg.norm(pred[:, :, 1] - true[:, :, 1], axis=1) if pred.shape[2] > 1 else np.full(pred.shape[0], np.nan, dtype=np.float32)
+    tip_lower = np.linalg.norm(pred[:, :, -2] - true[:, :, -2], axis=1) if pred.shape[2] > 2 else np.full(pred.shape[0], np.nan, dtype=np.float32)
+    tip_main = np.linalg.norm(pred[:, :, 0] - true[:, :, 0], axis=1)
+
+    def _safe_percentile(arr, q):
+        arr = np.asarray(arr, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        return float(np.percentile(arr, q)) if arr.size else float("nan")
+
+    def _safe_mean(arr):
+        arr = np.asarray(arr, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        return float(np.mean(arr)) if arr.size else float("nan")
+
+    def _safe_max(arr):
+        arr = np.asarray(arr, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        return float(np.max(arr)) if arr.size else float("nan")
+
+    return {
+        "point_error_mean_l2": _safe_mean(flat_l2),
+        "point_error_p95_l2": _safe_percentile(flat_l2, 95),
+        "point_error_max_l2": _safe_max(flat_l2),
+        "middle_band_point_error_mean_l2": _safe_mean(middle_vals),
+        "middle_band_point_error_p95_l2": _safe_percentile(middle_vals, 95),
+        "middle_band_point_error_max_l2": _safe_max(middle_vals),
+        "tip_error_l2": _safe_mean(tip_main),
+        "tip_upper_1_error_l2": _safe_mean(tip_upper),
+        "tip_lower_1_error_l2": _safe_mean(tip_lower),
+    }
 
 
 def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
-    gen_xy, gen_latents, gen_alpha = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED)
+    gen_xy, gen_latents, gen_alpha, n_steps_per_case = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED)
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
     init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
     target_latents = encode_airfoils(bae_model, target_xy, device=device)
+    case_nums = np.asarray(trajectory.get("case_nums_np", np.arange(len(target_xy), dtype=np.int64)), dtype=np.int64)
 
     gen_xy_r = np.asarray([renorm_airfoil(x) for x in gen_xy], dtype=np.float32)
     target_xy_r = np.asarray([renorm_airfoil(x) for x in target_xy], dtype=np.float32)
     diff = gen_xy_r - target_xy_r
+    xy_mse_per = np.mean(diff**2, axis=(1, 2))
+    xy_mae_per = np.mean(np.abs(diff), axis=(1, 2))
     alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
+    geometry_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
+    gen_stats = [airfoil_statistics(xy) for xy in gen_xy_r]
+    true_stats = [airfoil_statistics(xy) for xy in target_xy_r]
+    shape_dists = [shape_distance(gen_xy_r[i], target_xy_r[i]) for i in range(len(gen_xy_r))]
+    shape_mse_vals = [float(d["mse"]) for d in shape_dists if d is not None and np.isfinite(d["mse"])]
+    shape_mae_vals = [float(d["mae"]) for d in shape_dists if d is not None and np.isfinite(d["mae"])]
+    worst_idx = int(np.argmax(xy_mse_per)) if len(xy_mse_per) else 0
 
     metrics = {
-        "generated_cases": int(len(gen_xy_r)),
+        "metric_definition": "model_b rollout final vs target final",
+        "generated_samples": int(len(gen_xy_r)),
+        "dropped_invalid_samples": 0,
         "xy_mse": float(np.mean(diff**2)),
         "xy_mae": float(np.mean(np.abs(diff))),
         "xy_rmse": float(np.sqrt(np.mean(diff**2))),
+        "xy_mse_sample_mean": float(np.mean(xy_mse_per)),
+        "xy_mse_sample_median": float(np.median(xy_mse_per)),
+        "xy_mse_sample_p90": float(np.percentile(xy_mse_per, 90)),
+        "xy_mse_sample_p95": float(np.percentile(xy_mse_per, 95)),
+        "xy_mse_sample_max": float(np.max(xy_mse_per)),
+        "xy_mae_sample_mean": float(np.mean(xy_mae_per)),
+        "xy_mae_sample_median": float(np.median(xy_mae_per)),
+        "xy_worst_sample_index": int(worst_idx),
+        "xy_worst_case_num": int(case_nums[worst_idx]),
+        "shape_mse": float(np.mean(shape_mse_vals)) if shape_mse_vals else float("nan"),
+        "shape_mae": float(np.mean(shape_mae_vals)) if shape_mae_vals else float("nan"),
         "latent_mse": float(np.mean((gen_latents - target_latents) ** 2)),
         "aoa_mae": float(np.mean(np.abs(gen_alpha - alpha_true))),
         "aoa_rmse": float(np.sqrt(np.mean((gen_alpha - alpha_true) ** 2))),
+        "aoa_true_mean": float(np.mean(alpha_true)),
+        "aoa_true_std": float(np.std(alpha_true)),
+        "aoa_pred_mean": float(np.mean(gen_alpha)),
+        "aoa_pred_std": float(np.std(gen_alpha)),
         "aoa_bias": float(np.mean(gen_alpha - alpha_true)),
+        "aoa_corr": float(np.corrcoef(alpha_true.reshape(-1), gen_alpha.reshape(-1))[0, 1]) if len(alpha_true) > 1 else float("nan"),
+        "point_error_mean_l2": geometry_metrics["point_error_mean_l2"],
+        "point_error_p95_l2": geometry_metrics["point_error_p95_l2"],
+        "point_error_max_l2": geometry_metrics["point_error_max_l2"],
+        "middle_band_point_error_mean_l2": geometry_metrics["middle_band_point_error_mean_l2"],
+        "middle_band_point_error_p95_l2": geometry_metrics["middle_band_point_error_p95_l2"],
+        "middle_band_point_error_max_l2": geometry_metrics["middle_band_point_error_max_l2"],
+        "tip_error_l2": geometry_metrics["tip_error_l2"],
+        "tip_upper_1_error_l2": geometry_metrics["tip_upper_1_error_l2"],
+        "tip_lower_1_error_l2": geometry_metrics["tip_lower_1_error_l2"],
+        "contour_extraction_success_rate": 1.0,
+        "airfoil_statistics_generated_vs_true": {
+            "max_thickness_generated": mean_stat_dicts(gen_stats, "max_thickness"),
+            "max_thickness_true": mean_stat_dicts(true_stats, "max_thickness"),
+            "mean_thickness_generated": mean_stat_dicts(gen_stats, "mean_thickness"),
+            "mean_thickness_true": mean_stat_dicts(true_stats, "mean_thickness"),
+            "x_max_thickness_generated": mean_stat_dicts(gen_stats, "x_max_thickness"),
+            "x_max_thickness_true": mean_stat_dicts(true_stats, "x_max_thickness"),
+            "max_camber_abs_generated": mean_stat_dicts(gen_stats, "max_camber_abs"),
+            "max_camber_abs_true": mean_stat_dicts(true_stats, "max_camber_abs"),
+            "mean_camber_generated": mean_stat_dicts(gen_stats, "mean_camber"),
+            "mean_camber_true": mean_stat_dicts(true_stats, "mean_camber"),
+            "x_max_camber_abs_generated": mean_stat_dicts(gen_stats, "x_max_camber_abs"),
+            "x_max_camber_abs_true": mean_stat_dicts(true_stats, "x_max_camber_abs"),
+            "le_thickness_mean_generated": mean_stat_dicts(gen_stats, "le_thickness_mean"),
+            "le_thickness_mean_true": mean_stat_dicts(true_stats, "le_thickness_mean"),
+            "le_thickness_max_generated": mean_stat_dicts(gen_stats, "le_thickness_max"),
+            "le_thickness_max_true": mean_stat_dicts(true_stats, "le_thickness_max"),
+            "le_camber_mean_generated": mean_stat_dicts(gen_stats, "le_camber_mean"),
+            "le_camber_mean_true": mean_stat_dicts(true_stats, "le_camber_mean"),
+        },
+        "strategy": "model_b",
+        "rollout_cases": int(len(gen_xy_r)),
+        "rollout_steps_mean": float(np.mean(n_steps_per_case)) if len(n_steps_per_case) else float("nan"),
+        "rollout_steps_median": float(np.median(n_steps_per_case)) if len(n_steps_per_case) else float("nan"),
+        "rollout_steps_max": int(np.max(n_steps_per_case)) if len(n_steps_per_case) else 0,
     }
+    per_case_df = pd.DataFrame(
+        {
+            "case_num": case_nums,
+            "xy_mse": xy_mse_per,
+            "xy_mae": xy_mae_per,
+            "latent_mse": np.mean((gen_latents - target_latents) ** 2, axis=(1, 2)),
+            "aoa_true": alpha_true.reshape(-1),
+            "aoa_pred": gen_alpha.reshape(-1),
+            "aoa_abs_error": np.abs(gen_alpha.reshape(-1) - alpha_true.reshape(-1)),
+        }
+    )
     plot_true_vs_generated(init_xy, target_xy_r, gen_xy_r, alpha_true, gen_alpha, plot_dir)
-    return metrics
+    return metrics, per_case_df
 
 
 AIRFOIL_XLIM = (-0.02, 1.02)
@@ -890,7 +1043,7 @@ def main(prepared):
     unet, history, loaded_ddm = train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
 
-    test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    test_metrics, rollout_per_case_df = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
     set_seed(SEED)
     plot_model_b_step_chain(
         bae_model=bae_model,
@@ -901,26 +1054,27 @@ def main(prepared):
         device=device,
         plot_dir=plot_dir,
     )
-    summary = {
-        "AE": {
+    rollout_per_case_df.to_csv(csv_dir / "rollout_per_case_metrics.csv", index=False)
+    save_json(test_metrics, output_dir / "metrics" / "metrics_summary.json")
+    save_json(format_metrics_for_readability(test_metrics), output_dir / "metrics" / "metrics_summary_readable.json")
+    save_json(
+        {
             "model": MODEL_ALIAS,
             "shared_from": SHARED_AE_SOURCE_ALIAS,
-            "shared_model_a_ae": True,
-            "checkpoint": str(AE_STATE_PATH),
-            "source_checkpoint": str(MODEL_A_AE_STATE_PATH),
-            "loaded_from_checkpoint": ae_loaded_from_checkpoint,
-            "stats": ae_stats,
-        },
-        "DDM_Model_B": {
-            "model": MODEL_ALIAS,
             "step_compression": STEP_COMPRESSION,
             "epochs": DDM_TRAIN_EPOCHS,
+            "loaded_ae_from_checkpoint": bool(ae_loaded_from_checkpoint),
+            "loaded_ddm_from_checkpoint": bool(loaded_ddm),
+            "history_csv": "csv/training_history_bezier_model_b.csv",
+            "rollout_per_case_metrics_csv": "csv/rollout_per_case_metrics.csv",
+            "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b.png",
+            "step_chain_plot": "plots/bezier_model_b_step_chain.png",
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
-            "loaded_from_checkpoint": bool(loaded_ddm),
-            "history_csv": "csv/training_history_bezier_model_b.csv",
-            "generation_metrics": test_metrics,
+            "ae_checkpoint": str(AE_STATE_PATH),
+            "ddm_checkpoint": str(DDM_STATE_PATH),
+            "ae_stats": ae_stats,
         },
-    }
-    save_json(summary, output_dir / "metrics" / "metrics_summary.json")
+        output_dir / "metrics" / "run_metadata.json",
+    )
     print(f"Bezier Model B metrics: {output_dir / 'metrics' / 'metrics_summary.json'}")
