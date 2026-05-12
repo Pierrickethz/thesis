@@ -114,23 +114,25 @@ DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_segmented_curriculum_unet_sta
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_segmented_curriculum_stats.pt"
 
 SEGMENTED_SURFACE_LOSS_WEIGHT = 2.0
+TIP_TAIL_CURVATURE_LOSS_WEIGHT = 1.25
+FRONT_BACK_CURVATURE_LOSS_WEIGHT = 1.0
 SEGMENT_POINT_FRACTION = 0.10
 SEGMENT_TAIL_FRACTION = 0.12
 SEGMENT_REGION_WEIGHTS = {
-    "tip_core": 1.25,
-    "tail_core": 2.25,
-    "front_upper": 2.50,
-    "front_lower": 1.75,
-    "back_upper": 1.25,
-    "back_lower": 1.25,
+    "tip_core": 2.0,
+    "tail_core": 2.75,
+    "front_upper": 3.0,
+    "front_lower": 2.25,
+    "back_upper": 2.0,
+    "back_lower": 2.0,
 }
 CURRICULUM_PHASES = [
-    ("tip_core", 60),
-    ("front_upper", 75),
-    ("back_upper", 60),
-    ("tail_core", 90),
-    ("back_lower", 60),
-    ("front_lower", 75),
+    ("tip_core", 90),
+    ("front_upper", 100),
+    ("back_upper", 85),
+    ("tail_core", 110),
+    ("back_lower", 85),
+    ("front_lower", 100),
     ("joint", None),
 ]
 SEGMENT_PLOT_COLORS = {
@@ -166,19 +168,19 @@ PHASE_TO_FEATURE_INDICES = {
 }
 LOCAL_SEGMENT_FEATURE_SCALES = np.asarray(
     [
-        1.0,  # tip_radius
-        1.0,  # tip_curvature
-        1.0,  # tip_thickness
-        1.0,  # front_upper_curvature
+        2.0,  # tip_radius
+        2.0,  # tip_curvature
+        2.0,  # tip_thickness
+        2.25,  # front_upper_curvature
         1.0,  # front_upper_thickness
-        1.0,  # front_lower_curvature
+        2.0,  # front_lower_curvature
         1.0,  # front_lower_thickness
-        1.0,  # back_upper_curvature
+        2.0,  # back_upper_curvature
         1.0,  # back_upper_thickness
-        1.0,  # back_lower_curvature
+        2.0,  # back_lower_curvature
         1.0,  # back_lower_thickness
-        2.5,  # tail_angle
-        2.5,  # tail_thickness
+        3.0,  # tail_angle
+        3.0,  # tail_thickness
     ],
     dtype=np.float32,
 )
@@ -476,6 +478,38 @@ def compute_all_region_surface_mse(pred_xy: torch.Tensor, true_xy: torch.Tensor)
     return region_mse
 
 
+def _region_curvature_loss(pred_xy: torch.Tensor, true_xy: torch.Tensor, region_name: str):
+    if pred_xy.ndim != 3 or true_xy.ndim != 3 or pred_xy.shape != true_xy.shape:
+        return pred_xy.sum() * 0.0
+    segment_map = _surface_segment_indices(int(pred_xy.shape[2]))
+    idx = segment_map.get(region_name)
+    if idx is None or len(idx) < 3:
+        return pred_xy.sum() * 0.0
+    idx_t = torch.as_tensor(idx, dtype=torch.long, device=pred_xy.device)
+    pred_region = pred_xy.index_select(2, idx_t)
+    true_region = true_xy.index_select(2, idx_t)
+    pred_curv = pred_region[:, :, :-2] - 2.0 * pred_region[:, :, 1:-1] + pred_region[:, :, 2:]
+    true_curv = true_region[:, :, :-2] - 2.0 * true_region[:, :, 1:-1] + true_region[:, :, 2:]
+    return F.mse_loss(pred_curv, true_curv)
+
+
+def compute_tip_tail_curvature_loss(pred_xy: torch.Tensor, true_xy: torch.Tensor):
+    tip_loss = _region_curvature_loss(pred_xy, true_xy, "tip_core")
+    tail_loss = _region_curvature_loss(pred_xy, true_xy, "tail_core")
+    return 0.5 * (tip_loss + tail_loss), {"tip_core": tip_loss, "tail_core": tail_loss}
+
+
+def compute_front_back_curvature_loss(pred_xy: torch.Tensor, true_xy: torch.Tensor):
+    losses = {
+        "front_upper": _region_curvature_loss(pred_xy, true_xy, "front_upper"),
+        "front_lower": _region_curvature_loss(pred_xy, true_xy, "front_lower"),
+        "back_upper": _region_curvature_loss(pred_xy, true_xy, "back_upper"),
+        "back_lower": _region_curvature_loss(pred_xy, true_xy, "back_lower"),
+    }
+    total = 0.25 * sum(losses.values())
+    return total, losses
+
+
 def reconstruct_clean_delta(delta_noisy, noise_pred, t, schedule_x):
     alpha_bar_t = get_index_from_list(schedule_x.alphas_cumprod, t, delta_noisy.shape)
     return (delta_noisy - torch.sqrt(1.0 - alpha_bar_t) * noise_pred) / torch.sqrt(alpha_bar_t)
@@ -666,6 +700,8 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
         "train_delta_recon": [],
         "train_latent_mse": [],
         "train_segment_surface": [],
+        "train_tip_tail_curvature": [],
+        "train_front_back_curvature": [],
         "train_curriculum_phase": [],
         "val_total": [],
         "val_noise": [],
@@ -673,6 +709,8 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
         "val_delta_recon": [],
         "val_latent_mse": [],
         "val_segment_surface": [],
+        "val_tip_tail_curvature": [],
+        "val_front_back_curvature": [],
         "val_curriculum_phase": [],
     }
     for region_name in SEGMENT_REGION_WEIGHTS:
@@ -681,7 +719,7 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
 
     def run_epoch(loader, training: bool, epoch: int):
         unet.train(training)
-        totals = np.zeros(5, dtype=np.float64)
+        totals = np.zeros(7, dtype=np.float64)
         region_totals = {region_name: 0.0 for region_name in SEGMENT_REGION_WEIGHTS}
         n_items = 0
         last_phase_name = get_curriculum_phase(epoch)
@@ -722,6 +760,8 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                     if hasattr(bae_model, "change_auto_batch"):
                         bae_model.change_auto_batch(old_auto_batch)
                 loss_segment_surface, _, last_phase_name = compute_curriculum_surface_loss(pred_xy, true_xy, epoch)
+                loss_tip_tail_curvature, _ = compute_tip_tail_curvature_loss(pred_xy, true_xy)
+                loss_front_back_curvature, _ = compute_front_back_curvature_loss(pred_xy, true_xy)
                 all_region_losses = compute_all_region_surface_losses(pred_xy, true_xy)
                 all_region_mse = compute_all_region_surface_mse(pred_xy, true_xy)
                 total = (
@@ -729,6 +769,8 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                     + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                     + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
                     + SEGMENTED_SURFACE_LOSS_WEIGHT * loss_segment_surface
+                    + TIP_TAIL_CURVATURE_LOSS_WEIGHT * loss_tip_tail_curvature
+                    + FRONT_BACK_CURVATURE_LOSS_WEIGHT * loss_front_back_curvature
                 )
 
                 if training:
@@ -741,12 +783,14 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                     [
                         total.item(),
                         loss_noise.item(),
-                        loss_alpha.item(),
-                        loss_delta_recon.item(),
-                        loss_segment_surface.item(),
-                    ],
-                    dtype=np.float64,
-                ) * bs
+                            loss_alpha.item(),
+                            loss_delta_recon.item(),
+                            loss_segment_surface.item(),
+                            loss_tip_tail_curvature.item(),
+                            loss_front_back_curvature.item(),
+                        ],
+                        dtype=np.float64,
+                    ) * bs
                 for region_name, region_loss in all_region_mse.items():
                     region_totals[region_name] += float(region_loss.item()) * bs
                 n_items += bs
@@ -758,9 +802,9 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
         train_vals, train_region_means, train_phase_name = run_epoch(train_loader, training=True, epoch=epoch)
         val_vals, val_region_means, val_phase_name = run_epoch(val_loader, training=False, epoch=epoch)
         history["epoch"].append(epoch)
-        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_segment_surface"), train_vals):
+        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_segment_surface", "train_tip_tail_curvature", "train_front_back_curvature"), train_vals):
             history[key].append(float(value))
-        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_segment_surface"), val_vals):
+        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_segment_surface", "val_tip_tail_curvature", "val_front_back_curvature"), val_vals):
             history[key].append(float(value))
         history["train_latent_mse"].append(float(train_vals[3]))
         history["val_latent_mse"].append(float(val_vals[3]))
@@ -771,7 +815,7 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
             history[f"val_region_{region_name}"].append(float(val_region_means[region_name]))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
-            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, latent_mse={val_vals[3]:.2e}, seg={val_vals[4]:.2e}, phase={train_phase_name}"
+            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, latent_mse={val_vals[3]:.2e}, seg={val_vals[4]:.2e}, tiptail={val_vals[5]:.2e}, fbcurv={val_vals[6]:.2e}, phase={train_phase_name}"
         )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
@@ -1905,6 +1949,8 @@ def main(prepared):
             "ddm_checkpoint": str(DDM_STATE_PATH),
             "segmented_surface_loss_weight": float(SEGMENTED_SURFACE_LOSS_WEIGHT),
             "segment_region_weights": dict(SEGMENT_REGION_WEIGHTS),
+            "tip_tail_curvature_loss_weight": float(TIP_TAIL_CURVATURE_LOSS_WEIGHT),
+            "front_back_curvature_loss_weight": float(FRONT_BACK_CURVATURE_LOSS_WEIGHT),
             "curriculum_phases": [(str(name), None if duration is None else int(duration)) for name, duration in CURRICULUM_PHASES],
             "local_segment_feature_names": list(LOCAL_SEGMENT_FEATURE_NAMES),
             "local_segment_feature_scales": LOCAL_SEGMENT_FEATURE_SCALES.tolist(),
