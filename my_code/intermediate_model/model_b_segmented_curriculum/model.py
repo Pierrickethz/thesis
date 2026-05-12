@@ -118,7 +118,7 @@ SEGMENT_POINT_FRACTION = 0.10
 SEGMENT_TAIL_FRACTION = 0.12
 SEGMENT_REGION_WEIGHTS = {
     "tip_core": 1.25,
-    "tail_core": 1.25,
+    "tail_core": 2.25,
     "front_upper": 2.50,
     "front_lower": 1.75,
     "back_upper": 1.25,
@@ -128,7 +128,7 @@ CURRICULUM_PHASES = [
     ("tip_core", 60),
     ("front_upper", 75),
     ("back_upper", 60),
-    ("tail_core", 60),
+    ("tail_core", 90),
     ("back_lower", 60),
     ("front_lower", 75),
     ("joint", None),
@@ -164,6 +164,24 @@ PHASE_TO_FEATURE_INDICES = {
     "back_lower": [9, 10],
     "front_lower": [5, 6],
 }
+LOCAL_SEGMENT_FEATURE_SCALES = np.asarray(
+    [
+        1.0,  # tip_radius
+        1.0,  # tip_curvature
+        1.0,  # tip_thickness
+        1.0,  # front_upper_curvature
+        1.0,  # front_upper_thickness
+        1.0,  # front_lower_curvature
+        1.0,  # front_lower_thickness
+        1.0,  # back_upper_curvature
+        1.0,  # back_upper_thickness
+        1.0,  # back_lower_curvature
+        1.0,  # back_lower_thickness
+        2.5,  # tail_angle
+        2.5,  # tail_thickness
+    ],
+    dtype=np.float32,
+)
 
 
 class BezierStepLatentDataset(Dataset):
@@ -266,6 +284,7 @@ def build_condition_vector(c_curr_np: np.ndarray, local_curr_np: np.ndarray, loc
     local = np.asarray(local_curr_np, dtype=np.float32)
     if local_mean is not None and local_std is not None:
         local = normalize_local_features(local, local_mean, local_std)
+    local = local * LOCAL_SEGMENT_FEATURE_SCALES.reshape(1, -1)
     return np.concatenate([c_curr_n, local], axis=1).astype(np.float32)
 
 
@@ -1194,19 +1213,19 @@ def _segment_zoom_limits(states, segment_idx, region_name: str = "", pad_x: floa
     min_x_span = 0.12
     min_y_span = 0.05
     if region_name == "tip_core":
-        min_x_span = 0.05
-        min_y_span = 0.04
-        pad_x = 0.008
-        pad_y = 0.008
+        min_x_span = 0.035
+        min_y_span = 0.030
+        pad_x = 0.004
+        pad_y = 0.006
     elif region_name in {"front_upper", "front_lower", "back_upper", "back_lower"}:
         min_x_span = 0.09
         min_y_span = 0.04
         pad_x = 0.012
         pad_y = 0.009
     elif region_name == "tail_core":
-        min_x_span = 0.08
+        min_x_span = 0.045
         min_y_span = 0.05
-        pad_x = 0.010
+        pad_x = 0.006
         pad_y = 0.008
 
     if x_max - x_min < min_x_span:
@@ -1217,6 +1236,11 @@ def _segment_zoom_limits(states, segment_idx, region_name: str = "", pad_x: floa
         center = 0.5 * (y_min + y_max)
         y_min = center - 0.5 * min_y_span
         y_max = center + 0.5 * min_y_span
+
+    if region_name == "tail_core":
+        tail_x_center = 0.5 * (float(anchor_x.min()) + float(anchor_x.max()))
+        x_min = tail_x_center - 0.5 * min_x_span
+        x_max = tail_x_center + 0.5 * min_x_span
     return (x_min - pad_x, x_max + pad_x), (y_min - pad_y, y_max + pad_y)
 
 
@@ -1909,6 +1933,7 @@ def main(prepared):
             "segment_region_weights": dict(SEGMENT_REGION_WEIGHTS),
             "curriculum_phases": [(str(name), None if duration is None else int(duration)) for name, duration in CURRICULUM_PHASES],
             "local_segment_feature_names": list(LOCAL_SEGMENT_FEATURE_NAMES),
+            "local_segment_feature_scales": LOCAL_SEGMENT_FEATURE_SCALES.tolist(),
             "ae_stats": ae_stats,
         },
         output_dir / "metrics" / "run_metadata.json",
