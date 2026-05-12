@@ -1175,41 +1175,20 @@ def _segment_zoom_limits(states, segment_idx, region_name: str = "", pad_x: floa
     idx = np.asarray(segment_idx, dtype=np.int64)
     if idx.size == 0:
         return AIRFOIL_XLIM, AIRFOIL_YLIM
-    xs = []
-    ys = []
     parsed_states = []
     for state_xy in states:
         xy = np.asarray(state_xy, dtype=np.float32)
         if xy.ndim == 2 and xy.shape[1] == 2:
             xy = xy.T
         parsed_states.append(xy)
-        xs.append(xy[0, idx])
-        ys.append(xy[1, idx])
 
-    # Always fully include current and target; only robustify the intermediate states.
-    anchor_states = []
-    if len(parsed_states) >= 1:
-        anchor_states.append(parsed_states[0])   # current
-    if len(parsed_states) >= 2:
-        anchor_states.append(parsed_states[-1])  # target
-
-    anchor_x = np.concatenate([xy[0, idx] for xy in anchor_states]) if anchor_states else np.concatenate(xs)
-    anchor_y = np.concatenate([xy[1, idx] for xy in anchor_states]) if anchor_states else np.concatenate(ys)
-    other_x = np.concatenate(xs[1:-1]) if len(xs) > 2 else anchor_x
-    other_y = np.concatenate(ys[1:-1]) if len(ys) > 2 else anchor_y
-
-    if other_x.size >= 12:
-        x_min = min(float(anchor_x.min()), float(np.percentile(other_x, 5)))
-        x_max = max(float(anchor_x.max()), float(np.percentile(other_x, 95)))
-    else:
-        x_min = min(float(anchor_x.min()), float(other_x.min()))
-        x_max = max(float(anchor_x.max()), float(other_x.max()))
-    if other_y.size >= 12:
-        y_min = min(float(anchor_y.min()), float(np.percentile(other_y, 5)))
-        y_max = max(float(anchor_y.max()), float(np.percentile(other_y, 95)))
-    else:
-        y_min = min(float(anchor_y.min()), float(other_y.min()))
-        y_max = max(float(anchor_y.max()), float(other_y.max()))
+    target_xy = parsed_states[-1]
+    target_x = target_xy[0, idx]
+    target_y = target_xy[1, idx]
+    x_min = float(target_x.min())
+    x_max = float(target_x.max())
+    y_min = float(target_y.min())
+    y_max = float(target_y.max())
     min_x_span = 0.12
     min_y_span = 0.05
     if region_name == "tip_core":
@@ -1236,11 +1215,6 @@ def _segment_zoom_limits(states, segment_idx, region_name: str = "", pad_x: floa
         center = 0.5 * (y_min + y_max)
         y_min = center - 0.5 * min_y_span
         y_max = center + 0.5 * min_y_span
-
-    if region_name == "tail_core":
-        tail_x_center = 0.5 * (float(anchor_x.min()) + float(anchor_x.max()))
-        x_min = tail_x_center - 0.5 * min_x_span
-        x_max = tail_x_center + 0.5 * min_x_span
     return (x_min - pad_x, x_max + pad_x), (y_min - pad_y, y_max + pad_y)
 
 
