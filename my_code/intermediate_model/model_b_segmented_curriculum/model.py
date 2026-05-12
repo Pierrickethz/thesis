@@ -1152,32 +1152,53 @@ def _plot_segment_focus(ax, full_xy, segment_idx, title: str, color: str):
     ax.set_title(title)
 
 
-def _segment_zoom_limits(states, segment_idx, pad_x: float = 0.025, pad_y: float = 0.015):
+def _segment_zoom_limits(states, segment_idx, pad_x: float = 0.015, pad_y: float = 0.010):
     idx = np.asarray(segment_idx, dtype=np.int64)
     if idx.size == 0:
         return AIRFOIL_XLIM, AIRFOIL_YLIM
     xs = []
     ys = []
+    parsed_states = []
     for state_xy in states:
         xy = np.asarray(state_xy, dtype=np.float32)
         if xy.ndim == 2 and xy.shape[1] == 2:
             xy = xy.T
+        parsed_states.append(xy)
         xs.append(xy[0, idx])
         ys.append(xy[1, idx])
-    x_all = np.concatenate(xs)
-    y_all = np.concatenate(ys)
-    x_min = float(x_all.min())
-    x_max = float(x_all.max())
-    y_min = float(y_all.min())
-    y_max = float(y_all.max())
-    if x_max - x_min < 0.06:
+
+    # Always fully include current and target; only robustify the intermediate states.
+    anchor_states = []
+    if len(parsed_states) >= 1:
+        anchor_states.append(parsed_states[0])   # current
+    if len(parsed_states) >= 2:
+        anchor_states.append(parsed_states[-1])  # target
+
+    anchor_x = np.concatenate([xy[0, idx] for xy in anchor_states]) if anchor_states else np.concatenate(xs)
+    anchor_y = np.concatenate([xy[1, idx] for xy in anchor_states]) if anchor_states else np.concatenate(ys)
+    other_x = np.concatenate(xs[1:-1]) if len(xs) > 2 else anchor_x
+    other_y = np.concatenate(ys[1:-1]) if len(ys) > 2 else anchor_y
+
+    if other_x.size >= 12:
+        x_min = min(float(anchor_x.min()), float(np.percentile(other_x, 5)))
+        x_max = max(float(anchor_x.max()), float(np.percentile(other_x, 95)))
+    else:
+        x_min = min(float(anchor_x.min()), float(other_x.min()))
+        x_max = max(float(anchor_x.max()), float(other_x.max()))
+    if other_y.size >= 12:
+        y_min = min(float(anchor_y.min()), float(np.percentile(other_y, 5)))
+        y_max = max(float(anchor_y.max()), float(np.percentile(other_y, 95)))
+    else:
+        y_min = min(float(anchor_y.min()), float(other_y.min()))
+        y_max = max(float(anchor_y.max()), float(other_y.max()))
+    if x_max - x_min < 0.12:
         center = 0.5 * (x_min + x_max)
-        x_min = center - 0.03
-        x_max = center + 0.03
-    if y_max - y_min < 0.03:
+        x_min = center - 0.06
+        x_max = center + 0.06
+    if y_max - y_min < 0.05:
         center = 0.5 * (y_min + y_max)
-        y_min = center - 0.015
-        y_max = center + 0.015
+        y_min = center - 0.025
+        y_max = center + 0.025
     return (x_min - pad_x, x_max + pad_x), (y_min - pad_y, y_max + pad_y)
 
 
@@ -1227,7 +1248,7 @@ def _prepare_segment_chain_states(
             noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t_forward, device=device)
             noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
         noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
-        forward_items.append((f"noise t={t_i}", renorm_airfoil(noisy_xy[0]), "noise"))
+        forward_items.append((f"current + noise_t_{t_i}", renorm_airfoil(noisy_xy[0]), "noise"))
 
     with torch.no_grad():
         delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
@@ -1249,7 +1270,7 @@ def _prepare_segment_chain_states(
         delta_snap = snap["delta"]
         z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
         denoised_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
-        reverse_items.append((f"reverse t={t_i}", renorm_airfoil(denoised_xy[0]), "denoise"))
+        reverse_items.append((f"current + denoise_t_{t_i}", renorm_airfoil(denoised_xy[0]), "denoise"))
 
     generated_xy = decode_latents(bae_model, z_generated.detach().cpu().numpy(), device=device)
     current_r = renorm_airfoil(curr_xy_np[0])
