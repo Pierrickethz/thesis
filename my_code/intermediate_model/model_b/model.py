@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import random
-import shutil
 import sys
 from pathlib import Path
 
@@ -17,10 +16,10 @@ from torch.utils.data import DataLoader, Dataset
 
 try:
     if __package__:
-        from ..model_a import model as bezier_a
-        from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-        from ..model_a.ddm.unets import UNET
-        from ..model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
+        from ..model_a_newAE import model as bezier_a
+        from ..model_a_newAE.ddm.samplers import BaselineSampler_AoA, get_index_from_list
+        from ..model_a_newAE.ddm.unets import UNET
+        from ..model_a_newAE.metrics import airfoil_statistics, renorm_airfoil, shape_distance
     else:
         raise ImportError
 except Exception:
@@ -28,10 +27,10 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    from model_a import model as bezier_a
-    from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-    from model_a.ddm.unets import UNET
-    from model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
+    from model_a_newAE import model as bezier_a
+    from model_a_newAE.ddm.samplers import BaselineSampler_AoA, get_index_from_list
+    from model_a_newAE.ddm.unets import UNET
+    from model_a_newAE.metrics import airfoil_statistics, renorm_airfoil, shape_distance
 
 
 DATA_DIR = None
@@ -45,10 +44,10 @@ SEED = 42
 BATCH_SIZE = 32
 
 AE_N_CONTROL_POINTS = 80
-AE_UNRESTRICTED = False
-AE_TIP_STRATEGY = "hard"
+AE_UNRESTRICTED = bezier_a.AE_UNRESTRICTED
+AE_TIP_STRATEGY = bezier_a.AE_TIP_STRATEGY
 AE_DECODER_MODE = "piecewise"
-AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
+AE_RESTRICTED_FREE_CP = bezier_a.AE_RESTRICTED_FREE_CP
 AE_N_DATA_POINTS = bezier_a.AE_N_DATA_POINTS
 AE_CP_LAYERS = list(bezier_a.AE_CP_LAYERS)
 AE_W_LAYERS = list(bezier_a.AE_W_LAYERS)
@@ -61,47 +60,14 @@ AE_SCHED_T_MAX = 2000
 AE_STAT_INTERVAL = bezier_a.AE_STAT_INTERVAL
 AE_MODEL_SAVE_INTERVAL = bezier_a.AE_MODEL_SAVE_INTERVAL
 AE_W_MIN = bezier_a.AE_W_MIN
-AE_W_MULTIPLIER = 2.0
-AE_FREE_W_MULTIPLIER = 3.0
-AE_HARD_TIP_FREE_SHOULDERS = True
-AE_HARD_TIP_DUPLICATE_TIP = False
-AE_HARD_TIP_USE_NEIGHBOR_GUIDES = True
-AE_HARD_TIP_NOSE_CAP = True
-AE_HARD_TIP_FIXED_NOSE_ARC = True
-AE_LOSS_CONFIG = {
-    "point_weight": 1.0,
-    "diff1_weight": 0.25,
-    "diff2_weight": 0.3,
-    "tip_structure": AE_TIP_STRATEGY,
-    "tip_x_alignment_weight": 0.05,
-    "tip_y_symmetry_weight": 0.05,
-    "tip_sharpness_weight": 0.05,
-    "tip_point_enforce_weight": 1.5,
-    "tip_side_point_enforce_weight": 1.0,
-    "tip_weight_boost_weight": 0.16,
-    "tip_weight_symmetry_weight": 0.12,
-    "tip_weight_order_weight": 0.0,
-    "tip_roundness_curvature_weight": 0.0,
-    "tip_roundness_symmetry_weight": 0.0,
-    "tip_exit_min_angle_weight": 0.0,
-    "tip_exit_min_angle_deg": 28.0,
-    "tip_curve_curvature_weight": 0.0,
-    "tip_curve_curvature_window": 2,
-    "tip_min_radius_weight": 0.0,
-    "tip_min_radius": 0.01,
-    "tip_local_convexity_weight": 0.08,
-    "tip_local_convexity_margin": 5e-4,
-    "tip_local_cp_laplacian_weight": 0.02,
-    "tip_local_min_spacing_weight": 0.03,
-    "tip_local_min_spacing": 0.012,
-    "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
-    "tip_weight_target": 1.6,
-    "tip_weight_targets_hard": [2.0, 2.0],
-    "middle_weight_boost_weight": 0.0,
-    "middle_weight_target": 2.2,
-    "middle_weight_x_start": 0.2,
-    "middle_weight_x_end": 0.8,
-}
+AE_W_MULTIPLIER = bezier_a.AE_W_MULTIPLIER
+AE_FREE_W_MULTIPLIER = bezier_a.AE_FREE_W_MULTIPLIER
+AE_HARD_TIP_FREE_SHOULDERS = getattr(bezier_a, "AE_HARD_TIP_FREE_SHOULDERS", False)
+AE_HARD_TIP_DUPLICATE_TIP = getattr(bezier_a, "AE_HARD_TIP_DUPLICATE_TIP", True)
+AE_HARD_TIP_USE_NEIGHBOR_GUIDES = getattr(bezier_a, "AE_HARD_TIP_USE_NEIGHBOR_GUIDES", False)
+AE_HARD_TIP_NOSE_CAP = getattr(bezier_a, "AE_HARD_TIP_NOSE_CAP", False)
+AE_HARD_TIP_FIXED_NOSE_ARC = getattr(bezier_a, "AE_HARD_TIP_FIXED_NOSE_ARC", False)
+AE_LOSS_CONFIG = dict(bezier_a.AE_LOSS_CONFIG)
 
 STEP_COMPRESSION = 1
 MAX_INFERENCE_STEPS = 80
@@ -135,14 +101,14 @@ UNET_CFG.update(
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
-MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a"
+MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a_newAE"
 MODEL_ALIAS = "model_b"
-SHARED_AE_SOURCE_ALIAS = "model_a"
+SHARED_AE_SOURCE_ALIAS = "model_a_newAE"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
-AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
-AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
-MODEL_A_AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-MODEL_A_AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
+AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
+MODEL_A_AE_STATE_PATH = AE_STATE_PATH
+MODEL_A_AE_STATS_PATH = AE_STATS_PATH
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_stats.pt"
@@ -341,20 +307,15 @@ def train_ae(
 
 def train_or_load_ae(bae_model, train_airfoils_np: np.ndarray, val_airfoils_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
-    if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
-        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
-        shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
-        if MODEL_A_AE_STATS_PATH.exists():
-            shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
 
     if LOADING_AE and not AE_STATE_PATH.exists():
         raise FileNotFoundError(
             f"Bezier AE checkpoint missing: {AE_STATE_PATH}. "
-            f"Expected local {MODEL_ALIAS} checkpoint or source {MODEL_A_AE_STATE_PATH}."
+            f"Expected shared AE from {SHARED_AE_SOURCE_ALIAS}."
         )
 
     if LOADING_AE:
-        print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
+        print(f"Loading shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {AE_STATE_PATH}")
         bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
         ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False) if AE_STATS_PATH.exists() else {}
     else:
