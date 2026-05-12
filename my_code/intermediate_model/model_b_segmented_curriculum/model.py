@@ -1152,7 +1152,7 @@ def _plot_segment_focus(ax, full_xy, segment_idx, title: str, color: str):
     ax.set_title(title)
 
 
-def _segment_zoom_limits(states, segment_idx, pad_x: float = 0.015, pad_y: float = 0.010):
+def _segment_zoom_limits(states, segment_idx, region_name: str = "", pad_x: float = 0.015, pad_y: float = 0.010):
     idx = np.asarray(segment_idx, dtype=np.int64)
     if idx.size == 0:
         return AIRFOIL_XLIM, AIRFOIL_YLIM
@@ -1191,14 +1191,32 @@ def _segment_zoom_limits(states, segment_idx, pad_x: float = 0.015, pad_y: float
     else:
         y_min = min(float(anchor_y.min()), float(other_y.min()))
         y_max = max(float(anchor_y.max()), float(other_y.max()))
-    if x_max - x_min < 0.12:
+    min_x_span = 0.12
+    min_y_span = 0.05
+    if region_name == "tip_core":
+        min_x_span = 0.05
+        min_y_span = 0.04
+        pad_x = 0.008
+        pad_y = 0.008
+    elif region_name in {"front_upper", "front_lower", "back_upper", "back_lower"}:
+        min_x_span = 0.09
+        min_y_span = 0.04
+        pad_x = 0.012
+        pad_y = 0.009
+    elif region_name == "tail_core":
+        min_x_span = 0.08
+        min_y_span = 0.05
+        pad_x = 0.010
+        pad_y = 0.008
+
+    if x_max - x_min < min_x_span:
         center = 0.5 * (x_min + x_max)
-        x_min = center - 0.06
-        x_max = center + 0.06
-    if y_max - y_min < 0.05:
+        x_min = center - 0.5 * min_x_span
+        x_max = center + 0.5 * min_x_span
+    if y_max - y_min < min_y_span:
         center = 0.5 * (y_min + y_max)
-        y_min = center - 0.025
-        y_max = center + 0.025
+        y_min = center - 0.5 * min_y_span
+        y_max = center + 0.5 * min_y_span
     return (x_min - pad_x, x_max + pad_x), (y_min - pad_y, y_max + pad_y)
 
 
@@ -1376,7 +1394,7 @@ def plot_segment_case_galleries(
         for row, payload in enumerate(example_payload):
             current_ref = payload["states"][0][1]
             target_ref = payload["states"][-1][1]
-            xlim, ylim = _segment_zoom_limits([state_xy for _, state_xy, _ in payload["states"]], idx)
+            xlim, ylim = _segment_zoom_limits([state_xy for _, state_xy, _ in payload["states"]], idx, region_name=region_name)
             for col, (title, state_xy, state_key) in enumerate(payload["states"]):
                 ax = axes[row, col]
                 _plot_segment_state_cell(
@@ -1526,7 +1544,7 @@ def plot_segment_chain_example(
     for row, region_name in enumerate(region_names):
         seg_idx = segment_map.get(region_name, np.array([], dtype=np.int64))
         label_color = SEGMENT_PLOT_COLORS.get(region_name, "#333333")
-        xlim, ylim = _segment_zoom_limits([state_xy for _, state_xy, _ in states], seg_idx)
+        xlim, ylim = _segment_zoom_limits([state_xy for _, state_xy, _ in states], seg_idx, region_name=region_name)
         idx = np.asarray(seg_idx, dtype=np.int64)
         for col, (col_title, state_xy, state_key) in enumerate(states):
             ax = axes[row, col]
