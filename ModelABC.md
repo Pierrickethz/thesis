@@ -1673,6 +1673,235 @@ This should be a better bridge between:
 
 - global A-like jumps
 - medium optimizer transitions
+- genuinely local iterative rollout behavior
+
+### 15. First Rollout Comparison: `model_b` vs `model_multi_step`
+
+After the first rollout evaluation, the following comparison became clear.
+
+The strongest `model_multi_step` rollout is currently:
+
+- `long_st`
+
+with:
+
+- `xy_mse = 1.035e-04`
+- `xy_mae = 0.00713`
+- `shape_mse = 0.001510`
+- `latent_mse = 0.0200`
+- `aoa_mae = 0.705`
+- `rollout_steps_mean = 4.92`
+
+The other multi-step strategies perform worse:
+
+- `adapt_st`
+  - `xy_mse = 1.452e-04`
+  - `shape_mse = 0.001679`
+  - `aoa_mae = 0.799`
+  - `rollout_steps_mean = 10.8`
+- `medium_st`
+  - `xy_mse = 1.444e-04`
+  - `shape_mse = 0.001617`
+  - `aoa_mae = 0.796`
+  - `rollout_steps_mean = 9.46`
+- `short_st`
+  - `xy_mse = 1.621e-04`
+  - `shape_mse = 0.001676`
+  - `aoa_mae = 0.910`
+  - `rollout_steps_mean = 11.82`
+
+The updated `model_b` rollout gives:
+
+- `xy_mse = 3.341e-04`
+- `xy_mae = 0.01088`
+- `shape_mse = 0.001588`
+- `latent_mse = 0.0228`
+- `aoa_mae = 0.848`
+- `rollout_steps_mean = 23.03`
+
+So the first conclusion is:
+
+- `model_multi_step long_st` is clearly better than `model_b` on final XY accuracy
+- it is also better on `aoa_mae`
+- and it reaches the final state with far fewer rollout steps
+
+However, the comparison is not one-dimensional.
+
+`model_b` remains competitive on overall shape quality:
+
+- `model_b shape_mse = 0.001588`
+- `long_st shape_mse = 0.001510`
+- `medium_st shape_mse = 0.001617`
+- `adapt_st shape_mse = 0.001679`
+- `short_st shape_mse = 0.001676`
+
+This means:
+
+- `long_st` is the best current multi-step policy overall
+- but `model_b` is not simply obsolete
+- visually, `model_b` can still look competitive because its final shapes remain plausible even when its pointwise XY error is clearly worse
+
+Another important observation is that `model_b` still rolls out much more finely:
+
+- `model_b rollout_steps_mean = 23.03`
+- `long_st rollout_steps_mean = 4.92`
+
+So part of the current result is not only model quality, but also rollout design:
+
+- `model_b` behaves more like a dense iterative optimizer path
+- `long_st` behaves like a much more compressed rollout
+
+### 16. AE Alignment for `model_b`
+
+To make the comparison fairer, `model_b` was then aligned to the newer AE basis from:
+
+- `my_code/intermediate_model/model_a_newAE`
+
+This means:
+
+- `model_b` now loads the AE checkpoint directly from `model_a_newAE/checkpoint_ae`
+- the older fallback logic into separate local `model_b` AE checkpoints was removed
+- `AE_TIP_STRATEGY` now follows `model_a_newAE`, so it is again:
+  - `soft`
+
+At the same time, `model_b` was intentionally kept with:
+
+- `AE_DECODER_MODE = piecewise`
+
+So the new `model_b` comparison setup is:
+
+- same AE checkpoint source as `model_a_newAE`
+- same soft tip philosophy
+- but still a piecewise decoder in `model_b`
+
+This is useful because it reduces one major source of unfairness while still allowing us to test whether the older piecewise-decoder-based rollout logic has any residual strength compared with the newer multi-step rollout family.
 - and eventually very small local step prediction
 
 The main reason for this redesign is that the previous two-step setup was valuable as a diagnostic tool, but likely too specific as the actual training logic for a general delta model.
+
+### 17. `model_b_segmented`: First Region-Aware Spline Setup
+
+As a next targeted variant beyond the current `model_b`, a new setup was created:
+
+- `my_code/intermediate_model/model_b_segmented`
+
+The motivation is that some of the remaining errors in `model_b` do not look globally wrong, but locally misplaced:
+
+- front-upper curvature is not learned precisely enough
+- tail relaxation is often wrong
+- local waves or thresholds appear in the wrong place
+
+The key hypothesis is therefore:
+
+- a single global delta is too weakly structured
+- especially the `front_upper` area should not only be part of the global contour loss, but should appear as an explicit separately supervised spline region
+
+The first implementation of `model_b_segmented` does not yet introduce a fully new AE decoder with independently parameterized sub-splines. Instead, it is a first practical bridge in that direction:
+
+- same shared AE basis as `model_a_newAE`
+- same `piecewise` decoder mode as the current `model_b`
+- but an additional **segmented surface supervision loss** inside DDM training
+
+The airfoil contour is split into these explicit regions:
+
+- `tip_core`
+- `tail_core`
+- `front_upper`
+- `front_lower`
+- `back_upper`
+- `back_lower`
+
+These are used as separate supervision blocks during DDM training, and they are combined with region-specific weights:
+
+- `front_upper` is currently weighted most strongly
+- `front_lower` is also emphasized
+- `tip` and `tail` receive dedicated additional weight
+
+So the current `model_b_segmented` idea is:
+
+- still one shared latent delta model
+- but no longer only one undifferentiated global surface loss
+- instead, the model is explicitly pushed to fit the most problematic local regions separately
+
+This means the current segmented version is not yet a full “independent front-upper spline decoder,” but it is the first concrete implementation step toward that direction:
+
+- local spline regions are now explicit in training
+- `front_upper` is no longer allowed to hide inside a purely global average error
+
+This gives us a cleaner test of the segmentation idea before making the much larger AE-architecture step of replacing the decoder itself with multiple independently parameterized spline branches.
+
+### 18. Two Segmented `model_b` Variants
+
+To test the segmentation idea more cleanly, two explicit segmented `model_b` variants are now defined:
+
+1. `model_b_segmented`
+2. `model_b_segmented_curriculum`
+
+They share the same basic ingredients:
+
+- same AE checkpoint source from `model_a_newAE`
+- same `piecewise` decoder mode
+- same region split
+  - `tip_core`
+  - `tail_core`
+  - `front_upper`
+  - `front_lower`
+  - `back_upper`
+  - `back_lower`
+
+But they differ in **how these regions are trained**.
+
+#### 18.1 `model_b_segmented`
+
+This is the milder region-aware version.
+
+It computes separate regional surface losses for all regions in every batch, and then combines them into one weighted segmented loss:
+
+- all regions are visible to training at the same time
+- `front_upper` receives the strongest weight
+- `front_lower`, `tip`, and `tail` are also emphasized
+
+So this model means:
+
+- one shared global latent delta prediction
+- one shared rollout
+- but simultaneous local regional supervision
+
+This is the more conservative way of testing segmentation.
+
+#### 18.2 `model_b_segmented_curriculum`
+
+This is the stronger region-wise curriculum variant.
+
+Here the model is still rolled out globally at inference time, but during training the segmented surface supervision is phased region by region.
+
+The current curriculum is:
+
+- `front_upper`
+- `front_lower`
+- `back_upper`
+- `back_lower`
+- `tail_core`
+- `tip_core`
+- and finally a `joint` phase
+
+So the logic is:
+
+- early training forces the model to focus on one region at a time
+- later training restores a joint multi-region objective
+
+This is closer to the intuition that:
+
+- the model should first learn where and how one local surface block needs to move
+- and only afterwards combine these local rules into a coherent global rollout
+
+Important:
+
+- the rollout itself still produces one global next state
+- we are not yet summing separately generated region-wise rollout states at inference time
+- what is region-wise for now is the **training supervision schedule**
+
+So the two variants test two different hypotheses:
+
+- `model_b_segmented`: simultaneous region-aware supervision is already enough
+- `model_b_segmented_curriculum`: local regions need to be learned sequentially before they can be combined globally
