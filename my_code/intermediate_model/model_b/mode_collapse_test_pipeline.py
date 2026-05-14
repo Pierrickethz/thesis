@@ -35,6 +35,9 @@ OUTPUT_SUBDIR = "condition_collapse_test"
 TEST_BATCH_SIZE = 64
 MAX_BATCHES = None
 SEED = 42
+CONDITION_PRESET = "full"
+
+model.set_condition_preset(CONDITION_PRESET)
 CURR_CONDITION_NAMES = [f"{name}_curr" for name in model.ACTIVE_CONDITION_NAMES]
 NEXT_CONDITION_NAMES = [f"{name}_next" for name in model.ACTIVE_CONDITION_NAMES]
 
@@ -227,6 +230,7 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
 
 
 def main():
+    model.set_condition_preset(CONDITION_PRESET)
     prepared = pipeline.prepare_data_b()
     model.DATA_DIR = str(pipeline.data_dir_b)
     model.TRAIN_FRACTION = FRACTION
