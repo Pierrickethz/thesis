@@ -2398,3 +2398,114 @@ So the practical roadmap from this point is:
 - keep the current saved segmented-curriculum outputs as the reference state
 - use the condition-sensitivity result as the first evidence against a full collapse story
 - and next isolate **which specific global conditions** are weak before changing the training logic again
+
+#### 18.12 Comparison With Plain `model_b`
+
+To separate the condition problem from the segmented local supervision, the same condition-sensitivity analysis was then also run on the simpler plain `model_b`.
+
+This comparison is important because plain `model_b` has:
+
+- no segment-local feature inputs
+- no regional surface losses
+- no tip/tail curvature loss
+- no front/back curvature loss
+- no segmented curriculum phases
+
+So if weak condition usage already appears there, then the segmented curriculum is not the sole origin of the problem.
+
+The plain `model_b` result showed:
+
+- `zero_all`: clear effect
+- `zero_curr`: moderate effect
+- `zero_next`: moderate effect
+- `shuffle_curr`: very small effect, often with median near zero
+- `shuffle_next`: very small effect, often with median near zero
+
+This means:
+
+- plain `model_b` does not fully ignore its conditions
+- but it already reacts only weakly to realistic condition changes across samples
+
+So the current broader interpretation becomes:
+
+- `model_b`: weak practical condition sensitivity already in the base step model
+- `model_b_segmented_curriculum`: this weakness is then reshaped into strong local-feature usage plus relatively weaker global usage
+
+This was an important clarification, because it showed that the segmented local losses are **not the whole story**.
+
+#### 18.13 What We Are Testing Next
+
+Based on the two sensitivity analyses, the next test is not yet a full architecture rebuild.
+
+Instead, the next step is to test whether the base step model can be pushed to use its conditions more explicitly during training.
+
+For this reason, plain `model_b` is now being retrained with **condition dropout**:
+
+- during training only
+- with a nonzero probability, the full condition vector is replaced by zeros
+- validation, rollout, and the sensitivity tests remain unchanged
+
+The motivation is classifier-free-guidance style conditioning:
+
+- if the model sometimes has no conditions, it must learn the difference between unconditional and conditional prediction
+- this should make the conditions more meaningful rather than letting the model rely almost entirely on `z_curr`
+
+So the immediate current experiment is:
+
+- train `model_b` with condition dropout
+- rerun the same condition-sensitivity test
+- compare against the previous `model_b` result
+
+The practical question is:
+
+- does condition dropout increase sensitivity to realistic condition changes
+- especially for the shuffled-condition tests
+
+If it does, then this is a strong sign that the problem is not simply “conditions are useless,” but rather:
+
+- the model previously had too little pressure to depend on them
+
+Only after this comparison should we decide whether to move on to:
+
+- per-condition ablations
+- classifier-free guidance at sampling time
+- or a stronger redesign of the conditioning structure
+
+#### 18.14 First `model_b` Condition-Dropout Result
+
+The first direct retry of plain `model_b` with training-time condition dropout did **not** improve the practical condition sensitivity.
+
+Compared with the previous plain `model_b` sensitivity result:
+
+- `zero_all` became weaker
+- `zero_curr` became weaker
+- `zero_next` became weaker
+- `shuffle_curr` became even closer to zero
+- `shuffle_next` became even closer to zero
+
+So instead of increasing the model’s reliance on conditions, this first dropout setting made the delta prediction behave even more condition-indifferently for realistic condition changes.
+
+In practical terms:
+
+- before dropout, shuffled current/next conditions were already weak
+- after dropout, they became weak enough to look very close to practical collapse in the delta branch
+
+The current interpretation is therefore:
+
+- the first condition-dropout attempt was **not** the right fix
+- at least in this direct form, it did not make the model attend more strongly to conditions
+- and it may even have encouraged the model to fall back more strongly to geometry-only step prediction
+
+This is an important negative result.
+
+It means that a naive “just drop the condition sometimes” strategy is not automatically beneficial here.
+
+So the current priority should not be:
+
+- blindly increasing dropout
+
+but rather:
+
+- inspect conditions more selectively
+- test single global conditions
+- and consider more targeted conditioning strategies instead of generic dropout alone

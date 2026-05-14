@@ -35,6 +35,8 @@ OUTPUT_SUBDIR = "condition_collapse_test"
 TEST_BATCH_SIZE = 64
 MAX_BATCHES = None
 SEED = 42
+CURR_CONDITION_NAMES = ["mach_curr", "reynolds_curr", "cl_target_curr", "min_area_curr"]
+NEXT_CONDITION_NAMES = ["mach_next", "reynolds_next", "cl_target_next", "min_area_next"]
 
 
 def _mse_per_sample(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -67,13 +69,34 @@ def _variant_tensors(c_true: torch.Tensor):
     if next_dim > 0:
         shuffled_next[:, curr_dim:] = _roll_rows(shuffled_next[:, curr_dim:])
 
-    return {
+    variants = {
         "zero_all": zeros_all,
         "zero_curr": zeros_curr,
         "zero_next": zeros_next,
         "shuffle_curr": shuffled_curr,
         "shuffle_next": shuffled_next,
     }
+
+    for dim_idx, dim_name in enumerate(CURR_CONDITION_NAMES):
+        zero_one = c_true.clone()
+        zero_one[:, dim_idx] = 0.0
+        shuffle_one = c_true.clone()
+        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
+        variants[f"zero_{dim_name}"] = zero_one
+        variants[f"shuffle_{dim_name}"] = shuffle_one
+
+    for offset, dim_name in enumerate(NEXT_CONDITION_NAMES):
+        dim_idx = curr_dim + offset
+        if dim_idx >= c_true.shape[1]:
+            break
+        zero_one = c_true.clone()
+        zero_one[:, dim_idx] = 0.0
+        shuffle_one = c_true.clone()
+        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
+        variants[f"zero_{dim_name}"] = zero_one
+        variants[f"shuffle_{dim_name}"] = shuffle_one
+
+    return variants
 
 
 def _qualitative_label(ratio_value: float) -> str:
@@ -92,13 +115,6 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
     alpha_mean = torch.from_numpy(norm_stats["alpha_mean"]).to(device).view(1, 1)
     alpha_scale = torch.from_numpy(norm_stats["alpha_scale"]).to(device).view(1, 1)
 
-    c_true_np = np.concatenate(
-        [
-            model.normalize_conditions(split["c_curr"]),
-            model.normalize_conditions(split["c_next"]),
-        ],
-        axis=1,
-    ).astype(np.float32)
     dataset = model.BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
@@ -109,8 +125,18 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
     )
     loader = torch.utils.data.DataLoader(dataset, batch_size=TEST_BATCH_SIZE, shuffle=False, drop_last=False)
 
+    variant_names = [
+        "zero_all",
+        "zero_curr",
+        "zero_next",
+        "shuffle_curr",
+        "shuffle_next",
+    ]
+    variant_names.extend([f"zero_{name}" for name in CURR_CONDITION_NAMES + NEXT_CONDITION_NAMES])
+    variant_names.extend([f"shuffle_{name}" for name in CURR_CONDITION_NAMES + NEXT_CONDITION_NAMES])
+
     variant_stats = {}
-    for name in ["zero_all", "zero_curr", "zero_next", "shuffle_curr", "shuffle_next"]:
+    for name in variant_names:
         variant_stats[name] = {
             "condition_effect": [],
             "prediction_error": [],
@@ -247,8 +273,8 @@ def main():
             "ae_checkpoint": str(model.AE_STATE_PATH),
             "loaded_ae_from_checkpoint": bool(ae_loaded_from_checkpoint),
             "condition_layout": {
-                "curr_dims": ["mach_curr", "reynolds_curr", "cl_target_curr", "min_area_curr"],
-                "next_dims": ["mach_next", "reynolds_next", "cl_target_next", "min_area_next"],
+                "curr_dims": list(CURR_CONDITION_NAMES),
+                "next_dims": list(NEXT_CONDITION_NAMES),
             },
         }
     )
