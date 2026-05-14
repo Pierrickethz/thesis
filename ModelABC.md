@@ -2070,20 +2070,20 @@ Based on repeated inspection of the segment galleries, the current curriculum mo
 Current segmented surface weights:
 
 - `tip_core = 2.0`
-- `tail_core = 2.75`
-- `front_upper = 3.0`
-- `front_lower = 2.25`
-- `back_upper = 2.0`
-- `back_lower = 2.0`
+- `tail_core = 1.5`
+- `front_upper = 2.75`
+- `front_lower = 1.5`
+- `back_upper = 1.25`
+- `back_lower = 1.25`
 
 Current curriculum durations:
 
 - `tip_core = 90`
-- `front_upper = 100`
-- `back_upper = 85`
-- `tail_core = 110`
-- `back_lower = 85`
-- `front_lower = 100`
+- `front_upper = 85`
+- `back_upper = 60`
+- `tail_core = 75`
+- `back_lower = 60`
+- `front_lower = 75`
 - then `joint`
 
 Current local feature scaling:
@@ -2091,22 +2091,22 @@ Current local feature scaling:
 - `tip_radius = 2.0`
 - `tip_curvature = 2.0`
 - `tip_thickness = 2.0`
-- `front_upper_curvature = 2.25`
+- `front_upper_curvature = 1.5`
 - `front_upper_thickness = 1.0`
-- `front_lower_curvature = 2.0`
+- `front_lower_curvature = 1.0`
 - `front_lower_thickness = 1.0`
-- `back_upper_curvature = 2.0`
+- `back_upper_curvature = 1.0`
 - `back_upper_thickness = 1.0`
-- `back_lower_curvature = 2.0`
+- `back_lower_curvature = 1.0`
 - `back_lower_thickness = 1.0`
-- `tail_angle = 3.0`
-- `tail_thickness = 3.0`
+- `tail_angle = 1.75`
+- `tail_thickness = 1.75`
 
 So the model is currently being told much more strongly to pay attention to:
 
 - tip local shape
-- tail opening / tail thickness
-- and strong curvature behavior in front/back regions
+- front-upper curvature
+- while tail and the other front/back regions are only moderately emphasized again
 
 #### 18.6 Current Qualitative Findings by Segment
 
@@ -2150,7 +2150,7 @@ This is why front/back curvature was strengthened both:
 In addition to the segmented surface loss, the current curriculum branch now includes:
 
 - `TIP_TAIL_CURVATURE_LOSS_WEIGHT = 1.25`
-- `FRONT_BACK_CURVATURE_LOSS_WEIGHT = 1.0`
+- `FRONT_BACK_CURVATURE_LOSS_WEIGHT = 0.5`
 
 These losses compare discrete second-difference curvature structure inside the corresponding segment.
 
@@ -2173,3 +2173,70 @@ This is especially important for:
 - `back_lower`
 
 because many of the remaining visible errors are not just translational, but **shape-of-bend** errors.
+
+#### 18.8 Stored Outputs for Later Condition-Collapse Analysis
+
+The current segmented curriculum outputs should be kept explicitly, because they provide a useful pre-collapse reference for later condition-collapsing experiments.
+
+The most important quantities to preserve are:
+
+- full `metrics_summary.json`
+- per-segment galleries
+- single-chain plots
+- segment-wise MSE values
+- and the exact region-weight / feature-scale configuration used for the run
+
+Two recent segmented-curriculum result states are particularly important.
+
+**Earlier segmented-curriculum result**
+
+- `tip_core_xy_mse = 1.009e-03`
+- `tip_core_xy_mae = 0.00855`
+- `tail_core_xy_mse = 5.568e-04`
+- `tail_core_xy_mae = 0.01180`
+- `front_upper_xy_mse = 6.250e-04`
+- `front_upper_xy_mae = 0.01267`
+- `front_lower_xy_mse = 6.509e-04`
+- `front_lower_xy_mae = 0.01404`
+- `back_upper_xy_mse = 4.524e-04`
+- `back_upper_xy_mae = 0.01467`
+- `back_lower_xy_mse = 9.306e-04`
+- `back_lower_xy_mae = 0.02015`
+
+**More aggressively strengthened result**
+
+- `tip_core_xy_mse = 4.698e-04`
+- `tip_core_xy_mae = 0.00849`
+- `tail_core_xy_mse = 1.807e-03`
+- `tail_core_xy_mae = 0.01808`
+- `front_upper_xy_mse = 5.783e-04`
+- `front_upper_xy_mae = 0.01585`
+- `front_lower_xy_mse = 1.239e-03`
+- `front_lower_xy_mae = 0.02274`
+- `back_upper_xy_mse = 1.288e-03`
+- `back_upper_xy_mae = 0.02242`
+- `back_lower_xy_mse = 2.642e-03`
+- `back_lower_xy_mae = 0.03399`
+
+This comparison is important because it shows a very clear tradeoff:
+
+- stronger emphasis improved `tip_core`
+- `front_upper` improved slightly in MSE
+- but the rest of the segments, especially `tail_core`, `front_lower`, `back_upper`, and `back_lower`, degraded strongly
+
+So the current conclusion before any future condition collapse is:
+
+- `tip_core` responds well to stronger local conditioning and curvature supervision
+- `front_upper` can tolerate mild extra emphasis
+- `tail_core`, `front_lower`, `back_upper`, and `back_lower` are much easier to over-steer
+
+This is exactly why the current code was rebalanced afterward:
+
+- keep the stronger `tip_core`
+- keep only mild extra `front_upper` emphasis
+- reduce the stronger tail / front-lower / back-upper / back-lower forcing again
+
+When we later revisit this branch for **condition collapse**, these saved outputs should be treated as:
+
+- the diagnostic baseline showing which segment-specific conditions were too strong
+- and which segment-specific conditions were genuinely useful

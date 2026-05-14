@@ -77,7 +77,7 @@ def _conditions_for_rows(df_split, row_indices, area_by_case):
 
 def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compression: int, split_name: str):
     df_split = df_split.reset_index(drop=True).copy()
-    airfoils_np = np.asarray(airfoils_split, dtype=np.float32)
+    airfoils_np = np.asarray(airfoils_split, dtype=np.float32) #numpy
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
     area_by_case = _initial_area_by_case(df_split, airfoils_np)
 
@@ -94,6 +94,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     case_rollout_row_indices = []
     case_nums = []
 
+    #sort by case_num and slice_num to ensure correct order of slices
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num")
         slice_to_row = {}
@@ -138,6 +139,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     if len(pair_curr_idx) == 0:
         raise RuntimeError(f"No Bezier Model B trajectory pairs found in split '{split_name}'.")
 
+    #final data dict 
     return {
         "pair_curr_airfoils_np": airfoils_np[pair_curr_idx],
         "pair_next_airfoils_np": airfoils_np[pair_next_idx],

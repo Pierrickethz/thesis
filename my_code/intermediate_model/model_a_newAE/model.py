@@ -92,14 +92,13 @@ AE_W_MIN = 0.10
 AE_W_MULTIPLIER = 2.0
 AE_FREE_W_MULTIPLIER = 3.0
 AE_UNRESTRICTED = False
-AE_TIP_STRATEGY = "soft"
 AE_DECODER_MODE = "global"
 AE_HARD_TIP_FREE_SHOULDERS = False
 AE_HARD_TIP_DUPLICATE_TIP = True
 AE_HARD_TIP_USE_NEIGHBOR_GUIDES = False
 AE_HARD_TIP_NOSE_CAP = False
 AE_HARD_TIP_FIXED_NOSE_ARC = False
-AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
+AE_RESTRICTED_FREE_CP = 3
 AE_LOSS_CONFIG = {
     "point_weight": 1.0,
     "front_point_weight": 0.35,
@@ -116,7 +115,6 @@ AE_LOSS_CONFIG = {
     "tail_x_min": 0.88,
     "diff1_weight": 0.25,
     "diff2_weight": 0.3,
-    "tip_structure": AE_TIP_STRATEGY,
     "tip_x_alignment_weight": 0.12,
     "tip_y_symmetry_weight": 0.12,
     "tip_sharpness_weight": 0.0,
@@ -195,7 +193,7 @@ DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
 
 #UNET hyperparameters
 UNET_CFG = {
-    "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
+    "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     "latent_channels": 4,
     "down_channels": [32, 64],
     "middle_channel": 64,
@@ -780,7 +778,6 @@ def build_ae() -> BAE:
         free_w_multiplier=AE_FREE_W_MULTIPLIER,
         w_min=AE_W_MIN,
         unrestricted=AE_UNRESTRICTED,
-        tip_structure=AE_TIP_STRATEGY,
         decoder_mode=AE_DECODER_MODE,
         x_scaler=AE_X_SCALER,
         y_scaler=AE_Y_SCALER,

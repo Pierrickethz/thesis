@@ -24,7 +24,7 @@ except Exception:
 def main():
     pipeline.model.LOADING_AE = bool(LOAD_AE)
     pipeline.model.LOADING_DDM = bool(LOAD_DDM)
-    pipeline.main()
+    pipeline.main() #main from pipeline.py opening
 
 
 if __name__ == "__main__":
