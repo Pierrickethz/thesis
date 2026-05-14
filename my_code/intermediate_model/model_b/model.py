@@ -87,6 +87,7 @@ DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 32
 DDM_BATCH_TEST = 32
+DDM_CONDITION_DROPOUT_PROB = 0.15
 
 SAMPLER_CFG = {
     "T": 150,
@@ -434,6 +435,9 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                 z_next = z_next.to(device).float()
                 #conditions
                 c = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
+                if training and DDM_CONDITION_DROPOUT_PROB > 0.0:
+                    drop_mask = (torch.rand((c.shape[0], 1), device=device) < float(DDM_CONDITION_DROPOUT_PROB)).float()
+                    c = c * (1.0 - drop_mask)
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
                 #true normalized delta
