@@ -3453,3 +3453,157 @@ This is now the cleanest next step because:
 - it builds on the current best conditioning architecture
 - it follows directly from the per-condition ranking
 - and it avoids mixing too many new interventions at once
+
+#### 18.48 Result Of Explicit `Cl_target` Emphasis
+
+The `cl_target`-boosted run produced a mixed result.
+
+On the positive side, the model really did become more sensitive to `cl_target` itself.
+
+Compared with the `Mach`-boost-only run:
+
+- `zero_cl_target_curr` increased from about `0.024` to about `0.064`
+- `zero_cl_target_next` increased from about `0.018` to about `0.036`
+
+So the intervention worked in the narrow sense:
+
+- `cl_target` received more influence inside the delta branch
+
+However, this did **not** produce a clean overall improvement of the conditioning balance.
+
+At the same time, the `Mach` contribution weakened again:
+
+- `zero_mach_curr` dropped from about `0.261` to about `0.209`
+- `zero_mach_next` dropped from about `0.133` to about `0.103`
+
+The global block-level sensitivity also softened somewhat:
+
+- `zero_curr` fell from about `0.341` to about `0.310`
+- `zero_next` fell from about `0.190` to about `0.129`
+
+Most importantly, the practical shuffled-condition sensitivity did **not** improve clearly:
+
+- `shuffle_curr` stayed around `0.015`
+- `shuffle_next` stayed around `0.010`
+
+So the model did not become meaningfully better at responding to realistic sample-to-sample condition changes.
+
+The correct reading is therefore:
+
+- the `cl_target` boost works locally
+- but it introduces a trade-off with the previously improved `Mach` usage
+- and it does not clearly improve the practical shuffled-condition response
+
+At this stage, the best overall conditioning stand should still be treated as:
+
+- cross-attention
+- reduced `mach_cl_min_area` condition set
+- explicit `Mach` emphasis
+
+not yet:
+
+- cross-attention with both `Mach` and `cl_target` boosted
+
+#### 18.49 Current Best Compromise
+
+The current results suggest that the best compromise is **not** the most aggressively balanced weighting of all remaining conditions.
+
+Instead, the best compromise so far is:
+
+- let `Mach` be clearly dominant
+- keep `cl_target` and `min_area` available
+- but do not over-correct `cl_target` if that weakens the main useful signal again
+
+This matters because the current problem is not that the model ignores `Mach`.
+
+The problem is that:
+
+- only one global condition is truly strong
+- the others are still too weak
+- and trying to force them up can partially undo the strongest gain
+
+So the target should not be “perfect equality” between conditions.
+
+The target should be:
+
+- a useful global-conditioning hierarchy
+- with strong `Mach`
+- visible but not destructive `cl_target`
+- and secondary `min_area`
+
+#### 18.50 Next Lever
+
+The next lever I would choose is:
+
+- keep the current best architecture and weighting baseline
+- return to the `Mach`-boost-only stand
+- and add **condition deltas** as explicit inputs
+
+Concretely, instead of giving the model only:
+
+- `mach_curr`, `cl_target_curr`, `min_area_curr`
+- `mach_next`, `cl_target_next`, `min_area_next`
+
+we should additionally provide:
+
+- `delta_mach = mach_next - mach_curr`
+- `delta_cl_target = cl_target_next - cl_target_curr`
+- `delta_min_area = min_area_next - min_area_curr`
+
+This is the next logical move because `model_b` is a **step-prediction model**.
+
+The network is not only asked:
+
+- “what are the current and next operating conditions?”
+
+It is really asked:
+
+- “how should the geometry move from the current step toward the next step under a changing objective state?”
+
+For such a model, the condition **difference** can be more directly relevant than the two absolute condition vectors alone.
+
+This also addresses the current limitation more directly than further manual reweighting:
+
+- the `Mach` boost proved that weighting can help
+- the `cl_target` boost showed that repeated reweighting can create trade-offs
+- condition deltas are a new source of task-relevant information rather than another scalar emphasis trick
+
+So my current recommendation is:
+
+1. keep **cross-attention + `mach_cl_min_area` + `Mach` boost** as the main reference stand
+2. do **not** adopt the additional `cl_target` boost as the new default
+3. test explicit condition-delta inputs as the next real lever
+
+#### 18.51 Delta-Condition Experiment Setup
+
+This next experiment is now defined on top of the current best reference stand:
+
+- cross-attention
+- reduced `mach_cl_min_area` condition set
+- explicit `Mach` emphasis
+- no additional `cl_target` boost
+
+The implementation keeps the original absolute condition inputs:
+
+- current condition block
+- next condition block
+
+and adds a third block with explicit differences:
+
+- `delta_mach`
+- `delta_cl_target`
+- `delta_min_area`
+
+So the condition input is no longer just:
+
+- `[c_curr, c_next]`
+
+but:
+
+- `[c_curr, c_next, c_next - c_curr]`
+
+This is important because the model is trained to predict a **step** in latent space.
+
+For a step model, the absolute operating point matters, but the direction and size of the requested condition change can also matter directly.
+
+So this experiment tests whether making the desired change explicit helps the network translate global-condition changes into stronger delta predictions.

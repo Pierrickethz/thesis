@@ -96,7 +96,8 @@ CONDITION_PRESETS = {
     "mach_cl_min_area": ["mach", "cl_target", "min_area"],
 }
 MACH_CONDITION_SCALE = 2.5
-CL_TARGET_CONDITION_SCALE = 1.75
+CL_TARGET_CONDITION_SCALE = 1.0
+USE_CONDITION_DELTAS = True
 
 
 def _condition_names_for_preset(preset: str):
@@ -120,7 +121,7 @@ SAMPLER_CFG = {
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
-        "c_dim": 2 * CONDITION_DIM_SINGLE,
+        "c_dim": 3 * CONDITION_DIM_SINGLE if USE_CONDITION_DELTAS else 2 * CONDITION_DIM_SINGLE,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
         "film_conditioning": False,
@@ -144,6 +145,8 @@ DDM_STATS_PATH = None
 
 def _variant_suffix() -> str:
     parts = []
+    if USE_CONDITION_DELTAS:
+        parts.append("withdelta")
     if abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}")
     if abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
@@ -166,7 +169,7 @@ def set_condition_preset(preset: str) -> None:
     ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
     ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
     CONDITION_DIM_SINGLE = len(ACTIVE_CONDITION_INDICES)
-    UNET_CFG["c_dim"] = 2 * CONDITION_DIM_SINGLE
+    UNET_CFG["c_dim"] = 3 * CONDITION_DIM_SINGLE if USE_CONDITION_DELTAS else 2 * CONDITION_DIM_SINGLE
     _refresh_condition_variant_paths()
 
 
@@ -271,6 +274,17 @@ def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
         cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
         c_norm[:, cl_idx] *= float(CL_TARGET_CONDITION_SCALE)
     return c_norm
+
+
+def build_condition_tensor(curr_np: np.ndarray, next_np: np.ndarray) -> np.ndarray:
+    curr_arr = np.asarray(curr_np, dtype=np.float32)
+    next_arr = np.asarray(next_np, dtype=np.float32)
+    if curr_arr.shape != next_arr.shape:
+        raise ValueError(f"Condition shape mismatch: curr {curr_arr.shape} vs next {next_arr.shape}")
+    if USE_CONDITION_DELTAS:
+        delta_arr = next_arr - curr_arr
+        return np.concatenate([curr_arr, next_arr, delta_arr], axis=1).astype(np.float32)
+    return np.concatenate([curr_arr, next_arr], axis=1).astype(np.float32)
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
@@ -508,7 +522,12 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
                 #conditions
-                c = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
+                c = torch.from_numpy(
+                    build_condition_tensor(
+                        c_curr.detach().cpu().numpy(),
+                        c_next.detach().cpu().numpy(),
+                    )
+                ).to(device).float()
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
                 #true normalized delta
@@ -584,22 +603,23 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             active_idx = np.nonzero(n_steps_per_case > step_idx)[0]
             if len(active_idx) == 0:
                 continue
-            c_batch = np.concatenate(
+            c_curr_batch = np.concatenate(
                 [
-                    np.concatenate(
-                        [
-                            condition_paths[int(i)][step_idx : step_idx + 1],
-                            condition_paths[int(i)][step_idx + 1 : step_idx + 2],
-                        ],
-                        axis=1,
-                    )
+                    condition_paths[int(i)][step_idx : step_idx + 1]
+                    for i in active_idx
+                ],
+                axis=0,
+            )
+            c_next_batch = np.concatenate(
+                [
+                    condition_paths[int(i)][step_idx + 1 : step_idx + 2]
                     for i in active_idx
                 ],
                 axis=0,
             )
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
-            c = torch.from_numpy(c_batch).to(device).float()
+            c = torch.from_numpy(build_condition_tensor(c_curr_batch, c_next_batch)).to(device).float()
             noise_delta = torch.randn(z_active.shape, generator=rng, device=device)
             alpha_noise = torch.randn((len(active_idx), 1), generator=rng, device=device)
             #give prediction on geometry and alpha
@@ -897,6 +917,7 @@ def main(prepared):
             "step_chain_plot": "plots/bezier_model_b_step_chain.png",
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
+            "use_condition_deltas": bool(USE_CONDITION_DELTAS),
             "ae_checkpoint": str(AE_STATE_PATH),
             "ddm_checkpoint": str(DDM_STATE_PATH),
             "ae_stats": ae_stats,

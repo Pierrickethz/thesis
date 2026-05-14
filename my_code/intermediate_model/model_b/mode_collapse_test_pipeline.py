@@ -46,6 +46,10 @@ def _next_condition_names():
     return [f"{name}_next" for name in model.ACTIVE_CONDITION_NAMES]
 
 
+def _delta_condition_names():
+    return [f"delta_{name}" for name in model.ACTIVE_CONDITION_NAMES]
+
+
 def _infer_preset_from_checkpoint() -> str:
     checkpoint_path = model.DDM_STATE_PATH
     if checkpoint_path is None or not checkpoint_path.exists():
@@ -63,11 +67,16 @@ def _infer_preset_from_checkpoint() -> str:
                 return preset_name
         return "full"
 
+    stem = checkpoint_path.name.removeprefix("ddm_model_b_").removesuffix("_unet_state_dict.pt")
+    for preset_name in sorted(model.CONDITION_PRESETS.keys(), key=len, reverse=True):
+        if stem.startswith(f"{preset_name}_") or stem == preset_name:
+            return preset_name
+
     state_dict = torch.load(checkpoint_path, map_location="cpu")
     c_dim = int(state_dict["null_c_emb"].shape[0])
-    if c_dim == 8:
+    if c_dim in (8, 12):
         return "full"
-    if c_dim == 6:
+    if c_dim in (6, 9):
         return "mach_cl_min_area"
     if c_dim == 4:
         return "mach_cl"
@@ -96,101 +105,54 @@ def _roll_rows(x: torch.Tensor) -> torch.Tensor:
     return torch.roll(x, shifts=1, dims=0)
 
 
-def _variant_tensors(c_true: torch.Tensor):
-    curr_dim = len(_curr_condition_names())
-    next_dim = c_true.shape[1] - curr_dim
-    zeros_all = torch.zeros_like(c_true)
+def _condition_variants(curr_true: torch.Tensor, next_true: torch.Tensor, curr_true_raw: torch.Tensor, next_true_raw: torch.Tensor):
+    curr_dim = curr_true.shape[1]
+    variants = {}
 
-    zeros_curr = c_true.clone()
-    zeros_curr[:, :curr_dim] = 0.0
+    def _pack(curr_variant: torch.Tensor, next_variant: torch.Tensor, curr_variant_raw: torch.Tensor, next_variant_raw: torch.Tensor):
+        curr_np = curr_variant.detach().cpu().numpy()
+        next_np = next_variant.detach().cpu().numpy()
+        combined = torch.from_numpy(model.build_condition_tensor(curr_np, next_np)).to(curr_true.device).float()
+        curr_raw_np = curr_variant_raw.detach().cpu().numpy()
+        next_raw_np = next_variant_raw.detach().cpu().numpy()
+        raw_combined = torch.from_numpy(model.build_condition_tensor(curr_raw_np, next_raw_np)).to(curr_true.device).float()
+        return combined, raw_combined
 
-    zeros_next = c_true.clone()
-    if next_dim > 0:
-        zeros_next[:, curr_dim:] = 0.0
-
-    shuffled_curr = c_true.clone()
-    shuffled_curr[:, :curr_dim] = _roll_rows(shuffled_curr[:, :curr_dim])
-
-    shuffled_next = c_true.clone()
-    if next_dim > 0:
-        shuffled_next[:, curr_dim:] = _roll_rows(shuffled_next[:, curr_dim:])
-
-    variants = {
-        "zero_all": zeros_all,
-        "zero_curr": zeros_curr,
-        "zero_next": zeros_next,
-        "shuffle_curr": shuffled_curr,
-        "shuffle_next": shuffled_next,
-    }
+    zeros_curr = torch.zeros_like(curr_true)
+    zeros_next = torch.zeros_like(next_true)
+    zeros_curr_raw = torch.zeros_like(curr_true_raw)
+    zeros_next_raw = torch.zeros_like(next_true_raw)
+    variants["zero_all"] = _pack(zeros_curr, zeros_next, zeros_curr_raw, zeros_next_raw)
+    variants["zero_curr"] = _pack(zeros_curr, next_true.clone(), zeros_curr_raw, next_true_raw.clone())
+    variants["zero_next"] = _pack(curr_true.clone(), zeros_next, curr_true_raw.clone(), zeros_next_raw)
+    variants["shuffle_curr"] = _pack(_roll_rows(curr_true), next_true.clone(), _roll_rows(curr_true_raw), next_true_raw.clone())
+    variants["shuffle_next"] = _pack(curr_true.clone(), _roll_rows(next_true), curr_true_raw.clone(), _roll_rows(next_true_raw))
 
     for dim_idx, dim_name in enumerate(_curr_condition_names()):
-        zero_one = c_true.clone()
-        zero_one[:, dim_idx] = 0.0
-        shuffle_one = c_true.clone()
-        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
-        variants[f"zero_{dim_name}"] = zero_one
-        variants[f"shuffle_{dim_name}"] = shuffle_one
+        zero_curr = curr_true.clone()
+        zero_curr[:, dim_idx] = 0.0
+        zero_curr_raw = curr_true_raw.clone()
+        zero_curr_raw[:, dim_idx] = 0.0
+        variants[f"zero_{dim_name}"] = _pack(zero_curr, next_true.clone(), zero_curr_raw, next_true_raw.clone())
 
-    for offset, dim_name in enumerate(_next_condition_names()):
-        dim_idx = curr_dim + offset
-        if dim_idx >= c_true.shape[1]:
-            break
-        zero_one = c_true.clone()
-        zero_one[:, dim_idx] = 0.0
-        shuffle_one = c_true.clone()
-        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
-        variants[f"zero_{dim_name}"] = zero_one
-        variants[f"shuffle_{dim_name}"] = shuffle_one
+        shuffle_curr = curr_true.clone()
+        shuffle_curr[:, dim_idx] = _roll_rows(shuffle_curr[:, dim_idx : dim_idx + 1]).reshape(-1)
+        shuffle_curr_raw = curr_true_raw.clone()
+        shuffle_curr_raw[:, dim_idx] = _roll_rows(shuffle_curr_raw[:, dim_idx : dim_idx + 1]).reshape(-1)
+        variants[f"shuffle_{dim_name}"] = _pack(shuffle_curr, next_true.clone(), shuffle_curr_raw, next_true_raw.clone())
 
-    return variants
+    for dim_idx, dim_name in enumerate(_next_condition_names()):
+        zero_next = next_true.clone()
+        zero_next[:, dim_idx] = 0.0
+        zero_next_raw = next_true_raw.clone()
+        zero_next_raw[:, dim_idx] = 0.0
+        variants[f"zero_{dim_name}"] = _pack(curr_true.clone(), zero_next, curr_true_raw.clone(), zero_next_raw)
 
-
-def _variant_raw_tensors(c_true_raw: torch.Tensor):
-    curr_dim = len(_curr_condition_names())
-    next_dim = c_true_raw.shape[1] - curr_dim
-    variants = {"identity": c_true_raw.clone()}
-
-    zeros_all = torch.zeros_like(c_true_raw)
-    variants["zero_all"] = zeros_all
-
-    zeros_curr = c_true_raw.clone()
-    zeros_curr[:, :curr_dim] = 0.0
-    variants["zero_curr"] = zeros_curr
-
-    zeros_next = c_true_raw.clone()
-    if next_dim > 0:
-        zeros_next[:, curr_dim:] = 0.0
-    variants["zero_next"] = zeros_next
-
-    shuffled_curr = c_true_raw.clone()
-    shuffled_curr[:, :curr_dim] = _roll_rows(shuffled_curr[:, :curr_dim])
-    variants["shuffle_curr"] = shuffled_curr
-
-    shuffled_next = c_true_raw.clone()
-    if next_dim > 0:
-        shuffled_next[:, curr_dim:] = _roll_rows(shuffled_next[:, curr_dim:])
-    variants["shuffle_next"] = shuffled_next
-
-    for dim_idx, dim_name in enumerate(_curr_condition_names()):
-        zero_one = c_true_raw.clone()
-        zero_one[:, dim_idx] = 0.0
-        variants[f"zero_{dim_name}"] = zero_one
-
-        shuffle_one = c_true_raw.clone()
-        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
-        variants[f"shuffle_{dim_name}"] = shuffle_one
-
-    for offset, dim_name in enumerate(_next_condition_names()):
-        dim_idx = curr_dim + offset
-        if dim_idx >= c_true_raw.shape[1]:
-            break
-        zero_one = c_true_raw.clone()
-        zero_one[:, dim_idx] = 0.0
-        variants[f"zero_{dim_name}"] = zero_one
-
-        shuffle_one = c_true_raw.clone()
-        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
-        variants[f"shuffle_{dim_name}"] = shuffle_one
+        shuffle_next = next_true.clone()
+        shuffle_next[:, dim_idx] = _roll_rows(shuffle_next[:, dim_idx : dim_idx + 1]).reshape(-1)
+        shuffle_next_raw = next_true_raw.clone()
+        shuffle_next_raw[:, dim_idx] = _roll_rows(shuffle_next_raw[:, dim_idx : dim_idx + 1]).reshape(-1)
+        variants[f"shuffle_{dim_name}"] = _pack(curr_true.clone(), shuffle_next, curr_true_raw.clone(), shuffle_next_raw)
 
     return variants
 
@@ -266,9 +228,22 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
 
             z_curr = z_curr.to(device).float()
             z_next = z_next.to(device).float()
-            c_true = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
+            c_curr = c_curr.to(device).float()
+            c_next = c_next.to(device).float()
+            c_true = torch.from_numpy(
+                model.build_condition_tensor(
+                    c_curr.detach().cpu().numpy(),
+                    c_next.detach().cpu().numpy(),
+                )
+            ).to(device).float()
             bs = z_curr.shape[0]
-            c_true_raw = torch.from_numpy(c_true_raw_np[row_start : row_start + bs]).to(device).float()
+            c_true_raw_base = torch.from_numpy(c_true_raw_np[row_start : row_start + bs]).to(device).float()
+            c_true_raw = torch.from_numpy(
+                model.build_condition_tensor(
+                    c_true_raw_base[:, : len(model.ACTIVE_CONDITION_NAMES)].detach().cpu().numpy(),
+                    c_true_raw_base[:, len(model.ACTIVE_CONDITION_NAMES) :].detach().cpu().numpy(),
+                )
+            ).to(device).float()
             row_start += bs
             alpha_next = alpha_next.to(device).float()
 
@@ -289,13 +264,17 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
             noise_sensitivity = _mse_per_sample(pred_true, pred_alt)
             alpha_noise_sensitivity = _mse_per_sample(alpha_pred_true, alpha_pred_alt)
 
-            raw_variants = _variant_raw_tensors(c_true_raw)
-            for variant_name, c_variant in _variant_tensors(c_true).items():
+            raw_and_norm_variants = _condition_variants(
+                c_curr,
+                c_next,
+                c_true_raw_base[:, : len(model.ACTIVE_CONDITION_NAMES)],
+                c_true_raw_base[:, len(model.ACTIVE_CONDITION_NAMES) :],
+            )
+            for variant_name, (c_variant, raw_variant) in raw_and_norm_variants.items():
                 pred_variant, alpha_pred_variant = unet(delta_noisy, alpha_noisy.view(bs, 1), c_variant, z_curr, t)
                 condition_effect = _mse_per_sample(pred_true, pred_variant)
                 alpha_condition_effect = _mse_per_sample(alpha_pred_true, alpha_pred_variant)
                 input_abs_change_norm = _mean_abs_per_sample(c_true, c_variant)
-                raw_variant = raw_variants.get(variant_name, c_true_raw)
                 input_abs_change_raw = _mean_abs_per_sample(c_true_raw, raw_variant)
 
                 ratio_vs_prediction = condition_effect / torch.clamp(prediction_error, min=1e-12)
@@ -391,7 +370,9 @@ def main():
             "condition_layout": {
                 "curr_dims": list(_curr_condition_names()),
                 "next_dims": list(_next_condition_names()),
+                "delta_dims": list(_delta_condition_names()),
                 "resolved_condition_preset": resolved_preset,
+                "use_condition_deltas": bool(model.USE_CONDITION_DELTAS),
             },
         }
     )
