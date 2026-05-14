@@ -98,7 +98,8 @@ CONDITION_PRESETS = {
 MACH_CONDITION_SCALE = 2.5
 CL_TARGET_CONDITION_SCALE = 1.0
 USE_CONDITION_DELTAS = True
-DELTA_CL_TARGET_CONDITION_SCALE = 2.0
+DELTA_CL_TARGET_CONDITION_SCALE = 1.0
+USE_CL_TARGET_SPECIAL_BRANCH = True
 
 
 def _condition_names_for_preset(preset: str):
@@ -148,6 +149,8 @@ def _variant_suffix() -> str:
     parts = []
     if USE_CONDITION_DELTAS:
         parts.append("withdelta")
+    if USE_CL_TARGET_SPECIAL_BRANCH:
+        parts.append("clbranch")
     if abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}")
     if abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
@@ -166,6 +169,17 @@ def _refresh_condition_variant_paths() -> None:
     DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant_tag}_stats.pt"
 
 
+def _special_condition_indices_for_current_setup():
+    if not USE_CL_TARGET_SPECIAL_BRANCH or "cl_target" not in ACTIVE_CONDITION_NAMES:
+        return []
+    cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
+    single = CONDITION_DIM_SINGLE
+    indices = [cl_idx, single + cl_idx]
+    if USE_CONDITION_DELTAS:
+        indices.append(2 * single + cl_idx)
+    return indices
+
+
 def set_condition_preset(preset: str) -> None:
     global CONDITION_PRESET, ACTIVE_CONDITION_NAMES, ACTIVE_CONDITION_INDICES, CONDITION_DIM_SINGLE
     CONDITION_PRESET = str(preset)
@@ -173,6 +187,7 @@ def set_condition_preset(preset: str) -> None:
     ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
     CONDITION_DIM_SINGLE = len(ACTIVE_CONDITION_INDICES)
     UNET_CFG["c_dim"] = 3 * CONDITION_DIM_SINGLE if USE_CONDITION_DELTAS else 2 * CONDITION_DIM_SINGLE
+    UNET_CFG["special_condition_indices"] = _special_condition_indices_for_current_setup()
     _refresh_condition_variant_paths()
 
 
@@ -180,6 +195,7 @@ def condition_output_tag() -> str:
     return f"{CONDITION_PRESET}_{_variant_suffix()}"
 
 
+UNET_CFG["special_condition_indices"] = _special_condition_indices_for_current_setup()
 _refresh_condition_variant_paths()
 
 

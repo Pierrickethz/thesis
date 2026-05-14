@@ -261,6 +261,7 @@ class UNET(nn.Module):
         embed_c=True,
         film_conditioning=False,
         cross_attention_conditioning=False,
+        special_condition_indices=None,
     ):
         super().__init__()
 
@@ -276,15 +277,32 @@ class UNET(nn.Module):
         self.cross_attention_conditioning = cross_attention_conditioning
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
+        self.special_condition_indices = sorted({int(i) for i in (special_condition_indices or []) if 0 <= int(i) < int(c_dim)})
+        self.primary_condition_indices = [idx for idx in range(int(c_dim)) if idx not in self.special_condition_indices]
 
         self.null_c_emb = nn.Parameter(torch.randn(c_dim))
         self.null_x0_emb = nn.Parameter(torch.randn((latent_channels - 1, N_dim)))
 
-        self.cond_net = nn.ModuleList()
-        self.cond_net.append(nn.Sequential(nn.Linear(c_dim, c_net_hidden_layers[0]), cond_act))
-        for idx in range(len(c_net_hidden_layers) - 1):
-            self.cond_net.append(nn.Sequential(nn.Linear(c_net_hidden_layers[idx], c_net_hidden_layers[idx + 1]), cond_act))
-        self.cond_net.append(nn.Sequential(nn.Linear(c_net_hidden_layers[-1], c_dim_latent), cond_last_act))
+        def _build_cond_net(input_dim: int):
+            layers = nn.ModuleList()
+            layers.append(nn.Sequential(nn.Linear(input_dim, c_net_hidden_layers[0]), cond_act))
+            for idx in range(len(c_net_hidden_layers) - 1):
+                layers.append(nn.Sequential(nn.Linear(c_net_hidden_layers[idx], c_net_hidden_layers[idx + 1]), cond_act))
+            layers.append(nn.Sequential(nn.Linear(c_net_hidden_layers[-1], c_dim_latent), cond_last_act))
+            return layers
+
+        self.cond_net = _build_cond_net(len(self.primary_condition_indices) if self.primary_condition_indices else c_dim)
+        self.special_cond_net = _build_cond_net(len(self.special_condition_indices)) if self.special_condition_indices else None
+        self.cond_fuse = (
+            nn.Sequential(
+                nn.Linear(2 * c_dim_latent, c_dim_latent),
+                cond_act,
+                nn.Linear(c_dim_latent, c_dim_latent),
+                cond_last_act,
+            )
+            if self.special_cond_net is not None and self.primary_condition_indices
+            else None
+        )
 
         self.time_embed = TimeEmbedding(emb_dim=time_emb_dim)
         merged_time_dim = time_emb_dim + c_dim_latent if embed_c else time_emb_dim
@@ -370,9 +388,28 @@ class UNET(nn.Module):
             return self.forward(x, alpha, c, x0, t)
 
     def _encode_condition(self, c: torch.Tensor) -> torch.Tensor:
-        for layer in self.cond_net:
-            c = layer(c)
-        return c
+        if self.special_cond_net is None:
+            for layer in self.cond_net:
+                c = layer(c)
+            return c
+
+        branch_outputs = []
+        if self.primary_condition_indices:
+            c_primary = c[:, self.primary_condition_indices]
+            for layer in self.cond_net:
+                c_primary = layer(c_primary)
+            branch_outputs.append(c_primary)
+
+        c_special = c[:, self.special_condition_indices]
+        for layer in self.special_cond_net:
+            c_special = layer(c_special)
+        branch_outputs.append(c_special)
+
+        if len(branch_outputs) == 1:
+            return branch_outputs[0]
+
+        fused = torch.cat(branch_outputs, dim=1)
+        return self.cond_fuse(fused)
 
     def _pad_airfoil_like(self, x: torch.Tensor) -> torch.Tensor:
         x = self.input_pad(x)

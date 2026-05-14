@@ -3752,3 +3752,93 @@ So the next experiment is:
 - keep the current best delta-conditioned architecture
 - keep the explicit `Mach` emphasis
 - and selectively increase the weight of the `delta_cl_target` channel only
+
+#### 18.57 Result Of Explicit `delta_cl_target` Emphasis
+
+The explicit `delta_cl_target` boost again produced a mixed trade-off rather than a clean global improvement.
+
+The intended local effect did happen:
+
+- `zero_cl_target_curr` increased from about `0.047` to about `0.222`
+- `zero_cl_target_next` increased from about `0.062` to about `0.171`
+- `shuffle_cl_target_curr` increased from about `0.004` to about `0.018`
+- `shuffle_cl_target_next` increased from about `0.006` to about `0.018`
+
+So the `cl_target`-related channels clearly became more active.
+
+However, this happened together with a noticeable weakening of the previous very strong `Mach`-driven delta-conditioned result.
+
+In particular, the global block sensitivity dropped:
+
+- `zero_curr` fell from about `1.37` to about `0.88`
+- `zero_next` fell from about `0.86` to about `0.60`
+- `shuffle_curr` fell from about `0.20` to about `0.081`
+- `shuffle_next` fell from about `0.15` to about `0.073`
+
+The `Mach` response also weakened:
+
+- `zero_mach_curr` fell from about `1.06` to about `0.54`
+- `zero_mach_next` fell from about `1.01` to about `0.48`
+- `shuffle_mach_curr` fell from about `0.155` to about `0.052`
+- `shuffle_mach_next` fell from about `0.161` to about `0.056`
+
+So the interpretation is:
+
+- the `delta_cl_target` boost does work locally
+- but it partially destroys the strongest gain of the plain delta-conditioned setup
+- and it lowers the practical shuffled-condition sensitivity again
+
+This means that the earlier delta-conditioned `Mach`-boost stand should still remain the preferred reference.
+
+#### 18.58 Updated Conclusion
+
+At this point, the strongest overall configuration is still:
+
+- cross-attention
+- reduced `mach_cl_min_area` condition set
+- explicit `Mach` emphasis
+- explicit condition-delta inputs
+- without additional `cl_target` or `delta_cl_target` boosting
+
+So the best current reading is:
+
+- explicit condition deltas were the major breakthrough
+- targeted `Mach` emphasis is helpful on top
+- but additional `cl_target` reweighting, whether on the absolute block or on the delta block, tends to trade away too much of the global gain
+
+This suggests that the next improvements should probably not come from yet more scalar reweighting of `cl_target`.
+
+#### 18.59 Alternative `cl_target` Method: Separate Branch
+
+Because both the absolute `cl_target` boost and the `delta_cl_target` boost created trade-offs, the next idea should no longer be another scalar amplification.
+
+Instead, `cl_target` should be handled through a **separate small condition branch**.
+
+In practical terms, this means:
+
+- one main condition branch processes the remaining global signals
+- one dedicated branch processes the `cl_target` signals
+- the two learned embeddings are fused only later
+
+For the current delta-conditioned `model_b` setup, that means approximately:
+
+- main branch: `Mach`, `min_area`, and their delta-related information
+- dedicated `cl_target` branch: `cl_target_curr`, `cl_target_next`, `delta_cl_target`
+
+This is different from weighting.
+
+Weighting only says:
+
+- “make this signal louder”
+
+A separate branch says:
+
+- “let this signal be represented differently before it competes with the others”
+
+This is attractive here because the recent experiments suggest that `cl_target` is not simply too weak in amplitude.
+
+It may instead need:
+
+- a dedicated representational pathway
+
+so that it does not have to fight immediately against the much stronger `Mach` signal inside the first shared condition layers.
