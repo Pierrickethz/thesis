@@ -2510,6 +2510,10 @@ but rather:
 - test single global conditions
 - and consider more targeted conditioning strategies instead of generic dropout alone
 
+So the classifier-free-guidance / condition-dropout direction is **not** kept as the preferred next path for now.
+
+It remains a documented negative test, but it is no longer the active main idea for improving conditioning in `model_b`.
+
 #### 18.15 Per-Condition Sensitivity Test in Plain `model_b`
 
 After the generic condition-dropout attempt failed to improve sensitivity, the next diagnostic step was made more fine-grained.
@@ -2680,3 +2684,281 @@ At this point the most reasonable next interpretation is:
 - `Mach` and `cl_target` are the most promising global signals to preserve and strengthen
 - `min_area` needs scrutiny
 - `Reynolds` is the strongest candidate for either redesign, rescaling, or temporary removal
+
+#### 18.19 Reduced Global Condition Test: `mach_cl`
+
+After the per-condition analysis suggested that:
+
+- `Mach` was the strongest remaining global signal
+- `cl_target` still carried some weaker signal
+- `Reynolds` looked nearly dead
+- and `min_area` looked weak / ambiguous
+
+the next reduced-condition experiment was:
+
+- keep only `Mach` and `cl_target`
+- remove `Reynolds`
+- remove `min_area`
+
+This reduced plain `model_b` branch is referred to here as:
+
+- `mach_cl`
+
+The intention was to test whether removing the obviously weak global inputs would allow the model to use the remaining two more clearly.
+
+#### 18.20 Why Absolute Shuffle Effect Alone Was Not Enough
+
+An important objection appeared immediately:
+
+- maybe the shuffled `Mach` or `cl_target` values were simply very close to the original values
+- and maybe the tiny prediction changes were therefore not yet evidence of weak conditioning
+
+To address this, the sensitivity test was extended to record:
+
+- the absolute condition change in normalized condition space
+- and the absolute condition change in raw physical condition space
+
+So the interpretation no longer relies only on:
+
+- how much the prediction changed
+
+but also on:
+
+- how much the condition input itself actually changed
+
+This matters especially for `shuffle_*` tests.
+
+#### 18.21 `mach_cl` Result
+
+The result was still not encouraging.
+
+At the block level:
+
+- `zero_all`: ratio around `0.096`
+- `zero_curr`: ratio around `0.044`
+- `zero_next`: ratio around `0.042`
+- `shuffle_curr`: ratio around `0.003`
+- `shuffle_next`: ratio around `0.003`
+
+So even with only `Mach + cl_target`, the delta branch still reacts only weakly overall, and almost not at all to realistic shuffled current/next condition changes.
+
+Looking at the individual dimensions:
+
+##### `Mach`
+
+- `zero_mach_curr`: around `0.030`
+- `zero_mach_next`: around `0.035`
+
+This confirms that `Mach` is still the stronger of the two.
+
+However the shuffled versions remain tiny:
+
+- `shuffle_mach_curr`: around `0.0018`
+- `shuffle_mach_next`: around `0.0022`
+
+and the recorded normalized input changes are not zero:
+
+- `shuffle_mach_curr` normalized change mean around `0.021`
+- `shuffle_mach_next` normalized change mean around `0.021`
+
+So this is not just a trivial case of “no condition change happened.”
+
+##### `Cl_target`
+
+- `zero_cl_target_curr`: around `0.014`
+- `zero_cl_target_next`: around `0.009`
+
+So `cl_target` remains weaker than `Mach`.
+
+The shuffled versions are again extremely small:
+
+- `shuffle_cl_target_curr`: around `0.0014`
+- `shuffle_cl_target_next`: around `0.0008`
+
+with nonzero normalized input changes:
+
+- `shuffle_cl_target_curr` normalized change mean around `0.020`
+- `shuffle_cl_target_next` normalized change mean around `0.020`
+
+So again the small prediction effect cannot simply be dismissed as “the shuffled values were identical.”
+
+#### 18.22 Meaning of the `mach_cl` Result
+
+This result is important because it narrows the hypothesis.
+
+It suggests that:
+
+- removing obviously weak global conditions is **not by itself sufficient**
+- even the “best surviving” pair `Mach + cl_target` is still used too weakly in the delta branch
+
+The strongest fair interpretation is now:
+
+- `Mach` is still the best remaining global signal
+- `cl_target` still contributes a smaller amount
+- but practical sensitivity remains very weak even after reduction to these two
+
+So the problem is not only:
+
+- “too many bad global inputs diluted the useful ones”
+
+because even after keeping only the seemingly best pair, realistic condition changes still barely perturb the predicted delta.
+
+This makes the next comparison especially important:
+
+- `mach_cl_min_area`
+
+That run should answer whether:
+
+- `min_area` is helping a little and should be kept with `Mach + cl_target`
+- or whether the reduced two-condition branch is already the cleaner direction and the real weakness lies elsewhere
+
+#### 18.23 Reduced Global Condition Test: `mach_cl_min_area`
+
+The next reduced-condition experiment kept:
+
+- `Mach`
+- `cl_target`
+- `min_area`
+
+and removed only:
+
+- `Reynolds`
+
+This branch is referred to as:
+
+- `mach_cl_min_area`
+
+The purpose was to test whether `min_area`, although weak in the full model, still contributes enough useful signal to justify keeping it together with the two stronger candidates.
+
+#### 18.24 `mach_cl_min_area` Result
+
+At the block level the result was:
+
+- `zero_all`: ratio around `0.121`
+- `zero_curr`: ratio around `0.082`
+- `zero_next`: ratio around `0.074`
+- `shuffle_curr`: ratio around `0.006`
+- `shuffle_next`: ratio around `0.004`
+
+Compared with the earlier `mach_cl` branch, this means:
+
+- the full removal tests (`zero_*`) became slightly stronger
+- but the realistic shuffled-condition tests still remained extremely small
+
+So adding `min_area` back in does not solve the practical sensitivity problem.
+
+#### 18.25 Per-Condition Reading Inside `mach_cl_min_area`
+
+The ordering inside this reduced branch is still approximately:
+
+1. `Mach`
+2. `cl_target`
+3. `min_area`
+
+`Mach` remains the strongest of the three:
+
+- `zero_mach_curr`: around `0.060`
+- `zero_mach_next`: around `0.049`
+
+`cl_target` is weaker:
+
+- `zero_cl_target_curr`: around `0.019`
+- `zero_cl_target_next`: around `0.017`
+
+`min_area` is weaker still:
+
+- `zero_min_area_curr`: around `0.017`
+- `zero_min_area_next`: around `0.017`
+
+For the shuffled tests, however, all three remain very small:
+
+- `shuffle_mach_curr`: around `0.004`
+- `shuffle_cl_target_curr`: around `0.002`
+- `shuffle_min_area_curr`: around `0.001`
+- `shuffle_mach_next`: around `0.002`
+- `shuffle_cl_target_next`: around `0.002`
+- `shuffle_min_area_next`: around `0.001`
+
+The recorded normalized input changes are nonzero, so again this is not simply a degenerate “no actual change happened” situation.
+
+#### 18.26 Meaning of the `mach_cl_min_area` Result
+
+This comparison helps narrow the story further.
+
+Compared with `mach_cl`:
+
+- adding `min_area` back in makes the hard-removal tests somewhat stronger
+- but it does **not** restore strong practical sensitivity to realistic condition changes
+
+So the main conclusion is:
+
+- dropping `Reynolds` is reasonable
+- but neither `mach_cl` nor `mach_cl_min_area` fixes the weak practical global conditioning of the delta branch
+
+This suggests that the core issue is no longer just:
+
+- “which subset of global conditions should be kept?”
+
+but more fundamentally:
+
+- how the model is encouraged to use those conditions at all
+
+At this point the reduced-condition experiments support:
+
+- keep `Reynolds` out of the preferred reduced variants
+- regard `Mach` as the strongest remaining global condition
+- regard `cl_target` as secondary but still relevant
+- treat `min_area` as mildly helpful at best
+
+But they also show that:
+
+- the weak practical sensitivity problem survives these reduced-condition designs
+
+#### 18.27 Why FiLM Conditioning Is the Next Main Idea
+
+At this stage, the condition problem no longer looks primarily like:
+
+- “we just kept the wrong global subset”
+
+and it also no longer looks like:
+
+- “generic condition dropout will automatically force better condition use”
+
+Instead, the evidence points more toward a **conditioning injection problem**:
+
+- conditions are present
+- some of them clearly have nonzero effect
+- but they are not shaping the latent delta prediction strongly enough in practice
+
+The current `model_b` UNet uses conditions mainly through:
+
+- a condition embedding network
+- concatenation into the temporal embedding
+- concatenation of the condition map into the feature stack
+
+This is relatively simple and may allow the network to keep treating conditions as optional side information while relying mostly on `z_curr`.
+
+For this reason, the next architectural idea is **FiLM conditioning**.
+
+The motivation is:
+
+- FiLM does not merely append conditions
+- it explicitly modulates feature channels by learned scale and shift terms
+- so the conditions can directly change how intermediate features are processed
+
+This is a better next step than returning to classifier-free guidance, because:
+
+- the problem seems to be weak condition influence inside the network
+- not just weak sampling-time amplification
+
+So the current decision is:
+
+- stop the generic CFG / condition-dropout path
+- keep it documented as a negative result
+- and move to **FiLM-conditioned `model_b`** as the next main experiment
+
+The concrete reason for choosing FiLM over more invasive ideas such as cross-attention first is:
+
+- it is much closer to the current architecture
+- easier to compare fairly against the concat baseline
+- and directly targets the most likely failure mode: weak condition-feature interaction

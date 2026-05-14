@@ -30,6 +30,7 @@ class DownBlock(nn.Module):
         padding_mode: str = "circular",
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
+        film_dim: int | None = None,
     ):
         super().__init__()
         self.conv1 = nn.Sequential(
@@ -45,8 +46,9 @@ class DownBlock(nn.Module):
         self.use_norm = use_norm
         self.norm1 = nn.BatchNorm1d(out_channels)
         self.norm2 = nn.BatchNorm1d(out_channels)
+        self.film_proj = nn.Linear(film_dim, 2 * out_channels) if film_dim is not None else None
 
-    def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None):
         x = self.conv1(x)
         if self.use_norm:
             x = self.norm1(x)
@@ -56,6 +58,10 @@ class DownBlock(nn.Module):
         x = self.conv2(x)
         if self.use_norm:
             x = self.norm2(x)
+
+        if self.film_proj is not None and cond_emb is not None:
+            scale, shift = torch.chunk(self.film_proj(cond_emb), 2, dim=1)
+            x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
 
         return self.pool(x), x
 
@@ -73,6 +79,7 @@ class MidBlock(nn.Module):
         padding_mode: str = "circular",
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
+        film_dim: int | None = None,
     ):
         super().__init__()
         self.conv1 = nn.Sequential(
@@ -88,8 +95,9 @@ class MidBlock(nn.Module):
         self.use_norm = use_norm
         self.norm1 = nn.BatchNorm1d(hidden_channels)
         self.norm2 = nn.BatchNorm1d(hidden_channels)
+        self.film_proj = nn.Linear(film_dim, 2 * hidden_channels) if film_dim is not None else None
 
-    def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None):
         x = self.conv1(x)
         if self.use_norm:
             x = self.norm1(x)
@@ -99,6 +107,9 @@ class MidBlock(nn.Module):
             x = self.norm2(x)
 
         x = x + self.time_proj(t_emb).unsqueeze(-1)
+        if self.film_proj is not None and cond_emb is not None:
+            scale, shift = torch.chunk(self.film_proj(cond_emb), 2, dim=1)
+            x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
         return self.up(x)
 
 
@@ -115,6 +126,7 @@ class UpBlock(nn.Module):
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
         is_last: bool = False,
+        film_dim: int | None = None,
     ):
         super().__init__()
         self.fuse = nn.Sequential(
@@ -131,8 +143,9 @@ class UpBlock(nn.Module):
         self.is_last = is_last
         self.norm1 = nn.BatchNorm1d(in_channels)
         self.norm2 = nn.BatchNorm1d(in_channels)
+        self.film_proj = nn.Linear(film_dim, 2 * in_channels) if film_dim is not None else None
 
-    def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None):
         x = self.fuse(x)
         if self.use_norm:
             x = self.norm1(x)
@@ -142,6 +155,10 @@ class UpBlock(nn.Module):
         x = self.refine(x)
         if self.use_norm:
             x = self.norm2(x)
+
+        if self.film_proj is not None and cond_emb is not None:
+            scale, shift = torch.chunk(self.film_proj(cond_emb), 2, dim=1)
+            x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
 
         if not self.is_last:
             x = self.up(x)
@@ -171,6 +188,7 @@ class UNET(nn.Module):
         padding_mode="circular",
         block_norms=[False, False, False],
         embed_c=True,
+        film_conditioning=False,
     ):
         super().__init__()
 
@@ -182,6 +200,7 @@ class UNET(nn.Module):
 
         self.upsampling = upsampling_factor > 1
         self.embed_c = embed_c
+        self.film_conditioning = film_conditioning
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
 
@@ -208,6 +227,7 @@ class UNET(nn.Module):
         self.input_pad = nn.ConstantPad1d(1, 1)
         self.input_upsample = nn.Upsample(scale_factor=upsampling_factor, mode="nearest")
         self.x0_proj = nn.Conv1d(self.extra_x_channels, self.extra_x_channels, kernel_size=1)
+        self.input_film = nn.Linear(c_dim_latent, 2 * down_channels[0]) if film_conditioning else None
 
         self.down_blocks = nn.ModuleList()
         for idx in range(len(down_channels) - 1):
@@ -220,6 +240,7 @@ class UNET(nn.Module):
                     padding_mode=pad_mode,
                     activation=block_act,
                     use_norm=block_norms[0],
+                    film_dim=c_dim_latent if film_conditioning else None,
                 )
             )
 
@@ -232,6 +253,7 @@ class UNET(nn.Module):
             padding_mode=pad_mode,
             activation=block_act,
             use_norm=block_norms[1],
+            film_dim=c_dim_latent if film_conditioning else None,
         )
 
         self.up_blocks = nn.ModuleList()
@@ -248,6 +270,7 @@ class UNET(nn.Module):
                     activation=block_act,
                     use_norm=block_norms[2],
                     is_last=is_last,
+                    film_dim=c_dim_latent if film_conditioning else None,
                 )
             )
 
@@ -295,17 +318,20 @@ class UNET(nn.Module):
         cond_map = cond_emb.unsqueeze(2).repeat(1, 1, x.shape[2])
         x = torch.cat((x, cond_map), dim=1)
         x = self.input_proj(x)
+        if self.input_film is not None:
+            scale, shift = torch.chunk(self.input_film(cond_emb), 2, dim=1)
+            x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
 
         residuals = []
         for block in self.down_blocks:
-            x, skip = block(x, time_emb)
+            x, skip = block(x, time_emb, cond_emb if self.film_conditioning else None)
             residuals.append(skip)
 
-        x = self.mid_block(x, time_emb)
+        x = self.mid_block(x, time_emb, cond_emb if self.film_conditioning else None)
 
         for block in self.up_blocks:
             x = torch.cat((x, residuals.pop()), dim=1)
-            x = block(x, time_emb)
+            x = block(x, time_emb, cond_emb if self.film_conditioning else None)
 
         x = self.out_proj(x)
         x = self.out_head(x)
