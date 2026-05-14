@@ -47,9 +47,23 @@ def _next_condition_names():
 
 
 def _infer_preset_from_checkpoint() -> str:
-    if not model.DDM_STATE_PATH.exists():
+    checkpoint_path = model.DDM_STATE_PATH
+    if checkpoint_path is None or not checkpoint_path.exists():
+        candidates = sorted(
+            model.DDM_CHECKPOINT_DIR.glob("ddm_model_b_*_unet_state_dict.pt"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not candidates:
+            return "full"
+        checkpoint_path = candidates[0]
+        stem = checkpoint_path.name.removeprefix("ddm_model_b_").removesuffix("_unet_state_dict.pt")
+        for preset_name in sorted(model.CONDITION_PRESETS.keys(), key=len, reverse=True):
+            if stem.startswith(f"{preset_name}_") or stem == preset_name:
+                return preset_name
         return "full"
-    state_dict = torch.load(model.DDM_STATE_PATH, map_location="cpu")
+
+    state_dict = torch.load(checkpoint_path, map_location="cpu")
     c_dim = int(state_dict["null_c_emb"].shape[0])
     if c_dim == 8:
         return "full"
