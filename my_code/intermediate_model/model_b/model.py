@@ -21,6 +21,8 @@ try:
     else:
         raise ImportError
 except Exception:
+    import importlib.util
+
     _THIS_DIR = Path(__file__).resolve().parent
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
@@ -29,7 +31,12 @@ except Exception:
     from model_a_newAE.ddm.samplers import BaselineSampler_AoA, get_index_from_list
     from model_a_newAE.ddm.unets import UNET
     from model_a_newAE.metrics import airfoil_statistics, renorm_airfoil, shape_distance
-    from plotting import plot_model_b_loss_history, plot_model_b_step_chain, plot_true_vs_generated
+    _plotting_spec = importlib.util.spec_from_file_location("model_b_plotting", _THIS_DIR / "plotting.py")
+    _plotting = importlib.util.module_from_spec(_plotting_spec)
+    _plotting_spec.loader.exec_module(_plotting)
+    plot_model_b_loss_history = _plotting.plot_model_b_loss_history
+    plot_model_b_step_chain = _plotting.plot_model_b_step_chain
+    plot_true_vs_generated = _plotting.plot_true_vs_generated
 
 
 DATA_DIR = None
