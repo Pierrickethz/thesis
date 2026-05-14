@@ -3364,3 +3364,92 @@ This is the right next step because it follows directly from the diagnostics:
 - not all conditions are equally useful
 - `Mach` is the strongest
 - so the model should be allowed to pay more attention to it
+
+#### 18.45 Result Of Explicit `Mach` Emphasis
+
+The explicit `Mach`-weighted cross-attention run produced the strongest condition-sensitivity result so far.
+
+Compared with the previous cross-attention `mach_cl_min_area` run:
+
+- `zero_all` stayed high at about `0.36`
+- `zero_curr` increased very strongly to about `0.34`
+- `zero_next` increased to about `0.19`
+- `shuffle_curr` increased to about `0.015`
+- `shuffle_next` increased to about `0.011`
+
+So this was not just a cosmetic change.
+
+It indicates that explicitly giving more weight to `Mach` really does increase the model’s effective dependence on conditions, especially on the current-side condition block.
+
+The clearest winner is again `Mach` itself:
+
+- `zero_mach_curr`: about `0.261`
+- `zero_mach_next`: about `0.133`
+
+This is substantially stronger than in the previous cross-attention run.
+
+`cl_target` and `min_area` remain weaker:
+
+- `zero_cl_target_curr`: about `0.024`
+- `zero_cl_target_next`: about `0.018`
+- `zero_min_area_curr`: about `0.030`
+- `zero_min_area_next`: about `0.056`
+
+So the conclusion is:
+
+- explicit `Mach` emphasis works
+- it is currently the strongest targeted condition-weighting improvement we have tested
+
+#### 18.46 Important Interpretation: Better Conditioning Does Not Automatically Mean Better Plots
+
+This needs to be stated clearly.
+
+Improving condition sensitivity and improving final generation quality are related, but they are not identical objectives.
+
+So it is completely possible that:
+
+- the model becomes more condition-aware
+- while the generation plots or reconstruction-style metrics do not immediately improve by the same amount
+
+The reason is that these experiments currently optimize for:
+
+- stronger condition usage in the delta prediction
+
+whereas the visible plots often reflect:
+
+- overall geometric reconstruction quality
+- rollout stability
+- and average contour plausibility
+
+A model can therefore become better at using conditions before that improvement fully shows up as obviously better final airfoil plots.
+
+So the right reading of the current `Mach`-boost result is:
+
+- condition usage improved
+- this is a real methodological success
+- but the geometric outputs must still be evaluated separately and should not be assumed to improve automatically at the same rate
+
+#### 18.47 Next Targeted Step: Explicit `Cl_target` Emphasis
+
+Since the `Mach` boost clearly helped, the next logical step is **not** to boost all remaining conditions at once.
+
+The correct next controlled experiment is:
+
+- keep the current `Mach`-boosted cross-attention setup
+- and additionally strengthen only `cl_target`
+
+The reason is:
+
+- `cl_target` remains weaker than `Mach`
+- but it still appears more promising than a blind global reweighting of everything
+- and boosting one condition at a time preserves interpretability
+
+So the next experiment should answer:
+
+- can `cl_target` be made meaningfully more active without destroying the gains from stronger `Mach` conditioning?
+
+This is now the cleanest next step because:
+
+- it builds on the current best conditioning architecture
+- it follows directly from the per-condition ranking
+- and it avoids mixing too many new interventions at once

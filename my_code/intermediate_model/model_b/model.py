@@ -96,6 +96,7 @@ CONDITION_PRESETS = {
     "mach_cl_min_area": ["mach", "cl_target", "min_area"],
 }
 MACH_CONDITION_SCALE = 2.5
+CL_TARGET_CONDITION_SCALE = 1.75
 
 
 def _condition_names_for_preset(preset: str):
@@ -142,9 +143,14 @@ DDM_STATS_PATH = None
 
 
 def _variant_suffix() -> str:
-    if abs(float(MACH_CONDITION_SCALE) - 1.0) < 1e-8:
+    parts = []
+    if abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
+        parts.append(f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}")
+    if abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+        parts.append(f"clx{int(round(float(CL_TARGET_CONDITION_SCALE) * 100)):03d}")
+    if not parts:
         return "base"
-    return f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}"
+    return "_".join(parts)
 
 
 def _refresh_condition_variant_paths() -> None:
@@ -261,6 +267,9 @@ def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
     if "mach" in ACTIVE_CONDITION_NAMES and abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
         mach_idx = ACTIVE_CONDITION_NAMES.index("mach")
         c_norm[:, mach_idx] *= float(MACH_CONDITION_SCALE)
+    if "cl_target" in ACTIVE_CONDITION_NAMES and abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+        cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
+        c_norm[:, cl_idx] *= float(CL_TARGET_CONDITION_SCALE)
     return c_norm
 
 
