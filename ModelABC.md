@@ -2962,3 +2962,265 @@ The concrete reason for choosing FiLM over more invasive ideas such as cross-att
 - it is much closer to the current architecture
 - easier to compare fairly against the concat baseline
 - and directly targets the most likely failure mode: weak condition-feature interaction
+
+#### 18.28 What FiLM Actually Is
+
+FiLM stands for:
+
+- **Feature-wise Linear Modulation**
+
+The core idea is simple:
+
+- instead of only concatenating the condition vector to the network input
+- the condition embedding is used to generate **feature-wise scale and shift parameters**
+
+So for an intermediate feature map `h`, FiLM applies a transformation of the form:
+
+- `h_film = h * (1 + scale(c)) + shift(c)`
+
+where:
+
+- `scale(c)` is learned from the condition vector
+- `shift(c)` is learned from the condition vector
+
+This means the conditions do not just sit next to the features as additional passive numbers.
+
+Instead, they actively modulate:
+
+- which feature channels are amplified
+- which feature channels are suppressed
+- and how the internal representation is biased
+
+In practical terms for this thesis, that means:
+
+- the condition vector should no longer be just an appended side input
+- it should directly influence how the latent delta is processed in the network
+
+So FiLM is intended to help precisely with the current weakness:
+
+- the model seems able to carry conditions through the architecture
+- but not to let them shape the predicted optimizer step strongly enough
+
+#### 18.29 What FiLM Does In The Current `model_b`
+
+In the current implementation, FiLM is used as an additional conditioning path inside the UNet:
+
+- the condition vector is first embedded into a latent condition representation
+- from that representation, learned scale and shift terms are produced
+- these are then applied to intermediate feature tensors
+
+This is now done at several levels:
+
+- right after the input projection
+- inside the down blocks
+- inside the middle block
+- inside the up blocks
+
+So compared with the old concat-only version:
+
+- the condition still exists as an explicit embedding
+- but now it also **changes the hidden feature activations directly**
+
+This is exactly why FiLM was chosen as the next test:
+
+- it is a minimal architectural change
+- but a meaningful one
+- because it upgrades the condition vector from passive appended context to active feature modulation
+
+#### 18.30 First FiLM Result on `mach_cl_min_area`
+
+The first FiLM-conditioned test was run on the reduced global condition set:
+
+- `Mach`
+- `cl_target`
+- `min_area`
+
+with `Reynolds` still removed.
+
+This is important because it isolates two questions at once:
+
+- does FiLM help at all compared with the old concat-only conditioning?
+- and if yes, does it help enough to make realistic condition changes matter in practice?
+
+The answer is:
+
+- **yes, FiLM helps**
+- but **no, it is not yet sufficient**
+
+#### 18.31 What Improved With FiLM
+
+Compared with the earlier concat-based `mach_cl_min_area` run, the FiLM version clearly strengthened the hard-removal sensitivity:
+
+- `zero_all` increased from about `0.121` to about `0.369`
+- `zero_curr` increased from about `0.082` to about `0.153`
+- `zero_next` increased from about `0.074` to about `0.132`
+
+This is a strong indication that FiLM really does make the network rely on conditions more strongly.
+
+It means the problem was not only:
+
+- “we chose bad global condition subsets”
+
+but also:
+
+- “the old concat-based architecture was too weak at injecting those conditions into the feature processing”
+
+FiLM therefore confirms the earlier hypothesis that the conditioning pathway itself needed improvement.
+
+#### 18.32 What Did Not Improve Enough
+
+The realistic shuffled-condition tests remain small:
+
+- `shuffle_curr` increased only from about `0.006` to about `0.011`
+- `shuffle_next` increased only from about `0.004` to about `0.008`
+
+So although FiLM makes the model more condition-aware in the strong “remove the condition” sense, it still does not make the predicted delta respond strongly enough to realistic sample-to-sample condition changes.
+
+This is the key limitation of the current FiLM result.
+
+So the honest interpretation is:
+
+- FiLM is a real improvement
+- but it is not yet a full solution
+
+#### 18.33 Per-Condition Reading Under FiLM
+
+Under FiLM, the global-condition ranking in the delta branch is still roughly:
+
+1. `Mach`
+2. `min_area`
+3. `cl_target`
+
+with the strongest effects coming from `Mach`:
+
+- `zero_mach_curr`: about `0.109`
+- `zero_mach_next`: about `0.089`
+
+`min_area` is no longer negligible:
+
+- `zero_min_area_curr`: about `0.037`
+- `zero_min_area_next`: about `0.040`
+
+and `cl_target` remains weaker:
+
+- `zero_cl_target_curr`: about `0.026`
+- `zero_cl_target_next`: about `0.024`
+
+For the shuffled variants, however, all three remain weak:
+
+- `shuffle_mach_*`: around `0.005` to `0.008`
+- `shuffle_cl_target_*`: around `0.002` to `0.003`
+- `shuffle_min_area_*`: around `0.003`
+
+So the practical sensitivity problem is still present even though the removal sensitivity is improved.
+
+#### 18.34 Current Best Conditioning Stand
+
+At this point, the current FiLM-conditioned `mach_cl_min_area` branch should be treated as:
+
+- the **best conditioning architecture tested so far**
+
+This does **not** mean it is already good enough.
+
+It means only:
+
+- it is better than concat-only `full`
+- better than concat-only `mach_cl`
+- better than concat-only `mach_cl_min_area`
+- and better than the generic condition-dropout / CFG-style attempt
+
+So this is now the correct reference point for the next conditioning experiments.
+
+#### 18.35 Next Idea After FiLM
+
+Because FiLM improved the situation but did not solve it, the next idea should not be to undo the FiLM change.
+
+Instead, the current reasoning is:
+
+- FiLM proved that the architecture of condition injection matters
+- therefore the next step should explore a stronger condition-feature interaction mechanism
+
+The most plausible next direction is now:
+
+- **stronger or more structured conditioning interaction on top of the FiLM lesson**
+
+This can mean, for example:
+
+- extending FiLM further if the current modulation is still too shallow
+- or moving to a richer interaction mechanism such as cross-attention
+
+But the key decision has already been made:
+
+- the project should move **forward from FiLM**
+- not back to plain concat
+- and not back to the generic condition-dropout approach as the main path
+
+#### 18.36 What Cross-Attention Is
+
+Cross-attention is a stronger conditioning mechanism than plain concatenation and also more structured than simple feature modulation alone.
+
+The basic idea is:
+
+- the geometry feature map acts as the **query**
+- the condition tokens act as the **keys and values**
+
+So instead of only appending the conditions or using them only to scale/shift features, the network can actively ask:
+
+- which part of the condition information is relevant for this feature location right now?
+
+In practice this means:
+
+- each feature position can selectively read from the condition representation
+- different parts of the feature map do not have to use the same conditioning in the same way
+- the condition vector can influence the internal representation more flexibly than with concat alone
+
+This is why cross-attention is attractive after FiLM:
+
+- FiLM already showed that the **way** conditions enter the network matters
+- but FiLM still left the model too weakly sensitive to realistic condition changes
+- cross-attention is the next step toward a richer condition-feature interaction
+
+#### 18.37 What Cross-Attention Does In The Current `model_b`
+
+In the current implementation, the global condition vector is first turned into a condition embedding and also into individual condition tokens.
+
+Then the network uses cross-attention so that:
+
+- the hidden geometry features attend to those condition tokens
+- and can extract condition-dependent information in a targeted way
+
+This is now inserted:
+
+- after the input projection
+- inside the down blocks
+- inside the middle block
+- inside the up blocks
+
+So compared with FiLM:
+
+- FiLM says: “modulate all channels with condition-dependent scale and shift”
+- cross-attention says: “let each feature location actively read what it needs from the condition tokens”
+
+This is a stronger and more expressive conditioning pathway.
+
+#### 18.38 Why Cross-Attention Is The Next Experiment
+
+The current reasoning is:
+
+- plain concat was too weak
+- FiLM improved condition usage but not enough
+- therefore the next step should increase the **interaction capacity** between conditions and geometry features
+
+Cross-attention is chosen before more radical redesigns because:
+
+- it directly targets the remaining weakness
+- it is still interpretable as a conditioning-path upgrade
+- and it can be compared fairly against the concat and FiLM baselines
+
+So the experiment sequence now becomes:
+
+- concat baseline
+- FiLM conditioning
+- cross-attention conditioning
+
+with the same sensitivity diagnostics used after each step.

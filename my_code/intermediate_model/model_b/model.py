@@ -121,7 +121,8 @@ UNET_CFG.update(
         "c_dim": 2 * CONDITION_DIM_SINGLE,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
-        "film_conditioning": True,
+        "film_conditioning": False,
+        "cross_attention_conditioning": True,
     }
 )
 

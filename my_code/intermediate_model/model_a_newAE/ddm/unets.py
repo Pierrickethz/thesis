@@ -18,6 +18,50 @@ class TimeEmbedding(nn.Module):
         return torch.cat((torch.sin(angles), torch.cos(angles)), dim=-1)
 
 
+def _choose_num_heads(channels: int, preferred: int = 4) -> int:
+    for heads in [preferred, 2, 1]:
+        if channels % heads == 0:
+            return heads
+    return 1
+
+
+class ConditionCrossAttention(nn.Module):
+
+    def __init__(
+        self,
+        feature_dim: int,
+        cond_dim: int,
+        cond_emb_dim: int,
+        token_dim: int,
+        activation: nn.Module = nn.GELU(),
+    ):
+        super().__init__()
+        self.cond_dim = cond_dim
+        self.scalar_proj = nn.Linear(1, token_dim)
+        self.cond_index_emb = nn.Parameter(torch.randn(cond_dim, token_dim))
+        self.cond_context_proj = nn.Linear(cond_emb_dim, token_dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=feature_dim,
+            num_heads=_choose_num_heads(feature_dim),
+            kdim=token_dim,
+            vdim=token_dim,
+            batch_first=True,
+        )
+        self.out_proj = nn.Sequential(nn.Linear(feature_dim, feature_dim), activation)
+        self.norm = nn.LayerNorm(feature_dim)
+
+    def forward(self, x: torch.Tensor, c_raw: torch.Tensor, cond_emb: torch.Tensor):
+        if c_raw is None or cond_emb is None:
+            return x
+        cond_tokens = self.scalar_proj(c_raw.unsqueeze(-1))
+        cond_tokens = cond_tokens + self.cond_index_emb.unsqueeze(0)
+        cond_tokens = cond_tokens + self.cond_context_proj(cond_emb).unsqueeze(1)
+        x_seq = x.transpose(1, 2)
+        attn_out, _ = self.attn(x_seq, cond_tokens, cond_tokens, need_weights=False)
+        x_seq = self.norm(x_seq + self.out_proj(attn_out))
+        return x_seq.transpose(1, 2)
+
+
 class DownBlock(nn.Module):
 
     def __init__(
@@ -31,6 +75,8 @@ class DownBlock(nn.Module):
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
         film_dim: int | None = None,
+        cross_attn_cond_dim: int | None = None,
+        cross_attn_token_dim: int | None = None,
     ):
         super().__init__()
         self.conv1 = nn.Sequential(
@@ -47,8 +93,13 @@ class DownBlock(nn.Module):
         self.norm1 = nn.BatchNorm1d(out_channels)
         self.norm2 = nn.BatchNorm1d(out_channels)
         self.film_proj = nn.Linear(film_dim, 2 * out_channels) if film_dim is not None else None
+        self.cross_attn = (
+            ConditionCrossAttention(out_channels, cross_attn_cond_dim, film_dim, cross_attn_token_dim, activation)
+            if cross_attn_cond_dim is not None and film_dim is not None and cross_attn_token_dim is not None
+            else None
+        )
 
-    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None, c_raw: torch.Tensor | None = None):
         x = self.conv1(x)
         if self.use_norm:
             x = self.norm1(x)
@@ -62,6 +113,8 @@ class DownBlock(nn.Module):
         if self.film_proj is not None and cond_emb is not None:
             scale, shift = torch.chunk(self.film_proj(cond_emb), 2, dim=1)
             x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
+        if self.cross_attn is not None:
+            x = self.cross_attn(x, c_raw, cond_emb)
 
         return self.pool(x), x
 
@@ -80,6 +133,8 @@ class MidBlock(nn.Module):
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
         film_dim: int | None = None,
+        cross_attn_cond_dim: int | None = None,
+        cross_attn_token_dim: int | None = None,
     ):
         super().__init__()
         self.conv1 = nn.Sequential(
@@ -96,8 +151,13 @@ class MidBlock(nn.Module):
         self.norm1 = nn.BatchNorm1d(hidden_channels)
         self.norm2 = nn.BatchNorm1d(hidden_channels)
         self.film_proj = nn.Linear(film_dim, 2 * hidden_channels) if film_dim is not None else None
+        self.cross_attn = (
+            ConditionCrossAttention(hidden_channels, cross_attn_cond_dim, film_dim, cross_attn_token_dim, activation)
+            if cross_attn_cond_dim is not None and film_dim is not None and cross_attn_token_dim is not None
+            else None
+        )
 
-    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None, c_raw: torch.Tensor | None = None):
         x = self.conv1(x)
         if self.use_norm:
             x = self.norm1(x)
@@ -110,6 +170,8 @@ class MidBlock(nn.Module):
         if self.film_proj is not None and cond_emb is not None:
             scale, shift = torch.chunk(self.film_proj(cond_emb), 2, dim=1)
             x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
+        if self.cross_attn is not None:
+            x = self.cross_attn(x, c_raw, cond_emb)
         return self.up(x)
 
 
@@ -127,6 +189,8 @@ class UpBlock(nn.Module):
         use_norm: bool = True,
         is_last: bool = False,
         film_dim: int | None = None,
+        cross_attn_cond_dim: int | None = None,
+        cross_attn_token_dim: int | None = None,
     ):
         super().__init__()
         self.fuse = nn.Sequential(
@@ -144,8 +208,13 @@ class UpBlock(nn.Module):
         self.norm1 = nn.BatchNorm1d(in_channels)
         self.norm2 = nn.BatchNorm1d(in_channels)
         self.film_proj = nn.Linear(film_dim, 2 * in_channels) if film_dim is not None else None
+        self.cross_attn = (
+            ConditionCrossAttention(in_channels, cross_attn_cond_dim, film_dim, cross_attn_token_dim, activation)
+            if cross_attn_cond_dim is not None and film_dim is not None and cross_attn_token_dim is not None
+            else None
+        )
 
-    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor, cond_emb: torch.Tensor | None = None, c_raw: torch.Tensor | None = None):
         x = self.fuse(x)
         if self.use_norm:
             x = self.norm1(x)
@@ -159,6 +228,8 @@ class UpBlock(nn.Module):
         if self.film_proj is not None and cond_emb is not None:
             scale, shift = torch.chunk(self.film_proj(cond_emb), 2, dim=1)
             x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
+        if self.cross_attn is not None:
+            x = self.cross_attn(x, c_raw, cond_emb)
 
         if not self.is_last:
             x = self.up(x)
@@ -189,6 +260,7 @@ class UNET(nn.Module):
         block_norms=[False, False, False],
         embed_c=True,
         film_conditioning=False,
+        cross_attention_conditioning=False,
     ):
         super().__init__()
 
@@ -201,6 +273,7 @@ class UNET(nn.Module):
         self.upsampling = upsampling_factor > 1
         self.embed_c = embed_c
         self.film_conditioning = film_conditioning
+        self.cross_attention_conditioning = cross_attention_conditioning
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
 
@@ -228,6 +301,11 @@ class UNET(nn.Module):
         self.input_upsample = nn.Upsample(scale_factor=upsampling_factor, mode="nearest")
         self.x0_proj = nn.Conv1d(self.extra_x_channels, self.extra_x_channels, kernel_size=1)
         self.input_film = nn.Linear(c_dim_latent, 2 * down_channels[0]) if film_conditioning else None
+        self.input_cross_attn = (
+            ConditionCrossAttention(down_channels[0], c_dim, c_dim_latent, c_dim_latent, block_act)
+            if cross_attention_conditioning
+            else None
+        )
 
         self.down_blocks = nn.ModuleList()
         for idx in range(len(down_channels) - 1):
@@ -241,6 +319,8 @@ class UNET(nn.Module):
                     activation=block_act,
                     use_norm=block_norms[0],
                     film_dim=c_dim_latent if film_conditioning else None,
+                    cross_attn_cond_dim=c_dim if cross_attention_conditioning else None,
+                    cross_attn_token_dim=c_dim_latent if cross_attention_conditioning else None,
                 )
             )
 
@@ -254,6 +334,8 @@ class UNET(nn.Module):
             activation=block_act,
             use_norm=block_norms[1],
             film_dim=c_dim_latent if film_conditioning else None,
+            cross_attn_cond_dim=c_dim if cross_attention_conditioning else None,
+            cross_attn_token_dim=c_dim_latent if cross_attention_conditioning else None,
         )
 
         self.up_blocks = nn.ModuleList()
@@ -271,6 +353,8 @@ class UNET(nn.Module):
                     use_norm=block_norms[2],
                     is_last=is_last,
                     film_dim=c_dim_latent if film_conditioning else None,
+                    cross_attn_cond_dim=c_dim if cross_attention_conditioning else None,
+                    cross_attn_token_dim=c_dim_latent if cross_attention_conditioning else None,
                 )
             )
 
@@ -321,17 +405,34 @@ class UNET(nn.Module):
         if self.input_film is not None:
             scale, shift = torch.chunk(self.input_film(cond_emb), 2, dim=1)
             x = x * (1.0 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
+        if self.input_cross_attn is not None:
+            x = self.input_cross_attn(x, c, cond_emb)
 
         residuals = []
         for block in self.down_blocks:
-            x, skip = block(x, time_emb, cond_emb if self.film_conditioning else None)
+            x, skip = block(
+                x,
+                time_emb,
+                cond_emb if self.film_conditioning or self.cross_attention_conditioning else None,
+                c if self.cross_attention_conditioning else None,
+            )
             residuals.append(skip)
 
-        x = self.mid_block(x, time_emb, cond_emb if self.film_conditioning else None)
+        x = self.mid_block(
+            x,
+            time_emb,
+            cond_emb if self.film_conditioning or self.cross_attention_conditioning else None,
+            c if self.cross_attention_conditioning else None,
+        )
 
         for block in self.up_blocks:
             x = torch.cat((x, residuals.pop()), dim=1)
-            x = block(x, time_emb, cond_emb if self.film_conditioning else None)
+            x = block(
+                x,
+                time_emb,
+                cond_emb if self.film_conditioning or self.cross_attention_conditioning else None,
+                c if self.cross_attention_conditioning else None,
+            )
 
         x = self.out_proj(x)
         x = self.out_head(x)
