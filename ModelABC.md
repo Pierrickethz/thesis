@@ -3607,3 +3607,148 @@ This is important because the model is trained to predict a **step** in latent s
 For a step model, the absolute operating point matters, but the direction and size of the requested condition change can also matter directly.
 
 So this experiment tests whether making the desired change explicit helps the network translate global-condition changes into stronger delta predictions.
+
+#### 18.52 First Result With Explicit Condition Deltas
+
+The first delta-condition run produced the clearest jump in practical condition sensitivity so far.
+
+This run used:
+
+- cross-attention
+- reduced `mach_cl_min_area` condition set
+- explicit `Mach` emphasis
+- no extra `cl_target` boost
+- and additional delta-condition inputs
+
+The most important block-level results were:
+
+- `zero_curr`: about `1.37`
+- `zero_next`: about `0.86`
+- `shuffle_curr`: about `0.20`
+- `shuffle_next`: about `0.15`
+
+These values are much larger than in the previous best `Mach`-boost-only stand.
+
+So unlike the earlier architecture and weighting changes, the explicit delta-condition input does not only help in the strong “remove the condition” setting.
+
+It also improves the practical reaction to realistic shuffled condition changes.
+
+This is exactly the type of movement that was missing before.
+
+#### 18.53 Per-Condition Reading Under Delta-Conditioning
+
+Under the new delta-conditioned setup, `Mach` becomes extremely dominant in the delta branch:
+
+- `zero_mach_curr`: about `1.06`
+- `zero_mach_next`: about `1.01`
+- `shuffle_mach_curr`: about `0.155`
+- `shuffle_mach_next`: about `0.161`
+
+This is a very large step up compared with the earlier results.
+
+So the model is now not only noticing `Mach` under artificial removal.
+
+It is finally reacting much more strongly even when realistic sample-to-sample `Mach` values are shuffled.
+
+`min_area` also becomes more visible than before:
+
+- `zero_min_area_curr`: about `0.111`
+- `zero_min_area_next`: about `0.060`
+
+So `min_area` now carries a meaningful secondary signal.
+
+`cl_target`, however, remains much weaker:
+
+- `zero_cl_target_curr`: about `0.047`
+- `zero_cl_target_next`: about `0.062`
+- `shuffle_cl_target_curr`: about `0.004`
+- `shuffle_cl_target_next`: about `0.006`
+
+So the main qualitative picture remains:
+
+- `Mach` is the main global driver
+- `min_area` is a smaller but visible secondary signal
+- `cl_target` is still the weakest of the three
+
+#### 18.54 Interpretation Of The Delta-Condition Result
+
+This result strongly supports the hypothesis that the model was previously missing a more explicit representation of **how the target conditions are changing**.
+
+The older setup gave the model:
+
+- current conditions
+- next conditions
+
+but left it to infer the difference implicitly.
+
+The new setup gives it:
+
+- current conditions
+- next conditions
+- and the explicit condition differences
+
+This appears to be much better aligned with the actual Model B task:
+
+- predict the next optimization step
+
+For a step-prediction model, the requested change in operating state is itself highly informative.
+
+So this experiment suggests that the earlier conditioning weakness was not only a matter of:
+
+- too weak a condition architecture
+- or insufficient scalar weighting
+
+but also a matter of:
+
+- missing step-relevant condition information in explicit form
+
+#### 18.55 Current Best Conditioning Stand
+
+At this point, the current best conditioning stand should be updated to:
+
+- cross-attention
+- reduced `mach_cl_min_area` condition set
+- explicit `Mach` emphasis
+- explicit condition-delta inputs
+
+This is the first configuration that shows both:
+
+- very strong removal sensitivity
+- and clearly improved practical shuffled-condition sensitivity
+
+So this is the strongest evidence so far that the model is beginning to use global conditions in a way that is much closer to the intended iterative-step interpretation.
+
+#### 18.56 Next Targeted Lever After Delta-Conditioning
+
+The next targeted lever should now be much narrower than the earlier global reweighting experiments.
+
+The reason is:
+
+- the delta-conditioned setup already works very well overall
+- `Mach` is already strongly active
+- `min_area` is visible enough to remain useful
+- the main remaining weakness is still `cl_target`
+
+So the next controlled experiment should not boost the full absolute `cl_target` block again.
+
+Instead, it should strengthen specifically:
+
+- `delta_cl_target`
+
+That means the model keeps:
+
+- absolute current conditions
+- absolute next conditions
+- full delta-condition inputs
+
+but receives extra emphasis only on the question:
+
+- how much is the requested `cl_target` changing from the current step to the next step?
+
+This is more aligned with the successful delta-conditioning logic than the older absolute `cl_target` boost.
+
+So the next experiment is:
+
+- keep the current best delta-conditioned architecture
+- keep the explicit `Mach` emphasis
+- and selectively increase the weight of the `delta_cl_target` channel only

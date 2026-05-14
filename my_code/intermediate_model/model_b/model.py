@@ -98,6 +98,7 @@ CONDITION_PRESETS = {
 MACH_CONDITION_SCALE = 2.5
 CL_TARGET_CONDITION_SCALE = 1.0
 USE_CONDITION_DELTAS = True
+DELTA_CL_TARGET_CONDITION_SCALE = 2.0
 
 
 def _condition_names_for_preset(preset: str):
@@ -151,6 +152,8 @@ def _variant_suffix() -> str:
         parts.append(f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}")
     if abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"clx{int(round(float(CL_TARGET_CONDITION_SCALE) * 100)):03d}")
+    if USE_CONDITION_DELTAS and "cl_target" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+        parts.append(f"dclx{int(round(float(DELTA_CL_TARGET_CONDITION_SCALE) * 100)):03d}")
     if not parts:
         return "base"
     return "_".join(parts)
@@ -282,7 +285,10 @@ def build_condition_tensor(curr_np: np.ndarray, next_np: np.ndarray) -> np.ndarr
     if curr_arr.shape != next_arr.shape:
         raise ValueError(f"Condition shape mismatch: curr {curr_arr.shape} vs next {next_arr.shape}")
     if USE_CONDITION_DELTAS:
-        delta_arr = next_arr - curr_arr
+        delta_arr = (next_arr - curr_arr).astype(np.float32)
+        if "cl_target" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+            cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
+            delta_arr[:, cl_idx] *= float(DELTA_CL_TARGET_CONDITION_SCALE)
         return np.concatenate([curr_arr, next_arr, delta_arr], axis=1).astype(np.float32)
     return np.concatenate([curr_arr, next_arr], axis=1).astype(np.float32)
 
