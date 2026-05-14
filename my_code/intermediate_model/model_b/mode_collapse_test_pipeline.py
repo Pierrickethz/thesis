@@ -71,6 +71,11 @@ def _mse_per_sample(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.mean(diff * diff, dim=1)
 
 
+def _mean_abs_per_sample(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    diff = torch.abs(a - b).reshape(a.shape[0], -1)
+    return torch.mean(diff, dim=1)
+
+
 def _roll_rows(x: torch.Tensor) -> torch.Tensor:
     if x.shape[0] <= 1:
         return x.clone()
@@ -126,6 +131,36 @@ def _variant_tensors(c_true: torch.Tensor):
     return variants
 
 
+def _variant_raw_tensors(c_true_raw: torch.Tensor):
+    curr_dim = len(_curr_condition_names())
+    next_dim = c_true_raw.shape[1] - curr_dim
+    variants = {"identity": c_true_raw.clone()}
+
+    shuffled_curr = c_true_raw.clone()
+    shuffled_curr[:, :curr_dim] = _roll_rows(shuffled_curr[:, :curr_dim])
+    variants["shuffle_curr"] = shuffled_curr
+
+    shuffled_next = c_true_raw.clone()
+    if next_dim > 0:
+        shuffled_next[:, curr_dim:] = _roll_rows(shuffled_next[:, curr_dim:])
+    variants["shuffle_next"] = shuffled_next
+
+    for dim_idx, dim_name in enumerate(_curr_condition_names()):
+        shuffle_one = c_true_raw.clone()
+        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
+        variants[f"shuffle_{dim_name}"] = shuffle_one
+
+    for offset, dim_name in enumerate(_next_condition_names()):
+        dim_idx = curr_dim + offset
+        if dim_idx >= c_true_raw.shape[1]:
+            break
+        shuffle_one = c_true_raw.clone()
+        shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
+        variants[f"shuffle_{dim_name}"] = shuffle_one
+
+    return variants
+
+
 def _qualitative_label(ratio_value: float) -> str:
     if not np.isfinite(ratio_value):
         return "undefined"
@@ -151,6 +186,13 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
         split["alpha_next"],
     )
     loader = torch.utils.data.DataLoader(dataset, batch_size=TEST_BATCH_SIZE, shuffle=False, drop_last=False)
+    c_true_raw_np = np.concatenate(
+        [
+            np.asarray(split["c_curr"], dtype=np.float32)[:, np.asarray(model.ACTIVE_CONDITION_INDICES, dtype=np.int64)],
+            np.asarray(split["c_next"], dtype=np.float32)[:, np.asarray(model.ACTIVE_CONDITION_INDICES, dtype=np.int64)],
+        ],
+        axis=1,
+    ).astype(np.float32)
 
     variant_names = [
         "zero_all",
@@ -175,11 +217,14 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
             "alpha_ratio_vs_prediction": [],
             "alpha_noise_sensitivity": [],
             "alpha_ratio_vs_noise": [],
+            "condition_input_abs_change_norm": [],
+            "condition_input_abs_change_raw": [],
         }
 
     unet.eval()
     batch_counter = 0
     with torch.no_grad():
+        row_start = 0
         for z_curr, z_next, c_curr, c_next, alpha_curr, alpha_next in loader:
             if MAX_BATCHES is not None and batch_counter >= int(MAX_BATCHES):
                 break
@@ -188,12 +233,14 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
             z_curr = z_curr.to(device).float()
             z_next = z_next.to(device).float()
             c_true = torch.cat([c_curr.to(device).float(), c_next.to(device).float()], dim=1)
+            bs = z_curr.shape[0]
+            c_true_raw = torch.from_numpy(c_true_raw_np[row_start : row_start + bs]).to(device).float()
+            row_start += bs
             alpha_next = alpha_next.to(device).float()
 
             delta_true = model.normalize_delta(z_next - z_curr, delta_mean, delta_scale)
             alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
 
-            bs = z_curr.shape[0]
             t = torch.randint(0, sampler.T, (bs,), device=device).long()
             delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(delta_true, t, device=device)
             alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(alpha_next_norm, t, device=device)
@@ -208,10 +255,14 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
             noise_sensitivity = _mse_per_sample(pred_true, pred_alt)
             alpha_noise_sensitivity = _mse_per_sample(alpha_pred_true, alpha_pred_alt)
 
+            raw_variants = _variant_raw_tensors(c_true_raw)
             for variant_name, c_variant in _variant_tensors(c_true).items():
                 pred_variant, alpha_pred_variant = unet(delta_noisy, alpha_noisy.view(bs, 1), c_variant, z_curr, t)
                 condition_effect = _mse_per_sample(pred_true, pred_variant)
                 alpha_condition_effect = _mse_per_sample(alpha_pred_true, alpha_pred_variant)
+                input_abs_change_norm = _mean_abs_per_sample(c_true, c_variant)
+                raw_variant = raw_variants.get(variant_name, c_true_raw)
+                input_abs_change_raw = _mean_abs_per_sample(c_true_raw, raw_variant)
 
                 ratio_vs_prediction = condition_effect / torch.clamp(prediction_error, min=1e-12)
                 ratio_vs_noise = condition_effect / torch.clamp(noise_sensitivity, min=1e-12)
@@ -229,6 +280,8 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
                 stats["alpha_ratio_vs_prediction"].append(alpha_ratio_vs_prediction.detach().cpu().numpy())
                 stats["alpha_noise_sensitivity"].append(alpha_noise_sensitivity.detach().cpu().numpy())
                 stats["alpha_ratio_vs_noise"].append(alpha_ratio_vs_noise.detach().cpu().numpy())
+                stats["condition_input_abs_change_norm"].append(input_abs_change_norm.detach().cpu().numpy())
+                stats["condition_input_abs_change_raw"].append(input_abs_change_raw.detach().cpu().numpy())
 
     summary = {
         "n_samples": int(len(split["z_curr"])),
