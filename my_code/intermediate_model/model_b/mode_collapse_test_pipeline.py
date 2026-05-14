@@ -136,6 +136,18 @@ def _variant_raw_tensors(c_true_raw: torch.Tensor):
     next_dim = c_true_raw.shape[1] - curr_dim
     variants = {"identity": c_true_raw.clone()}
 
+    zeros_all = torch.zeros_like(c_true_raw)
+    variants["zero_all"] = zeros_all
+
+    zeros_curr = c_true_raw.clone()
+    zeros_curr[:, :curr_dim] = 0.0
+    variants["zero_curr"] = zeros_curr
+
+    zeros_next = c_true_raw.clone()
+    if next_dim > 0:
+        zeros_next[:, curr_dim:] = 0.0
+    variants["zero_next"] = zeros_next
+
     shuffled_curr = c_true_raw.clone()
     shuffled_curr[:, :curr_dim] = _roll_rows(shuffled_curr[:, :curr_dim])
     variants["shuffle_curr"] = shuffled_curr
@@ -146,6 +158,10 @@ def _variant_raw_tensors(c_true_raw: torch.Tensor):
     variants["shuffle_next"] = shuffled_next
 
     for dim_idx, dim_name in enumerate(_curr_condition_names()):
+        zero_one = c_true_raw.clone()
+        zero_one[:, dim_idx] = 0.0
+        variants[f"zero_{dim_name}"] = zero_one
+
         shuffle_one = c_true_raw.clone()
         shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
         variants[f"shuffle_{dim_name}"] = shuffle_one
@@ -154,6 +170,10 @@ def _variant_raw_tensors(c_true_raw: torch.Tensor):
         dim_idx = curr_dim + offset
         if dim_idx >= c_true_raw.shape[1]:
             break
+        zero_one = c_true_raw.clone()
+        zero_one[:, dim_idx] = 0.0
+        variants[f"zero_{dim_name}"] = zero_one
+
         shuffle_one = c_true_raw.clone()
         shuffle_one[:, dim_idx] = _roll_rows(shuffle_one[:, dim_idx : dim_idx + 1]).reshape(-1)
         variants[f"shuffle_{dim_name}"] = shuffle_one
