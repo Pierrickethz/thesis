@@ -894,6 +894,7 @@ def main(prepared):
         plot_dir=plot_dir,
         ensure_dir_fn=ensure_dir,
         normalize_conditions_fn=normalize_conditions,
+        build_condition_tensor_fn=build_condition_tensor,
         normalize_delta_fn=normalize_delta,
         denormalize_delta_fn=denormalize_delta,
         decode_latents_fn=decode_latents,

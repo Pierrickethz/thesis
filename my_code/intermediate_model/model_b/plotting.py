@@ -110,6 +110,7 @@ def plot_model_b_step_chain(
     *,
     ensure_dir_fn,
     normalize_conditions_fn,
+    build_condition_tensor_fn,
     normalize_delta_fn,
     denormalize_delta_fn,
     decode_latents_fn,
@@ -145,7 +146,7 @@ def plot_model_b_step_chain(
         next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
         c_curr = normalize_conditions_fn(trajectory["pair_conditions_np"][pair_idx:pair_idx + 1])
         c_next = normalize_conditions_fn(trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1])
-        c = torch.from_numpy(np.concatenate([c_curr, c_next], axis=1)).to(device).float()
+        c = torch.from_numpy(build_condition_tensor_fn(c_curr, c_next)).to(device).float()
 
         with torch.no_grad():
             old_auto_batch = getattr(bae_model, "auto_batch", False)
