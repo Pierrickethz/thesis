@@ -2509,3 +2509,174 @@ but rather:
 - inspect conditions more selectively
 - test single global conditions
 - and consider more targeted conditioning strategies instead of generic dropout alone
+
+#### 18.15 Per-Condition Sensitivity Test in Plain `model_b`
+
+After the generic condition-dropout attempt failed to improve sensitivity, the next diagnostic step was made more fine-grained.
+
+Instead of testing only whole condition blocks such as:
+
+- all conditions
+- all current conditions
+- all next conditions
+
+the test was expanded to inspect the individual global condition dimensions one by one.
+
+The tested global conditions were:
+
+- `mach_curr`
+- `reynolds_curr`
+- `cl_target_curr`
+- `min_area_curr`
+- `mach_next`
+- `reynolds_next`
+- `cl_target_next`
+- `min_area_next`
+
+For each one, two perturbations were tested:
+
+- `zero_*`: set this single condition dimension to zero while keeping everything else fixed
+- `shuffle_*`: replace this single condition dimension with values rolled across samples while keeping all other dimensions fixed
+
+The test still keeps:
+
+- `z_curr` fixed
+- diffusion timestep `t` fixed
+- the noisy delta sample fixed
+
+So the resulting prediction change isolates how much the model output depends on this one condition coordinate.
+
+#### 18.16 How To Read The Numbers
+
+The most important quantity remains:
+
+- `ratio_vs_prediction`
+
+This is the ratio between:
+
+- the prediction change caused by the condition perturbation
+- and the usual prediction error scale of the model
+
+So the interpretation is:
+
+- very small ratio: the condition has almost no practical effect
+- moderate ratio: the condition has some effect
+- large ratio: the condition is clearly being used
+
+The `zero_*` variants are helpful for asking:
+
+- does the model notice when this condition dimension is removed entirely?
+
+The `shuffle_*` variants are even more practical:
+
+- does the model react when this condition dimension is changed to another realistic value from the dataset?
+
+This distinction matters a lot.
+
+A condition can still look “used” under a hard zeroing test, but if shuffled realistic values barely change the prediction, then the model is not using that condition strongly in practice.
+
+#### 18.17 Per-Condition Result in `model_b`
+
+The resulting ranking in the delta branch is approximately:
+
+1. `mach`
+2. `cl_target`
+3. `min_area`
+4. `reynolds`
+
+But even this ranking needs to be read carefully, because all four are still weaker than desired.
+
+##### `Mach`
+
+`Mach` is currently the strongest global condition in plain `model_b`.
+
+The zeroing tests showed:
+
+- `zero_mach_curr`: ratio around `0.040`
+- `zero_mach_next`: ratio around `0.039`
+
+So the model does react somewhat when `Mach` is removed.
+
+However, the realistic shuffling tests remain extremely small:
+
+- `shuffle_mach_curr`: near `0.002`
+- `shuffle_mach_next`: near `0.002`
+
+So even the strongest global condition is still weak in practical use.
+
+##### `Cl_target`
+
+`cl_target` is weaker than `Mach`, but still more visible than `Reynolds` and `min_area`.
+
+The zeroing tests showed:
+
+- `zero_cl_target_curr`: around `0.013`
+- `zero_cl_target_next`: around `0.012`
+
+But again, realistic shuffling remains near zero:
+
+- `shuffle_cl_target_curr`: around `0.001`
+- `shuffle_cl_target_next`: around `0.001`
+
+So `cl_target` is noticed by the model, but not used strongly enough to separate realistic sample-to-sample changes.
+
+##### `Min_area`
+
+`min_area` appears weak overall.
+
+The current-side removal:
+
+- `zero_min_area_curr`: around `0.029`
+
+still produces some effect, but:
+
+- `zero_min_area_next`: only around `0.007`
+- shuffled variants are essentially near zero
+
+So `min_area` may carry a small current-side signal, but it is not a strong driver of the predicted step.
+
+##### `Reynolds`
+
+`Reynolds` is the clearest near-collapse case in the delta branch.
+
+The zeroing tests are already tiny:
+
+- `zero_reynolds_curr`: around `0.004`
+- `zero_reynolds_next`: around `0.005`
+
+and the shuffle tests are effectively zero.
+
+So the current interpretation is:
+
+- `Reynolds` is almost unused in practical delta prediction
+
+#### 18.18 What This Means
+
+This per-condition test makes the earlier weak-conditioning diagnosis much more precise.
+
+The problem is not just:
+
+- “conditions are weak”
+
+but rather:
+
+- `Mach` has the most remaining influence
+- `cl_target` still has some residual influence
+- `min_area` is weak
+- `Reynolds` is nearly absent as a practical driver
+
+This is why the condition-sensitivity problem in plain `model_b` should not be treated as a uniform collapse across all inputs.
+
+It is a **structured weakness**:
+
+- some global condition dimensions still matter a bit
+- some are nearly dead
+- and realistic value changes across samples still do not move the prediction enough
+
+So the next conditioning redesign should not treat all global conditions equally.
+
+At this point the most reasonable next interpretation is:
+
+- `Mach` and `cl_target` are the most promising global signals to preserve and strengthen
+- `min_area` needs scrutiny
+- `Reynolds` is the strongest candidate for either redesign, rescaling, or temporary removal

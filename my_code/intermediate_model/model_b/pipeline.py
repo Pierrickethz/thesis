@@ -195,7 +195,7 @@ def main(fraction: int = FRACTION):
     print(f"\nRunning model_b fraction {fraction}%")
     model.DATA_DIR = str(data_dir_b)
     model.TRAIN_FRACTION = fraction
-    model.OUTPUT_DIR = str(output_root_b / "frac100")
+    model.OUTPUT_DIR = str(output_root_b / f"frac100_{model.condition_output_tag()}")
     model.SEED = seed
     model.BATCH_SIZE = batch_size
     model.main(prepared_b)

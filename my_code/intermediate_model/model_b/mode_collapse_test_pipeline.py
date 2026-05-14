@@ -35,8 +35,8 @@ OUTPUT_SUBDIR = "condition_collapse_test"
 TEST_BATCH_SIZE = 64
 MAX_BATCHES = None
 SEED = 42
-CURR_CONDITION_NAMES = ["mach_curr", "reynolds_curr", "cl_target_curr", "min_area_curr"]
-NEXT_CONDITION_NAMES = ["mach_next", "reynolds_next", "cl_target_next", "min_area_next"]
+CURR_CONDITION_NAMES = [f"{name}_curr" for name in model.ACTIVE_CONDITION_NAMES]
+NEXT_CONDITION_NAMES = [f"{name}_next" for name in model.ACTIVE_CONDITION_NAMES]
 
 
 def _mse_per_sample(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -51,7 +51,7 @@ def _roll_rows(x: torch.Tensor) -> torch.Tensor:
 
 
 def _variant_tensors(c_true: torch.Tensor):
-    curr_dim = 4
+    curr_dim = len(CURR_CONDITION_NAMES)
     next_dim = c_true.shape[1] - curr_dim
     zeros_all = torch.zeros_like(c_true)
 
@@ -234,7 +234,7 @@ def main():
     model.set_seed(SEED)
     device = model.resolve_device()
 
-    output_dir = model.ensure_dir(model.LOCAL_ROOT / "outputs" / f"frac{FRACTION}" / OUTPUT_SUBDIR)
+    output_dir = model.ensure_dir(model.LOCAL_ROOT / "outputs" / f"frac{FRACTION}_{model.condition_output_tag()}" / OUTPUT_SUBDIR)
     csv_dir = model.ensure_dir(output_dir / "csv")
 
     bae_model = model.build_ae(device)

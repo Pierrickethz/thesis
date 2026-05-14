@@ -89,6 +89,25 @@ DDM_BATCH_TRAIN = 32
 DDM_BATCH_TEST = 32
 DDM_CONDITION_DROPOUT_PROB = 0.15
 
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "min_area"]
+CONDITION_PRESET = "full"
+CONDITION_PRESETS = {
+    "full": ["mach", "reynolds", "cl_target", "min_area"],
+    "mach_cl": ["mach", "cl_target"],
+    "mach_cl_min_area": ["mach", "cl_target", "min_area"],
+}
+
+
+def _condition_names_for_preset(preset: str):
+    if preset not in CONDITION_PRESETS:
+        raise ValueError(f"Unknown CONDITION_PRESET '{preset}'. Available: {sorted(CONDITION_PRESETS)}")
+    return list(CONDITION_PRESETS[preset])
+
+
+ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
+ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
+CONDITION_DIM_SINGLE = len(ACTIVE_CONDITION_INDICES)
+
 SAMPLER_CFG = {
     "T": 150,
     "start_x": 1e-4,
@@ -100,7 +119,7 @@ SAMPLER_CFG = {
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
-        "c_dim": 8,
+        "c_dim": 2 * CONDITION_DIM_SINGLE,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     }
@@ -118,6 +137,19 @@ MODEL_A_AE_STATS_PATH = AE_STATS_PATH
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_stats.pt"
+
+
+def set_condition_preset(preset: str) -> None:
+    global CONDITION_PRESET, ACTIVE_CONDITION_NAMES, ACTIVE_CONDITION_INDICES, CONDITION_DIM_SINGLE
+    CONDITION_PRESET = str(preset)
+    ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
+    ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
+    CONDITION_DIM_SINGLE = len(ACTIVE_CONDITION_INDICES)
+    UNET_CFG["c_dim"] = 2 * CONDITION_DIM_SINGLE
+
+
+def condition_output_tag() -> str:
+    return CONDITION_PRESET
 
 
 class BezierStepLatentDataset(Dataset):
@@ -201,7 +233,11 @@ def resolve_device() -> str:
 
 def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
     mean, std = bezier_a.PARAMS_MEAN_STD
-    return ((np.asarray(c_np, dtype=np.float32) - mean.reshape(1, -1)) / std.reshape(1, -1)).astype(np.float32)
+    c_arr = np.asarray(c_np, dtype=np.float32)
+    mean_sel = mean[np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)].reshape(1, -1)
+    std_sel = std[np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)].reshape(1, -1)
+    c_sel = c_arr[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    return ((c_sel - mean_sel) / std_sel).astype(np.float32)
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):

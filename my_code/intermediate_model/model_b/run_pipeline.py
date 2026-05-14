@@ -2,6 +2,7 @@ from pathlib import Path
 
 LOAD_AE = True
 LOAD_DDM = True
+CONDITION_PRESET = "full"
 
 try:
     if __package__:
@@ -24,6 +25,7 @@ except Exception:
 def main():
     pipeline.model.LOADING_AE = bool(LOAD_AE)
     pipeline.model.LOADING_DDM = bool(LOAD_DDM)
+    pipeline.model.set_condition_preset(CONDITION_PRESET)
     pipeline.main() #main from pipeline.py opening
 
 
