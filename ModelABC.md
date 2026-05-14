@@ -3224,3 +3224,143 @@ So the experiment sequence now becomes:
 - cross-attention conditioning
 
 with the same sensitivity diagnostics used after each step.
+
+#### 18.39 First Cross-Attention Result on `mach_cl_min_area`
+
+The first cross-attention-conditioned run was again tested on:
+
+- `Mach`
+- `cl_target`
+- `min_area`
+
+with `Reynolds` removed.
+
+This makes the comparison to FiLM clean, because the condition subset stays the same while only the conditioning mechanism changes.
+
+#### 18.40 What Changed Compared With FiLM
+
+Compared with the FiLM-conditioned `mach_cl_min_area` run, the cross-attention version improved the hard-removal sensitivity again:
+
+- `zero_all` increased from about `0.369` to about `0.394`
+- `zero_curr` increased from about `0.153` to about `0.184`
+- `zero_next` increased from about `0.132` to about `0.142`
+
+So cross-attention strengthened the condition effect slightly beyond FiLM in the “remove the condition” sense.
+
+This supports the same overall conclusion:
+
+- the conditioning architecture matters
+- stronger condition-feature interaction really does increase sensitivity
+
+#### 18.41 What Still Remains Weak
+
+The realistic shuffled-condition tests are still very small:
+
+- `shuffle_curr`: around `0.012`
+- `shuffle_next`: around `0.008`
+
+This is only a modest improvement over FiLM:
+
+- FiLM had about `0.011` and `0.008`
+
+So cross-attention does not fundamentally break the weak practical conditioning problem either.
+
+The strongest fair reading is therefore:
+
+- cross-attention is slightly better than FiLM
+- but still not enough to make realistic condition changes strongly move the predicted delta
+
+#### 18.42 Per-Condition Reading Under Cross-Attention
+
+The ranking stays broadly similar:
+
+1. `Mach`
+2. `min_area`
+3. `cl_target`
+
+`Mach` is now the clearest dominant global condition:
+
+- `zero_mach_curr`: about `0.136`
+- `zero_mach_next`: about `0.092`
+
+`min_area` remains in the middle:
+
+- `zero_min_area_curr`: about `0.041`
+- `zero_min_area_next`: about `0.045`
+
+`cl_target` is still the weakest of the three:
+
+- `zero_cl_target_curr`: about `0.028`
+- `zero_cl_target_next`: about `0.027`
+
+For the shuffled variants, however, all three remain practically weak:
+
+- `shuffle_mach_*`: around `0.004` to `0.010`
+- `shuffle_cl_target_*`: around `0.003`
+- `shuffle_min_area_*`: around `0.003` to `0.004`
+
+So the ranking is clearer, but the practical condition-response issue is still present.
+
+#### 18.43 Current Best Conditioning Stand After Cross-Attention
+
+At this point the ordering of tested conditioning mechanisms is:
+
+1. concat baseline
+2. FiLM
+3. cross-attention
+
+with cross-attention now the strongest of the three in terms of:
+
+- total condition-removal sensitivity
+- current-condition sensitivity
+- and `Mach`-specific sensitivity
+
+So the current cross-attention `mach_cl_min_area` branch should now be treated as:
+
+- the **best conditioning architecture tested so far**
+
+But the critical limitation remains:
+
+- even the best current architecture still reacts too weakly to realistic condition changes
+
+So the next steps should not be described as “problem solved.”
+
+They should be described more honestly as:
+
+- we improved the conditioning path from concat to FiLM to cross-attention
+- each step helped somewhat
+- but the final practical sensitivity is still not yet strong enough
+
+#### 18.44 Next Targeted Step: Explicit `Mach` Emphasis
+
+After the cross-attention result, one pattern remained stable across the reduced-condition experiments:
+
+- `Mach` is consistently the strongest surviving global signal
+
+So the next logical move is no longer to treat all remaining global conditions equally.
+
+Instead, the idea is to **explicitly strengthen `Mach` inside the condition path**.
+
+The reason is:
+
+- cross-attention already showed that stronger condition-feature interaction helps
+- but the per-condition readings also showed that `Mach` is the condition with the clearest remaining leverage
+- so it is reasonable to test whether a deliberate extra emphasis on `Mach` increases practical sensitivity further
+
+In the current implementation this is done by:
+
+- scaling the normalized `Mach` condition component more strongly than the other active conditions
+
+So this is not yet a new architecture family.
+
+It is a targeted condition-weighting experiment on top of the current best architecture:
+
+- cross-attention
+- reduced condition set
+- explicit `Mach` emphasis
+
+This is the right next step because it follows directly from the diagnostics:
+
+- not all conditions are equally useful
+- `Mach` is the strongest
+- so the model should be allowed to pay more attention to it

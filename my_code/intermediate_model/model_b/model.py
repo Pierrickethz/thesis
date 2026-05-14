@@ -95,6 +95,7 @@ CONDITION_PRESETS = {
     "mach_cl": ["mach", "cl_target"],
     "mach_cl_min_area": ["mach", "cl_target", "min_area"],
 }
+MACH_CONDITION_SCALE = 2.5
 
 
 def _condition_names_for_preset(preset: str):
@@ -136,8 +137,21 @@ AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
 MODEL_A_AE_STATE_PATH = AE_STATE_PATH
 MODEL_A_AE_STATS_PATH = AE_STATS_PATH
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
-DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_unet_state_dict.pt"
-DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_stats.pt"
+DDM_STATE_PATH = None
+DDM_STATS_PATH = None
+
+
+def _variant_suffix() -> str:
+    if abs(float(MACH_CONDITION_SCALE) - 1.0) < 1e-8:
+        return "base"
+    return f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}"
+
+
+def _refresh_condition_variant_paths() -> None:
+    global DDM_STATE_PATH, DDM_STATS_PATH
+    variant_tag = condition_output_tag()
+    DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant_tag}_unet_state_dict.pt"
+    DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant_tag}_stats.pt"
 
 
 def set_condition_preset(preset: str) -> None:
@@ -147,10 +161,14 @@ def set_condition_preset(preset: str) -> None:
     ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
     CONDITION_DIM_SINGLE = len(ACTIVE_CONDITION_INDICES)
     UNET_CFG["c_dim"] = 2 * CONDITION_DIM_SINGLE
+    _refresh_condition_variant_paths()
 
 
 def condition_output_tag() -> str:
-    return CONDITION_PRESET
+    return f"{CONDITION_PRESET}_{_variant_suffix()}"
+
+
+_refresh_condition_variant_paths()
 
 
 class BezierStepLatentDataset(Dataset):
@@ -235,10 +253,15 @@ def resolve_device() -> str:
 def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
     mean, std = bezier_a.PARAMS_MEAN_STD
     c_arr = np.asarray(c_np, dtype=np.float32)
-    mean_sel = mean[np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)].reshape(1, -1)
-    std_sel = std[np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)].reshape(1, -1)
-    c_sel = c_arr[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
-    return ((c_sel - mean_sel) / std_sel).astype(np.float32)
+    sel_idx = np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)
+    mean_sel = mean[sel_idx].reshape(1, -1)
+    std_sel = std[sel_idx].reshape(1, -1)
+    c_sel = c_arr[:, sel_idx]
+    c_norm = ((c_sel - mean_sel) / std_sel).astype(np.float32)
+    if "mach" in ACTIVE_CONDITION_NAMES and abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
+        mach_idx = ACTIVE_CONDITION_NAMES.index("mach")
+        c_norm[:, mach_idx] *= float(MACH_CONDITION_SCALE)
+    return c_norm
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
