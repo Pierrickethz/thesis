@@ -431,9 +431,14 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
     #if stored then load the DDM 
     if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
         print(f"Loading Bezier Model B DDM checkpoint: {DDM_STATE_PATH}")
-        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
-        stats = torch.load(DDM_STATS_PATH, map_location=device)
-        return unet, stats.get("history", {"train_total": [], "val_total": []}), True
+        try:
+            unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
+            stats = torch.load(DDM_STATS_PATH, map_location=device)
+            return unet, stats.get("history", {"train_total": [], "val_total": []}), True
+        except RuntimeError as exc:
+            print("DDM checkpoint is incompatible with the current model architecture.")
+            print(f"Reason: {exc}")
+            print("Falling back to training Bezier Model B DDM from scratch.")
 
     #if not stored train freshly
     print("Training Bezier Model B DDM from scratch.")
