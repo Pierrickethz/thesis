@@ -2240,3 +2240,161 @@ When we later revisit this branch for **condition collapse**, these saved output
 
 - the diagnostic baseline showing which segment-specific conditions were too strong
 - and which segment-specific conditions were genuinely useful
+
+#### 18.9 Condition-Sensitivity Finding and Why We Tested It
+
+The next important question was whether the segmented curriculum model really uses its condition inputs, or whether part of the conditioning has already collapsed in practice.
+
+This suspicion did not appear out of nowhere. It came from several earlier observations:
+
+- some stronger condition/loss changes visibly moved only a subset of segments
+- local segment-specific changes often had a much clearer geometric effect than global operating-condition changes
+- several rollouts still looked primarily driven by the current geometry rather than by noticeably different physical targets
+
+So the concern became:
+
+- maybe the model is still using the current latent geometry very strongly
+- maybe it uses the new segment-local features
+- but maybe it uses the global conditions only weakly or inconsistently
+
+To test this, a dedicated **condition sensitivity test** was added for `model_b_segmented_curriculum`.
+
+The key idea is simple:
+
+- keep `z_curr` fixed
+- keep the diffusion timestep `t` fixed
+- keep the noisy latent step sample fixed
+- and change **only the condition vector**
+
+Then compare how much the predicted delta changes.
+
+This is much more informative than just looking at final rollout metrics, because it directly measures whether the network reacts to condition changes at all.
+
+The tested condition variants were:
+
+- `zero_all`
+- `zero_global`
+- `zero_local`
+- `shuffle_global`
+- `shuffle_local`
+
+The most informative quantity is the ratio between:
+
+- condition effect on the prediction
+- and the normal prediction error scale
+
+Interpretation used here:
+
+- very small ratio: likely collapse / condition ignored
+- moderate ratio: weak condition usage
+- large ratio: meaningful condition usage
+
+#### 18.10 What We Found
+
+The result is **not full condition collapse**.
+
+The main outcome is more specific:
+
+- the model clearly uses the **local segment features**
+- the model uses the **global operating conditions much more weakly**
+
+The strongest evidence is:
+
+- `zero_all`: clear effect
+- `zero_local`: clear effect
+- `shuffle_local`: very strong effect
+- `zero_global`: noticeable but weaker effect
+- `shuffle_global`: often very small effect, with median essentially near zero
+
+This leads to the current interpretation:
+
+- no complete collapse
+- but a very plausible **partial / practical collapse of the global conditions**
+- while the local segment-specific conditioning remains active and influential
+
+In other words:
+
+- `z_curr` and local geometric context seem to drive a large part of the prediction
+- local segment features are genuinely being used
+- but realistic changes in global conditions often do not perturb the prediction very much
+
+This also fits our earlier qualitative observations:
+
+- tip/tail/front/back tuning often behaved as if the model responded most strongly to local geometry-specific inputs
+- global parameter changes alone did not visibly re-shape the rollout as strongly as expected
+
+An important methodological caveat is that this finding does **not** come from a loss-free probe of the network.
+
+The test measures the behavior of the **fully trained current system**, and that system was trained with:
+
+- segment-specific surface losses
+- explicit regional weighting
+- tip/tail curvature losses
+- front/back curvature losses
+- and curriculum phases that focus on one region at a time
+
+So the weaker global-condition effect should not be interpreted too quickly as a purely intrinsic failure of the global features themselves.
+
+It may also be a consequence of the current supervision balance:
+
+- local geometry errors are strongly and repeatedly rewarded
+- therefore the model may rationally rely more on `z_curr` and local segment features
+- while the global operating conditions remain comparatively weaker drivers
+
+So the safest interpretation at this stage is:
+
+- the current model shows weaker practical use of global conditions
+- but this may be partly caused by the **locally dominant loss design**
+- not necessarily by a fundamental inability to learn global conditioning
+
+#### 18.11 Current Conclusion and Next Observation
+
+The current conclusion is therefore:
+
+- we should **not** describe the present model as a full condition-collapse failure
+- but we also should **not** assume that all conditions are being used equally well
+
+Right now the safest wording is:
+
+- local conditioning works much better than global conditioning
+- global conditioning may be partially underused or partially collapsed in practice
+
+This is also why the next observation should **not** immediately be a large architectural change.
+
+Before adding methods such as classifier-free guidance or training a full no-condition baseline, the next diagnostic step should be more fine-grained:
+
+1. test the global conditions **one by one**
+2. test the local feature groups **one by one**
+3. optionally repeat the same sensitivity test after reducing the strongest local region/cuvature losses
+
+So the next observation pipeline should check separately:
+
+- `Mach` sensitivity
+- `Reynolds` sensitivity
+- `Cl_target` sensitivity
+- `min_area` sensitivity
+
+and also:
+
+- tip-local feature group
+- tail-local feature group
+- front-local feature groups
+- back-local feature groups
+
+The reason is important:
+
+- if only one or two global conditions are actually weak, then the correct next move is not to rebuild the entire model
+- instead, we can target exactly the features or losses that fail to create enough global-condition influence
+- and if the global sensitivity rises again once local loss pressure is reduced, then the issue is partly a supervision-balance problem rather than pure condition collapse
+
+Only after this more granular observation should we decide whether to move toward:
+
+- classifier-free guidance
+- an explicit no-condition baseline
+- or a revised global/local condition factorization
+
+So the practical roadmap from this point is:
+
+- keep the current saved segmented-curriculum outputs as the reference state
+- use the condition-sensitivity result as the first evidence against a full collapse story
+- and next isolate **which specific global conditions** are weak before changing the training logic again
