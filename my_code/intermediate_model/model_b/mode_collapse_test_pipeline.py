@@ -35,11 +35,35 @@ OUTPUT_SUBDIR = "condition_collapse_test"
 TEST_BATCH_SIZE = 64
 MAX_BATCHES = None
 SEED = 42
-CONDITION_PRESET = "full"
+CONDITION_PRESET = "auto"
 
-model.set_condition_preset(CONDITION_PRESET)
-CURR_CONDITION_NAMES = [f"{name}_curr" for name in model.ACTIVE_CONDITION_NAMES]
-NEXT_CONDITION_NAMES = [f"{name}_next" for name in model.ACTIVE_CONDITION_NAMES]
+
+def _curr_condition_names():
+    return [f"{name}_curr" for name in model.ACTIVE_CONDITION_NAMES]
+
+
+def _next_condition_names():
+    return [f"{name}_next" for name in model.ACTIVE_CONDITION_NAMES]
+
+
+def _infer_preset_from_checkpoint() -> str:
+    if not model.DDM_STATE_PATH.exists():
+        return "full"
+    state_dict = torch.load(model.DDM_STATE_PATH, map_location="cpu")
+    c_dim = int(state_dict["null_c_emb"].shape[0])
+    if c_dim == 8:
+        return "full"
+    if c_dim == 6:
+        return "mach_cl_min_area"
+    if c_dim == 4:
+        return "mach_cl"
+    raise RuntimeError(f"Could not infer CONDITION_PRESET from checkpoint c_dim={c_dim}")
+
+
+def _resolve_condition_preset() -> str:
+    if CONDITION_PRESET != "auto":
+        return CONDITION_PRESET
+    return _infer_preset_from_checkpoint()
 
 
 def _mse_per_sample(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -54,7 +78,7 @@ def _roll_rows(x: torch.Tensor) -> torch.Tensor:
 
 
 def _variant_tensors(c_true: torch.Tensor):
-    curr_dim = len(CURR_CONDITION_NAMES)
+    curr_dim = len(_curr_condition_names())
     next_dim = c_true.shape[1] - curr_dim
     zeros_all = torch.zeros_like(c_true)
 
@@ -80,7 +104,7 @@ def _variant_tensors(c_true: torch.Tensor):
         "shuffle_next": shuffled_next,
     }
 
-    for dim_idx, dim_name in enumerate(CURR_CONDITION_NAMES):
+    for dim_idx, dim_name in enumerate(_curr_condition_names()):
         zero_one = c_true.clone()
         zero_one[:, dim_idx] = 0.0
         shuffle_one = c_true.clone()
@@ -88,7 +112,7 @@ def _variant_tensors(c_true: torch.Tensor):
         variants[f"zero_{dim_name}"] = zero_one
         variants[f"shuffle_{dim_name}"] = shuffle_one
 
-    for offset, dim_name in enumerate(NEXT_CONDITION_NAMES):
+    for offset, dim_name in enumerate(_next_condition_names()):
         dim_idx = curr_dim + offset
         if dim_idx >= c_true.shape[1]:
             break
@@ -135,8 +159,8 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
         "shuffle_curr",
         "shuffle_next",
     ]
-    variant_names.extend([f"zero_{name}" for name in CURR_CONDITION_NAMES + NEXT_CONDITION_NAMES])
-    variant_names.extend([f"shuffle_{name}" for name in CURR_CONDITION_NAMES + NEXT_CONDITION_NAMES])
+    variant_names.extend([f"zero_{name}" for name in _curr_condition_names() + _next_condition_names()])
+    variant_names.extend([f"shuffle_{name}" for name in _curr_condition_names() + _next_condition_names()])
 
     variant_stats = {}
     for name in variant_names:
@@ -230,7 +254,8 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
 
 
 def main():
-    model.set_condition_preset(CONDITION_PRESET)
+    resolved_preset = _resolve_condition_preset()
+    model.set_condition_preset(resolved_preset)
     prepared = pipeline.prepare_data_b()
     model.DATA_DIR = str(pipeline.data_dir_b)
     model.TRAIN_FRACTION = FRACTION
@@ -277,8 +302,9 @@ def main():
             "ae_checkpoint": str(model.AE_STATE_PATH),
             "loaded_ae_from_checkpoint": bool(ae_loaded_from_checkpoint),
             "condition_layout": {
-                "curr_dims": list(CURR_CONDITION_NAMES),
-                "next_dims": list(NEXT_CONDITION_NAMES),
+                "curr_dims": list(_curr_condition_names()),
+                "next_dims": list(_next_condition_names()),
+                "resolved_condition_preset": resolved_preset,
             },
         }
     )
