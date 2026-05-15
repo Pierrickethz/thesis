@@ -3842,3 +3842,67 @@ It may instead need:
 - a dedicated representational pathway
 
 so that it does not have to fight immediately against the much stronger `Mach` signal inside the first shared condition layers.
+
+#### 18.60 Result Of The Separate `cl_target` Branch
+
+The separate `cl_target` branch did not improve the overall conditioning behavior.
+
+This experiment used:
+
+- the strong delta-conditioned baseline
+- explicit `Mach` emphasis
+- no extra `cl_target` scalar boost
+- and one dedicated small condition branch for:
+  - `cl_target_curr`
+  - `cl_target_next`
+  - `delta_cl_target`
+
+The expectation was that `cl_target` might benefit from its own representation pathway instead of competing immediately with the stronger global signals inside one shared condition encoder.
+
+However, the result was clearly weaker than the previous best delta-conditioned stand.
+
+Compared with the earlier `withdelta_machx250` reference:
+
+- `zero_curr` dropped from about `1.37` to about `0.37`
+- `zero_next` dropped from about `0.86` to about `0.41`
+- `shuffle_curr` dropped from about `0.20` to about `0.024`
+- `shuffle_next` dropped from about `0.15` to about `0.026`
+
+So the practical condition sensitivity became much weaker again.
+
+The strongest global signal, `Mach`, also lost a large amount of influence:
+
+- `zero_mach_curr` dropped to about `0.33`
+- `zero_mach_next` dropped to about `0.39`
+
+At the same time, the dedicated branch did **not** rescue `cl_target` strongly enough:
+
+- `zero_cl_target_curr` stayed only around `0.018`
+- `zero_cl_target_next` stayed only around `0.016`
+- `shuffle_cl_target_*` remained near zero
+
+So the dedicated branch did not achieve the hoped-for effect.
+
+Instead, it mostly weakened the previously strong delta-conditioned global behavior without creating a corresponding gain in `cl_target` usage.
+
+#### 18.61 Updated Reading After The `cl_target` Branch
+
+This means the separate-branch idea should currently be treated as another negative result.
+
+It was a reasonable hypothesis, but in the tested form it did not help.
+
+The current best configuration therefore remains:
+
+- cross-attention
+- reduced `mach_cl_min_area`
+- explicit `Mach` emphasis
+- explicit condition deltas
+- no extra `cl_target` branch
+- no extra `cl_target` scalar boost
+- no extra `delta_cl_target` scalar boost
+
+So the practical conclusion is:
+
+- the major improvement came from explicit delta-conditioning
+- `Mach` emphasis helps on top of that
+- but further attempts to force `cl_target` through separate scaling or a separate branch have so far reduced the overall conditioning quality

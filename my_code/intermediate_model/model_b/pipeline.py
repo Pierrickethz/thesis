@@ -65,11 +65,14 @@ def _conditions_for_rows(df_split, row_indices, area_by_case):
     rows = df_split.loc[row_indices]
     area_initial = np.asarray([area_by_case[int(case_num)] for case_num in rows["case_num"]], dtype=np.float32)
     min_area = rows["area_target"].to_numpy(dtype=np.float32) * area_initial
+    cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
+    cl_val = rows["cl_val"].to_numpy(dtype=np.float32)
+    cl_error_rel = (cl_target - cl_val) / (np.abs(cl_target) + 1e-6)
     return np.column_stack(
         [
             rows["mach"].to_numpy(dtype=np.float32),
             rows["reynolds"].to_numpy(dtype=np.float32),
-            rows["cl_target"].to_numpy(dtype=np.float32),
+            cl_error_rel.astype(np.float32),
             min_area.astype(np.float32),
         ]
     ).astype(np.float32)

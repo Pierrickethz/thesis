@@ -88,18 +88,21 @@ DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 32
 DDM_BATCH_TEST = 32
 
-CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "min_area"]
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_error_rel", "min_area"]
 CONDITION_PRESET = "full"
 CONDITION_PRESETS = {
-    "full": ["mach", "reynolds", "cl_target", "min_area"],
-    "mach_cl": ["mach", "cl_target"],
-    "mach_cl_min_area": ["mach", "cl_target", "min_area"],
+    "full": ["mach", "reynolds", "cl_error_rel", "min_area"],
+    "mach_cl": ["mach", "cl_error_rel"],
+    "mach_cl_min_area": ["mach", "cl_error_rel", "min_area"],
 }
 MACH_CONDITION_SCALE = 2.5
 CL_TARGET_CONDITION_SCALE = 1.0
 USE_CONDITION_DELTAS = True
 DELTA_CL_TARGET_CONDITION_SCALE = 1.0
-USE_CL_TARGET_SPECIAL_BRANCH = True
+USE_CL_TARGET_SPECIAL_BRANCH = False
+USE_RELATIVE_CL_ERROR = True
+CONDITION_NORM_MEAN = None
+CONDITION_NORM_STD = None
 
 
 def _condition_names_for_preset(preset: str):
@@ -147,6 +150,8 @@ DDM_STATS_PATH = None
 
 def _variant_suffix() -> str:
     parts = []
+    if USE_RELATIVE_CL_ERROR:
+        parts.append("clerrrel")
     if USE_CONDITION_DELTAS:
         parts.append("withdelta")
     if USE_CL_TARGET_SPECIAL_BRANCH:
@@ -155,7 +160,7 @@ def _variant_suffix() -> str:
         parts.append(f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}")
     if abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"clx{int(round(float(CL_TARGET_CONDITION_SCALE) * 100)):03d}")
-    if USE_CONDITION_DELTAS and "cl_target" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+    if USE_CONDITION_DELTAS and "cl_error_rel" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"dclx{int(round(float(DELTA_CL_TARGET_CONDITION_SCALE) * 100)):03d}")
     if not parts:
         return "base"
@@ -170,9 +175,9 @@ def _refresh_condition_variant_paths() -> None:
 
 
 def _special_condition_indices_for_current_setup():
-    if not USE_CL_TARGET_SPECIAL_BRANCH or "cl_target" not in ACTIVE_CONDITION_NAMES:
+    if not USE_CL_TARGET_SPECIAL_BRANCH or "cl_error_rel" not in ACTIVE_CONDITION_NAMES:
         return []
-    cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
+    cl_idx = ACTIVE_CONDITION_NAMES.index("cl_error_rel")
     single = CONDITION_DIM_SINGLE
     indices = [cl_idx, single + cl_idx]
     if USE_CONDITION_DELTAS:
@@ -279,20 +284,36 @@ def resolve_device() -> str:
 
 
 def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
-    mean, std = bezier_a.PARAMS_MEAN_STD
     c_arr = np.asarray(c_np, dtype=np.float32)
-    sel_idx = np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)
-    mean_sel = mean[sel_idx].reshape(1, -1)
-    std_sel = std[sel_idx].reshape(1, -1)
-    c_sel = c_arr[:, sel_idx]
+    if CONDITION_NORM_MEAN is None or CONDITION_NORM_STD is None:
+        raise RuntimeError("Condition normalization stats are not set. Call set_condition_norm_stats(...) first.")
+    c_sel = c_arr[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    mean_sel = np.asarray(CONDITION_NORM_MEAN, dtype=np.float32).reshape(1, -1)
+    std_sel = np.asarray(CONDITION_NORM_STD, dtype=np.float32).reshape(1, -1)
     c_norm = ((c_sel - mean_sel) / std_sel).astype(np.float32)
     if "mach" in ACTIVE_CONDITION_NAMES and abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
         mach_idx = ACTIVE_CONDITION_NAMES.index("mach")
         c_norm[:, mach_idx] *= float(MACH_CONDITION_SCALE)
-    if "cl_target" in ACTIVE_CONDITION_NAMES and abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
-        cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
+    if "cl_error_rel" in ACTIVE_CONDITION_NAMES and abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+        cl_idx = ACTIVE_CONDITION_NAMES.index("cl_error_rel")
         c_norm[:, cl_idx] *= float(CL_TARGET_CONDITION_SCALE)
     return c_norm
+
+
+def compute_condition_normalization(c_curr_np, c_next_np):
+    curr_sel = np.asarray(c_curr_np, dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    next_sel = np.asarray(c_next_np, dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    all_c = np.concatenate([curr_sel, next_sel], axis=0).astype(np.float32)
+    mean = all_c.mean(axis=0).astype(np.float32)
+    std = all_c.std(axis=0).astype(np.float32)
+    std = np.maximum(std, 1e-6).astype(np.float32)
+    return mean, std
+
+
+def set_condition_norm_stats(mean, std):
+    global CONDITION_NORM_MEAN, CONDITION_NORM_STD
+    CONDITION_NORM_MEAN = np.asarray(mean, dtype=np.float32).copy()
+    CONDITION_NORM_STD = np.maximum(np.asarray(std, dtype=np.float32), 1e-6).copy()
 
 
 def build_condition_tensor(curr_np: np.ndarray, next_np: np.ndarray) -> np.ndarray:
@@ -302,8 +323,8 @@ def build_condition_tensor(curr_np: np.ndarray, next_np: np.ndarray) -> np.ndarr
         raise ValueError(f"Condition shape mismatch: curr {curr_arr.shape} vs next {next_arr.shape}")
     if USE_CONDITION_DELTAS:
         delta_arr = (next_arr - curr_arr).astype(np.float32)
-        if "cl_target" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
-            cl_idx = ACTIVE_CONDITION_NAMES.index("cl_target")
+        if "cl_error_rel" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+            cl_idx = ACTIVE_CONDITION_NAMES.index("cl_error_rel")
             delta_arr[:, cl_idx] *= float(DELTA_CL_TARGET_CONDITION_SCALE)
         return np.concatenate([curr_arr, next_arr, delta_arr], axis=1).astype(np.float32)
     return np.concatenate([curr_arr, next_arr], axis=1).astype(np.float32)
@@ -842,9 +863,18 @@ def main(prepared):
     train_split = build_latent_split(bae_model, train_traj, device, filter_small_steps=True) 
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
     #normatization for delta and alpha
+    condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
+    set_condition_norm_stats(condition_mean, condition_std)
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
-    norm_stats = {"delta_mean": delta_mean,"delta_scale": delta_scale,"alpha_mean": alpha_mean,"alpha_scale": alpha_scale,}
+    norm_stats = {
+        "condition_mean": condition_mean,
+        "condition_std": condition_std,
+        "delta_mean": delta_mean,
+        "delta_scale": delta_scale,
+        "alpha_mean": alpha_mean,
+        "alpha_scale": alpha_scale,
+    }
 
     save_json(
         {
@@ -854,6 +884,8 @@ def main(prepared):
             "delta_scale_min": float(delta_scale.min()),
             "delta_scale_max": float(delta_scale.max()),
             "delta_scale_mean": float(delta_scale.mean()),
+            "condition_mean": condition_mean.tolist(),
+            "condition_std": condition_std.tolist(),
             "alpha_mean": alpha_mean.tolist(),
             "alpha_scale": alpha_scale.tolist(),
         },

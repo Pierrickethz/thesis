@@ -343,9 +343,13 @@ def main():
     train_split = model.build_latent_split(bae_model, prepared["train_trajectory"], device, filter_small_steps=True)
     test_split = model.build_latent_split(bae_model, prepared["test_trajectory"], device, filter_small_steps=False)
 
+    condition_mean, condition_std = model.compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
+    model.set_condition_norm_stats(condition_mean, condition_std)
     delta_mean, delta_scale = model.compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = model.compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
+        "condition_mean": condition_mean,
+        "condition_std": condition_std,
         "delta_mean": delta_mean,
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
