@@ -3906,3 +3906,131 @@ So the practical conclusion is:
 - the major improvement came from explicit delta-conditioning
 - `Mach` emphasis helps on top of that
 - but further attempts to force `cl_target` through separate scaling or a separate branch have so far reduced the overall conditioning quality
+
+#### 18.62 Replacing `cl_target` With Relative `cl_error`
+
+After the separate `cl_target` interventions kept failing, the next question was whether the issue was not only the conditioning architecture, but also the **semantic choice of the condition itself**.
+
+The key hypothesis was:
+
+- a step-prediction model may need the **current error to target**
+- more than the raw target value alone
+
+So `cl_target` was replaced with a relative lift-error feature:
+
+- `cl_error_rel = (cl_target - cl_val) / (|cl_target| + eps)`
+
+This keeps the sign and direction of the lift mismatch and also normalizes the magnitude better than an absolute error would.
+
+So instead of telling the model only:
+
+- what lift it should eventually satisfy
+
+the model is now told more directly:
+
+- how far away it currently is from that lift objective
+- and in which direction the next correction should move
+
+This is much more aligned with the logic of `model_b` as an iterative step model.
+
+#### 18.63 Result Of Relative `cl_error`
+
+This turned out to be a very strong result.
+
+The run used:
+
+- cross-attention
+- reduced `mach_cl_min_area`
+- explicit `Mach` emphasis
+- explicit condition deltas
+- and `cl_error_rel` instead of `cl_target`
+
+The global block-level sensitivity became extremely strong:
+
+- `zero_curr`: about `18.37`
+- `zero_next`: about `33.33`
+- `shuffle_curr`: about `0.324`
+- `shuffle_next`: about `0.280`
+
+So unlike the earlier `cl_target`-focused attempts, this is not just a small local improvement.
+
+The model now reacts much more strongly to realistic condition changes again.
+
+The per-condition reading is also very revealing.
+
+`cl_error_rel` becomes a dominant condition:
+
+- `zero_cl_error_rel_curr`: about `14.20`
+- `zero_cl_error_rel_next`: about `33.92`
+
+This is dramatically larger than the corresponding old `cl_target` effects.
+
+`min_area` also becomes much more active:
+
+- `zero_min_area_curr`: about `5.36`
+- `zero_min_area_next`: about `6.25`
+
+`Mach` stays relevant:
+
+- `zero_mach_curr`: about `0.85`
+- `zero_mach_next`: about `2.48`
+
+So the new state-aware setup does not merely trade one useful signal for another.
+
+Instead, it appears to make the whole step-conditioning structure much more informative.
+
+#### 18.64 Clear Comparison: `cl_target` vs `cl_error_rel`
+
+Below is the most important comparison between the earlier best `cl_target`-based delta-conditioned stand and the new `cl_error_rel` stand.
+
+| Metric | `cl_target` stand (`withdelta_machx250`) | `cl_error_rel` stand (`clerrrel_withdelta_machx250`) | Reading |
+|---|---:|---:|---|
+| `zero_curr` | about `1.37` | about `18.37` | Current-state conditioning becomes far stronger |
+| `zero_next` | about `0.86` | about `33.33` | Next-state conditioning becomes far stronger |
+| `shuffle_curr` | about `0.20` | about `0.324` | Practical sensitivity to realistic current-condition changes improves |
+| `shuffle_next` | about `0.15` | about `0.280` | Practical sensitivity to realistic next-condition changes improves |
+| `zero_mach_curr` | about `1.06` | about `0.85` | `Mach` remains relevant, slightly lower on current side |
+| `zero_mach_next` | about `1.01` | about `2.48` | `Mach` becomes stronger on next side |
+| `zero_cl_* / zero_cl_error_rel_*` current | about `0.047` for `cl_target` | about `14.20` for `cl_error_rel` | Huge gain from state-aware lift-error condition |
+| `zero_cl_* / zero_cl_error_rel_*` next | about `0.062` for `cl_target` | about `33.92` for `cl_error_rel` | Huge gain from state-aware lift-error condition |
+| `zero_min_area_curr` | about `0.111` | about `5.36` | `min_area` becomes much more visible |
+| `zero_min_area_next` | about `0.060` | about `6.25` | `min_area` becomes much more visible |
+
+The key conclusion from this table is simple:
+
+- replacing raw `cl_target` with relative `cl_error` is much more useful for a step model
+
+#### 18.65 Interpretation
+
+This result strongly suggests that one of the main earlier weaknesses was **not only architectural**.
+
+It was also conceptual:
+
+- `cl_target` alone did not tell the model enough about the current optimization state
+
+The new `cl_error_rel` condition is much more informative because it tells the model:
+
+- how far the current design is from the requested lift target
+- whether it needs to move upward or downward in lift
+- how large the correction should roughly be
+
+That is exactly the kind of information an iterative optimizer-like model should use.
+
+So the practical lesson is:
+
+- state-aware error conditions can be substantially better than raw target conditions
+
+#### 18.66 Updated Best Configuration
+
+The current strongest configuration should now be updated again to:
+
+- cross-attention
+- reduced `mach_cl_min_area`
+- `cl_error_rel` instead of `cl_target`
+- explicit `Mach` emphasis
+- explicit condition deltas
+- no extra `cl_target` branch
+- no extra `cl_target` scalar boost
+- no extra `delta_cl_target` scalar boost
+
+At this stage, this is the clearest positive result for global conditioning in `model_b`.

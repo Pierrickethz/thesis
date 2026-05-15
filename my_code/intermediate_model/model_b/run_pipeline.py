@@ -2,7 +2,7 @@ from pathlib import Path
 
 LOAD_AE = True
 LOAD_DDM = True
-CONDITION_PRESET = "full"
+CONDITION_PRESET = "mach_cl_min_area_progress"
 
 try:
     if __package__:

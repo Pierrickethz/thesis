@@ -68,12 +68,25 @@ def _conditions_for_rows(df_split, row_indices, area_by_case):
     cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
     cl_val = rows["cl_val"].to_numpy(dtype=np.float32)
     cl_error_rel = (cl_target - cl_val) / (np.abs(cl_target) + 1e-6)
+    progress = np.zeros(len(rows), dtype=np.float32)
+    for case_num in rows["case_num"].astype(int).unique():
+        case_mask = rows["case_num"].to_numpy(dtype=np.int64) == int(case_num)
+        case_rows_full = df_split.loc[df_split["case_num"] == int(case_num)]
+        slice_vals = case_rows_full["slice_num"].to_numpy(dtype=np.float32)
+        if len(slice_vals) == 0:
+            continue
+        slice_min = float(np.min(slice_vals))
+        slice_max = float(np.max(slice_vals))
+        denom = max(slice_max - slice_min, 1e-6)
+        progress_case = (rows.loc[case_mask, "slice_num"].to_numpy(dtype=np.float32) - slice_min) / denom
+        progress[case_mask] = np.clip(progress_case, 0.0, 1.0)
     return np.column_stack(
         [
             rows["mach"].to_numpy(dtype=np.float32),
             rows["reynolds"].to_numpy(dtype=np.float32),
             cl_error_rel.astype(np.float32),
             min_area.astype(np.float32),
+            progress.astype(np.float32),
         ]
     ).astype(np.float32)
 

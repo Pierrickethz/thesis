@@ -88,12 +88,13 @@ DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 32
 DDM_BATCH_TEST = 32
 
-CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_error_rel", "min_area"]
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_error_rel", "min_area", "progress"]
 CONDITION_PRESET = "full"
 CONDITION_PRESETS = {
-    "full": ["mach", "reynolds", "cl_error_rel", "min_area"],
+    "full": ["mach", "reynolds", "cl_error_rel", "min_area", "progress"],
     "mach_cl": ["mach", "cl_error_rel"],
     "mach_cl_min_area": ["mach", "cl_error_rel", "min_area"],
+    "mach_cl_min_area_progress": ["mach", "cl_error_rel", "min_area", "progress"],
 }
 MACH_CONDITION_SCALE = 2.5
 CL_TARGET_CONDITION_SCALE = 1.0
