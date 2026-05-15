@@ -4034,3 +4034,142 @@ The current strongest configuration should now be updated again to:
 - no extra `delta_cl_target` scalar boost
 
 At this stage, this is the clearest positive result for global conditioning in `model_b`.
+
+#### 18.67 Adding `progress` As A Condition
+
+The next state-aware condition added on top of the strong `cl_error_rel` configuration was:
+
+- `progress`
+
+This was intended to tell the model **where it currently is in the optimization trajectory**.
+
+For each case, `progress` is computed from the slice index as a normalized value:
+
+- `progress = (slice_num - slice_min) / (slice_max - slice_min + eps)`
+
+So the value is approximately:
+
+- near `0` at the beginning of the trajectory
+- near `1` at the end of the trajectory
+
+This is highly informative for a step model, because early and late optimization steps behave very differently:
+
+- early steps are often larger and more global
+- later steps are smaller and more constraint-sensitive
+
+So `progress` gives the model direct information about:
+
+- whether it should make a large move
+- or whether it is already in a late fine-tuning regime
+
+That is why `progress` is a very natural optimizer-state feature for `model_b`.
+
+#### 18.68 Result Of Adding `progress`
+
+The `progress`-augmented run again produced a very strong conditioning response overall.
+
+The most important global values were:
+
+- `zero_curr`: about `6422`
+- `zero_next`: about `29366`
+- `shuffle_curr`: about `10960`
+- `shuffle_next`: about `1492`
+
+These numbers are enormous, which means that the model relies very heavily on the condition state when `progress` is included.
+
+However, the internal balance between conditions changed strongly.
+
+`progress` itself became extremely dominant:
+
+- `zero_progress_curr`: about `6822`
+- `zero_progress_next`: about `30863`
+- `shuffle_progress_curr`: about `10766`
+- `shuffle_progress_next`: about `1533`
+
+So `progress` clearly carries a huge amount of useful signal.
+
+At the same time, the direct influence of `cl_error_rel` became much smaller than in the previous `cl_error_rel`-only best stand:
+
+- `zero_cl_error_rel_curr`: about `0.013`
+- `zero_cl_error_rel_next`: about `0.032`
+- `shuffle_cl_error_rel_curr`: about `0.0029`
+- `shuffle_cl_error_rel_next`: about `0.000009`
+
+This does **not** necessarily mean that the full model became worse.
+
+It means more precisely:
+
+- once `progress` is available, the model appears to rely on it much more strongly than on `cl_error_rel`
+
+So `cl_error_rel` was not fully “bad” or “useless”.
+
+It was rather **partially overshadowed** by a stronger optimizer-state condition.
+
+#### 18.69 Important Interpretation: Is `cl_error_rel` Worse Under `progress`?
+
+The answer is:
+
+- yes, **as an individually used condition**, `cl_error_rel` becomes much weaker once `progress` is added
+- but no, this does **not automatically mean the total model is worse**
+
+This distinction matters.
+
+The condition-sensitivity analysis tells us:
+
+- which condition the model currently leans on most strongly
+
+It does not by itself prove:
+
+- which full rollout model gives the best final geometry
+
+So the correct interpretation is:
+
+- `progress` is so informative that it takes over much of the guidance role
+- `cl_error_rel` remains present, but is no longer the dominant state feature
+
+This can still be acceptable if the final rollouts and generation quality benefit from it.
+
+Therefore, it is reasonable to keep this configuration for now as another main candidate, even though the isolated `cl_error_rel` sensitivity is lower.
+
+#### 18.70 Clear Comparison: `cl_error_rel` vs `cl_error_rel + progress`
+
+| Metric | `cl_error_rel` stand | `cl_error_rel + progress` stand | Reading |
+|---|---:|---:|---|
+| `zero_curr` | about `18.37` | about `6422` | Overall current-state dependence becomes much stronger |
+| `zero_next` | about `33.33` | about `29366` | Overall next-state dependence becomes much stronger |
+| `shuffle_curr` | about `0.324` | about `10960` | Practical shuffled-condition response becomes massively larger |
+| `shuffle_next` | about `0.280` | about `1492` | Practical shuffled-condition response becomes massively larger |
+| `zero_cl_error_rel_curr` | about `14.20` | about `0.013` | `cl_error_rel` loses dominance once `progress` is present |
+| `zero_cl_error_rel_next` | about `33.92` | about `0.032` | Same effect on next side |
+| `shuffle_cl_error_rel_curr` | about `0.024` | about `0.0029` | Realistic dependence on `cl_error_rel` weakens |
+| `shuffle_cl_error_rel_next` | about `0.012` | about `0.000009` | Realistic dependence on next-side `cl_error_rel` weakens strongly |
+| `zero_progress_curr` | not present | about `6822` | `progress` becomes a major state signal |
+| `zero_progress_next` | not present | about `30863` | next-side progress is especially dominant |
+
+The main lesson from this table is:
+
+- adding `progress` does not merely increase total condition usage
+- it also changes **which condition the model trusts most**
+
+#### 18.71 Updated Practical Reading
+
+At this stage there are now two very strong state-aware candidates:
+
+1. `cl_error_rel` without `progress`
+2. `cl_error_rel` with `progress`
+
+The first is:
+
+- more directly lift-error-driven
+
+The second is:
+
+- much more strongly optimizer-state-driven
+
+So the decision between them should not be based only on the isolated condition-sensitivity values of `cl_error_rel`.
+
+It should also depend on:
+
+- rollout behavior
+- plot quality
+- and whether the project wants stronger physical error guidance or stronger trajectory-state guidance

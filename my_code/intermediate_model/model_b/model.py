@@ -87,6 +87,16 @@ DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 32
 DDM_BATCH_TEST = 32
+DDM_DECODED_THICKNESS_WEIGHT = 0.06
+DDM_DECODED_THICKNESS_LE_WEIGHT = 2.0
+DDM_DECODED_THICKNESS_LE_X = 0.35
+DDM_DECODED_FRONT_CONTOUR_WEIGHT = 0.04
+DDM_DECODED_FRONT_CONTOUR_X = 0.30
+DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
+DDM_COND_GEOM_CL_GAIN = 1.0
+DDM_COND_GEOM_AREA_GAIN = 0.6
+DDM_COND_GEOM_PROGRESS_GAIN = 0.8
+DDM_COND_GEOM_T_MAX_FRAC = 0.15
 
 CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_error_rel", "min_area", "progress"]
 CONDITION_PRESET = "full"
@@ -155,6 +165,8 @@ def _variant_suffix() -> str:
         parts.append("clerrrel")
     if USE_CONDITION_DELTAS:
         parts.append("withdelta")
+    if DDM_DECODED_THICKNESS_WEIGHT > 0.0 or DDM_DECODED_FRONT_CONTOUR_WEIGHT > 0.0:
+        parts.append("geomloss")
     if USE_CL_TARGET_SPECIAL_BRANCH:
         parts.append("clbranch")
     if abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
@@ -331,6 +343,21 @@ def build_condition_tensor(curr_np: np.ndarray, next_np: np.ndarray) -> np.ndarr
     return np.concatenate([curr_arr, next_arr], axis=1).astype(np.float32)
 
 
+def denormalize_conditions(c_norm_np: np.ndarray) -> np.ndarray:
+    if CONDITION_NORM_MEAN is None or CONDITION_NORM_STD is None:
+        raise RuntimeError("Condition normalization stats are not set. Call set_condition_norm_stats(...) first.")
+    c_arr = np.asarray(c_norm_np, dtype=np.float32).copy()
+    if "mach" in ACTIVE_CONDITION_NAMES and abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
+        mach_idx = ACTIVE_CONDITION_NAMES.index("mach")
+        c_arr[:, mach_idx] /= float(MACH_CONDITION_SCALE)
+    if "cl_error_rel" in ACTIVE_CONDITION_NAMES and abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
+        cl_idx = ACTIVE_CONDITION_NAMES.index("cl_error_rel")
+        c_arr[:, cl_idx] /= float(CL_TARGET_CONDITION_SCALE)
+    mean_sel = np.asarray(CONDITION_NORM_MEAN, dtype=np.float32).reshape(1, -1)
+    std_sel = np.asarray(CONDITION_NORM_STD, dtype=np.float32).reshape(1, -1)
+    return c_arr * std_sel + mean_sel
+
+
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
     alpha_all = np.concatenate(
         [
@@ -485,6 +512,88 @@ def decode_latents(bae_model, z_np: np.ndarray, device: str, batch_size: int = 5
                 bae_model.change_auto_batch(old_auto_batch)
     return np.concatenate(decoded, axis=0).astype(np.float32)
 
+
+def decode_latents_tensor(bae_model, z_tensor: torch.Tensor) -> torch.Tensor:
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    try:
+        xy, _, _ = bae_model.decode_z(z_tensor, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+    return xy
+
+
+def _condition_geometry_weights(c_curr_norm: torch.Tensor, c_next_norm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    curr_raw = torch.from_numpy(denormalize_conditions(c_curr_norm.detach().cpu().numpy())).to(c_curr_norm.device).float()
+    next_raw = torch.from_numpy(denormalize_conditions(c_next_norm.detach().cpu().numpy())).to(c_next_norm.device).float()
+
+    if "cl_error_rel" in ACTIVE_CONDITION_NAMES:
+        cl_idx = ACTIVE_CONDITION_NAMES.index("cl_error_rel")
+        cl_mag = torch.maximum(torch.abs(curr_raw[:, cl_idx]), torch.abs(next_raw[:, cl_idx]))
+    else:
+        cl_mag = torch.zeros(c_curr_norm.shape[0], device=c_curr_norm.device)
+
+    if "min_area" in ACTIVE_CONDITION_NAMES:
+        area_idx = ACTIVE_CONDITION_NAMES.index("min_area")
+        area_state = torch.sigmoid(torch.maximum(c_curr_norm[:, area_idx], c_next_norm[:, area_idx]))
+    else:
+        area_state = torch.zeros(c_curr_norm.shape[0], device=c_curr_norm.device)
+
+    if "progress" in ACTIVE_CONDITION_NAMES:
+        prog_idx = ACTIVE_CONDITION_NAMES.index("progress")
+        progress_state = torch.clamp(torch.maximum(curr_raw[:, prog_idx], next_raw[:, prog_idx]), 0.0, 1.0)
+    else:
+        progress_state = torch.zeros(c_curr_norm.shape[0], device=c_curr_norm.device)
+
+    thickness_weight = 1.0 + DDM_COND_GEOM_AREA_GAIN * area_state + DDM_COND_GEOM_PROGRESS_GAIN * progress_state
+    front_weight = 1.0 + DDM_COND_GEOM_CL_GAIN * cl_mag + 0.5 * DDM_COND_GEOM_PROGRESS_GAIN * progress_state
+    return thickness_weight, front_weight
+
+
+def compute_condition_aware_geometry_losses(
+    bae_model,
+    z_curr: torch.Tensor,
+    z_next: torch.Tensor,
+    delta_pred_norm: torch.Tensor,
+    delta_mean: torch.Tensor,
+    delta_scale: torch.Tensor,
+    c_curr_norm: torch.Tensor,
+    c_next_norm: torch.Tensor,
+    t: torch.Tensor,
+    sampler_T: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    geom_mask = (t < float(DDM_COND_GEOM_T_MAX_FRAC) * float(sampler_T)).float()
+    active = torch.clamp(geom_mask.sum(), min=1.0)
+
+    z_pred = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean, delta_scale)
+    pred_xy = decode_latents_tensor(bae_model, z_pred)
+    true_xy = decode_latents_tensor(bae_model, z_next)
+
+    y_pred = pred_xy[:, 1, :]
+    y_true = true_xy[:, 1, :]
+    thickness_pred = y_pred - torch.flip(y_pred, dims=[1])
+    thickness_true = y_true - torch.flip(y_true, dims=[1])
+    x_mid = 0.5 * (pred_xy[:, 0, :] + torch.flip(pred_xy[:, 0, :], dims=[1]))
+    lead_mask = (x_mid <= DDM_DECODED_THICKNESS_LE_X).float()
+    point_weights = 1.0 + (DDM_DECODED_THICKNESS_LE_WEIGHT - 1.0) * lead_mask
+    thickness_diff = F.huber_loss(thickness_pred, thickness_true, delta=0.01, reduction="none")
+    thickness_per_sample = (thickness_diff * point_weights).mean(dim=1)
+
+    front_mask = (true_xy[:, 0, :] <= DDM_DECODED_FRONT_CONTOUR_X).float()
+    target_y = true_xy[:, 1, :]
+    y_mid = 0.5 * (target_y.max(dim=1, keepdim=True).values + target_y.min(dim=1, keepdim=True).values)
+    lower_mask = (target_y <= y_mid).float()
+    front_point_weights = front_mask * (1.0 + (DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT - 1.0) * lower_mask)
+    front_diff = F.huber_loss(pred_xy, true_xy, delta=0.02, reduction="none").mean(dim=1)
+    front_per_sample = (front_diff * front_point_weights).sum(dim=1) / torch.clamp(front_point_weights.sum(dim=1), min=1.0)
+
+    thickness_weight, front_weight = _condition_geometry_weights(c_curr_norm, c_next_norm)
+    thickness_loss = (thickness_per_sample * thickness_weight * geom_mask).sum() / active
+    front_loss = (front_per_sample * front_weight * geom_mask).sum() / active
+    return thickness_loss, front_loss
+
 #encode the Airfoils into bezier latent space and build the training pairs.
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
     z_curr = encode_airfoils(bae_model, trajectory["pair_curr_airfoils_np"], device=device, batch_size=batch_size)
@@ -515,7 +624,7 @@ def resolve_loader_batch_size(mode, n_items: int) -> int:
     return max(1, min(int(BATCH_SIZE), max(1, int(n_items))))
 
 
-def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
+def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
 
     ensure_dir(DDM_CHECKPOINT_DIR)
 
@@ -541,10 +650,14 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
         "train_noise": [],
         "train_alpha": [],
         "train_delta_recon": [],
+        "train_decoded_thickness": [],
+        "train_decoded_front": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
         "val_delta_recon": [],
+        "val_decoded_thickness": [],
+        "val_decoded_front": [],
     }
 
     #inizialize Adam Optimizer
@@ -557,7 +670,7 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
 
     def run_epoch(loader, training: bool):
         unet.train(training)
-        totals = np.zeros(4, dtype=np.float64)
+        totals = np.zeros(6, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -587,7 +700,28 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
                 delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
                 loss_delta_recon = F.mse_loss(delta_pred, delta)
-                total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
+                loss_decoded_thickness = torch.tensor(0.0, device=device)
+                loss_decoded_front = torch.tensor(0.0, device=device)
+                if DDM_DECODED_THICKNESS_WEIGHT > 0.0 or DDM_DECODED_FRONT_CONTOUR_WEIGHT > 0.0:
+                    loss_decoded_thickness, loss_decoded_front = compute_condition_aware_geometry_losses(
+                        bae_model=bae_model,
+                        z_curr=z_curr,
+                        z_next=z_next,
+                        delta_pred_norm=delta_pred,
+                        delta_mean=delta_mean,
+                        delta_scale=delta_scale,
+                        c_curr_norm=c_curr.to(device).float(),
+                        c_next_norm=c_next.to(device).float(),
+                        t=t,
+                        sampler_T=sampler.T,
+                    )
+                total = (
+                    loss_noise
+                    + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
+                    + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
+                    + DDM_DECODED_THICKNESS_WEIGHT * loss_decoded_thickness
+                    + DDM_DECODED_FRONT_CONTOUR_WEIGHT * loss_decoded_front
+                )
 
                 if training:
                     #adjust weights and backpropagate
@@ -597,7 +731,14 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
                     opt.step()
 
                 totals += np.asarray(
-                    [total.item(), loss_noise.item(), loss_alpha.item(), loss_delta_recon.item()],
+                    [
+                        total.item(),
+                        loss_noise.item(),
+                        loss_alpha.item(),
+                        loss_delta_recon.item(),
+                        loss_decoded_thickness.item(),
+                        loss_decoded_front.item(),
+                    ],
                     dtype=np.float64,
                 ) * bs
                 n_items += bs
@@ -610,13 +751,14 @@ def train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, devic
         val_vals = run_epoch(val_loader, training=False)
         #store the history
         history["epoch"].append(epoch)
-        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon"), train_vals):
+        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_decoded_thickness", "train_decoded_front"), train_vals):
             history[key].append(float(value))
-        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon"), val_vals):
+        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_decoded_thickness", "val_decoded_front"), val_vals):
             history[key].append(float(value))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
-            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, delta={val_vals[3]:.2e}"
+            f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, delta={val_vals[3]:.2e}, "
+            f"thk={val_vals[4]:.2e}, front={val_vals[5]:.2e}"
         )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
@@ -931,7 +1073,7 @@ def main(prepared):
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
 
     #Train the DDM or load from checkpoint if exists
-    unet, history, loaded_ddm = train_or_load_ddm(unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
+    unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir, ensure_dir)
 
     #evaluate the DDM by rolling out the test trajectories with stepwise delta prediction and additive application.
@@ -974,6 +1116,18 @@ def main(prepared):
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "use_condition_deltas": bool(USE_CONDITION_DELTAS),
+            "decoded_geometry_loss": {
+                "decoded_thickness_weight": DDM_DECODED_THICKNESS_WEIGHT,
+                "decoded_thickness_le_weight": DDM_DECODED_THICKNESS_LE_WEIGHT,
+                "decoded_thickness_le_x": DDM_DECODED_THICKNESS_LE_X,
+                "decoded_front_contour_weight": DDM_DECODED_FRONT_CONTOUR_WEIGHT,
+                "decoded_front_contour_x": DDM_DECODED_FRONT_CONTOUR_X,
+                "decoded_front_contour_lower_weight": DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT,
+                "condition_cl_gain": DDM_COND_GEOM_CL_GAIN,
+                "condition_area_gain": DDM_COND_GEOM_AREA_GAIN,
+                "condition_progress_gain": DDM_COND_GEOM_PROGRESS_GAIN,
+                "condition_geom_t_max_frac": DDM_COND_GEOM_T_MAX_FRAC,
+            },
             "ae_checkpoint": str(AE_STATE_PATH),
             "ddm_checkpoint": str(DDM_STATE_PATH),
             "ae_stats": ae_stats,
