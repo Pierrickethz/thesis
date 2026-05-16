@@ -4298,3 +4298,97 @@ but:
 - inspect condition-aware geometry/debug outputs
 
 This should make the next iteration cycle much more interpretable.
+
+#### 18.77 Testing Initial-Only Boundary Conditions In `model_b`
+
+After the progress- and `cl_error_rel`-conditioned `model_b` had become much more state-aware, one further conditioning hypothesis was tested:
+
+- maybe the most important aerodynamic boundary conditions are actually fixed at the **initial case state**
+- and should therefore be held constant over the whole rollout
+
+This idea came from the observation that the optimization setup may define its true boundary conditions already at the start of each case.
+
+So a dedicated `initcond` variant of `model_b` was created.
+
+In this variant:
+
+- `mach`
+- `reynolds`
+- `cl_error_rel`
+- `min_area`
+
+are always taken from the **initial row of the case**
+
+while:
+
+- `progress`
+
+remains slice-dependent and still tells the model where it is along the trajectory.
+
+So the interpretation becomes:
+
+- fixed case-level boundary conditions
+- plus dynamic optimizer progress
+
+#### 18.78 Result Of Initial-Only Conditions In `model_b`
+
+The result was overall negative for full rollout quality.
+
+Compared with the previous best rollout-conditioned state-aware setup, the `initcond` rollout became worse on the main geometry metrics:
+
+| Metric | previous state-aware `model_b` | `initcond` `model_b` | Reading |
+|---|---:|---:|---|
+| `xy_mse` | `1.286905e-04` | `1.904791e-04` | Clear degradation |
+| `xy_mae` | `0.00838` | `0.01013` | Worse |
+| `xy_rmse` | `0.01134` | `0.01380` | Worse |
+| `shape_mse` | `0.00147` | `0.00158` | Slightly worse |
+| `shape_mae` | `0.02781` | `0.02873` | Worse |
+| `latent_mse` | `0.05151` | `0.05592` | Worse |
+| `point_error_mean_l2` | `0.01333` | `0.01608` | Worse |
+| `middle_band_point_error_mean_l2` | `0.01492` | `0.01854` | Worse |
+
+The aerodynamic `alpha` side was mixed:
+
+| Metric | previous state-aware `model_b` | `initcond` `model_b` | Reading |
+|---|---:|---:|---|
+| `aoa_mae` | `1.268` | `1.229` | Slightly better |
+| `aoa_rmse` | `1.588` | `1.559` | Slightly better |
+| `aoa_corr` | `0.144` | `0.183` | Slightly better |
+| `aoa_bias` | `-0.068` | `-0.454` | Much worse calibration |
+
+So the model became slightly more consistent in a weak statistical sense for `alpha`, but at the same time:
+
+- the geometry quality degraded
+- and the `alpha` prediction became much more biased
+
+#### 18.79 Interpretation Of The `initcond` Result
+
+This means that the full rollout version of `model_b` apparently still benefits from **ongoing state-dependent conditions**, not only from fixed case-level boundary information.
+
+So even if the optimization problem itself is defined by boundary conditions at the start of a case, the rollout model still seems to need:
+
+- the current state-relative condition information
+- not only the initial boundary description
+
+This makes sense for `model_b` because it is not only a one-step local transition model.
+
+It is a multi-step rollout model, and in that setting the current optimizer state appears to matter more strongly for geometric correction.
+
+The practical conclusion is therefore:
+
+- the `initcond` test is a documented negative experiment for `model_b`
+- it should **not** replace the previous state-aware conditioning setup
+
+#### 18.80 Practical Decision After The `initcond` Test
+
+From this point:
+
+- `model_b` should stay on the previous state-aware conditioning logic
+- the initial-only boundary-condition idea remains more plausible as a separate experiment for `model_b_onestep`
+
+So the current interpretation is:
+
+- `model_b_onestep`: `initial boundary conditions + progress` may still be reasonable to test
+- `model_b`: the rollout model should keep dynamic state-aware conditions
+
+Therefore the `initcond` `model_b` run is retained only as a negative reference, not as the new main line.

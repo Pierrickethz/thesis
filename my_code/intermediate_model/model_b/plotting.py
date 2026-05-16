@@ -76,10 +76,10 @@ def plot_model_b_loss_history(history, plot_dir: Path, ensure_dir_fn, title: str
     plt.close(fig)
 
 
-def _sample_delta_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device):
+def _sample_delta_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, delta_init=None, alpha_init=None):
     requested = {int(s) for s in requested_steps}
-    delta = torch.randn_like(z_curr)
-    alpha = torch.randn(z_curr.shape[0], 1, device=device)
+    delta = torch.randn_like(z_curr) if delta_init is None else delta_init.clone()
+    alpha = torch.randn(z_curr.shape[0], 1, device=device) if alpha_init is None else alpha_init.clone()
     snapshots = {}
     with torch.no_grad():
         for i in range(sampler.T - 1, -1, -1):
@@ -114,6 +114,8 @@ def plot_model_b_step_chain(
     normalize_delta_fn,
     denormalize_delta_fn,
     decode_latents_fn,
+    warm_start_head,
+    predict_warm_start_initial_state_fn,
     renorm_airfoil_fn,
     step_compression: int,
     filename: str = "bezier_model_b_step_chain.png",
@@ -166,7 +168,12 @@ def plot_model_b_step_chain(
             t_i = min(max(int(t_value), 0), sampler.T - 1)
             t = torch.tensor([t_i], device=device, dtype=torch.long)
             with torch.no_grad():
-                noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t, device=device)
+                noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
+                    delta_true_norm,
+                    t,
+                    device=device,
+                    noise_std=sampler.noise_std_x,
+                )
                 noisy_latent = z_curr + denormalize_delta_fn(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
             noisy_xy = decode_latents_fn(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
             forward_items.append(
@@ -174,6 +181,13 @@ def plot_model_b_step_chain(
             )
 
         with torch.no_grad():
+            delta_init, alpha_init = predict_warm_start_initial_state_fn(
+                warm_start_head=warm_start_head,
+                z_curr=z_curr,
+                c=c,
+                sampler=sampler,
+                rng=None,
+            )
             delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
                 unet=unet,
                 sampler=sampler,
@@ -181,6 +195,8 @@ def plot_model_b_step_chain(
                 z_curr=z_curr,
                 requested_steps=backward_steps,
                 device=device,
+                delta_init=delta_init,
+                alpha_init=alpha_init,
             )
             z_generated = z_curr + denormalize_delta_fn(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
 

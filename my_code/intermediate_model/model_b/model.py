@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
@@ -97,6 +98,9 @@ DDM_COND_GEOM_CL_GAIN = 1.0
 DDM_COND_GEOM_AREA_GAIN = 0.6
 DDM_COND_GEOM_PROGRESS_GAIN = 0.8
 DDM_COND_GEOM_T_MAX_FRAC = 0.15
+WARM_START_ENABLE = True
+WARM_START_HIDDEN_DIM = 512
+WARM_START_LOSS_WEIGHT = 0.25
 
 CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_error_rel", "min_area", "progress"]
 CONDITION_PRESET = "full"
@@ -170,6 +174,8 @@ def _variant_suffix() -> str:
         parts.append("withdelta")
     if DDM_DECODED_THICKNESS_WEIGHT > 0.0 or DDM_DECODED_FRONT_CONTOUR_WEIGHT > 0.0:
         parts.append("geomloss")
+    if WARM_START_ENABLE:
+        parts.append("warmstart")
     if USE_CL_TARGET_SPECIAL_BRANCH:
         parts.append("clbranch")
     if abs(float(MACH_CONDITION_SCALE) - 1.0) > 1e-8:
@@ -243,6 +249,29 @@ class BezierStepLatentDataset(Dataset):
             torch.from_numpy(self.alpha_curr[idx].copy()),
             torch.from_numpy(self.alpha_next[idx].copy()),
         )
+
+
+class WarmStartDeltaPredictor(nn.Module):
+    def __init__(self, latent_shape, condition_dim: int, hidden_dim: int = 512):
+        super().__init__()
+        self.latent_shape = tuple(int(v) for v in latent_shape)
+        latent_flat_dim = int(np.prod(self.latent_shape))
+        in_dim = latent_flat_dim + int(condition_dim)
+        self.backbone = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+        )
+        self.delta_head = nn.Linear(hidden_dim, latent_flat_dim)
+        self.alpha_head = nn.Linear(hidden_dim, 1)
+
+    def forward(self, z_curr: torch.Tensor, c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = torch.cat([z_curr.flatten(1), c.flatten(1)], dim=1)
+        h = self.backbone(x)
+        delta = torch.tanh(self.delta_head(h)).view(z_curr.shape[0], *self.latent_shape)
+        alpha = torch.tanh(self.alpha_head(h))
+        return delta, alpha
 
 
 def set_seed(seed: int) -> None:
@@ -408,6 +437,23 @@ def base_loss(pred, target):
     if DDM_LOSS_TYPE == "huber":
         return F.huber_loss(pred, target, delta=DDM_HUBER_DELTA)
     return F.mse_loss(pred, target)
+
+
+def predict_warm_start_initial_state(
+    warm_start_head,
+    z_curr: torch.Tensor,
+    c: torch.Tensor,
+    sampler,
+    rng: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if warm_start_head is None or (not WARM_START_ENABLE):
+        delta_init = torch.zeros_like(z_curr)
+        alpha_init = torch.zeros((z_curr.shape[0], 1), device=z_curr.device, dtype=z_curr.dtype)
+    else:
+        delta_init, alpha_init = warm_start_head(z_curr, c)
+    delta_start = torch.clamp(delta_init + sampler.noise_std_x * torch.randn(z_curr.shape, generator=rng, device=z_curr.device), -1.0, 1.0)
+    alpha_start = torch.clamp(alpha_init + sampler.noise_std_alpha * torch.randn((z_curr.shape[0], 1), generator=rng, device=z_curr.device), -1.0, 1.0)
+    return delta_start, alpha_start
 
 
 def build_ae(device: str):
@@ -629,7 +675,7 @@ def resolve_loader_batch_size(mode, n_items: int) -> int:
     return max(1, min(int(BATCH_SIZE), max(1, int(n_items))))
 
 
-def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
+def train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
 
     ensure_dir(DDM_CHECKPOINT_DIR)
 
@@ -637,7 +683,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
         print(f"Loading Bezier Model B DDM checkpoint: {DDM_STATE_PATH}")
         try:
-            unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
+            state_obj = torch.load(DDM_STATE_PATH, map_location=device)
+            if isinstance(state_obj, dict) and "unet" in state_obj:
+                unet.load_state_dict(state_obj["unet"])
+                if warm_start_head is not None and "warm_start_head" in state_obj:
+                    warm_start_head.load_state_dict(state_obj["warm_start_head"])
+            else:
+                unet.load_state_dict(state_obj)
             stats = torch.load(DDM_STATS_PATH, map_location=device)
             return unet, stats.get("history", {"train_total": [], "val_total": []}), True
         except RuntimeError as exc:
@@ -655,18 +707,23 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_noise": [],
         "train_alpha": [],
         "train_delta_recon": [],
+        "train_warmstart": [],
         "train_decoded_thickness": [],
         "train_decoded_front": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
         "val_delta_recon": [],
+        "val_warmstart": [],
         "val_decoded_thickness": [],
         "val_decoded_front": [],
     }
 
     #inizialize Adam Optimizer
-    opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR) 
+    opt_params = list(unet.parameters())
+    if warm_start_head is not None:
+        opt_params += list(warm_start_head.parameters())
+    opt = torch.optim.Adam(opt_params, lr=DDM_LR) 
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -675,7 +732,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     def run_epoch(loader, training: bool):
         unet.train(training)
-        totals = np.zeros(6, dtype=np.float64)
+        if warm_start_head is not None:
+            warm_start_head.train(training)
+        totals = np.zeros(7, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -694,6 +753,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
                 #true normalized delta
                 delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
+                loss_warmstart = torch.tensor(0.0, device=device)
+                if warm_start_head is not None and WARM_START_ENABLE:
+                    delta_init_pred, alpha_init_pred = warm_start_head(z_curr, c)
+                    loss_warmstart = F.mse_loss(delta_init_pred, delta) + F.mse_loss(alpha_init_pred, alpha_next_norm)
                 bs = z_curr.shape[0]
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 #froward pass
@@ -734,6 +797,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     loss_noise
                     + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                     + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
+                    + WARM_START_LOSS_WEIGHT * loss_warmstart
                     + DDM_DECODED_THICKNESS_WEIGHT * loss_decoded_thickness
                     + DDM_DECODED_FRONT_CONTOUR_WEIGHT * loss_decoded_front
                 )
@@ -751,6 +815,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         loss_noise.item(),
                         loss_alpha.item(),
                         loss_delta_recon.item(),
+                        loss_warmstart.item(),
                         loss_decoded_thickness.item(),
                         loss_decoded_front.item(),
                     ],
@@ -766,23 +831,29 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         val_vals = run_epoch(val_loader, training=False)
         #store the history
         history["epoch"].append(epoch)
-        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_decoded_thickness", "train_decoded_front"), train_vals):
+        for key, value in zip(("train_total", "train_noise", "train_alpha", "train_delta_recon", "train_warmstart", "train_decoded_thickness", "train_decoded_front"), train_vals):
             history[key].append(float(value))
-        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_decoded_thickness", "val_decoded_front"), val_vals):
+        for key, value in zip(("val_total", "val_noise", "val_alpha", "val_delta_recon", "val_warmstart", "val_decoded_thickness", "val_decoded_front"), val_vals):
             history[key].append(float(value))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, delta={val_vals[3]:.2e}, "
-            f"thk={val_vals[4]:.2e}, front={val_vals[5]:.2e}"
+            f"warm={val_vals[4]:.2e}, thk={val_vals[5]:.2e}, front={val_vals[6]:.2e}"
         )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
-    torch.save(unet.state_dict(), DDM_STATE_PATH)
+    torch.save(
+        {
+            "unet": unet.state_dict(),
+            "warm_start_head": warm_start_head.state_dict() if warm_start_head is not None else None,
+        },
+        DDM_STATE_PATH,
+    )
     torch.save({"history": history}, DDM_STATS_PATH)
     return unet, history, False
 
 
-def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str, seed: int = 42):
+def rollout_cases(bae_model, unet, warm_start_head, sampler, trajectory, norm_stats, device: str, seed: int = 42):
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
@@ -799,6 +870,8 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
 
     unet.eval()
+    if warm_start_head is not None:
+        warm_start_head.eval()
     with torch.no_grad():
         for step_idx in range(max_steps):
             active_idx = np.nonzero(n_steps_per_case > step_idx)[0]
@@ -821,8 +894,13 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             c = torch.from_numpy(build_condition_tensor(c_curr_batch, c_next_batch)).to(device).float()
-            noise_delta = sampler.noise_std_x * torch.randn(z_active.shape, generator=rng, device=device)
-            alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
+            noise_delta, alpha_noise = predict_warm_start_initial_state(
+                warm_start_head=warm_start_head,
+                z_curr=z_active,
+                c=c,
+                sampler=sampler,
+                rng=rng,
+            )
             #give prediction on geometry and alpha
             delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
             delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
@@ -939,8 +1017,8 @@ def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> 
     }
 
 
-def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
-    gen_xy, gen_latents, gen_alpha, n_steps_per_case = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED)
+def evaluate_generation(bae_model, unet, warm_start_head, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
+    gen_xy, gen_latents, gen_alpha, n_steps_per_case = rollout_cases(bae_model, unet, warm_start_head, sampler, trajectory, norm_stats, device=device, seed=SEED)
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
     init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
     target_latents = encode_airfoils(bae_model, target_xy, device=device)
@@ -1147,14 +1225,19 @@ def main(prepared):
 
     #initialize the UNET and Sampler 
     unet = UNET(**UNET_CFG).to(device)
+    warm_start_head = WarmStartDeltaPredictor(
+        latent_shape=train_split["z_curr"].shape[1:],
+        condition_dim=UNET_CFG["c_dim"],
+        hidden_dim=WARM_START_HIDDEN_DIM,
+    ).to(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
 
     #Train the DDM or load from checkpoint if exists
-    unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
+    unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir, ensure_dir)
 
     #evaluate the DDM by rolling out the test trajectories with stepwise delta prediction and additive application.
-    test_metrics, rollout_per_case_df, debug_analysis = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    test_metrics, rollout_per_case_df, debug_analysis = evaluate_generation(bae_model, unet, warm_start_head, sampler, test_traj, norm_stats, device, plot_dir)
     set_seed(SEED)
 
     #chainplot,metric summary json and per case metric csv saving
@@ -1172,6 +1255,8 @@ def main(prepared):
         normalize_delta_fn=normalize_delta,
         denormalize_delta_fn=denormalize_delta,
         decode_latents_fn=decode_latents,
+        warm_start_head=warm_start_head,
+        predict_warm_start_initial_state_fn=predict_warm_start_initial_state,
         renorm_airfoil_fn=renorm_airfoil,
         step_compression=STEP_COMPRESSION,
     )
@@ -1195,6 +1280,11 @@ def main(prepared):
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "use_condition_deltas": bool(USE_CONDITION_DELTAS),
+            "warm_start": {
+                "enabled": bool(WARM_START_ENABLE),
+                "hidden_dim": int(WARM_START_HIDDEN_DIM),
+                "loss_weight": float(WARM_START_LOSS_WEIGHT),
+            },
             "decoded_geometry_loss": {
                 "decoded_thickness_weight": DDM_DECODED_THICKNESS_WEIGHT,
                 "decoded_thickness_le_weight": DDM_DECODED_THICKNESS_LE_WEIGHT,
