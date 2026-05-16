@@ -43,8 +43,8 @@ class DiffusionSchedule:
         self.sqrt_one_minus_alphas_cumprod = torch.sqrt(1.0 - self.alphas_cumprod)
         self.posterior_variance = self.betas * (1.0 - self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
 
-    def forward_diffusion_sample(self, x_0, t, device="cpu"):
-        noise = torch.randn_like(x_0).to(device)
+    def forward_diffusion_sample(self, x_0, t, device="cpu", noise_std=1.0):
+        noise = torch.randn_like(x_0).to(device) * float(noise_std)
         sqrt_alphas_cumprod_t = get_index_from_list(self.sqrt_alphas_cumprod, t, x_0.shape)
         sqrt_one_minus_alphas_cumprod_t = get_index_from_list(self.sqrt_one_minus_alphas_cumprod, t, x_0.shape)
         return (
@@ -62,12 +62,14 @@ class DiffusionSchedule:
 
 
 class BaselineSampler_AoA:
-    def __init__(self, T, start_x, end_x, start_alpha, end_alpha):
+    def __init__(self, T, start_x, end_x, start_alpha, end_alpha, noise_std_x=1.0, noise_std_alpha=1.0):
         betas_x = beta_schedule(T=T, start=start_x, end=end_x, scale=1.0, cosine=False, exp_biasing=False, exp_bias_factor=1.0)
         betas_aoa = beta_schedule(T=T, start=start_alpha, end=end_alpha, scale=1.0, cosine=False, exp_biasing=False, exp_bias_factor=1.0)
         self.schedule_x = DiffusionSchedule(T, betas_x)
         self.schedule_AoA = DiffusionSchedule(T, betas_aoa)
         self.T = T
+        self.noise_std_x = float(noise_std_x)
+        self.noise_std_alpha = float(noise_std_alpha)
 
     def lossfn_builder(
         self,
@@ -144,8 +146,8 @@ class BaselineSampler_AoA:
                 t_mask_aoa = t_mask
 
             return (
-                model_mean_x + torch.sqrt(posterior_variance_x_t) * torch.randn_like(x) * t_mask_x,
-                model_mean_aoa + torch.sqrt(posterior_variance_aoa_t) * torch.randn_like(alpha) * t_mask_aoa,
+                model_mean_x + torch.sqrt(posterior_variance_x_t) * (self.noise_std_x * torch.randn_like(x)) * t_mask_x,
+                model_mean_aoa + torch.sqrt(posterior_variance_aoa_t) * (self.noise_std_alpha * torch.randn_like(alpha)) * t_mask_aoa,
             )
 
     def sample_airfoil(self, model, noise_x: torch.Tensor, noise_alpha: torch.Tensor, c: torch.Tensor, x0: torch.Tensor, T=None):

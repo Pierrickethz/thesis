@@ -170,6 +170,8 @@ SAMPLER_CFG = {
     "end_x": 0.02,
     "start_alpha": 1e-5,
     "end_alpha": 0.0015,
+    "noise_std_x": 0.1,
+    "noise_std_alpha": 0.1,
 }
 
 UNET_CFG = dict(bezier_a.UNET_CFG)
@@ -681,8 +683,18 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
                 bs = z_curr.shape[0]
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
-                delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(delta, t, device=device)
-                alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(alpha_next_norm, t, device=device)
+                delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
+                    delta,
+                    t,
+                    device=device,
+                    noise_std=sampler.noise_std_x,
+                )
+                alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(
+                    alpha_next_norm,
+                    t,
+                    device=device,
+                    noise_std=sampler.noise_std_alpha,
+                )
                 noise_pred, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
 
                 loss_noise = base_loss(noise_pred, delta_noise)
@@ -829,8 +841,8 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             c = torch.from_numpy(c_batch).to(device).float()
-            noise_delta = torch.randn(z_active.shape, generator=rng, device=device)
-            alpha_noise = torch.randn((len(active_idx), 1), generator=rng, device=device)
+            noise_delta = sampler.noise_std_x * torch.randn(z_active.shape, generator=rng, device=device)
+            alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
             delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
             delta_norm = apply_eval_delta_scaling(delta_norm, c)
             delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
@@ -1685,7 +1697,12 @@ def plot_model_b_step_chain(
                 for t_value in forward_steps:
                     t_i = min(max(int(t_value), 0), sampler.T - 1)
                     t = torch.tensor([t_i], device=device, dtype=torch.long)
-                    noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(delta_true_norm, t, device=device)
+                    noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
+                        delta_true_norm,
+                        t,
+                        device=device,
+                        noise_std=sampler.noise_std_x,
+                    )
                     noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
                     noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
                     forward_items.append(
