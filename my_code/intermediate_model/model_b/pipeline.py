@@ -61,12 +61,34 @@ def _initial_area_by_case(df_split, airfoils_np):
     return area_by_case
 
 
-def _conditions_for_rows(df_split, row_indices, area_by_case):
+def _initial_row_by_case(df_split):
+    initial_row_by_case = {}
+    for case_num, case_df in df_split.groupby("case_num", sort=True):
+        case_df = case_df.sort_values("slice_num")
+        init_rows = case_df.loc[case_df["initial"] == 1]
+        row = init_rows.iloc[0] if not init_rows.empty else case_df.iloc[0]
+        initial_row_by_case[int(case_num)] = row
+    return initial_row_by_case
+
+
+def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_case):
     rows = df_split.loc[row_indices]
+    if getattr(model, "USE_INITIAL_CASE_CONDITIONS_ONLY", False):
+        source_rows = [initial_row_by_case[int(case_num)] for case_num in rows["case_num"]]
+        mach = np.asarray([row["mach"] for row in source_rows], dtype=np.float32)
+        reynolds = np.asarray([row["reynolds"] for row in source_rows], dtype=np.float32)
+        cl_target = np.asarray([row["cl_target"] for row in source_rows], dtype=np.float32)
+        cl_val = np.asarray([row["cl_val"] for row in source_rows], dtype=np.float32)
+        area_target = np.asarray([row["area_target"] for row in source_rows], dtype=np.float32)
+    else:
+        mach = rows["mach"].to_numpy(dtype=np.float32)
+        reynolds = rows["reynolds"].to_numpy(dtype=np.float32)
+        cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
+        cl_val = rows["cl_val"].to_numpy(dtype=np.float32)
+        area_target = rows["area_target"].to_numpy(dtype=np.float32)
+
     area_initial = np.asarray([area_by_case[int(case_num)] for case_num in rows["case_num"]], dtype=np.float32)
-    min_area = rows["area_target"].to_numpy(dtype=np.float32) * area_initial
-    cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
-    cl_val = rows["cl_val"].to_numpy(dtype=np.float32)
+    min_area = area_target * area_initial
     cl_error_rel = (cl_target - cl_val) / (np.abs(cl_target) + 1e-6)
     progress = np.zeros(len(rows), dtype=np.float32)
     for case_num in rows["case_num"].astype(int).unique():
@@ -82,8 +104,8 @@ def _conditions_for_rows(df_split, row_indices, area_by_case):
         progress[case_mask] = np.clip(progress_case, 0.0, 1.0)
     return np.column_stack(
         [
-            rows["mach"].to_numpy(dtype=np.float32),
-            rows["reynolds"].to_numpy(dtype=np.float32),
+            mach,
+            reynolds,
             cl_error_rel.astype(np.float32),
             min_area.astype(np.float32),
             progress.astype(np.float32),
@@ -96,6 +118,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     airfoils_np = np.asarray(airfoils_split, dtype=np.float32) #numpy
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
     area_by_case = _initial_area_by_case(df_split, airfoils_np)
+    initial_row_by_case = _initial_row_by_case(df_split)
 
     pair_curr_idx = []
     pair_next_idx = []
@@ -159,8 +182,8 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     return {
         "pair_curr_airfoils_np": airfoils_np[pair_curr_idx],
         "pair_next_airfoils_np": airfoils_np[pair_next_idx],
-        "pair_conditions_np": _conditions_for_rows(df_split, pair_curr_idx, area_by_case),
-        "pair_next_conditions_np": _conditions_for_rows(df_split, pair_next_idx, area_by_case),
+        "pair_conditions_np": _conditions_for_rows(df_split, pair_curr_idx, area_by_case, initial_row_by_case),
+        "pair_next_conditions_np": _conditions_for_rows(df_split, pair_next_idx, area_by_case, initial_row_by_case),
         "pair_alpha_np": df_split.loc[pair_curr_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "pair_next_alpha_np": df_split.loc[pair_next_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
@@ -169,12 +192,12 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         "case_init_airfoils_np": airfoils_np[case_start_idx],
         "case_first_next_airfoils_np": airfoils_np[case_first_next_idx],
         "case_final_airfoils_np": airfoils_np[case_final_idx],
-        "case_conditions_np": _conditions_for_rows(df_split, case_start_idx, area_by_case),
-        "case_final_conditions_np": _conditions_for_rows(df_split, case_final_idx, area_by_case),
+        "case_conditions_np": _conditions_for_rows(df_split, case_start_idx, area_by_case, initial_row_by_case),
+        "case_final_conditions_np": _conditions_for_rows(df_split, case_final_idx, area_by_case, initial_row_by_case),
         "case_alpha_np": df_split.loc[case_start_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "case_final_alpha_np": df_split.loc[case_final_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "case_rollout_conditions_list": [
-            _conditions_for_rows(df_split, row_indices, area_by_case) for row_indices in case_rollout_row_indices
+            _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_case) for row_indices in case_rollout_row_indices
         ],
         "case_rollout_alpha_list": [
             df_split.loc[row_indices, ["alpha"]].to_numpy(dtype=np.float32) for row_indices in case_rollout_row_indices

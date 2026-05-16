@@ -112,6 +112,7 @@ USE_CONDITION_DELTAS = True
 DELTA_CL_TARGET_CONDITION_SCALE = 1.0
 USE_CL_TARGET_SPECIAL_BRANCH = False
 USE_RELATIVE_CL_ERROR = True
+USE_INITIAL_CASE_CONDITIONS_ONLY = True
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 
@@ -177,6 +178,8 @@ def _variant_suffix() -> str:
         parts.append(f"clx{int(round(float(CL_TARGET_CONDITION_SCALE) * 100)):03d}")
     if USE_CONDITION_DELTAS and "cl_error_rel" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"dclx{int(round(float(DELTA_CL_TARGET_CONDITION_SCALE) * 100)):03d}")
+    if USE_INITIAL_CASE_CONDITIONS_ONLY:
+        parts.append("initcond")
     if not parts:
         return "base"
     return "_".join(parts)
