@@ -98,6 +98,7 @@ DDM_COND_GEOM_CL_GAIN = 1.0
 DDM_COND_GEOM_AREA_GAIN = 0.6
 DDM_COND_GEOM_PROGRESS_GAIN = 0.8
 DDM_COND_GEOM_T_MAX_FRAC = 0.15
+DIFFUSION_NOISE_STD = 0.1
 WARM_START_ENABLE = True
 WARM_START_HIDDEN_DIM = 512
 WARM_START_LOSS_WEIGHT = 0.25
@@ -132,13 +133,14 @@ ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in 
 CONDITION_DIM_SINGLE = len(ACTIVE_CONDITION_INDICES)
 
 SAMPLER_CFG = {
-    "T": 150,
+    "T": 300,
     "start_x": 1e-4,
     "end_x": 0.02,
     "start_alpha": 1e-5,
     "end_alpha": 0.0015,
-    "noise_std_x": 0.5,
-    "noise_std_alpha": 0.5,
+    # Forward/reverse epsilon is sampled as eps ~ N(0, DIFFUSION_NOISE_STD^2).
+    "noise_std_x": DIFFUSION_NOISE_STD,
+    "noise_std_alpha": DIFFUSION_NOISE_STD,
 }
 
 UNET_CFG = dict(bezier_a.UNET_CFG)
@@ -269,8 +271,8 @@ class WarmStartDeltaPredictor(nn.Module):
     def forward(self, z_curr: torch.Tensor, c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = torch.cat([z_curr.flatten(1), c.flatten(1)], dim=1)
         h = self.backbone(x)
-        delta = torch.tanh(self.delta_head(h)).view(z_curr.shape[0], *self.latent_shape)
-        alpha = torch.tanh(self.alpha_head(h))
+        delta = torch.sigmoid(self.delta_head(h)).view(z_curr.shape[0], *self.latent_shape)
+        alpha = torch.sigmoid(self.alpha_head(h))
         return delta, alpha
 
 
@@ -406,11 +408,13 @@ def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
 
 
 def normalize_alpha(alpha_np, mean, scale):
-    return np.clip((np.asarray(alpha_np, dtype=np.float32).reshape(-1, 1) - mean.reshape(1, -1)) / scale.reshape(1, -1), -1.0, 1.0)
+    centered = (np.asarray(alpha_np, dtype=np.float32).reshape(-1, 1) - mean.reshape(1, -1)) / scale.reshape(1, -1)
+    return np.clip(0.5 * (centered + 1.0), 0.0, 1.0)
 
 
 def denormalize_alpha(alpha_norm, mean, scale):
-    return np.asarray(alpha_norm, dtype=np.float32).reshape(-1, 1) * scale.reshape(1, -1) + mean.reshape(1, -1)
+    centered = 2.0 * np.asarray(alpha_norm, dtype=np.float32).reshape(-1, 1) - 1.0
+    return centered * scale.reshape(1, -1) + mean.reshape(1, -1)
 
 
 def compute_delta_normalization(z_curr_np, z_next_np):
@@ -421,11 +425,13 @@ def compute_delta_normalization(z_curr_np, z_next_np):
 
 
 def normalize_delta(delta_raw, mean, scale):
-    return torch.clamp((delta_raw - mean) / scale, -1.0, 1.0)
+    centered = (delta_raw - mean) / scale
+    return torch.clamp(0.5 * (centered + 1.0), 0.0, 1.0)
 
 
 def denormalize_delta(delta_norm, mean, scale):
-    return delta_norm * scale + mean
+    centered = 2.0 * delta_norm - 1.0
+    return centered * scale + mean
 
 
 def reconstruct_clean_delta(delta_noisy, noise_pred, t, schedule_x):
@@ -447,12 +453,12 @@ def predict_warm_start_initial_state(
     rng: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if warm_start_head is None or (not WARM_START_ENABLE):
-        delta_init = torch.zeros_like(z_curr)
-        alpha_init = torch.zeros((z_curr.shape[0], 1), device=z_curr.device, dtype=z_curr.dtype)
+        delta_init = 0.5 * torch.ones_like(z_curr)
+        alpha_init = 0.5 * torch.ones((z_curr.shape[0], 1), device=z_curr.device, dtype=z_curr.dtype)
     else:
         delta_init, alpha_init = warm_start_head(z_curr, c)
-    delta_start = torch.clamp(delta_init + sampler.noise_std_x * torch.randn(z_curr.shape, generator=rng, device=z_curr.device), -1.0, 1.0)
-    alpha_start = torch.clamp(alpha_init + sampler.noise_std_alpha * torch.randn((z_curr.shape[0], 1), generator=rng, device=z_curr.device), -1.0, 1.0)
+    delta_start = torch.clamp(delta_init + sampler.noise_std_x * torch.randn(z_curr.shape, generator=rng, device=z_curr.device), 0.0, 1.0)
+    alpha_start = torch.clamp(alpha_init + sampler.noise_std_alpha * torch.randn((z_curr.shape[0], 1), generator=rng, device=z_curr.device), 0.0, 1.0)
     return delta_start, alpha_start
 
 
@@ -618,7 +624,7 @@ def compute_condition_aware_geometry_losses(
     geom_mask = (t < float(DDM_COND_GEOM_T_MAX_FRAC) * float(sampler_T)).float()
     active = torch.clamp(geom_mask.sum(), min=1.0)
 
-    z_pred = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean, delta_scale)
+    z_pred = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean, delta_scale)
     pred_xy = decode_latents_tensor(bae_model, z_pred)
     true_xy = decode_latents_tensor(bae_model, z_next)
 
@@ -750,7 +756,13 @@ def train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, v
                     )
                 ).to(device).float()
                 alpha_next = alpha_next.to(device).float()
-                alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
+                alpha_next_norm = torch.from_numpy(
+                    normalize_alpha(
+                        alpha_next.detach().cpu().numpy(),
+                        alpha_mean.detach().cpu().numpy().reshape(-1),
+                        alpha_scale.detach().cpu().numpy().reshape(-1),
+                    )
+                ).to(device).float()
                 #true normalized delta
                 delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
                 loss_warmstart = torch.tensor(0.0, device=device)
@@ -903,7 +915,7 @@ def rollout_cases(bae_model, unet, warm_start_head, sampler, trajectory, norm_st
             )
             #give prediction on geometry and alpha
             delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
-            delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
+            delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
             z[active_tensor_idx] = z_active + delta_raw
             alpha_pred_all[active_tensor_idx] = alpha_pred
 

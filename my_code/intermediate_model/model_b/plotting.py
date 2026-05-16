@@ -122,8 +122,8 @@ def plot_model_b_step_chain(
     forward_title_prefix: str = "forward",
     backward_title_prefix: str = "reverse",
     step_indices=(0, 5),
-    forward_steps=(0, 10, 50, 149),
-    backward_steps=(149, 50, 10, 0),
+    forward_steps=(0, 25, 100, 299),
+    backward_steps=(299, 100, 25, 0),
 ):
     ensure_dir_fn(plot_dir)
     if len(trajectory["pair_curr_airfoils_np"]) == 0:
@@ -174,7 +174,7 @@ def plot_model_b_step_chain(
                     device=device,
                     noise_std=sampler.noise_std_x,
                 )
-                noisy_latent = z_curr + denormalize_delta_fn(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
+                noisy_latent = z_curr + denormalize_delta_fn(torch.clamp(noisy_delta, 0.0, 1.0), delta_mean_t, delta_scale_t)
             noisy_xy = decode_latents_fn(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
             forward_items.append(
                 (f"{forward_title_prefix} t={int(t_value)}", renorm_airfoil_fn(noisy_xy[0]), noisy_delta[0].detach().cpu().numpy())
@@ -198,7 +198,7 @@ def plot_model_b_step_chain(
                 delta_init=delta_init,
                 alpha_init=alpha_init,
             )
-            z_generated = z_curr + denormalize_delta_fn(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
+            z_generated = z_curr + denormalize_delta_fn(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
 
         backward_items = []
         for t_value in backward_steps:
@@ -207,7 +207,7 @@ def plot_model_b_step_chain(
             if snap is None:
                 continue
             delta_snap = snap["delta"]
-            z_snap = z_curr + denormalize_delta_fn(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
+            z_snap = z_curr + denormalize_delta_fn(torch.clamp(delta_snap, 0.0, 1.0), delta_mean_t, delta_scale_t)
             snap_xy = decode_latents_fn(bae_model, z_snap.detach().cpu().numpy(), device=device)
             backward_items.append(
                 (f"{backward_title_prefix} t={int(t_value)}", renorm_airfoil_fn(snap_xy[0]), delta_snap[0].detach().cpu().numpy())
