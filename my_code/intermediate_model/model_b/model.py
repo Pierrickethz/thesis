@@ -137,8 +137,8 @@ SAMPLER_CFG = {
     "end_x": 0.02,
     "start_alpha": 1e-5,
     "end_alpha": 0.0015,
-    "noise_std_x": 0.1,
-    "noise_std_alpha": 0.1,
+    "noise_std_x": 0.5,
+    "noise_std_alpha": 0.5,
 }
 
 UNET_CFG = dict(bezier_a.UNET_CFG)
