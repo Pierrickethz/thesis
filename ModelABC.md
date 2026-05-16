@@ -4173,3 +4173,128 @@ It should also depend on:
 - rollout behavior
 - plot quality
 - and whether the project wants stronger physical error guidance or stronger trajectory-state guidance
+
+#### 18.72 Next Step: Use The Strong Conditioning To Improve Geometry
+
+At this point, the main bottleneck is no longer simply that the model ignores the conditions.
+
+The recent sensitivity tests show that the conditioning can now become very strong, especially with:
+
+- `cl_error_rel`
+- `progress`
+- condition deltas
+- and explicit `Mach` emphasis
+
+At the same time, the practical generation plots still show an important asymmetry:
+
+- the scalar `alpha` prediction is already comparatively strong
+- but the generated geometry does not yet benefit enough from the same conditioning quality
+
+So the next step is no longer:
+
+- add still more conditions
+
+Instead, the next goal is:
+
+- force the geometry path to make better use of the already strong condition signals
+
+#### 18.73 Condition-Aware Decoded Geometry Losses
+
+To do this, two decoded geometry losses are added to `model_b`:
+
+1. a **decoded thickness loss**
+2. a **decoded front-contour loss**
+
+The reason for using decoded losses is that the final problem is visible in the generated airfoil shape, not only in the latent delta itself.
+
+So instead of supervising only:
+
+- latent step reconstruction
+- diffusion noise prediction
+- and `alpha`
+
+the model is now also encouraged to produce:
+
+- more correct thickness behavior
+- and more correct front-region geometry
+
+directly in the decoded airfoil space.
+
+#### 18.74 Why These Geometry Losses Are Condition-Aware
+
+The important point is that these geometry losses are **not** applied with the same strength for every sample.
+
+They are weighted using the active state conditions:
+
+- `cl_error_rel`
+- `min_area`
+- `progress`
+
+The intended logic is:
+
+- larger `cl_error_rel` should increase the pressure on front-shape and camber-related correction
+- tighter `min_area` state should increase the pressure on thickness-preserving behavior
+- later `progress` should increase the pressure on small, clean, constraint-sensitive geometry corrections
+
+So the geometry supervision is now explicitly linked to the optimizer-like state of the current sample.
+
+This is meant to translate strong conditioning into stronger **shape usefulness**, not only stronger condition sensitivity.
+
+#### 18.75 Why This Is The Right Next Move
+
+This step follows directly from the recent evidence:
+
+- conditioning itself is already much stronger than before
+- `alpha` already responds relatively well
+- but the shape still tends to stay too generic or too weakly corrected
+
+So the missing piece is likely not another new condition variable.
+
+The missing piece is more likely:
+
+- stronger geometric consequences of the already learned condition state
+
+That is why the project now shifts from:
+
+- condition discovery
+
+toward:
+
+- condition-aware geometry improvement
+
+#### 18.76 Added Debug Analysis For The New Geometry Phase
+
+To make this phase easier to diagnose, the evaluation now also writes a dedicated debug analysis.
+
+This includes:
+
+- correlations between rollout error and important condition features
+- the worst rollout cases by `xy_mse`
+- and per-case stored values such as:
+  - current / next / delta conditions
+  - `xy_mse`
+  - `xy_mae`
+  - `aoa_abs_error`
+  - selected thickness / camber statistics
+
+The purpose of this debug layer is:
+
+- to identify under which condition states the geometry still fails most strongly
+- and to distinguish whether future problems are driven more by:
+  - `cl_error_rel`
+  - `min_area`
+  - `progress`
+  - or specific decoded shape quantities such as leading-edge thickness
+
+So from this point onward, the workflow is no longer only:
+
+- train
+- inspect sensitivity
+
+but:
+
+- train
+- inspect sensitivity
+- inspect condition-aware geometry/debug outputs
+
+This should make the next iteration cycle much more interpretable.

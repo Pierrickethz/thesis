@@ -132,6 +132,8 @@ SAMPLER_CFG = {
     "end_x": 0.02,
     "start_alpha": 1e-5,
     "end_alpha": 0.0015,
+    "noise_std_x": 0.1,
+    "noise_std_alpha": 0.1,
 }
 
 UNET_CFG = dict(bezier_a.UNET_CFG)
@@ -692,8 +694,18 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 bs = z_curr.shape[0]
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 #froward pass
-                delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(delta, t, device=device)
-                alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(alpha_next_norm, t, device=device)
+                delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
+                    delta,
+                    t,
+                    device=device,
+                    noise_std=sampler.noise_std_x,
+                )
+                alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(
+                    alpha_next_norm,
+                    t,
+                    device=device,
+                    noise_std=sampler.noise_std_alpha,
+                )
                 noise_pred, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
                 #calculate losses
                 loss_noise = base_loss(noise_pred, delta_noise)
@@ -806,8 +818,8 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             c = torch.from_numpy(build_condition_tensor(c_curr_batch, c_next_batch)).to(device).float()
-            noise_delta = torch.randn(z_active.shape, generator=rng, device=device)
-            alpha_noise = torch.randn((len(active_idx), 1), generator=rng, device=device)
+            noise_delta = sampler.noise_std_x * torch.randn(z_active.shape, generator=rng, device=device)
+            alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
             #give prediction on geometry and alpha
             delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
             delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
@@ -823,6 +835,52 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
 def mean_stat_dicts(dict_list, key):
     vals = [float(d[key]) for d in dict_list if d is not None and key in d and np.isfinite(d[key])]
     return float(np.mean(vals)) if vals else float("nan")
+
+
+def _safe_corrcoef(x_vals, y_vals) -> float:
+    x = np.asarray(x_vals, dtype=np.float64)
+    y = np.asarray(y_vals, dtype=np.float64)
+    mask = np.isfinite(x) & np.isfinite(y)
+    if int(mask.sum()) < 2:
+        return float("nan")
+    return float(np.corrcoef(x[mask], y[mask])[0, 1])
+
+
+def build_debug_analysis(per_case_df: pd.DataFrame) -> dict:
+    if per_case_df.empty:
+        return {"n_cases": 0}
+
+    feature_cols = [
+        col
+        for col in [
+            "curr_mach",
+            "curr_cl_error_rel",
+            "curr_min_area",
+            "curr_progress",
+            "next_mach",
+            "next_cl_error_rel",
+            "next_min_area",
+            "next_progress",
+            "delta_mach",
+            "delta_cl_error_rel",
+            "delta_min_area",
+            "delta_progress",
+        ]
+        if col in per_case_df.columns
+    ]
+    corr_xy = {col: _safe_corrcoef(per_case_df[col], per_case_df["xy_mse"]) for col in feature_cols}
+    corr_aoa = {col: _safe_corrcoef(per_case_df[col], per_case_df["aoa_abs_error"]) for col in feature_cols}
+    worst_cases = (
+        per_case_df.sort_values("xy_mse", ascending=False)
+        .head(10)[["case_num", "xy_mse", "xy_mae", "aoa_abs_error"] + [col for col in feature_cols if col in per_case_df.columns]]
+        .to_dict(orient="records")
+    )
+    return {
+        "n_cases": int(len(per_case_df)),
+        "xy_mse_feature_correlations": corr_xy,
+        "aoa_abs_error_feature_correlations": corr_aoa,
+        "worst_cases_top10": worst_cases,
+    }
 
 
 def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> dict:
@@ -973,8 +1031,24 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
             "aoa_abs_error": np.abs(gen_alpha.reshape(-1) - alpha_true.reshape(-1)),
         }
     )
+    if "case_conditions_np" in trajectory and "case_final_conditions_np" in trajectory:
+        curr_cond = np.asarray(trajectory["case_conditions_np"], dtype=np.float32)
+        next_cond = np.asarray(trajectory["case_final_conditions_np"], dtype=np.float32)
+        for idx, name in enumerate(ACTIVE_CONDITION_NAMES):
+            per_case_df[f"curr_{name}"] = curr_cond[:, idx]
+            per_case_df[f"next_{name}"] = next_cond[:, idx]
+            per_case_df[f"delta_{name}"] = next_cond[:, idx] - curr_cond[:, idx]
+    for stat_name in ["max_thickness", "mean_thickness", "x_max_thickness", "max_camber_abs", "le_thickness_max"]:
+        per_case_df[f"gen_{stat_name}"] = [
+            float(stats.get(stat_name, np.nan)) if stats is not None else float("nan") for stats in gen_stats
+        ]
+        per_case_df[f"true_{stat_name}"] = [
+            float(stats.get(stat_name, np.nan)) if stats is not None else float("nan") for stats in true_stats
+        ]
+        per_case_df[f"abs_err_{stat_name}"] = np.abs(per_case_df[f"gen_{stat_name}"] - per_case_df[f"true_{stat_name}"])
     plot_true_vs_generated(init_xy, target_xy_r, gen_xy_r, alpha_true, gen_alpha, plot_dir, ensure_dir)
-    return metrics, per_case_df
+    debug_analysis = build_debug_analysis(per_case_df)
+    return metrics, per_case_df, debug_analysis
 
 
 def main(prepared):
@@ -1077,7 +1151,7 @@ def main(prepared):
     plot_model_b_loss_history(history, plot_dir, ensure_dir)
 
     #evaluate the DDM by rolling out the test trajectories with stepwise delta prediction and additive application.
-    test_metrics, rollout_per_case_df = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    test_metrics, rollout_per_case_df, debug_analysis = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
     set_seed(SEED)
 
     #chainplot,metric summary json and per case metric csv saving
@@ -1099,8 +1173,10 @@ def main(prepared):
         step_compression=STEP_COMPRESSION,
     )
     rollout_per_case_df.to_csv(csv_dir / "rollout_per_case_metrics.csv", index=False)
+    rollout_per_case_df.sort_values("xy_mse", ascending=False).head(100).to_csv(csv_dir / "rollout_debug_worst100.csv", index=False)
     save_json(test_metrics, output_dir / "metrics" / "metrics_summary.json")
     save_json(format_metrics_for_readability(test_metrics), output_dir / "metrics" / "metrics_summary_readable.json")
+    save_json(debug_analysis, output_dir / "metrics" / "debug_analysis.json")
     save_json(
         {
             "model": MODEL_ALIAS,

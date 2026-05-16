@@ -251,15 +251,35 @@ def _collect_metrics(unet, sampler, split, norm_stats, device: str):
             alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
 
             t = torch.randint(0, sampler.T, (bs,), device=device).long()
-            delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(delta_true, t, device=device)
-            alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(alpha_next_norm, t, device=device)
+            delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
+                delta_true,
+                t,
+                device=device,
+                noise_std=sampler.noise_std_x,
+            )
+            alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(
+                alpha_next_norm,
+                t,
+                device=device,
+                noise_std=sampler.noise_std_alpha,
+            )
 
             pred_true, alpha_pred_true = unet(delta_noisy, alpha_noisy.view(bs, 1), c_true, z_curr, t)
             prediction_error = _mse_per_sample(pred_true, delta_noise)
             alpha_prediction_error = _mse_per_sample(alpha_pred_true, alpha_noise.view(bs, 1))
 
-            delta_noisy_alt, _ = sampler.schedule_x.forward_diffusion_sample(delta_true, t, device=device)
-            alpha_noisy_alt, _ = sampler.schedule_AoA.forward_diffusion_sample(alpha_next_norm, t, device=device)
+            delta_noisy_alt, _ = sampler.schedule_x.forward_diffusion_sample(
+                delta_true,
+                t,
+                device=device,
+                noise_std=sampler.noise_std_x,
+            )
+            alpha_noisy_alt, _ = sampler.schedule_AoA.forward_diffusion_sample(
+                alpha_next_norm,
+                t,
+                device=device,
+                noise_std=sampler.noise_std_alpha,
+            )
             pred_alt, alpha_pred_alt = unet(delta_noisy_alt, alpha_noisy_alt.view(bs, 1), c_true, z_curr, t)
             noise_sensitivity = _mse_per_sample(pred_true, pred_alt)
             alpha_noise_sensitivity = _mse_per_sample(alpha_pred_true, alpha_pred_alt)
