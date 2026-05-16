@@ -254,6 +254,27 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2, default=_json_default)
 
 
+def _format_metric_float(value):
+    if not np.isfinite(value):
+        return value
+    abs_value = abs(float(value))
+    if abs_value != 0.0 and abs_value < 1e-3:
+        return f"{float(value):.6e}"
+    return value
+
+
+def format_metrics_for_readability(obj):
+    if isinstance(obj, dict):
+        return {key: format_metrics_for_readability(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [format_metrics_for_readability(value) for value in obj]
+    if isinstance(obj, tuple):
+        return [format_metrics_for_readability(value) for value in obj]
+    if isinstance(obj, (float, np.floating)):
+        return _format_metric_float(float(obj))
+    return obj
+
+
 def resolve_device() -> str:
     if DEVICE != "auto":
         return DEVICE
@@ -1364,6 +1385,92 @@ def evaluate_one_step_transitions(
     return {"steps": summaries, "csv": f"csv/{csv_path.name}"}
 
 
+def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return {
+            "metric_definition": "single-step generated next vs target next, renorm_airfoil same point order",
+            "generated_pairs": 0,
+            "dropped_invalid_pairs": int(total_requested_pairs),
+        }
+
+    xy_mse_per = df["xy_mse"].to_numpy(dtype=np.float64)
+    xy_mae_per = df["xy_mae"].to_numpy(dtype=np.float64)
+    shape_mse_per = df["shape_mse"].to_numpy(dtype=np.float64)
+    shape_mae_per = df["shape_mae"].to_numpy(dtype=np.float64)
+    aoa_err_per = df["aoa_error"].to_numpy(dtype=np.float64)
+    worst_idx = int(np.nanargmax(xy_mse_per)) if len(xy_mse_per) else 0
+
+    def _mean(col):
+        vals = df[col].to_numpy(dtype=np.float64)
+        vals = vals[np.isfinite(vals)]
+        return float(np.mean(vals)) if vals.size else float("nan")
+
+    def _p95(col):
+        vals = df[col].to_numpy(dtype=np.float64)
+        vals = vals[np.isfinite(vals)]
+        return float(np.percentile(vals, 95)) if vals.size else float("nan")
+
+    def _max(col):
+        vals = df[col].to_numpy(dtype=np.float64)
+        vals = vals[np.isfinite(vals)]
+        return float(np.max(vals)) if vals.size else float("nan")
+
+    metrics = {
+        "metric_definition": "single-step generated next vs target next, renorm_airfoil same point order",
+        "generated_pairs": int(len(df)),
+        "dropped_invalid_pairs": int(max(0, total_requested_pairs - len(df))),
+        "xy_mse": float(np.mean(xy_mse_per)),
+        "xy_mae": float(np.mean(xy_mae_per)),
+        "xy_rmse": float(np.sqrt(np.mean(xy_mse_per))),
+        "xy_mse_sample_mean": float(np.mean(xy_mse_per)),
+        "xy_mse_sample_median": float(np.median(xy_mse_per)),
+        "xy_mse_sample_p90": float(np.percentile(xy_mse_per, 90)),
+        "xy_mse_sample_p95": float(np.percentile(xy_mse_per, 95)),
+        "xy_mse_sample_max": float(np.max(xy_mse_per)),
+        "xy_mae_sample_mean": float(np.mean(xy_mae_per)),
+        "xy_mae_sample_median": float(np.median(xy_mae_per)),
+        "xy_worst_pair_index": int(df.iloc[worst_idx]["pair_index"]),
+        "xy_worst_case_num": int(df.iloc[worst_idx]["case_num"]),
+        "shape_mse": float(np.nanmean(shape_mse_per)),
+        "shape_mae": float(np.nanmean(shape_mae_per)),
+        "latent_mse": _mean("latent_mse"),
+        "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
+        "aoa_rmse": float(np.sqrt(np.mean(aoa_err_per**2))),
+        "aoa_bias": float(np.mean(aoa_err_per)),
+        "point_error_mean_l2": _mean("point_error_mean_l2"),
+        "point_error_p95_l2": _p95("point_error_mean_l2"),
+        "point_error_max_l2": _max("point_error_max_l2"),
+        "middle_band_point_error_mean_l2": _mean("middle_band_point_error_mean_l2"),
+        "middle_band_point_error_p95_l2": _p95("middle_band_point_error_mean_l2"),
+        "middle_band_point_error_max_l2": _max("middle_band_point_error_mean_l2"),
+        "tip_error_l2": _mean("tip_error_l2"),
+        "tip_upper_1_error_l2": _mean("tip_upper_1_error_l2"),
+        "tip_lower_1_error_l2": _mean("tip_lower_1_error_l2"),
+        "airfoil_statistics_generated_vs_true": {
+            "max_thickness_generated": _mean("gen_max_thickness"),
+            "max_thickness_true": _mean("true_max_thickness"),
+            "mean_thickness_generated": _mean("gen_mean_thickness"),
+            "mean_thickness_true": _mean("true_mean_thickness"),
+            "x_max_thickness_generated": _mean("gen_x_max_thickness"),
+            "x_max_thickness_true": _mean("true_x_max_thickness"),
+            "max_camber_abs_generated": _mean("gen_max_camber_abs"),
+            "max_camber_abs_true": _mean("true_max_camber_abs"),
+            "mean_camber_generated": _mean("gen_mean_camber"),
+            "mean_camber_true": _mean("true_mean_camber"),
+            "x_max_camber_abs_generated": _mean("gen_x_max_camber_abs"),
+            "x_max_camber_abs_true": _mean("true_x_max_camber_abs"),
+            "le_thickness_mean_generated": _mean("gen_le_thickness_mean"),
+            "le_thickness_mean_true": _mean("true_le_thickness_mean"),
+            "le_thickness_max_generated": _mean("gen_le_thickness_max"),
+            "le_thickness_max_true": _mean("true_le_thickness_max"),
+            "le_camber_mean_generated": _mean("gen_le_camber_mean"),
+            "le_camber_mean_true": _mean("true_le_camber_mean"),
+        },
+    }
+    return metrics
+
+
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
@@ -1885,6 +1992,23 @@ def main(prepared):
     plot_model_b_loss_history(history, plot_dir)
 
     test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
+    all_one_step_rows, _ = evaluate_pair_indices(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        pair_indices=all_test_pair_indices,
+    )
+    one_step_summary = summarize_one_step_metrics(all_one_step_rows, total_requested_pairs=len(all_test_pair_indices))
+    pd.DataFrame(all_one_step_rows).to_csv(csv_dir / "one_step_all_pair_metrics.csv", index=False)
+    save_json(one_step_summary, output_dir / "metrics" / "one_step_metrics_summary.json")
+    save_json(
+        format_metrics_for_readability(one_step_summary),
+        output_dir / "metrics" / "one_step_metrics_summary_readable.json",
+    )
     one_step_metrics = evaluate_one_step_transitions(
         bae_model=bae_model,
         unet=unet,
@@ -1982,6 +2106,8 @@ def main(prepared):
             "loaded_from_checkpoint": bool(loaded_ddm),
             "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
             "generation_metrics": test_metrics,
+            "one_step_metrics_summary": one_step_summary,
+            "one_step_all_pair_metrics_csv": "csv/one_step_all_pair_metrics.csv",
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],
