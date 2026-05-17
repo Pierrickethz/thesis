@@ -4802,3 +4802,158 @@ In that sense, Model C is not only an alternative model.
 It is a direct scientific response to the hypothesis that:
 
 - representation and optimizer jointly determine whether diffusion can learn the update dynamics at all.
+
+#### 18.97 Consolidated Interpretation: TO vs. SLSQP vs. The Current `model_b` Rollout
+
+At this stage, the core interpretation of `model_b` can be stated much more clearly.
+
+The intended task of Model B is fundamentally correct:
+
+- given a current design state `x_t`
+- and the operating / optimization conditions `c`
+- predict the next optimizer-like step `Delta x_t`
+
+and then apply this iteratively:
+
+- `x_{t+1} = x_t + Delta x_t`
+
+This is the same general conceptual structure as in gradient-diffusion-style learned optimization.
+
+However, the comparison with the reference topology-optimization setting also became much sharper.
+
+In topology optimization, the learned update field is often close to a direct gradient-like correction:
+
+- local
+- smooth
+- field-based
+- and only weakly entangled by complicated constraint handling
+
+So in that setting the learned update is often much closer to:
+
+- `Delta x_t ~= -eta * grad J(x_t)`
+
+This makes autoregressive rollout comparatively natural and diffusion-friendly.
+
+In the current airfoil setup, the situation is structurally harder.
+
+The optimizer is SLSQP, not simple gradient descent.
+
+So the predicted step is not merely an objective gradient direction. It already mixes:
+
+- objective improvement
+- constraint correction
+- feasibility handling
+- local quadratic approximation effects
+- line search / step-size behavior
+- and optimizer-specific policy structure
+
+This means that `model_b` is likely not learning a clean physical gradient field.
+
+It is more plausibly learning an **optimizer policy in latent space**.
+
+That is a much harder target.
+
+#### 18.98 Fixed Case Conditions vs. Dynamic State Information
+
+Another important conceptual clarification concerns the role of the conditions.
+
+Within one optimization case, the physical problem definition is fixed by the initial boundary conditions, for example:
+
+- Mach
+- Reynolds
+- target lift requirement
+- area requirement
+
+So from a physical optimization-problem perspective, it is reasonable to say:
+
+- the landscape is fixed within a case
+- only the geometry evolves along the optimizer trajectory
+
+This strongly supports the supervisor interpretation that the case-level boundary conditions should conceptually remain fixed over the rollout.
+
+However, the practical `model_b` experiments also showed an important nuance:
+
+- fixed case-level conditions alone were not sufficient for good rollout quality
+- optimizer-state information such as `progress`
+- and more state-aware features such as `cl_error_rel`
+- were still highly informative
+
+So there is a useful distinction:
+
+1. the **case definition** is fixed
+2. the **optimizer state** still changes and can remain important for prediction
+
+This helps explain why the full-rollout version appears to need both:
+
+- stable case-level context
+- and some notion of where the trajectory currently is
+
+#### 18.99 Why One-Step Can Still Look Reasonable While Rollout Fails
+
+The current diagnostics suggest that the rollout logic itself is not conceptually wrong.
+
+The main difficulty is more likely the combination of:
+
+- additive latent updates
+- autoregressive reuse of predicted states
+- and latent-manifold sensitivity
+
+The current rollout behaves approximately as follows:
+
+1. encode the initial geometry once into `z_0`
+2. predict a latent update `Delta z_t`
+3. update additively: `z_{t+1} = z_t + Delta z_t`
+4. repeat this autoregressively
+5. decode only after the trajectory has been rolled out
+
+This is consistent with the intended Model B idea.
+
+But unlike the topology-optimization field case, the latent Bézier space is not automatically stable under repeated additive updates.
+
+So even if a single predicted step still looks airfoil-like, repeated updates can drift:
+
+- off-manifold
+- into geometrically implausible latent regions
+- or into accumulated shape distortions
+
+This now appears to be one of the most plausible explanations for the current gap:
+
+- one-step teacher-forced predictions can still look roughly airfoil-like
+- full rollout collapses much more strongly
+
+So the failure mode is increasingly interpretable as:
+
+- compounding error
+- autoregressive latent drift
+- and lack of repeated projection back onto a clean AE manifold
+
+#### 18.100 Current High-Level Conclusion
+
+The present evidence suggests that the central Model B difficulty is not simply:
+
+- bad conditioning
+- or a wrong diffusion idea in general
+
+It is more precise:
+
+- the learned target `Delta z_t` is structurally difficult because it is a constrained optimizer step in a sensitive latent space
+
+So the most important scientific conclusion so far is:
+
+- the learnability of optimizer updates depends jointly on
+  - the representation
+  - the optimizer
+  - and the rollout stability of the chosen state space
+
+This gives a much stronger interpretation of the current results:
+
+- one-step partial success does not imply rollout success
+- rollout collapse does not automatically mean diffusion is the wrong tool
+- instead it may show that `Bezier latent + SLSQP step imitation + additive autoregressive rollout` is itself a particularly hard learning problem
+
+This also strengthens the motivation for:
+
+- simpler deterministic baselines
+- manifold-stabilized rollout variants
+- SDF-based comparisons
+- and ultimately Model C as a decomposition of the full mixed optimizer step

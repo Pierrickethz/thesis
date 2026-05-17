@@ -25,8 +25,8 @@ except Exception:
 
 
 def main():
-    model.LOADING_AE = False
-    model.LOADING_DDM = False
+    model.LOADING_AE = True
+    model.LOADING_DDM = True
     pipeline.main()
 
 
