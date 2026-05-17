@@ -73,12 +73,19 @@ def _initial_row_by_case(df_split):
 
 def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_case):
     rows = df_split.loc[row_indices]
-    initial_rows = [initial_row_by_case[int(case_num)] for case_num in rows["case_num"]]
-    mach = np.asarray([row["mach"] for row in initial_rows], dtype=np.float32)
-    reynolds = np.asarray([row["reynolds"] for row in initial_rows], dtype=np.float32)
-    cl_target = np.asarray([row["cl_target"] for row in initial_rows], dtype=np.float32)
+    if getattr(model, "USE_INITIAL_CASE_CONDITIONS_ONLY", True):
+        source_rows = [initial_row_by_case[int(case_num)] for case_num in rows["case_num"]]
+        mach = np.asarray([row["mach"] for row in source_rows], dtype=np.float32)
+        reynolds = np.asarray([row["reynolds"] for row in source_rows], dtype=np.float32)
+        cl_target = np.asarray([row["cl_target"] for row in source_rows], dtype=np.float32)
+        area_target = np.asarray([row["area_target"] for row in source_rows], dtype=np.float32)
+    else:
+        mach = rows["mach"].to_numpy(dtype=np.float32)
+        reynolds = rows["reynolds"].to_numpy(dtype=np.float32)
+        cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
+        area_target = rows["area_target"].to_numpy(dtype=np.float32)
     area_initial = np.asarray([area_by_case[int(case_num)] for case_num in rows["case_num"]], dtype=np.float32)
-    min_area = np.asarray([row["area_target"] for row in initial_rows], dtype=np.float32) * area_initial
+    min_area = area_target * area_initial
     return np.column_stack(
         [
             mach,
