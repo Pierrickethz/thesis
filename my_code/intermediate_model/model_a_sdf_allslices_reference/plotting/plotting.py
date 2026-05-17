@@ -11,6 +11,23 @@ AIRFOIL_YLIM = (-0.18, 0.18)
 BOUNDARY_EPS = 0.01
 
 
+def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
+    pts = np.asarray(xy, dtype=np.float32) if xy is not None else None
+    if pts is None:
+        ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
+    else:
+        if pts.ndim == 2 and pts.shape[1] == 2:
+            pts = pts.T
+        if pts.ndim != 2 or pts.shape[0] != 2:
+            ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
+        else:
+            ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
+    ax.set_xlim(*AIRFOIL_XLIM)
+    ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal")
+    ax.axis("off")
+
+
 def plot_near_zero_band(ax, sdf_img, spec):
     mask = np.abs(sdf_img) <= BOUNDARY_EPS
     if not np.any(mask):
