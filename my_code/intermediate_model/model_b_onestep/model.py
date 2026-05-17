@@ -123,8 +123,8 @@ AE_LOSS_CONFIG = {
 AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 
-STEP_COMPRESSION = 3
-TRAJECTORY_PAIR_MODE = "init_to_final"
+STEP_COMPRESSION = 5
+TRAJECTORY_PAIR_MODE = "local_step"
 MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 5.0
 ALPHA_NEXT_LOSS_WEIGHT = 1.0
@@ -151,9 +151,9 @@ ONE_STEP_XY_RECON_MAX_BATCH = 512
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
-    {"case_num": 84, "step_indices": (0, 3, 6, 9)},
-    {"case_num": 333, "step_indices": (0, 3, 6, 9)},
-    {"case_num": 110, "step_indices": (0, 3, 6, 9)},
+    {"case_num": 84, "step_indices": (0, 5, 10, 15)},
+    {"case_num": 333, "step_indices": (0, 5, 10, 15)},
+    {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
 
 DDM_TRAIN_EPOCHS = 300
@@ -1240,7 +1240,7 @@ def plot_case_step_debug(
     device: str,
     plot_dir: Path,
     case_num: int,
-    step_indices=(0, 3, 6, 9),
+    step_indices=(0, 5, 10, 15),
     filename: str | None = None,
 ):
     ensure_dir(plot_dir)
@@ -1317,7 +1317,7 @@ def evaluate_one_step_transitions(
     norm_stats,
     device: str,
     csv_dir: Path,
-    step_indices=(0, 3, 6, 9),
+    step_indices=(0, 5, 10, 15),
 ):
     ensure_dir(csv_dir)
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
@@ -1747,7 +1747,7 @@ def plot_model_b_step_chain(
     device: str,
     plot_dir: Path,
     filename: str = "bezier_model_b_onestep_chain.png",
-    step_indices=(0, 3, 6, 9),
+    step_indices=(0, 5, 10, 15),
     case_num: int | None = None,
     step_metric_rows=None,
     forward_steps=(0, 10, 50, 149),

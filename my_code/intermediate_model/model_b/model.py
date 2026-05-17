@@ -49,6 +49,7 @@ LOADING_DDM = True
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
+PLOT_SAMPLE_INDICES = [108, 67, 139, 42, 13]
 
 AE_N_CONTROL_POINTS = 80
 AE_UNRESTRICTED = bezier_a.AE_UNRESTRICTED
@@ -930,6 +931,21 @@ def mean_stat_dicts(dict_list, key):
     return float(np.mean(vals)) if vals else float("nan")
 
 
+def renorm_airfoil_batch(xy_batch: np.ndarray):
+    batch = np.asarray(xy_batch, dtype=np.float32)
+    valid_xy = []
+    valid_indices = []
+    for idx, xy in enumerate(batch):
+        xy_r = renorm_airfoil(xy)
+        if xy_r is None:
+            continue
+        valid_xy.append(np.asarray(xy_r, dtype=np.float32))
+        valid_indices.append(int(idx))
+    if not valid_xy:
+        return np.empty((0, 2, 0), dtype=np.float32), np.asarray([], dtype=np.int64)
+    return np.asarray(valid_xy, dtype=np.float32), np.asarray(valid_indices, dtype=np.int64)
+
+
 def _safe_corrcoef(x_vals, y_vals) -> float:
     x = np.asarray(x_vals, dtype=np.float64)
     y = np.asarray(y_vals, dtype=np.float64)
@@ -1027,6 +1043,264 @@ def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> 
         "tip_upper_1_error_l2": _safe_mean(tip_upper),
         "tip_lower_1_error_l2": _safe_mean(tip_lower),
     }
+
+
+def _default_plot_indices(n_items: int):
+    selected = [idx for idx in PLOT_SAMPLE_INDICES if idx < int(n_items)]
+    if not selected:
+        selected = list(range(min(5, int(n_items))))
+    return selected
+
+
+def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, sampler, split, norm_stats, device: str, seed: int = 42):
+    rng = torch.Generator(device=device)
+    rng.manual_seed(int(seed))
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean = norm_stats["alpha_mean"]
+    alpha_scale = norm_stats["alpha_scale"]
+
+    c_curr_norm = normalize_conditions(split["c_curr"])
+    c_next_norm = normalize_conditions(split["c_next"])
+    z_curr_np = np.asarray(split["z_curr"], dtype=np.float32)
+    z_next_np = np.asarray(split["z_next"], dtype=np.float32)
+
+    pred_latents = []
+    pred_alpha = []
+    batch_size = resolve_loader_batch_size(DDM_BATCH_TEST, len(z_curr_np))
+
+    unet.eval()
+    if warm_start_head is not None:
+        warm_start_head.eval()
+    with torch.no_grad():
+        for start in range(0, len(z_curr_np), batch_size):
+            end = min(start + batch_size, len(z_curr_np))
+            z_curr = torch.from_numpy(z_curr_np[start:end]).to(device).float()
+            c = torch.from_numpy(build_condition_tensor(c_curr_norm[start:end], c_next_norm[start:end])).to(device).float()
+            delta_start, alpha_start = predict_warm_start_initial_state(
+                warm_start_head=warm_start_head,
+                z_curr=z_curr,
+                c=c,
+                sampler=sampler,
+                rng=rng,
+            )
+            delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, delta_start, alpha_start, c, z_curr, T=sampler.T)
+            delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
+            z_pred_next = z_curr + delta_raw
+            pred_latents.append(z_pred_next.detach().cpu().numpy().astype(np.float32))
+            pred_alpha.append(
+                denormalize_alpha(
+                    alpha_pred_norm.detach().cpu().numpy().astype(np.float32),
+                    alpha_mean,
+                    alpha_scale,
+                ).astype(np.float32)
+            )
+
+    gen_latents = np.concatenate(pred_latents, axis=0) if pred_latents else np.zeros_like(z_curr_np)
+    gen_alpha = np.concatenate(pred_alpha, axis=0) if pred_alpha else np.zeros((len(z_curr_np), 1), dtype=np.float32)
+    gen_xy = decode_latents(bae_model, gen_latents, device=device)
+    return gen_xy, gen_latents, gen_alpha
+
+
+def evaluate_teacher_forced_one_step(
+    bae_model,
+    unet,
+    warm_start_head,
+    sampler,
+    split,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    *,
+    dataset_label: str,
+):
+    gen_xy, gen_latents, gen_alpha = predict_teacher_forced_pairs(
+        bae_model=bae_model,
+        unet=unet,
+        warm_start_head=warm_start_head,
+        sampler=sampler,
+        split=split,
+        norm_stats=norm_stats,
+        device=device,
+        seed=SEED,
+    )
+    curr_xy = np.asarray(trajectory["pair_curr_airfoils_np"], dtype=np.float32)
+    target_xy = np.asarray(trajectory["pair_next_airfoils_np"], dtype=np.float32)
+    curr_xy_r, curr_idx = renorm_airfoil_batch(curr_xy)
+    gen_xy_r, gen_idx = renorm_airfoil_batch(gen_xy)
+    target_xy_r, target_idx = renorm_airfoil_batch(target_xy)
+    common_idx = np.intersect1d(np.intersect1d(curr_idx, gen_idx), target_idx)
+    if len(common_idx) == 0:
+        raise RuntimeError(f"No valid renormalized one-step samples available for {dataset_label}.")
+
+    curr_xy_r = np.asarray([renorm_airfoil(curr_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    gen_xy_r = np.asarray([renorm_airfoil(gen_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    target_xy_r = np.asarray([renorm_airfoil(target_xy[int(i)]) for i in common_idx], dtype=np.float32)
+
+    z_curr_np = np.asarray(split["z_curr"][common_idx], dtype=np.float32)
+    z_next_np = np.asarray(split["z_next"][common_idx], dtype=np.float32)
+    gen_latents = np.asarray(gen_latents[common_idx], dtype=np.float32)
+    alpha_true = np.asarray(split["alpha_next"], dtype=np.float32).reshape(-1, 1)[common_idx]
+    alpha_pred = np.asarray(gen_alpha[common_idx], dtype=np.float32)
+
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    true_delta_norm = normalize_delta(
+        torch.from_numpy(z_next_np).to(device).float() - torch.from_numpy(z_curr_np).to(device).float(),
+        delta_mean,
+        delta_scale,
+    ).detach().cpu().numpy().astype(np.float32)
+    pred_delta_norm = normalize_delta(
+        torch.from_numpy(gen_latents).to(device).float() - torch.from_numpy(z_curr_np).to(device).float(),
+        delta_mean,
+        delta_scale,
+    ).detach().cpu().numpy().astype(np.float32)
+
+    xy_diff = gen_xy_r - target_xy_r
+    xy_baseline_diff = curr_xy_r - target_xy_r
+    xy_mse_per = np.mean(xy_diff**2, axis=(1, 2))
+    xy_mae_per = np.mean(np.abs(xy_diff), axis=(1, 2))
+    xy_baseline_mse_per = np.mean(xy_baseline_diff**2, axis=(1, 2))
+    xy_improvement_per = xy_baseline_mse_per - xy_mse_per
+    xy_improvement_ratio_per = xy_improvement_per / np.maximum(xy_baseline_mse_per, 1e-12)
+    latent_mse_per = np.mean((gen_latents - z_next_np) ** 2, axis=(1, 2))
+    delta_norm_mse_per = np.mean((pred_delta_norm - true_delta_norm) ** 2, axis=(1, 2))
+    geometry_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
+    gen_stats = [airfoil_statistics(xy) for xy in gen_xy_r]
+    true_stats = [airfoil_statistics(xy) for xy in target_xy_r]
+    shape_dists = [shape_distance(gen_xy_r[i], target_xy_r[i]) for i in range(len(gen_xy_r))]
+    shape_mse_vals = [float(d["mse"]) for d in shape_dists if d is not None and np.isfinite(d["mse"])]
+    shape_mae_vals = [float(d["mae"]) for d in shape_dists if d is not None and np.isfinite(d["mae"])]
+
+    true_flat = true_delta_norm.reshape(len(common_idx), -1)
+    pred_flat = pred_delta_norm.reshape(len(common_idx), -1)
+    delta_cosine_per = np.sum(true_flat * pred_flat, axis=1) / np.maximum(
+        np.linalg.norm(true_flat, axis=1) * np.linalg.norm(pred_flat, axis=1),
+        1e-12,
+    )
+    aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
+
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(curr_xy), dtype=np.int64)), dtype=np.int64)[common_idx]
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", np.arange(len(curr_xy), dtype=np.int64)), dtype=np.int64)[common_idx]
+    pair_slice_next = np.asarray(trajectory.get("pair_slice_next_np", pair_slice_curr + STEP_COMPRESSION), dtype=np.int64)[common_idx]
+    rows = []
+    for local_i, src_idx in enumerate(common_idx):
+        stats_gen = gen_stats[local_i]
+        stats_true = true_stats[local_i]
+        shape_dist = shape_dists[local_i]
+        rows.append(
+            {
+                "pair_index": int(src_idx),
+                "case_num": int(pair_case_nums[local_i]),
+                "step_curr": int(pair_slice_curr[local_i]),
+                "step_next": int(pair_slice_next[local_i]),
+                "xy_mse": float(xy_mse_per[local_i]),
+                "xy_mae": float(xy_mae_per[local_i]),
+                "xy_baseline_mse": float(xy_baseline_mse_per[local_i]),
+                "xy_improvement": float(xy_improvement_per[local_i]),
+                "xy_improvement_ratio": float(xy_improvement_ratio_per[local_i]),
+                "latent_mse": float(latent_mse_per[local_i]),
+                "delta_norm_mse": float(delta_norm_mse_per[local_i]),
+                "delta_cosine": float(delta_cosine_per[local_i]),
+                "aoa_error": float(aoa_err_per[local_i]),
+                "aoa_abs_error": float(abs(aoa_err_per[local_i])),
+                "aoa_true": float(alpha_true[local_i, 0]),
+                "aoa_pred": float(alpha_pred[local_i, 0]),
+                "shape_mse": float(shape_dist["mse"]) if shape_dist is not None else float("nan"),
+                "shape_mae": float(shape_dist["mae"]) if shape_dist is not None else float("nan"),
+                "gen_max_thickness": float(stats_gen["max_thickness"]) if stats_gen is not None else float("nan"),
+                "true_max_thickness": float(stats_true["max_thickness"]) if stats_true is not None else float("nan"),
+                "gen_mean_thickness": float(stats_gen["mean_thickness"]) if stats_gen is not None else float("nan"),
+                "true_mean_thickness": float(stats_true["mean_thickness"]) if stats_true is not None else float("nan"),
+                "gen_x_max_thickness": float(stats_gen["x_max_thickness"]) if stats_gen is not None else float("nan"),
+                "true_x_max_thickness": float(stats_true["x_max_thickness"]) if stats_true is not None else float("nan"),
+                "gen_max_camber_abs": float(stats_gen["max_camber_abs"]) if stats_gen is not None else float("nan"),
+                "true_max_camber_abs": float(stats_true["max_camber_abs"]) if stats_true is not None else float("nan"),
+                "gen_mean_camber": float(stats_gen["mean_camber"]) if stats_gen is not None else float("nan"),
+                "true_mean_camber": float(stats_true["mean_camber"]) if stats_true is not None else float("nan"),
+                "gen_x_max_camber_abs": float(stats_gen["x_max_camber_abs"]) if stats_gen is not None else float("nan"),
+                "true_x_max_camber_abs": float(stats_true["x_max_camber_abs"]) if stats_true is not None else float("nan"),
+                "gen_le_thickness_mean": float(stats_gen["le_thickness_mean"]) if stats_gen is not None else float("nan"),
+                "true_le_thickness_mean": float(stats_true["le_thickness_mean"]) if stats_true is not None else float("nan"),
+                "gen_le_thickness_max": float(stats_gen["le_thickness_max"]) if stats_gen is not None else float("nan"),
+                "true_le_thickness_max": float(stats_true["le_thickness_max"]) if stats_true is not None else float("nan"),
+                "gen_le_camber_mean": float(stats_gen["le_camber_mean"]) if stats_gen is not None else float("nan"),
+                "true_le_camber_mean": float(stats_true["le_camber_mean"]) if stats_true is not None else float("nan"),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    worst_idx = int(np.nanargmax(df["xy_mse"].to_numpy(dtype=np.float64))) if len(df) else 0
+    metrics = {
+        "metric_definition": f"model_b teacher-forced one-step pair evaluation on {dataset_label}",
+        "generated_pairs": int(len(df)),
+        "dropped_invalid_pairs": int(max(0, len(split["z_curr"]) - len(df))),
+        "xy_mse": float(np.mean(xy_mse_per)),
+        "xy_mae": float(np.mean(xy_mae_per)),
+        "xy_rmse": float(np.sqrt(np.mean(xy_mse_per))),
+        "xy_mse_sample_mean": float(np.mean(xy_mse_per)),
+        "xy_mse_sample_median": float(np.median(xy_mse_per)),
+        "xy_mse_sample_p90": float(np.percentile(xy_mse_per, 90)),
+        "xy_mse_sample_p95": float(np.percentile(xy_mse_per, 95)),
+        "xy_mse_sample_max": float(np.max(xy_mse_per)),
+        "xy_improvement_ratio_mean": float(np.mean(xy_improvement_ratio_per)),
+        "xy_improvement_ratio_median": float(np.median(xy_improvement_ratio_per)),
+        "xy_worst_pair_index": int(df.iloc[worst_idx]["pair_index"]),
+        "xy_worst_case_num": int(df.iloc[worst_idx]["case_num"]),
+        "shape_mse": float(np.mean(shape_mse_vals)) if shape_mse_vals else float("nan"),
+        "shape_mae": float(np.mean(shape_mae_vals)) if shape_mae_vals else float("nan"),
+        "latent_mse": float(np.mean(latent_mse_per)),
+        "delta_norm_mse": float(np.mean(delta_norm_mse_per)),
+        "delta_cosine_mean": float(np.mean(delta_cosine_per)),
+        "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
+        "aoa_rmse": float(np.sqrt(np.mean(aoa_err_per**2))),
+        "aoa_bias": float(np.mean(aoa_err_per)),
+        "point_error_mean_l2": geometry_metrics["point_error_mean_l2"],
+        "point_error_p95_l2": geometry_metrics["point_error_p95_l2"],
+        "point_error_max_l2": geometry_metrics["point_error_max_l2"],
+        "middle_band_point_error_mean_l2": geometry_metrics["middle_band_point_error_mean_l2"],
+        "middle_band_point_error_p95_l2": geometry_metrics["middle_band_point_error_p95_l2"],
+        "middle_band_point_error_max_l2": geometry_metrics["middle_band_point_error_max_l2"],
+        "tip_error_l2": geometry_metrics["tip_error_l2"],
+        "tip_upper_1_error_l2": geometry_metrics["tip_upper_1_error_l2"],
+        "tip_lower_1_error_l2": geometry_metrics["tip_lower_1_error_l2"],
+        "airfoil_statistics_generated_vs_true": {
+            "max_thickness_generated": mean_stat_dicts(gen_stats, "max_thickness"),
+            "max_thickness_true": mean_stat_dicts(true_stats, "max_thickness"),
+            "mean_thickness_generated": mean_stat_dicts(gen_stats, "mean_thickness"),
+            "mean_thickness_true": mean_stat_dicts(true_stats, "mean_thickness"),
+            "x_max_thickness_generated": mean_stat_dicts(gen_stats, "x_max_thickness"),
+            "x_max_thickness_true": mean_stat_dicts(true_stats, "x_max_thickness"),
+            "max_camber_abs_generated": mean_stat_dicts(gen_stats, "max_camber_abs"),
+            "max_camber_abs_true": mean_stat_dicts(true_stats, "max_camber_abs"),
+            "mean_camber_generated": mean_stat_dicts(gen_stats, "mean_camber"),
+            "mean_camber_true": mean_stat_dicts(true_stats, "mean_camber"),
+            "x_max_camber_abs_generated": mean_stat_dicts(gen_stats, "x_max_camber_abs"),
+            "x_max_camber_abs_true": mean_stat_dicts(true_stats, "x_max_camber_abs"),
+            "le_thickness_mean_generated": mean_stat_dicts(gen_stats, "le_thickness_mean"),
+            "le_thickness_mean_true": mean_stat_dicts(true_stats, "le_thickness_mean"),
+            "le_thickness_max_generated": mean_stat_dicts(gen_stats, "le_thickness_max"),
+            "le_thickness_max_true": mean_stat_dicts(true_stats, "le_thickness_max"),
+            "le_camber_mean_generated": mean_stat_dicts(gen_stats, "le_camber_mean"),
+            "le_camber_mean_true": mean_stat_dicts(true_stats, "le_camber_mean"),
+        },
+        "strategy": "model_b_teacher_forced_one_step",
+    }
+
+    plot_true_vs_generated(
+        curr_xy_r,
+        target_xy_r,
+        gen_xy_r,
+        alpha_true,
+        alpha_pred,
+        plot_dir,
+        ensure_dir,
+        filename=f"teacher_forced_one_step_{dataset_label}.png",
+        selected_indices=_default_plot_indices(len(gen_xy_r)),
+        titles=("current", "target next", "generated next"),
+    )
+    return metrics, df
 
 
 def evaluate_generation(bae_model, unet, warm_start_head, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
@@ -1172,6 +1446,7 @@ def main(prepared):
     #dictionary with {z_curr, z_next, alpha_curr, alpha_next, conditions, kept_pairs, dropped_pairs} for training and validation sets
     train_split = build_latent_split(bae_model, train_traj, device, filter_small_steps=True) 
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
+    test_split = build_latent_split(bae_model, test_traj, device, filter_small_steps=False)
     #normatization for delta and alpha
     condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
     set_condition_norm_stats(condition_mean, condition_std)
@@ -1248,6 +1523,43 @@ def main(prepared):
     unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir, ensure_dir)
 
+    val_one_step_metrics, val_one_step_df = evaluate_teacher_forced_one_step(
+        bae_model=bae_model,
+        unet=unet,
+        warm_start_head=warm_start_head,
+        sampler=sampler,
+        split=val_split,
+        trajectory=val_traj,
+        norm_stats=norm_stats,
+        device=device,
+        plot_dir=plot_dir,
+        dataset_label="val",
+    )
+    test_one_step_metrics, test_one_step_df = evaluate_teacher_forced_one_step(
+        bae_model=bae_model,
+        unet=unet,
+        warm_start_head=warm_start_head,
+        sampler=sampler,
+        split=test_split,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        plot_dir=plot_dir,
+        dataset_label="test",
+    )
+    val_one_step_df.to_csv(csv_dir / "teacher_forced_one_step_val_metrics.csv", index=False)
+    test_one_step_df.to_csv(csv_dir / "teacher_forced_one_step_test_metrics.csv", index=False)
+    save_json(val_one_step_metrics, output_dir / "metrics" / "teacher_forced_one_step_val_summary.json")
+    save_json(test_one_step_metrics, output_dir / "metrics" / "teacher_forced_one_step_test_summary.json")
+    save_json(
+        format_metrics_for_readability(val_one_step_metrics),
+        output_dir / "metrics" / "teacher_forced_one_step_val_summary_readable.json",
+    )
+    save_json(
+        format_metrics_for_readability(test_one_step_metrics),
+        output_dir / "metrics" / "teacher_forced_one_step_test_summary_readable.json",
+    )
+
     #evaluate the DDM by rolling out the test trajectories with stepwise delta prediction and additive application.
     test_metrics, rollout_per_case_df, debug_analysis = evaluate_generation(bae_model, unet, warm_start_head, sampler, test_traj, norm_stats, device, plot_dir)
     set_seed(SEED)
@@ -1286,8 +1598,14 @@ def main(prepared):
             "loaded_ae_from_checkpoint": bool(ae_loaded_from_checkpoint),
             "loaded_ddm_from_checkpoint": bool(loaded_ddm),
             "history_csv": "csv/training_history_bezier_model_b.csv",
+            "teacher_forced_one_step_val_csv": "csv/teacher_forced_one_step_val_metrics.csv",
+            "teacher_forced_one_step_test_csv": "csv/teacher_forced_one_step_test_metrics.csv",
+            "teacher_forced_one_step_val_summary": "metrics/teacher_forced_one_step_val_summary.json",
+            "teacher_forced_one_step_test_summary": "metrics/teacher_forced_one_step_test_summary.json",
             "rollout_per_case_metrics_csv": "csv/rollout_per_case_metrics.csv",
             "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b.png",
+            "teacher_forced_one_step_val_plot": "plots/teacher_forced_one_step_val.png",
+            "teacher_forced_one_step_test_plot": "plots/teacher_forced_one_step_test.png",
             "step_chain_plot": "plots/bezier_model_b_step_chain.png",
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,

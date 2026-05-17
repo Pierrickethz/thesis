@@ -253,6 +253,7 @@ def plot_true_vs_generated(
     *,
     filename: str = "true_vs_generated_bezier_model_b.png",
     selected_indices=None,
+    titles=("initial", "target final", "generated final"),
 ):
     ensure_dir_fn(plot_dir)
     if selected_indices is None:
@@ -265,9 +266,9 @@ def plot_true_vs_generated(
     for row, idx in enumerate(selected_indices):
         for col, (xy, title, color) in enumerate(
             [
-                (init_xy[idx], "initial", "black"),
-                (target_xy[idx], "target final", "black"),
-                (gen_xy[idx], "generated final", "#9467bd"),
+                (init_xy[idx], str(titles[0]), "black"),
+                (target_xy[idx], str(titles[1]), "black"),
+                (gen_xy[idx], str(titles[2]), "#9467bd"),
             ]
         ):
             axis = ax[row, col]
