@@ -1392,6 +1392,36 @@ def _default_plot_indices(n_items: int):
     return selected
 
 
+def build_selected_rollout_paths(trajectory, selected_indices):
+    case_nums = np.asarray(trajectory.get("case_nums_np", np.arange(len(selected_indices), dtype=np.int64)), dtype=np.int64)
+    slice_paths = trajectory.get("case_rollout_slices_list", None)
+    rows = []
+    for idx in selected_indices:
+        idx = int(idx)
+        case_num = int(case_nums[idx]) if idx < len(case_nums) else int(idx)
+        if slice_paths is not None and idx < len(slice_paths):
+            slices = [int(v) for v in np.asarray(slice_paths[idx], dtype=np.int64).tolist()]
+        else:
+            n_steps = int(np.asarray(trajectory.get("case_inference_steps_np", np.asarray([0], dtype=np.int64)))[idx]) if idx < len(trajectory.get("case_inference_steps_np", [])) else 0
+            slices = [int(i * STEP_COMPRESSION) for i in range(max(0, n_steps))]
+            slices.append(int((n_steps + 1) * STEP_COMPRESSION))
+        if not slices:
+            path_str = f"Case_num: {case_num}: x_initial -> x_final"
+        else:
+            labels = [f"x_{int(s)}" for s in slices[:-1]]
+            labels.append("x_final")
+            path_str = f"Case_num: {case_num}: " + " -> ".join(labels)
+        rows.append(
+            {
+                "plot_index": idx,
+                "case_num": case_num,
+                "slice_path": slices,
+                "path_readable": path_str,
+            }
+        )
+    return rows
+
+
 def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, scorer, sampler, split, norm_stats, device: str, seed: int = 42):
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
@@ -1774,7 +1804,14 @@ def evaluate_generation(bae_model, unet, warm_start_head, scorer, sampler, traje
         ]
         per_case_df[f"abs_err_{stat_name}"] = np.abs(per_case_df[f"gen_{stat_name}"] - per_case_df[f"true_{stat_name}"])
     plot_true_vs_generated(init_xy, target_xy_r, gen_xy_r, alpha_true, gen_alpha, plot_dir, ensure_dir)
+    selected_plot_indices = _default_plot_indices(len(gen_xy_r))
+    selected_rollout_paths = build_selected_rollout_paths(trajectory, selected_plot_indices)
+    save_json(selected_rollout_paths, plot_dir / "true_vs_generated_selected_rollout_paths.json")
+    with open(plot_dir / "true_vs_generated_selected_rollout_paths.txt", "w", encoding="utf-8") as f:
+        for row in selected_rollout_paths:
+            f.write(row["path_readable"] + "\n")
     debug_analysis = build_debug_analysis(per_case_df)
+    debug_analysis["selected_rollout_paths"] = selected_rollout_paths
     return metrics, per_case_df, debug_analysis
 
 

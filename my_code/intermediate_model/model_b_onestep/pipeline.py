@@ -78,19 +78,23 @@ def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_cas
         mach = np.asarray([row["mach"] for row in source_rows], dtype=np.float32)
         reynolds = np.asarray([row["reynolds"] for row in source_rows], dtype=np.float32)
         cl_target = np.asarray([row["cl_target"] for row in source_rows], dtype=np.float32)
+        cl_val = np.asarray([row["cl_val"] for row in source_rows], dtype=np.float32)
         area_target = np.asarray([row["area_target"] for row in source_rows], dtype=np.float32)
     else:
         mach = rows["mach"].to_numpy(dtype=np.float32)
         reynolds = rows["reynolds"].to_numpy(dtype=np.float32)
         cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
+        cl_val = rows["cl_val"].to_numpy(dtype=np.float32)
         area_target = rows["area_target"].to_numpy(dtype=np.float32)
     area_initial = np.asarray([area_by_case[int(case_num)] for case_num in rows["case_num"]], dtype=np.float32)
     min_area = area_target * area_initial
+    cl_error_rel = (cl_target - cl_val) / (np.abs(cl_target) + 1e-6)
     return np.column_stack(
         [
             mach,
             reynolds,
             cl_target,
+            cl_error_rel.astype(np.float32),
             min_area.astype(np.float32),
         ]
     ).astype(np.float32)
@@ -241,17 +245,18 @@ def prepare_data_b():
     }
 
 
-def main(fraction: int = FRACTION):
+def main(fraction: int = FRACTION, output_dir: str | None = None):
     prepared_b = prepare_data_b()
     fraction = 100
     print(f"\nRunning model_b_onestep fraction {fraction}%")
     model.DATA_DIR = str(data_dir_b)
     model.TRAIN_FRACTION = fraction
-    model.OUTPUT_DIR = str(output_root_b / "frac100")
+    model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_b / "frac100")
     model.SEED = seed
     model.BATCH_SIZE = batch_size
-    model.main(prepared_b)
+    summary = model.main(prepared_b)
     print(f"model_b_onestep output: {Path(model.OUTPUT_DIR)}")
+    return summary
 
 
 if __name__ == "__main__":

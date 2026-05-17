@@ -45,6 +45,7 @@ LOADING_DDM = True
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
+RUN_VARIANT_TAG = "base"
 
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
@@ -126,6 +127,17 @@ AE_Y_SCALER = [0.0, 5.0]
 STEP_COMPRESSION = 5
 TRAJECTORY_PAIR_MODE = "local_step"
 USE_INITIAL_CASE_CONDITIONS_ONLY = True
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "cl_error_rel", "min_area"]
+CONDITION_PRESETS = {
+    "mach_re_cltarget_minarea": ["mach", "reynolds", "cl_target", "min_area"],
+    "mach_cltarget_minarea": ["mach", "cl_target", "min_area"],
+    "mach_re_clerr_minarea": ["mach", "reynolds", "cl_error_rel", "min_area"],
+    "mach_clerr_minarea": ["mach", "cl_error_rel", "min_area"],
+}
+CONDITION_PRESET = "mach_re_clerr_minarea"
+USE_PROGRESS_CONDITION = True
+CONDITION_NORM_MEAN = None
+CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
 DELTA_Z_RECON_LOSS_WEIGHT = 1.0
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
@@ -178,7 +190,7 @@ SAMPLER_CFG = {
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
-        "c_dim": 10,
+        "c_dim": 0,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
         "down_channels": [32, 64],
@@ -197,8 +209,63 @@ AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 MODEL_A_AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
 MODEL_A_AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
-DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_step3_smallstep_unet_state_dict.pt"
-DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_model_b_onestep_step3_smallstep_stats.pt"
+DDM_STATE_PATH = None
+DDM_STATS_PATH = None
+
+
+def _condition_names_for_preset(preset: str):
+    if preset not in CONDITION_PRESETS:
+        raise ValueError(f"Unknown CONDITION_PRESET '{preset}'. Available: {sorted(CONDITION_PRESETS)}")
+    return list(CONDITION_PRESETS[preset])
+
+
+ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
+ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
+
+
+def update_condition_dim() -> None:
+    base_dim = 2 * len(ACTIVE_CONDITION_INDICES)
+    if USE_PROGRESS_CONDITION:
+        base_dim += 2
+    UNET_CFG["c_dim"] = int(base_dim)
+
+
+def build_variant_tag() -> str:
+    progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
+    return f"{CONDITION_PRESET}_{progress_tag}_{RUN_VARIANT_TAG}"
+
+
+def refresh_checkpoint_paths() -> None:
+    global DDM_STATE_PATH, DDM_STATS_PATH
+    variant = build_variant_tag()
+    DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_unet_state_dict.pt"
+    DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_stats.pt"
+
+
+def set_condition_preset(preset: str) -> None:
+    global CONDITION_PRESET, ACTIVE_CONDITION_NAMES, ACTIVE_CONDITION_INDICES
+    CONDITION_PRESET = str(preset)
+    ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
+    ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
+    update_condition_dim()
+    refresh_checkpoint_paths()
+
+
+def set_run_variant_tag(tag: str) -> None:
+    global RUN_VARIANT_TAG
+    RUN_VARIANT_TAG = str(tag)
+    refresh_checkpoint_paths()
+
+
+def set_use_progress_condition(enabled: bool) -> None:
+    global USE_PROGRESS_CONDITION
+    USE_PROGRESS_CONDITION = bool(enabled)
+    update_condition_dim()
+    refresh_checkpoint_paths()
+
+
+update_condition_dim()
+refresh_checkpoint_paths()
 
 
 class BezierStepLatentDataset(Dataset):
@@ -283,8 +350,28 @@ def resolve_device() -> str:
 
 
 def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
-    mean, std = bezier_a.PARAMS_MEAN_STD
-    return ((np.asarray(c_np, dtype=np.float32) - mean.reshape(1, -1)) / std.reshape(1, -1)).astype(np.float32)
+    if CONDITION_NORM_MEAN is None or CONDITION_NORM_STD is None:
+        raise RuntimeError("Condition normalization stats are not set.")
+    c_arr = np.asarray(c_np, dtype=np.float32)
+    c_sel = c_arr[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    mean = np.asarray(CONDITION_NORM_MEAN, dtype=np.float32).reshape(1, -1)
+    std = np.asarray(CONDITION_NORM_STD, dtype=np.float32).reshape(1, -1)
+    return ((c_sel - mean) / std).astype(np.float32)
+
+
+def compute_condition_normalization(c_curr_np, c_next_np):
+    curr_sel = np.asarray(c_curr_np, dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    next_sel = np.asarray(c_next_np, dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+    all_c = np.concatenate([curr_sel, next_sel], axis=0).astype(np.float32)
+    mean = all_c.mean(axis=0).astype(np.float32)
+    std = np.maximum(all_c.std(axis=0).astype(np.float32), 1e-6)
+    return mean, std
+
+
+def set_condition_norm_stats(mean, std) -> None:
+    global CONDITION_NORM_MEAN, CONDITION_NORM_STD
+    CONDITION_NORM_MEAN = np.asarray(mean, dtype=np.float32).copy()
+    CONDITION_NORM_STD = np.maximum(np.asarray(std, dtype=np.float32), 1e-6).copy()
 
 
 def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
@@ -295,9 +382,15 @@ def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
 def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_curr_np, slice_next_np, max_slice: int) -> np.ndarray:
     c_curr_norm = normalize_conditions(c_curr_np)
     c_next_norm = normalize_conditions(c_next_np)
-    progress_curr = normalize_progress(slice_curr_np, max_slice)
-    progress_next = normalize_progress(slice_next_np, max_slice)
-    return np.concatenate([c_curr_norm, progress_curr, c_next_norm, progress_next], axis=1).astype(np.float32)
+    parts = [c_curr_norm]
+    if USE_PROGRESS_CONDITION:
+        progress_curr = normalize_progress(slice_curr_np, max_slice)
+        parts.append(progress_curr)
+    parts.append(c_next_norm)
+    if USE_PROGRESS_CONDITION:
+        progress_next = normalize_progress(slice_next_np, max_slice)
+        parts.append(progress_next)
+    return np.concatenate(parts, axis=1).astype(np.float32)
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
@@ -314,11 +407,13 @@ def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
 
 
 def normalize_alpha(alpha_np, mean, scale):
-    return np.clip((np.asarray(alpha_np, dtype=np.float32).reshape(-1, 1) - mean.reshape(1, -1)) / scale.reshape(1, -1), -1.0, 1.0)
+    centered = (np.asarray(alpha_np, dtype=np.float32).reshape(-1, 1) - mean.reshape(1, -1)) / scale.reshape(1, -1)
+    return np.clip(0.5 * (centered + 1.0), 0.0, 1.0)
 
 
 def denormalize_alpha(alpha_norm, mean, scale):
-    return np.asarray(alpha_norm, dtype=np.float32).reshape(-1, 1) * scale.reshape(1, -1) + mean.reshape(1, -1)
+    centered = 2.0 * np.asarray(alpha_norm, dtype=np.float32).reshape(-1, 1) - 1.0
+    return centered * scale.reshape(1, -1) + mean.reshape(1, -1)
 
 
 def compute_delta_normalization(z_curr_np, z_next_np):
@@ -329,11 +424,13 @@ def compute_delta_normalization(z_curr_np, z_next_np):
 
 
 def normalize_delta(delta_raw, mean, scale):
-    return torch.clamp((delta_raw - mean) / scale, -1.0, 1.0)
+    centered = (delta_raw - mean) / scale
+    return torch.clamp(0.5 * (centered + 1.0), 0.0, 1.0)
 
 
 def denormalize_delta(delta_norm, mean, scale):
-    return delta_norm * scale + mean
+    centered = 2.0 * delta_norm - 1.0
+    return centered * scale + mean
 
 
 def apply_eval_delta_scaling(delta_norm: torch.Tensor, c: torch.Tensor | None = None) -> torch.Tensor:
@@ -700,7 +797,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 x_next_true = x_next_true.to(device).float()
                 c = c_input.to(device).float()
                 alpha_next = alpha_next.to(device).float()
-                alpha_next_norm = torch.clamp((alpha_next - alpha_mean) / alpha_scale, -1.0, 1.0)
+                alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
                 delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
 
                 bs = z_curr.shape[0]
@@ -725,7 +822,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_delta_recon = weighted_delta_recon_loss(delta_pred, delta)
                 loss_delta_direction, loss_delta_norm = delta_direction_norm_losses(delta_pred, delta)
                 loss_delta_magnitude_guard = delta_magnitude_guard_loss(delta_pred, delta)
-                z_pred_next = z_curr + denormalize_delta(torch.clamp(delta_pred, -1.0, 1.0), delta_mean, delta_scale)
+                z_pred_next = z_curr + denormalize_delta(torch.clamp(delta_pred, 0.0, 1.0), delta_mean, delta_scale)
                 loss_xy_recon, loss_do_no_harm = one_step_xy_losses(
                     bae_model,
                     z_pred_next,
@@ -867,7 +964,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
             delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
             delta_norm = apply_eval_delta_scaling(delta_norm, c)
-            delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
+            delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
             z[active_tensor_idx] = z_active + delta_raw
             alpha_pred_all[active_tensor_idx] = alpha_pred
 
@@ -1059,7 +1156,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         alpha_noise = torch.randn((len(pair_indices), 1), device=device)
         delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
         delta_norm = apply_eval_delta_scaling(delta_norm, c)
-        delta_raw = denormalize_delta(torch.clamp(delta_norm, -1.0, 1.0), delta_mean, delta_scale)
+        delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
         z_gen = z_curr + delta_raw
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
@@ -1826,7 +1923,7 @@ def plot_model_b_step_chain(
                         device=device,
                         noise_std=sampler.noise_std_x,
                     )
-                    noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, -1.0, 1.0), delta_mean_t, delta_scale_t)
+                    noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, 0.0, 1.0), delta_mean_t, delta_scale_t)
                     noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
                     forward_items.append(
                         (f"forward t={int(t_value)}", renorm_airfoil(noisy_xy[0]), noisy_delta[0].detach().cpu().numpy())
@@ -1841,7 +1938,7 @@ def plot_model_b_step_chain(
                     device=device,
                 )
                 delta_pred_norm = apply_eval_delta_scaling(delta_pred_norm, c)
-                z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, -1.0, 1.0), delta_mean_t, delta_scale_t)
+                z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
 
                 backward_items = []
                 for t_value in backward_steps:
@@ -1850,7 +1947,7 @@ def plot_model_b_step_chain(
                     if snap is None:
                         continue
                     delta_snap = apply_eval_delta_scaling(snap["delta"], c)
-                    z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, -1.0, 1.0), delta_mean_t, delta_scale_t)
+                    z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, 0.0, 1.0), delta_mean_t, delta_scale_t)
                     snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
                     backward_items.append(
                         (f"reverse t={int(t_value)}", renorm_airfoil(snap_xy[0]), delta_snap[0].detach().cpu().numpy())
@@ -1977,6 +2074,7 @@ def main(prepared):
 
     train_split = build_latent_split(bae_model, train_traj, device, filter_small_steps=True)
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
+    test_split = build_latent_split(bae_model, test_traj, device, filter_small_steps=False)
     max_slice = int(
         max(
             np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
@@ -1984,9 +2082,13 @@ def main(prepared):
             np.max(test_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
         )
     )
+    condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
+    set_condition_norm_stats(condition_mean, condition_std)
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
+        "condition_mean": condition_mean,
+        "condition_std": condition_std,
         "delta_mean": delta_mean,
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
@@ -1999,6 +2101,11 @@ def main(prepared):
             "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
             "kept_pairs": train_split["kept_pairs"],
             "dropped_pairs": train_split["dropped_pairs"],
+            "condition_preset": CONDITION_PRESET,
+            "active_condition_names": list(ACTIVE_CONDITION_NAMES),
+            "use_progress_condition": bool(USE_PROGRESS_CONDITION),
+            "condition_mean": condition_mean.tolist(),
+            "condition_std": condition_std.tolist(),
             "delta_scale_min": float(delta_scale.min()),
             "delta_scale_max": float(delta_scale.max()),
             "delta_scale_mean": float(delta_scale.mean()),
@@ -2113,8 +2220,13 @@ def main(prepared):
         },
         "DDM_Model_B_Onestep": {
             "model": MODEL_ALIAS,
+            "run_variant_tag": RUN_VARIANT_TAG,
             "step_compression": STEP_COMPRESSION,
             "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
+            "condition_preset": CONDITION_PRESET,
+            "active_condition_names": list(ACTIVE_CONDITION_NAMES),
+            "use_progress_condition": bool(USE_PROGRESS_CONDITION),
+            "use_initial_case_conditions_only": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
             "delta_direction_loss_weight": DELTA_DIRECTION_LOSS_WEIGHT,
             "delta_direction_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",
@@ -2149,3 +2261,4 @@ def main(prepared):
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
     print(f"Bezier Model B metrics: {output_dir / 'metrics' / 'metrics_summary.json'}")
+    return summary

@@ -131,6 +131,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     case_final_idx = []
     case_inference_steps = []
     case_rollout_row_indices = []
+    case_rollout_slices = []
     case_nums = []
 
     #sort by case_num and slice_num to ensure correct order of slices
@@ -173,6 +174,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         case_final_idx.append(slice_to_row[final_slice])
         case_inference_steps.append(len(rollout_rows) - 1)
         case_rollout_row_indices.append(rollout_rows)
+        case_rollout_slices.append(rollout_slices)
         case_nums.append(int(case_num))
 
     if len(pair_curr_idx) == 0:
@@ -198,6 +200,9 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         "case_final_alpha_np": df_split.loc[case_final_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "case_rollout_conditions_list": [
             _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_case) for row_indices in case_rollout_row_indices
+        ],
+        "case_rollout_slices_list": [
+            np.asarray(slices, dtype=np.int64) for slices in case_rollout_slices
         ],
         "case_rollout_alpha_list": [
             df_split.loc[row_indices, ["alpha"]].to_numpy(dtype=np.float32) for row_indices in case_rollout_row_indices
