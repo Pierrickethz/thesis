@@ -274,9 +274,16 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
 
 
 def plot_true_vs_generated_airfoils_a(sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
-                                      plot_dir: Path, device: str, filename: str, n_samples: int = 5, seed: int = 42):
-    n_samples = max(1, min(n_samples, len(sdf_test)))
-    idx = np.random.RandomState(seed).choice(len(sdf_test), size=n_samples, replace=False)
+                                      plot_dir: Path, device: str, filename: str, n_samples: int = 5, seed: int = 42,
+                                      selected_indices=None):
+    if selected_indices is None:
+        n_samples = max(1, min(n_samples, len(sdf_test)))
+        idx = np.random.RandomState(seed).choice(len(sdf_test), size=n_samples, replace=False)
+    else:
+        idx = np.asarray([int(i) for i in selected_indices if 0 <= int(i) < len(sdf_test)], dtype=np.int64)
+        if len(idx) == 0:
+            idx = np.arange(min(n_samples, len(sdf_test)), dtype=np.int64)
+        n_samples = len(idx)
 
     sdf_sample = np.asarray(sdf_test[idx], dtype=np.float32)
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
@@ -304,6 +311,62 @@ def plot_true_vs_generated_airfoils_a(sdf_test, c_test, sampler, unet, spec, sdf
         indices=idx,
         text_overlays=text_overlays,
     )
+
+
+def plot_sdf_ae_reconstruction_triptych(
+    airfoils_xy,
+    sdf_batch,
+    recon_sdf_batch,
+    spec,
+    sdf_to_airfoil_points_xy,
+    plot_dir: Path,
+    filename: str,
+    selected_indices=None,
+):
+    n_total = len(airfoils_xy)
+    if selected_indices is None:
+        selected_indices = [idx for idx in [108, 67, 139, 42, 13] if idx < n_total]
+        if not selected_indices:
+            selected_indices = list(range(min(5, n_total)))
+
+    selected_indices = [int(i) for i in selected_indices if 0 <= int(i) < n_total]
+    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(10.5, 2.8 * len(selected_indices)))
+    if len(selected_indices) == 1:
+        ax = np.asarray([ax])
+
+    for row, idx in enumerate(selected_indices):
+        _plot_airfoil(ax[row, 0], airfoils_xy[idx], color="black", linewidth=1.2)
+        ax[row, 0].set_title("initial xy")
+        ax[row, 0].text(0.02, 0.92, f"i={idx}", transform=ax[row, 0].transAxes, fontsize=8, va="top")
+
+        sdf_img = np.asarray(sdf_batch[idx], dtype=np.float32)
+        if sdf_img.ndim == 3 and sdf_img.shape[0] == 1:
+            sdf_img = sdf_img[0]
+        ax[row, 1].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+        )
+        ax[row, 1].set_title("sdf")
+        ax[row, 1].axis("off")
+
+        recon_sdf = np.asarray(recon_sdf_batch[idx], dtype=np.float32)
+        recon_xy = sdf_to_airfoil_points_xy(
+            recon_sdf,
+            spec=spec,
+            level=0.0,
+            min_points=10,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        _plot_airfoil(ax[row, 2], recon_xy, color="#9467bd", linewidth=1.2)
+        ax[row, 2].set_title("reconst xy")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
 
 
 def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,

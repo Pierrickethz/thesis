@@ -147,6 +147,8 @@ def main():
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
         model.CHECKPOINT_DIR = str(local_root / "checkpoints" / f"frac{fraction}")
+        model.AE_CHECKPOINT_DIR = str(local_root / "checkpoint_ae")
+        model.DDM_CHECKPOINT_DIR = str(local_root / "checkpoint_ddm")
         model.SEED = seed
         model.BATCH_SIZE = batch_size
         model.EPOCHS = epochs

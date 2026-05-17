@@ -13,10 +13,11 @@ from torch.utils.data import DataLoader, Dataset, Subset
 
 from components import SDF
 from components import sampler2D_a, unet2D_a
-from metrics.model_a_metrics import evaluate_block_a, test_evaluation
+from metrics.model_a_metrics import evaluate_block_a, test_evaluation, xy_profile_error
 from plotting.plotting import (
     plot_forward_diffusion_a,
     plot_reverse_diffusion_a,
+    plot_sdf_ae_reconstruction_triptych,
     plot_training_curves,
     plot_true_vs_generated_airfoils_a,
 )
@@ -59,6 +60,8 @@ DATA_DIR = None
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
 CACHE_DIR = None
+AE_CHECKPOINT_DIR = None
+DDM_CHECKPOINT_DIR = None
 
 # run setup
 TRAIN_FRACTION = 100.0
@@ -66,6 +69,8 @@ SEED = 42
 BATCH_SIZE = 32
 EPOCHS = 100
 LR = 1e-4
+LOADING_AE = False
+LOADING_DDM = False
 H = 32
 W = 32
 T = 1000
@@ -73,10 +78,19 @@ CLAMP = 0.10
 PAD_X_FRAC = 0.05
 PAD_Y_FRAC = 0.10
 SDF_CACHE_CHUNK_SIZE = 512
-FORWARD_PLOT_IDX = 222
+FORWARD_PLOT_IDX = 108
 FORCE_TRAIN = False
 SAVE_TRAINING_PLOTS = False
 SAVE_DIFFUSION_PLOTS = True
+PLOT_SAMPLE_INDICES = [108, 67, 139, 42, 13]
+
+# standalone SDF AE
+AE_LATENT_IMG_DIM = 64
+AE_BOTTLENECK_DIM = 16
+AE_CHANNELS = (16, 32, 64)
+AE_BATCH_SIZE = 64
+AE_EPOCHS = 120
+AE_LR = 1e-3
 
 
 def resolve_data_dir(repo_root: Path, data_dir_arg):
@@ -96,6 +110,13 @@ def load_data(data_dir: Path):
     df_train, df_test, df_val = pd.read_pickle(data_dir / 'train_test_val.pkl')
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir / 'train_test_val_airfoils.pkl')
     return df_train, df_test, df_val, airfoils_train, airfoils_test, airfoils_val
+
+
+def filtered_plot_indices(n_samples: int):
+    indices = [idx for idx in PLOT_SAMPLE_INDICES if idx < int(n_samples)]
+    if not indices:
+        indices = list(range(min(5, int(n_samples))))
+    return indices
 
 
 class AirfoilConditionSDFDataset(Dataset):
@@ -131,7 +152,7 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
         'val_alpha': [],
     }
 
-    if checkpoint_path.exists():
+    if LOADING_DDM and checkpoint_path.exists():
         unet.load_state_dict(torch.load(checkpoint_path, map_location=device))
         unet.eval()
         if history_path.exists():
@@ -246,6 +267,104 @@ def train_or_load_model(unet, sampler, train_loader, val_loader, checkpoint_path
     return history
 
 
+def train_or_load_sdf_ae(ae_model, sdf_train_np, sdf_val_np, checkpoint_path: Path, stats_path: Path, device: str):
+    stats = {"train": [], "val": []}
+    if LOADING_AE and checkpoint_path.exists():
+        ae_model.load_state_dict(torch.load(checkpoint_path, map_location=device))
+        ae_model.eval()
+        if stats_path.exists():
+            with open(stats_path, "r", encoding="utf-8") as f:
+                stats = json.load(f)
+        return ae_model, stats
+
+    ae_model, stats, _ = SDF.SDFAutoencoder.train_model(
+        model=ae_model,
+        sdf_train_np=sdf_train_np,
+        sdf_val_np=sdf_val_np,
+        epochs=AE_EPOCHS,
+        batch_size=AE_BATCH_SIZE,
+        lr=AE_LR,
+        device=device,
+        grad_clip=1.0,
+        verbose_every=max(1, AE_EPOCHS // 12),
+    )
+    torch.save(ae_model.state_dict(), checkpoint_path)
+    save_json(stats, stats_path)
+    return ae_model, stats
+
+
+def evaluate_sdf_ae_xy_reconstruction(ae_model, airfoils_np, sdf_np, device: str, spec, sdf_to_airfoil_points_xy):
+    ae_model.eval()
+    recon_sdf_batches = []
+    sample_rows = []
+    xy_mse_values = []
+    xy_mae_values = []
+    xy_rmse_values = []
+    dropped_invalid = 0
+
+    batch_size = max(1, min(128, BATCH_SIZE))
+    with torch.no_grad():
+        for start in range(0, len(sdf_np), batch_size):
+            end = min(start + batch_size, len(sdf_np))
+            xb = torch.from_numpy(np.asarray(sdf_np[start:end], dtype=np.float32)).to(device)
+            recon_sdf, _, _, _, _ = ae_model(xb)
+            recon_sdf_batches.append(recon_sdf.detach().cpu().numpy())
+
+    recon_sdf_np = np.concatenate(recon_sdf_batches, axis=0) if recon_sdf_batches else np.zeros_like(sdf_np)
+    sdf_diff = recon_sdf_np - np.asarray(sdf_np, dtype=np.float32)
+    sdf_mse = float(np.mean(sdf_diff ** 2))
+    sdf_mae = float(np.mean(np.abs(sdf_diff)))
+
+    for i in range(len(airfoils_np)):
+        true_xy = np.asarray(airfoils_np[i], dtype=np.float32)
+        recon_xy = sdf_to_airfoil_points_xy(
+            recon_sdf_np[i],
+            spec=spec,
+            level=0.0,
+            min_points=10,
+            upsample_factor=8,
+            return_all_contours=False,
+        )
+        metric = xy_profile_error(recon_xy, true_xy)
+        if metric is None:
+            dropped_invalid += 1
+            sample_rows.append(
+                {
+                    "sample_index": int(i),
+                    "valid_reconstruction": False,
+                }
+            )
+            continue
+
+        xy_mse_values.append(metric["xy_mse"])
+        xy_mae_values.append(metric["xy_mae"])
+        xy_rmse_values.append(metric["xy_rmse"])
+        sample_rows.append(
+            {
+                "sample_index": int(i),
+                "valid_reconstruction": True,
+                **metric,
+            }
+        )
+
+    metrics = {
+        "metric_definition": "sdf ae xy reconstruction from direct sdf model_a reference",
+        "generated_samples": int(len(airfoils_np) - dropped_invalid),
+        "dropped_invalid_samples": int(dropped_invalid),
+        "sdf_recon_mse": sdf_mse,
+        "sdf_recon_mae": sdf_mae,
+        "xy_mse": float(np.nanmean(xy_mse_values)) if xy_mse_values else float("nan"),
+        "xy_mae": float(np.nanmean(xy_mae_values)) if xy_mae_values else float("nan"),
+        "xy_rmse": float(np.nanmean(xy_rmse_values)) if xy_rmse_values else float("nan"),
+        "xy_mse_sample_mean": float(np.nanmean(xy_mse_values)) if xy_mse_values else float("nan"),
+        "xy_mse_sample_median": float(np.nanmedian(xy_mse_values)) if xy_mse_values else float("nan"),
+        "xy_mse_sample_p90": float(np.nanpercentile(xy_mse_values, 90)) if xy_mse_values else float("nan"),
+        "xy_mse_sample_p95": float(np.nanpercentile(xy_mse_values, 95)) if xy_mse_values else float("nan"),
+        "xy_mse_sample_max": float(np.nanmax(xy_mse_values)) if xy_mse_values else float("nan"),
+    }
+    return metrics, pd.DataFrame(sample_rows), recon_sdf_np
+
+
 def main(prepared):
 
     #Path directions
@@ -255,9 +374,12 @@ def main(prepared):
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
     output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / 'outputs' / 'model_a')
     checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / 'checkpoints' / 'model_a')
+    ae_checkpoint_dir = ensure_dir(resolve_path_arg(AE_CHECKPOINT_DIR, repo_root) if AE_CHECKPOINT_DIR else checkpoint_dir / "checkpoint_ae")
+    ddm_checkpoint_dir = ensure_dir(resolve_path_arg(DDM_CHECKPOINT_DIR, repo_root) if DDM_CHECKPOINT_DIR else checkpoint_dir / "checkpoint_ddm")
     cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / 'cache' / 'sdf')
     plot_dir = ensure_dir(output_dir / 'plots')
     metrics_dir = ensure_dir(output_dir / 'metrics')
+    csv_dir = ensure_dir(metrics_dir / "csv")
     log_path = output_dir / 'run.log'
     log_file = open(log_path, 'w', encoding='utf-8')
     old_stdout = sys.stdout
@@ -281,8 +403,51 @@ def main(prepared):
         cache_train = prepared['cache_train']
         cache_val = prepared['cache_val']
         cache_test = prepared['cache_test']
+        sdf_train_np = np.asarray(np.load(cache_train, mmap_mode='r'), dtype=np.float32)
+        sdf_val_np = np.asarray(np.load(cache_val, mmap_mode='r'), dtype=np.float32)
+        sdf_test_np = np.asarray(np.load(cache_test, mmap_mode='r'), dtype=np.float32)
 
         save_json(spec_dict, metrics_dir / 'sdf_spec_a.json')
+
+        ae_model = SDF.SDFAutoencoder(
+            H=H,
+            W=W,
+            latent_img_dim=AE_LATENT_IMG_DIM,
+            bottleneck_dim=AE_BOTTLENECK_DIM,
+            channels=AE_CHANNELS,
+            compress_latent=True,
+        ).to(device)
+        ae_checkpoint_path = ae_checkpoint_dir / 'ae_state_dict.pt'
+        ae_stats_path = ae_checkpoint_dir / 'ae_stats.json'
+        ae_model, ae_stats = train_or_load_sdf_ae(
+            ae_model=ae_model,
+            sdf_train_np=sdf_train_np,
+            sdf_val_np=sdf_val_np,
+            checkpoint_path=ae_checkpoint_path,
+            stats_path=ae_stats_path,
+            device=device,
+        )
+        save_json(ae_stats, metrics_dir / 'ae_training_history.json')
+        ae_metrics, ae_samples_df, recon_sdf_test_np = evaluate_sdf_ae_xy_reconstruction(
+            ae_model=ae_model,
+            airfoils_np=airfoils_test_np,
+            sdf_np=sdf_test_np,
+            device=device,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        )
+        save_json(ae_metrics, metrics_dir / 'sdf_ae_test_metrics.json')
+        ae_samples_df.to_csv(csv_dir / 'sdf_ae_xy_reconstruction_per_sample.csv', index=False)
+        plot_sdf_ae_reconstruction_triptych(
+            airfoils_xy=airfoils_test_np,
+            sdf_batch=sdf_test_np,
+            recon_sdf_batch=recon_sdf_test_np,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            plot_dir=plot_dir,
+            filename='sdf_ae_xy_reconstruction_triptych.png',
+            selected_indices=filtered_plot_indices(len(airfoils_test_np)),
+        )
 
         train_dataset = AirfoilConditionSDFDataset(airfoils_train_np, c_train_np, cache_train)
         val_dataset = AirfoilConditionSDFDataset(airfoils_val_np, c_val_np, cache_val)
@@ -318,8 +483,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / 'model_a_unet.pt'
-        history_path = checkpoint_dir / 'model_a_unet_history.json'
+        checkpoint_path = ddm_checkpoint_dir / 'model_a_unet.pt'
+        history_path = ddm_checkpoint_dir / 'model_a_unet_history.json'
 
         #history saving
         if FORCE_TRAIN and checkpoint_path.exists():
@@ -385,6 +550,7 @@ def main(prepared):
                 device=device,
                 filename='true_vs_generated_airfoils_a.png',
                 seed=SEED,
+                selected_indices=filtered_plot_indices(len(sdf_test_for_plot)),
             )
             plot_reverse_diffusion_a(
                 sdf_val=sdf_val_for_plot,
@@ -404,10 +570,13 @@ def main(prepared):
             'train_fraction': TRAIN_FRACTION,
             'n_train_fraction': n_train_fraction,
             'checkpoint_path': str(checkpoint_path),
+            'ae_checkpoint_path': str(ae_checkpoint_path),
             'cache_train': str(cache_train),
             'cache_val': str(cache_val),
             'cache_test': str(cache_test),
             'seed': SEED,
+            'loading_ae': bool(LOADING_AE),
+            'loading_ddm': bool(LOADING_DDM),
         }, output_dir / 'run_metadata.json')
     finally:
         sys.stdout = old_stdout

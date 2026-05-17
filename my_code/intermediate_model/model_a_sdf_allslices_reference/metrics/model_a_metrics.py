@@ -102,6 +102,70 @@ def mean_stat(dict_list, key):
     return float(np.mean(vals))
 
 
+def airfoil_profile_on_common_grid(points_xy, x_grid=None):
+    if x_grid is None:
+        x_grid = np.linspace(0.0, 1.0, 192, dtype=np.float32)
+    split = split_upper_lower(points_xy)
+    if split is None:
+        return None
+
+    x, yu, yl = split
+    if len(x) < 4:
+        return None
+
+    x_min = float(np.min(x))
+    x_max = float(np.max(x))
+    mask = (x_grid >= x_min) & (x_grid <= x_max)
+    if np.sum(mask) < 8:
+        return None
+
+    yu_i = np.interp(x_grid[mask], x, yu).astype(np.float32)
+    yl_i = np.interp(x_grid[mask], x, yl).astype(np.float32)
+    return {
+        "x_grid": x_grid[mask].astype(np.float32),
+        "y_upper": yu_i,
+        "y_lower": yl_i,
+        "mask": mask,
+    }
+
+
+def xy_profile_error(pred_points_xy, true_points_xy, x_grid=None):
+    pred_profile = airfoil_profile_on_common_grid(pred_points_xy, x_grid=x_grid)
+    true_profile = airfoil_profile_on_common_grid(true_points_xy, x_grid=x_grid)
+    if pred_profile is None or true_profile is None:
+        return None
+
+    common_mask = pred_profile["mask"] & true_profile["mask"]
+    if np.sum(common_mask) < 8:
+        return None
+
+    x_grid_full = np.linspace(0.0, 1.0, 192, dtype=np.float32) if x_grid is None else np.asarray(x_grid, dtype=np.float32)
+    pred_full_u = np.full_like(x_grid_full, np.nan, dtype=np.float32)
+    pred_full_l = np.full_like(x_grid_full, np.nan, dtype=np.float32)
+    true_full_u = np.full_like(x_grid_full, np.nan, dtype=np.float32)
+    true_full_l = np.full_like(x_grid_full, np.nan, dtype=np.float32)
+    pred_full_u[pred_profile["mask"]] = pred_profile["y_upper"]
+    pred_full_l[pred_profile["mask"]] = pred_profile["y_lower"]
+    true_full_u[true_profile["mask"]] = true_profile["y_upper"]
+    true_full_l[true_profile["mask"]] = true_profile["y_lower"]
+
+    diff_u = pred_full_u[common_mask] - true_full_u[common_mask]
+    diff_l = pred_full_l[common_mask] - true_full_l[common_mask]
+    diff = np.concatenate([diff_u, diff_l], axis=0).astype(np.float32)
+    if diff.size == 0:
+        return None
+
+    mse = float(np.mean(diff ** 2))
+    mae = float(np.mean(np.abs(diff)))
+    rmse = float(np.sqrt(mse))
+    return {
+        "xy_mse": mse,
+        "xy_mae": mae,
+        "xy_rmse": rmse,
+        "n_profile_points": int(diff.size),
+    }
+
+
 def test_evaluation(unet, sampler, test_loader, device: str, T: int):
     unet.eval()
     test_total = 0.0
