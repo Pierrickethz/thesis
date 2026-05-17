@@ -76,6 +76,64 @@ def plot_model_b_loss_history(history, plot_dir: Path, ensure_dir_fn, title: str
     plt.close(fig)
 
 
+def plot_candidate_selector_loss_history(history, plot_dir: Path, ensure_dir_fn, title: str = "Candidate Selector Train vs Val Loss"):
+    ensure_dir_fn(plot_dir)
+    if not history:
+        return
+    n_points = max(len(history.get("train_loss", [])), len(history.get("val_loss", [])), len(history.get("epoch", [])))
+    if n_points <= 0:
+        return
+    fig, ax = plt.subplots(figsize=(8, 5))
+    epochs = np.asarray(history.get("epoch") or list(range(1, n_points + 1)), dtype=np.float32)
+    if "train_loss" in history:
+        ax.plot(epochs, history["train_loss"], label="train", color="#2ca02c", linewidth=1.6)
+    if "val_loss" in history:
+        ax.plot(epochs, history["val_loss"], label="val", color="#ff7f0e", linewidth=1.6)
+    ax.set_title(title)
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Loss")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+    plt.tight_layout()
+    plt.savefig(plot_dir / "train_val_loss_plot_candidate_selector.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_combined_training_histories(ddm_history, scorer_history, plot_dir: Path, ensure_dir_fn):
+    ensure_dir_fn(plot_dir)
+    if not ddm_history and not scorer_history:
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    if ddm_history and max(len(ddm_history.get("train_total", [])), len(ddm_history.get("val_total", []))) > 0:
+        ddm_epochs = np.asarray(ddm_history.get("epoch") or list(range(1, max(len(ddm_history.get("train_total", [])), len(ddm_history.get("val_total", []))) + 1)), dtype=np.float32)
+        if "train_total" in ddm_history:
+            axes[0].plot(ddm_epochs, ddm_history["train_total"], label="train", color="#1f77b4", linewidth=1.6)
+        if "val_total" in ddm_history:
+            axes[0].plot(ddm_epochs, ddm_history["val_total"], label="val", color="#d62728", linewidth=1.6)
+        axes[0].legend()
+    axes[0].set_title("DDM Train vs Val")
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("Loss")
+    axes[0].grid(True, alpha=0.25)
+
+    if scorer_history and max(len(scorer_history.get("train_loss", [])), len(scorer_history.get("val_loss", []))) > 0:
+        scorer_epochs = np.asarray(scorer_history.get("epoch") or list(range(1, max(len(scorer_history.get("train_loss", [])), len(scorer_history.get("val_loss", []))) + 1)), dtype=np.float32)
+        if "train_loss" in scorer_history:
+            axes[1].plot(scorer_epochs, scorer_history["train_loss"], label="train", color="#2ca02c", linewidth=1.6)
+        if "val_loss" in scorer_history:
+            axes[1].plot(scorer_epochs, scorer_history["val_loss"], label="val", color="#ff7f0e", linewidth=1.6)
+        axes[1].legend()
+    axes[1].set_title("Candidate Selector Train vs Val")
+    axes[1].set_xlabel("Epoch")
+    axes[1].set_ylabel("Loss")
+    axes[1].grid(True, alpha=0.25)
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / "combined_training_loss_plots.png", dpi=200)
+    plt.close(fig)
+
+
 def _sample_delta_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, delta_init=None, alpha_init=None):
     requested = {int(s) for s in requested_steps}
     delta = torch.randn_like(z_curr) if delta_init is None else delta_init.clone()

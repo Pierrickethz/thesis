@@ -18,7 +18,13 @@ try:
         from ..model_a_newAE.ddm.samplers import BaselineSampler_AoA, get_index_from_list
         from ..model_a_newAE.ddm.unets import UNET
         from ..model_a_newAE.metrics import airfoil_statistics, renorm_airfoil, shape_distance
-        from .plotting import plot_model_b_loss_history, plot_model_b_step_chain, plot_true_vs_generated
+        from .plotting import (
+            plot_candidate_selector_loss_history,
+            plot_combined_training_histories,
+            plot_model_b_loss_history,
+            plot_model_b_step_chain,
+            plot_true_vs_generated,
+        )
     else:
         raise ImportError
 except Exception:
@@ -35,6 +41,8 @@ except Exception:
     _plotting_spec = importlib.util.spec_from_file_location("model_b_plotting", _THIS_DIR / "plotting.py")
     _plotting = importlib.util.module_from_spec(_plotting_spec)
     _plotting_spec.loader.exec_module(_plotting)
+    plot_candidate_selector_loss_history = _plotting.plot_candidate_selector_loss_history
+    plot_combined_training_histories = _plotting.plot_combined_training_histories
     plot_model_b_loss_history = _plotting.plot_model_b_loss_history
     plot_model_b_step_chain = _plotting.plot_model_b_step_chain
     plot_true_vs_generated = _plotting.plot_true_vs_generated
@@ -1935,6 +1943,8 @@ def main(prepared):
         csv_dir=csv_dir,
     )
     plot_model_b_loss_history(history, plot_dir, ensure_dir)
+    plot_candidate_selector_loss_history(scorer_history, plot_dir, ensure_dir)
+    plot_combined_training_histories(history, scorer_history, plot_dir, ensure_dir)
 
     val_one_step_metrics, val_one_step_df = evaluate_teacher_forced_one_step(
         bae_model=bae_model,
@@ -2034,6 +2044,9 @@ def main(prepared):
             "teacher_forced_one_step_val_plot": "plots/teacher_forced_one_step_val.png",
             "teacher_forced_one_step_test_plot": "plots/teacher_forced_one_step_test.png",
             "step_chain_plot": "plots/bezier_model_b_step_chain.png",
+            "ddm_loss_plot": "plots/train_test_loss_plot_ddm.png",
+            "candidate_selector_loss_plot": "plots/train_val_loss_plot_candidate_selector.png",
+            "combined_loss_plot": "plots/combined_training_loss_plots.png",
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "use_condition_deltas": bool(USE_CONDITION_DELTAS),
