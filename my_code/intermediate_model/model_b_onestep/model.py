@@ -1575,7 +1575,7 @@ def export_case_step_metrics(
     device: str,
     csv_dir: Path,
     case_num: int,
-    step_indices=(0, 3, 6, 9),
+    step_indices=(0, 5, 10, 15),
 ):
     ensure_dir(csv_dir)
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
@@ -1600,7 +1600,7 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
     resolved = []
     for spec in preferred_specs:
         case_num = int(spec["case_num"])
-        requested_steps = [int(s) for s in spec.get("step_indices", (0, 3, 6, 9))]
+        requested_steps = [int(s) for s in spec.get("step_indices", (0, 5, 10, 15))]
         mask = pair_case_nums == case_num
         if not mask.any():
             continue
@@ -1775,12 +1775,27 @@ def plot_model_b_step_chain(
     metrics_by_pair = {}
     if step_metric_rows:
         metrics_by_pair = {int(row["pair_index"]): row for row in step_metric_rows}
+    plot_trace_rows = []
     old_auto_batch = getattr(bae_model, "auto_batch", False)
     if hasattr(bae_model, "change_auto_batch"):
         bae_model.change_auto_batch(True)
     try:
         for row_idx, step_idx in enumerate(step_indices):
             pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
+            if "pair_slice_curr_np" in trajectory:
+                actual_step_curr = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
+                if actual_step_curr != int(step_idx):
+                    raise RuntimeError(
+                        f"Chain plot step mismatch for case {case_num}: requested step {int(step_idx)} "
+                        f"but selected pair_idx {int(pair_idx)} has step_curr={actual_step_curr}."
+                    )
+            if case_num is not None and "pair_case_nums_np" in trajectory:
+                actual_case = int(np.asarray(trajectory["pair_case_nums_np"])[pair_idx])
+                if actual_case != int(case_num):
+                    raise RuntimeError(
+                        f"Chain plot case mismatch: requested case {int(case_num)} "
+                        f"but selected pair_idx {int(pair_idx)} belongs to case {actual_case}."
+                    )
             curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
             next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
             c_np = build_condition_inputs(
@@ -1845,6 +1860,18 @@ def plot_model_b_step_chain(
                 delta_generated_norm = normalize_delta(z_generated - z_curr, delta_mean_t, delta_scale_t)
             row_title = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx]) if "pair_slice_curr_np" in trajectory else int(step_idx)
             next_title = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx]) if "pair_slice_next_np" in trajectory else row_title + STEP_COMPRESSION
+            actual_case = int(np.asarray(trajectory["pair_case_nums_np"])[pair_idx]) if "pair_case_nums_np" in trajectory else None
+            plot_trace_rows.append(
+                {
+                    "row_index": int(row_idx),
+                    "requested_case_num": None if case_num is None else int(case_num),
+                    "actual_case_num": actual_case,
+                    "requested_step_curr": int(step_idx),
+                    "actual_step_curr": int(row_title),
+                    "actual_step_next": int(next_title),
+                    "pair_index": int(pair_idx),
+                }
+            )
             columns = [
                 (f"x_{row_title} current", renorm_airfoil(curr_xy_np[0]), z_curr[0].detach().cpu().numpy(), "black"),
                 ("encoded", renorm_airfoil(curr_recon[0].detach().cpu().numpy()), delta_true_norm[0].detach().cpu().numpy(), "#9467bd"),
@@ -1886,8 +1913,10 @@ def plot_model_b_step_chain(
             bae_model.change_auto_batch(old_auto_batch)
 
     plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=200)
+    out_path = plot_dir / filename
+    plt.savefig(out_path, dpi=200)
     plt.close(fig)
+    save_json({"plot_filename": str(out_path.name), "rows": plot_trace_rows}, plot_dir / f"{Path(filename).stem}_trace.json")
 
 
 def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None):
@@ -2018,7 +2047,7 @@ def main(prepared):
         norm_stats=norm_stats,
         device=device,
         csv_dir=csv_dir,
-        step_indices=(0, 3, 6, 9),
+        step_indices=(0, 5, 10, 15),
     )
     set_seed(SEED)
     selected_chain_specs = resolve_chain_case_specs(test_traj)
