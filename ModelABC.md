@@ -4540,3 +4540,265 @@ So the next comparison should focus on whether warm-started diffusion improves:
 - and `alpha` stability
 
 relative to the previous pure-noise rollout version.
+
+#### 18.88 Representation, Optimizer, And Learnability
+
+At this point, the central research question of the work becomes much clearer.
+
+The recent `model_b` results suggest that the difficulty may not be explained only by:
+
+- DDPM architecture choices
+- conditioning strength
+- or rollout hyperparameters
+
+Instead, the more fundamental issue may be the interaction between:
+
+- the **representation**
+- the **optimizer**
+- and the **learnability of the update target**
+
+In other words, the key question is no longer only:
+
+- can diffusion learn optimizer trajectories?
+
+but more precisely:
+
+- under which representation and optimizer assumptions does the update field become diffusion-friendly at all?
+
+#### 18.89 Why Topology-Optimization Updates Are Much Easier
+
+In the topology-optimization diffusion paper, the design variables are typically direct spatial density variables:
+
+- `x in R^(H x W)`
+
+So the optimizer acts directly on a field.
+
+This means that the update:
+
+- `Delta x`
+
+is typically:
+
+- local
+- smooth
+- spatially coherent
+- close to a gradient-like field
+
+This is highly compatible with DDPM-style models, because diffusion models are naturally strong on:
+
+- spatial structure
+- multi-scale smoothness
+- local correlations
+
+So in the TO setting, the optimization update is already close to the kind of object diffusion models are good at representing.
+
+#### 18.90 Why The Bezier-Latent Airfoil Setting Is Harder
+
+The airfoil setting used in `model_b` is fundamentally different.
+
+Here, the optimization does not act directly on a spatial field.
+
+Instead, it acts in a latent or reduced geometric parameter space:
+
+- control points
+- Bezier-like latent coordinates
+- decoder-mediated geometry representations
+
+So the structure is much closer to:
+
+- `z -> decoder -> airfoil`
+
+This has a major consequence:
+
+- a small change in one latent component can create large, global, highly coupled geometric effects
+
+For example, a small latent perturbation may simultaneously affect:
+
+- camber
+- thickness
+- leading-edge radius
+- trailing-edge angle
+
+So the learned step:
+
+- `Delta z`
+
+is no longer a local field-like object.
+
+Instead, it becomes:
+
+- nonlocal
+- highly coupled
+- constraint-sensitive
+- decoder-dependent
+- and often strongly nonlinear
+
+#### 18.91 SLSQP Makes The Update Even Less Gradient-Like
+
+The optimizer itself also matters strongly.
+
+In the reference TO setting, the effective update is often close to:
+
+- a direct gradient descent step
+
+or at least close to a smooth field correction.
+
+In the airfoil case, however, the optimizer is SLSQP.
+
+So the update is not simply:
+
+- `-eta * grad(J)`
+
+Instead, each step reflects the solution of a constrained local subproblem.
+
+That means the update mixes:
+
+- objective improvement
+- lift correction
+- area repair
+- feasibility handling
+- trust-region behavior
+- Hessian approximation effects
+- and line-search behavior
+
+So the latent update learned by `model_b` is better interpreted as:
+
+- an optimizer policy step
+
+not as:
+
+- a direct physical gradient field
+
+This distinction is likely crucial.
+
+#### 18.92 Model B May Be Learning Optimizer Policy, Not Physics Gradient
+
+This explains why the rollout problem in `model_b` is structurally harder than the reference TO case.
+
+`model_b` is likely not trying to learn a clean physical gradient object.
+
+Instead, it is trying to imitate:
+
+- a constrained optimizer acting in a decoder-mediated latent space
+
+So the target:
+
+- `Delta z_SLSQP`
+
+may itself be a difficult and partially diffusion-unfriendly learning target.
+
+This interpretation is consistent with many of the observed issues:
+
+- weak early practical condition sensitivity
+- unstable or overly generic rollouts
+- strange local shape artifacts
+- strong dependence on optimizer-state features such as `progress`
+- and only partial improvement from architecture changes alone
+
+So limited `model_b` performance should not automatically be read as:
+
+- diffusion is unsuitable
+
+It may instead mean:
+
+- the chosen optimizer update target is intrinsically hard to learn well
+
+#### 18.93 Why SDF Could Be A Major Representation Advantage
+
+This also gives a strong representation hypothesis.
+
+If the airfoil were represented not mainly through a compact latent/Bezier coordinate system, but through a spatial field such as an SDF, then the learned update would become much closer to the TO setting.
+
+Instead of:
+
+- `Delta z`
+
+the model would learn something more like:
+
+- `Delta phi(x, y)`
+
+where `phi` is a spatial signed-distance field.
+
+This matters because an SDF update is again:
+
+- spatial
+- locally correlated
+- smoother
+- and more image-like
+
+So even with the same constrained optimizer, the representation itself may already make the learned update much easier for diffusion.
+
+In that sense, SDF may serve as an airfoil representation that is much closer to the mathematical structure of the reference TO problem.
+
+#### 18.94 Why The Optimizer Choice Is Also A Research Variable
+
+Even with an SDF representation, SLSQP would still produce a mixed constrained step rather than a pure gradient field.
+
+However, the space itself would already be smoother and more local.
+
+This suggests that there are at least two separate scientific levers:
+
+1. the **representation**
+2. the **optimizer**
+
+This leads to a deeper question:
+
+- is gradient diffusion successful mainly when the learned updates are true gradient-like fields?
+
+If so, then changing the optimizer may be just as important as changing the representation.
+
+For example, replacing SLSQP with a simpler gradient-descent-like update plus soft penalties would produce steps much closer to:
+
+- direct gradient corrections
+
+This would likely reduce:
+
+- optimizer-policy entanglement
+- constrained QP artifacts
+- and nonlocal correction mixing
+
+and could make the learning target much more diffusion-friendly.
+
+#### 18.95 Strong Experimental Roadmap Suggested By This Insight
+
+This reasoning suggests a particularly strong scientific comparison program:
+
+1. `Bezier latent + SLSQP`
+   - current `model_b` line
+2. `SDF + SLSQP`
+   - isolates the representation effect
+3. `SDF + simple gradient descent / penalty descent`
+   - isolates the optimizer effect in a spatial field
+4. `Bezier latent + simple gradient descent / penalty descent`
+   - isolates the latent-space effect under a simpler optimizer
+
+This would make it possible to answer a much stronger final question:
+
+- what actually makes gradient diffusion learnable in airfoil optimization?
+
+#### 18.96 Why This Matters For Model C
+
+This interpretation also strengthens the logic of Model C.
+
+If the full constrained latent update is a highly entangled optimizer-policy target, then learning the full `Delta z_SLSQP` directly may be the wrong abstraction level.
+
+Model C becomes attractive because it aims to move toward quantities that may be:
+
+- more interpretable
+- more physically structured
+- smoother
+- and easier to decompose
+
+So the motivation for Model C is no longer only:
+
+- Model B did not work well enough
+
+It is more precise:
+
+- the full latent constrained optimizer step may be a poor primary learning target
+
+In that sense, Model C is not only an alternative model.
+
+It is a direct scientific response to the hypothesis that:
+
+- representation and optimizer jointly determine whether diffusion can learn the update dynamics at all.
