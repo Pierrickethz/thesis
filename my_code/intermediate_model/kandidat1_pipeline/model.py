@@ -699,6 +699,7 @@ def main(prepared):
                     },
                     checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
                 )
+        metrics_dir.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_a_new.csv", index=False)
         save_json(history, metrics_dir / "training_history_a_new.json")
 
@@ -720,6 +721,7 @@ def main(prepared):
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_a_new.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_a_new.json")
+        metrics_dir.mkdir(parents=True, exist_ok=True)
         airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_torch_payload(collect_rng_state(device), output_dir / "rng_state_final.pt")

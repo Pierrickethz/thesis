@@ -59,12 +59,10 @@ def build_sdf_spec(*airfoil_arrays):
         raise ValueError("build_sdf_spec requires at least one airfoil array.")
 
     airfoil_arrays = [np.asarray(arr, dtype=np.float32) for arr in airfoil_arrays]
-    merged = np.concatenate(airfoil_arrays, axis=2) if len(airfoil_arrays) > 1 else airfoil_arrays[0]
-
-    xmin = float(merged[:, 0, :].min())
-    xmax = float(merged[:, 0, :].max())
-    ymin = float(merged[:, 1, :].min())
-    ymax = float(merged[:, 1, :].max())
+    xmin = min(float(arr[:, 0, :].min()) for arr in airfoil_arrays)
+    xmax = max(float(arr[:, 0, :].max()) for arr in airfoil_arrays)
+    ymin = min(float(arr[:, 1, :].min()) for arr in airfoil_arrays)
+    ymax = max(float(arr[:, 1, :].max()) for arr in airfoil_arrays)
 
     px = pad_x_frac * (xmax - xmin + 1e-9)
     py = pad_y_frac * (ymax - ymin + 1e-9)
