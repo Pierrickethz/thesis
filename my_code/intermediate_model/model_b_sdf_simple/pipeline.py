@@ -14,21 +14,15 @@ try:
     else:
         raise ImportError
 except Exception:
-    import importlib.util
+    import importlib
     import sys
 
     _THIS_DIR = Path(__file__).resolve().parent
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    model_spec = importlib.util.spec_from_file_location("model_b_sdf_simple_model", _THIS_DIR / "model.py")
-    model = importlib.util.module_from_spec(model_spec)
-    assert model_spec.loader is not None
-    model_spec.loader.exec_module(model)
-    sdf_spec = importlib.util.spec_from_file_location("model_b_sdf_simple_sdf", _THIS_DIR / "components" / "SDF.py")
-    SDF = importlib.util.module_from_spec(sdf_spec)
-    assert sdf_spec.loader is not None
-    sdf_spec.loader.exec_module(SDF)
+    model = importlib.import_module("model_b_sdf_simple.model")
+    SDF = importlib.import_module("model_b_sdf_simple.components.SDF")
 
 
 FRACTION = 100
