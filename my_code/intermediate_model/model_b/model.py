@@ -100,6 +100,8 @@ DDM_COND_GEOM_AREA_GAIN = 0.6
 DDM_COND_GEOM_PROGRESS_GAIN = 0.8
 DDM_COND_GEOM_T_MAX_FRAC = 0.15
 DIFFUSION_NOISE_STD = 0.1
+STATE_NOISE_AUGMENT_ENABLE = True
+STATE_NOISE_AUGMENT_SIGMA_FRAC = 1.0 / 3.0
 WARM_START_ENABLE = True
 WARM_START_HIDDEN_DIM = 512
 WARM_START_LOSS_WEIGHT = 0.01
@@ -435,6 +437,21 @@ def denormalize_delta(delta_norm, mean, scale):
     return centered * scale + mean
 
 
+def augment_intermediate_state_with_corrected_target(
+    z_curr: torch.Tensor,
+    z_next: torch.Tensor,
+    sigma_frac: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    delta_raw = z_next - z_curr
+    flat = delta_raw.flatten(1)
+    step_rms = torch.sqrt(torch.mean(flat * flat, dim=1, keepdim=True) + 1e-12)
+    sigma = (float(sigma_frac) * step_rms).view(-1, *([1] * (z_curr.ndim - 1)))
+    eps = sigma * torch.randn_like(z_curr)
+    z_curr_aug = z_curr + eps
+    delta_raw_aug = z_next - z_curr_aug
+    return z_curr_aug, delta_raw_aug
+
+
 def reconstruct_clean_delta(delta_noisy, noise_pred, t, schedule_x):
     alpha_bar_t = get_index_from_list(schedule_x.alphas_cumprod, t, delta_noisy.shape)
     return (delta_noisy - torch.sqrt(1.0 - alpha_bar_t) * noise_pred) / torch.sqrt(alpha_bar_t)
@@ -764,13 +781,21 @@ def train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, v
                         alpha_scale.detach().cpu().numpy().reshape(-1),
                     )
                 ).to(device).float()
+                z_curr_model = z_curr
+                delta_raw_target = z_next - z_curr
+                if training and STATE_NOISE_AUGMENT_ENABLE:
+                    z_curr_model, delta_raw_target = augment_intermediate_state_with_corrected_target(
+                        z_curr=z_curr,
+                        z_next=z_next,
+                        sigma_frac=STATE_NOISE_AUGMENT_SIGMA_FRAC,
+                    )
                 #true normalized delta
-                delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
+                delta = normalize_delta(delta_raw_target, delta_mean, delta_scale)
                 loss_warmstart = torch.tensor(0.0, device=device)
                 if warm_start_head is not None and WARM_START_ENABLE:
-                    delta_init_pred, alpha_init_pred = warm_start_head(z_curr, c)
+                    delta_init_pred, alpha_init_pred = warm_start_head(z_curr_model, c)
                     loss_warmstart = F.mse_loss(delta_init_pred, delta) + F.mse_loss(alpha_init_pred, alpha_next_norm)
-                bs = z_curr.shape[0]
+                bs = z_curr_model.shape[0]
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 #froward pass
                 delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
@@ -785,7 +810,7 @@ def train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, v
                     device=device,
                     noise_std=sampler.noise_std_alpha,
                 )
-                noise_pred, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
+                noise_pred, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr_model, t)
                 #calculate losses
                 loss_noise = base_loss(noise_pred, delta_noise)
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
@@ -796,7 +821,7 @@ def train_or_load_ddm(bae_model, unet, warm_start_head, sampler, train_loader, v
                 if DDM_DECODED_THICKNESS_WEIGHT > 0.0 or DDM_DECODED_FRONT_CONTOUR_WEIGHT > 0.0:
                     loss_decoded_thickness, loss_decoded_front = compute_condition_aware_geometry_losses(
                         bae_model=bae_model,
-                        z_curr=z_curr,
+                        z_curr=z_curr_model,
                         z_next=z_next,
                         delta_pred_norm=delta_pred,
                         delta_mean=delta_mean,
@@ -1614,6 +1639,12 @@ def main(prepared):
                 "enabled": bool(WARM_START_ENABLE),
                 "hidden_dim": int(WARM_START_HIDDEN_DIM),
                 "loss_weight": float(WARM_START_LOSS_WEIGHT),
+            },
+            "state_noise_augmentation": {
+                "enabled": bool(STATE_NOISE_AUGMENT_ENABLE),
+                "sigma_fraction_of_step_rms": float(STATE_NOISE_AUGMENT_SIGMA_FRAC),
+                "applied_to": "z_curr_during_training_only",
+                "target_correction": "delta_target = z_next - (z_curr + eps)",
             },
             "decoded_geometry_loss": {
                 "decoded_thickness_weight": DDM_DECODED_THICKNESS_WEIGHT,
