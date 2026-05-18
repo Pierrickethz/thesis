@@ -53,6 +53,26 @@ def _plot_latent_heatmap(ax, latent, title="latent map"):
         spine.set_visible(False)
 
 
+def _plot_latent_heatmap_fixed(ax, latent, title="latent map", *, vabs: float = 1.0, cmap: str = "plasma"):
+    arr = _latent_to_2d(latent)
+    vmax = float(max(abs(vabs), 1e-8))
+    ax.imshow(arr, aspect="auto", cmap=cmap, vmin=-vmax, vmax=vmax)
+    ax.set_title(title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+
+def _plot_empty_heatmap(ax, title="n/a"):
+    ax.text(0.5, 0.5, "n/a", transform=ax.transAxes, ha="center", va="center")
+    ax.set_title(title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+
 def plot_model_b_loss_history(history, plot_dir: Path, ensure_dir_fn, title: str = "Bezier Model B Train vs Test Loss"):
     ensure_dir_fn(plot_dir)
     if not history:
@@ -133,12 +153,12 @@ def plot_model_b_step_chain(
     delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     columns_per_row = 2 + len(forward_steps) + len(backward_steps) + 2
     fig, ax = plt.subplots(
-        2 * len(step_indices),
+        3 * len(step_indices),
         columns_per_row,
-        figsize=(2.55 * columns_per_row, 4.7 * len(step_indices)),
+        figsize=(2.55 * columns_per_row, 6.8 * len(step_indices)),
     )
     if len(step_indices) == 1:
-        ax = np.asarray(ax).reshape(2, columns_per_row)
+        ax = np.asarray(ax).reshape(3, columns_per_row)
 
     unet.eval()
     bae_model.eval()
@@ -230,12 +250,39 @@ def plot_model_b_step_chain(
             ]
         )
 
-        airfoil_row = 2 * row_idx
+        heat_arrays = []
+        for _, _, heatmap, _ in columns[1:]:
+            heat_arrays.append(_latent_to_2d(heatmap))
+        row_vabs = 1.0
+        if heat_arrays:
+            row_vabs = max(max(float(np.max(np.abs(arr))), 1e-8) for arr in heat_arrays)
+        error_arrays = []
+        true_delta_2d = _latent_to_2d(delta_true_norm[0].detach().cpu().numpy())
+        for _, _, heatmap, _ in columns[1:]:
+            error_arrays.append(_latent_to_2d(heatmap) - true_delta_2d)
+        err_vabs = 1.0
+        if error_arrays:
+            err_vabs = max(max(float(np.max(np.abs(arr))), 1e-8) for arr in error_arrays)
+
+        airfoil_row = 3 * row_idx
         heatmap_row = airfoil_row + 1
+        error_row = airfoil_row + 2
         for col_idx, (title, xy, heatmap, color) in enumerate(columns):
             _plot_airfoil(ax[airfoil_row, col_idx], xy, color=color)
             ax[airfoil_row, col_idx].set_title(title)
-            _plot_latent_heatmap(ax[heatmap_row, col_idx], heatmap, title="gradient map")
+            if col_idx == 0:
+                _plot_latent_heatmap_fixed(ax[heatmap_row, col_idx], heatmap, title="latent map", vabs=row_vabs)
+                _plot_empty_heatmap(ax[error_row, col_idx], title="delta error")
+            else:
+                heat_2d = _latent_to_2d(heatmap)
+                _plot_latent_heatmap_fixed(ax[heatmap_row, col_idx], heat_2d, title="delta map", vabs=row_vabs)
+                _plot_latent_heatmap_fixed(
+                    ax[error_row, col_idx],
+                    heat_2d - true_delta_2d,
+                    title="delta error",
+                    vabs=err_vabs,
+                    cmap="coolwarm",
+                )
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)

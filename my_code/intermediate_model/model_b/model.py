@@ -956,6 +956,13 @@ def mean_stat_dicts(dict_list, key):
     return float(np.mean(vals)) if vals else float("nan")
 
 
+def _row_l2_norm(arr: np.ndarray) -> np.ndarray:
+    x = np.asarray(arr, dtype=np.float32)
+    if x.ndim <= 1:
+        return np.asarray([float(np.linalg.norm(x.reshape(-1)))], dtype=np.float32)
+    return np.linalg.norm(x.reshape(x.shape[0], -1), axis=1).astype(np.float32)
+
+
 def renorm_airfoil_batch(xy_batch: np.ndarray):
     batch = np.asarray(xy_batch, dtype=np.float32)
     valid_xy = []
@@ -1077,7 +1084,7 @@ def _default_plot_indices(n_items: int):
     return selected
 
 
-def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, sampler, split, norm_stats, device: str, seed: int = 42):
+def predict_teacher_forced_pairs_detailed(bae_model, unet, warm_start_head, sampler, split, norm_stats, device: str, seed: int = 42):
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -1088,10 +1095,13 @@ def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, sampler, spli
     c_curr_norm = normalize_conditions(split["c_curr"])
     c_next_norm = normalize_conditions(split["c_next"])
     z_curr_np = np.asarray(split["z_curr"], dtype=np.float32)
-    z_next_np = np.asarray(split["z_next"], dtype=np.float32)
 
+    warm_latents = []
+    warm_alpha = []
+    warm_delta_norms = []
     pred_latents = []
     pred_alpha = []
+    pred_delta_norms = []
     batch_size = resolve_loader_batch_size(DDM_BATCH_TEST, len(z_curr_np))
 
     unet.eval()
@@ -1109,10 +1119,23 @@ def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, sampler, spli
                 sampler=sampler,
                 rng=rng,
             )
+            warm_delta_raw = denormalize_delta(torch.clamp(delta_start, 0.0, 1.0), delta_mean, delta_scale)
+            z_warm_next = z_curr + warm_delta_raw
+            warm_latents.append(z_warm_next.detach().cpu().numpy().astype(np.float32))
+            warm_delta_norms.append(delta_start.detach().cpu().numpy().astype(np.float32))
+            warm_alpha.append(
+                denormalize_alpha(
+                    alpha_start.detach().cpu().numpy().astype(np.float32),
+                    alpha_mean,
+                    alpha_scale,
+                ).astype(np.float32)
+            )
+
             delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, delta_start, alpha_start, c, z_curr, T=sampler.T)
             delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
             z_pred_next = z_curr + delta_raw
             pred_latents.append(z_pred_next.detach().cpu().numpy().astype(np.float32))
+            pred_delta_norms.append(delta_norm.detach().cpu().numpy().astype(np.float32))
             pred_alpha.append(
                 denormalize_alpha(
                     alpha_pred_norm.detach().cpu().numpy().astype(np.float32),
@@ -1121,10 +1144,38 @@ def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, sampler, spli
                 ).astype(np.float32)
             )
 
-    gen_latents = np.concatenate(pred_latents, axis=0) if pred_latents else np.zeros_like(z_curr_np)
-    gen_alpha = np.concatenate(pred_alpha, axis=0) if pred_alpha else np.zeros((len(z_curr_np), 1), dtype=np.float32)
-    gen_xy = decode_latents(bae_model, gen_latents, device=device)
-    return gen_xy, gen_latents, gen_alpha
+    warm_latents_np = np.concatenate(warm_latents, axis=0) if warm_latents else np.zeros_like(z_curr_np)
+    warm_alpha_np = np.concatenate(warm_alpha, axis=0) if warm_alpha else np.zeros((len(z_curr_np), 1), dtype=np.float32)
+    warm_delta_norm_np = np.concatenate(warm_delta_norms, axis=0) if warm_delta_norms else np.zeros_like(z_curr_np)
+    pred_latents_np = np.concatenate(pred_latents, axis=0) if pred_latents else np.zeros_like(z_curr_np)
+    pred_alpha_np = np.concatenate(pred_alpha, axis=0) if pred_alpha else np.zeros((len(z_curr_np), 1), dtype=np.float32)
+    pred_delta_norm_np = np.concatenate(pred_delta_norms, axis=0) if pred_delta_norms else np.zeros_like(z_curr_np)
+    warm_xy = decode_latents(bae_model, warm_latents_np, device=device)
+    gen_xy = decode_latents(bae_model, pred_latents_np, device=device)
+    return {
+        "warm_xy": warm_xy,
+        "warm_latents": warm_latents_np,
+        "warm_alpha": warm_alpha_np,
+        "warm_delta_norm": warm_delta_norm_np,
+        "gen_xy": gen_xy,
+        "gen_latents": pred_latents_np,
+        "gen_alpha": pred_alpha_np,
+        "pred_delta_norm": pred_delta_norm_np,
+    }
+
+
+def predict_teacher_forced_pairs(bae_model, unet, warm_start_head, sampler, split, norm_stats, device: str, seed: int = 42):
+    pred_bundle = predict_teacher_forced_pairs_detailed(
+        bae_model=bae_model,
+        unet=unet,
+        warm_start_head=warm_start_head,
+        sampler=sampler,
+        split=split,
+        norm_stats=norm_stats,
+        device=device,
+        seed=seed,
+    )
+    return pred_bundle["gen_xy"], pred_bundle["gen_latents"], pred_bundle["gen_alpha"]
 
 
 def evaluate_teacher_forced_one_step(
@@ -1140,7 +1191,7 @@ def evaluate_teacher_forced_one_step(
     *,
     dataset_label: str,
 ):
-    gen_xy, gen_latents, gen_alpha = predict_teacher_forced_pairs(
+    pred_bundle = predict_teacher_forced_pairs_detailed(
         bae_model=bae_model,
         unet=unet,
         warm_start_head=warm_start_head,
@@ -1150,23 +1201,34 @@ def evaluate_teacher_forced_one_step(
         device=device,
         seed=SEED,
     )
+    warm_xy = pred_bundle["warm_xy"]
+    warm_latents = pred_bundle["warm_latents"]
+    warm_alpha = pred_bundle["warm_alpha"]
+    warm_delta_norm_saved = pred_bundle["warm_delta_norm"]
+    gen_xy = pred_bundle["gen_xy"]
+    gen_latents = pred_bundle["gen_latents"]
+    gen_alpha = pred_bundle["gen_alpha"]
     curr_xy = np.asarray(trajectory["pair_curr_airfoils_np"], dtype=np.float32)
     target_xy = np.asarray(trajectory["pair_next_airfoils_np"], dtype=np.float32)
     curr_xy_r, curr_idx = renorm_airfoil_batch(curr_xy)
+    warm_xy_r, warm_idx = renorm_airfoil_batch(warm_xy)
     gen_xy_r, gen_idx = renorm_airfoil_batch(gen_xy)
     target_xy_r, target_idx = renorm_airfoil_batch(target_xy)
-    common_idx = np.intersect1d(np.intersect1d(curr_idx, gen_idx), target_idx)
+    common_idx = np.intersect1d(np.intersect1d(np.intersect1d(curr_idx, warm_idx), gen_idx), target_idx)
     if len(common_idx) == 0:
         raise RuntimeError(f"No valid renormalized one-step samples available for {dataset_label}.")
 
     curr_xy_r = np.asarray([renorm_airfoil(curr_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    warm_xy_r = np.asarray([renorm_airfoil(warm_xy[int(i)]) for i in common_idx], dtype=np.float32)
     gen_xy_r = np.asarray([renorm_airfoil(gen_xy[int(i)]) for i in common_idx], dtype=np.float32)
     target_xy_r = np.asarray([renorm_airfoil(target_xy[int(i)]) for i in common_idx], dtype=np.float32)
 
     z_curr_np = np.asarray(split["z_curr"][common_idx], dtype=np.float32)
     z_next_np = np.asarray(split["z_next"][common_idx], dtype=np.float32)
+    warm_latents = np.asarray(warm_latents[common_idx], dtype=np.float32)
     gen_latents = np.asarray(gen_latents[common_idx], dtype=np.float32)
     alpha_true = np.asarray(split["alpha_next"], dtype=np.float32).reshape(-1, 1)[common_idx]
+    alpha_warm = np.asarray(warm_alpha[common_idx], dtype=np.float32)
     alpha_pred = np.asarray(gen_alpha[common_idx], dtype=np.float32)
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -1181,16 +1243,22 @@ def evaluate_teacher_forced_one_step(
         delta_mean,
         delta_scale,
     ).detach().cpu().numpy().astype(np.float32)
+    warm_delta_norm = np.asarray(warm_delta_norm_saved[common_idx], dtype=np.float32)
 
     xy_diff = gen_xy_r - target_xy_r
+    warm_xy_diff = warm_xy_r - target_xy_r
     xy_baseline_diff = curr_xy_r - target_xy_r
     xy_mse_per = np.mean(xy_diff**2, axis=(1, 2))
+    warm_xy_mse_per = np.mean(warm_xy_diff**2, axis=(1, 2))
     xy_mae_per = np.mean(np.abs(xy_diff), axis=(1, 2))
     xy_baseline_mse_per = np.mean(xy_baseline_diff**2, axis=(1, 2))
     xy_improvement_per = xy_baseline_mse_per - xy_mse_per
     xy_improvement_ratio_per = xy_improvement_per / np.maximum(xy_baseline_mse_per, 1e-12)
+    diffusion_gain_over_warm_per = warm_xy_mse_per - xy_mse_per
     latent_mse_per = np.mean((gen_latents - z_next_np) ** 2, axis=(1, 2))
+    warm_latent_mse_per = np.mean((warm_latents - z_next_np) ** 2, axis=(1, 2))
     delta_norm_mse_per = np.mean((pred_delta_norm - true_delta_norm) ** 2, axis=(1, 2))
+    warm_delta_norm_mse_per = np.mean((warm_delta_norm - true_delta_norm) ** 2, axis=(1, 2))
     geometry_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
     gen_stats = [airfoil_statistics(xy) for xy in gen_xy_r]
     true_stats = [airfoil_statistics(xy) for xy in target_xy_r]
@@ -1200,11 +1268,25 @@ def evaluate_teacher_forced_one_step(
 
     true_flat = true_delta_norm.reshape(len(common_idx), -1)
     pred_flat = pred_delta_norm.reshape(len(common_idx), -1)
+    warm_flat = warm_delta_norm.reshape(len(common_idx), -1)
     delta_cosine_per = np.sum(true_flat * pred_flat, axis=1) / np.maximum(
         np.linalg.norm(true_flat, axis=1) * np.linalg.norm(pred_flat, axis=1),
         1e-12,
     )
+    warm_delta_cosine_per = np.sum(true_flat * warm_flat, axis=1) / np.maximum(
+        np.linalg.norm(true_flat, axis=1) * np.linalg.norm(warm_flat, axis=1),
+        1e-12,
+    )
     aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
+    aoa_warm_err_per = (alpha_warm - alpha_true).reshape(-1)
+    z_curr_norm = _row_l2_norm(z_curr_np)
+    z_next_norm = _row_l2_norm(z_next_np)
+    warm_latent_norm = _row_l2_norm(warm_latents)
+    gen_latent_norm = _row_l2_norm(gen_latents)
+    true_delta_raw_norm = _row_l2_norm(z_next_np - z_curr_np)
+    warm_delta_raw_norm = _row_l2_norm(warm_latents - z_curr_np)
+    pred_delta_raw_norm = _row_l2_norm(gen_latents - z_curr_np)
+    diffusion_delta_change_norm = _row_l2_norm(gen_latents - warm_latents)
 
     pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(curr_xy), dtype=np.int64)), dtype=np.int64)[common_idx]
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", np.arange(len(curr_xy), dtype=np.int64)), dtype=np.int64)[common_idx]
@@ -1221,17 +1303,32 @@ def evaluate_teacher_forced_one_step(
                 "step_curr": int(pair_slice_curr[local_i]),
                 "step_next": int(pair_slice_next[local_i]),
                 "xy_mse": float(xy_mse_per[local_i]),
+                "warm_xy_mse": float(warm_xy_mse_per[local_i]),
                 "xy_mae": float(xy_mae_per[local_i]),
                 "xy_baseline_mse": float(xy_baseline_mse_per[local_i]),
                 "xy_improvement": float(xy_improvement_per[local_i]),
                 "xy_improvement_ratio": float(xy_improvement_ratio_per[local_i]),
+                "diffusion_gain_over_warm": float(diffusion_gain_over_warm_per[local_i]),
                 "latent_mse": float(latent_mse_per[local_i]),
+                "warm_latent_mse": float(warm_latent_mse_per[local_i]),
                 "delta_norm_mse": float(delta_norm_mse_per[local_i]),
+                "warm_delta_norm_mse": float(warm_delta_norm_mse_per[local_i]),
                 "delta_cosine": float(delta_cosine_per[local_i]),
+                "warm_delta_cosine": float(warm_delta_cosine_per[local_i]),
                 "aoa_error": float(aoa_err_per[local_i]),
+                "aoa_warm_error": float(aoa_warm_err_per[local_i]),
                 "aoa_abs_error": float(abs(aoa_err_per[local_i])),
                 "aoa_true": float(alpha_true[local_i, 0]),
+                "aoa_warm": float(alpha_warm[local_i, 0]),
                 "aoa_pred": float(alpha_pred[local_i, 0]),
+                "z_curr_norm": float(z_curr_norm[local_i]),
+                "z_next_norm": float(z_next_norm[local_i]),
+                "warm_latent_norm": float(warm_latent_norm[local_i]),
+                "gen_latent_norm": float(gen_latent_norm[local_i]),
+                "true_delta_raw_norm": float(true_delta_raw_norm[local_i]),
+                "warm_delta_raw_norm": float(warm_delta_raw_norm[local_i]),
+                "pred_delta_raw_norm": float(pred_delta_raw_norm[local_i]),
+                "diffusion_delta_change_norm": float(diffusion_delta_change_norm[local_i]),
                 "shape_mse": float(shape_dist["mse"]) if shape_dist is not None else float("nan"),
                 "shape_mae": float(shape_dist["mae"]) if shape_dist is not None else float("nan"),
                 "gen_max_thickness": float(stats_gen["max_thickness"]) if stats_gen is not None else float("nan"),
@@ -1269,16 +1366,22 @@ def evaluate_teacher_forced_one_step(
         "xy_mse_sample_p90": float(np.percentile(xy_mse_per, 90)),
         "xy_mse_sample_p95": float(np.percentile(xy_mse_per, 95)),
         "xy_mse_sample_max": float(np.max(xy_mse_per)),
+        "warm_xy_mse_mean": float(np.mean(warm_xy_mse_per)),
         "xy_improvement_ratio_mean": float(np.mean(xy_improvement_ratio_per)),
         "xy_improvement_ratio_median": float(np.median(xy_improvement_ratio_per)),
+        "diffusion_gain_over_warm_mean": float(np.mean(diffusion_gain_over_warm_per)),
         "xy_worst_pair_index": int(df.iloc[worst_idx]["pair_index"]),
         "xy_worst_case_num": int(df.iloc[worst_idx]["case_num"]),
         "shape_mse": float(np.mean(shape_mse_vals)) if shape_mse_vals else float("nan"),
         "shape_mae": float(np.mean(shape_mae_vals)) if shape_mae_vals else float("nan"),
         "latent_mse": float(np.mean(latent_mse_per)),
+        "warm_latent_mse": float(np.mean(warm_latent_mse_per)),
         "delta_norm_mse": float(np.mean(delta_norm_mse_per)),
+        "warm_delta_norm_mse": float(np.mean(warm_delta_norm_mse_per)),
         "delta_cosine_mean": float(np.mean(delta_cosine_per)),
+        "warm_delta_cosine_mean": float(np.mean(warm_delta_cosine_per)),
         "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
+        "aoa_warm_mae": float(np.mean(np.abs(aoa_warm_err_per))),
         "aoa_rmse": float(np.sqrt(np.mean(aoa_err_per**2))),
         "aoa_bias": float(np.mean(aoa_err_per)),
         "point_error_mean_l2": geometry_metrics["point_error_mean_l2"],
@@ -1326,6 +1429,184 @@ def evaluate_teacher_forced_one_step(
         titles=("current", "target next", "generated next"),
     )
     return metrics, df
+
+
+def build_teacher_forced_debug_analysis(per_pair_df: pd.DataFrame) -> dict:
+    if per_pair_df.empty:
+        return {"n_pairs": 0}
+    return {
+        "n_pairs": int(len(per_pair_df)),
+        "diffusion_better_than_warm_fraction": float(np.mean(per_pair_df["xy_mse"] < per_pair_df["warm_xy_mse"])),
+        "diffusion_gain_over_warm_mean": float(np.mean(per_pair_df["diffusion_gain_over_warm"])),
+        "diffusion_gain_over_warm_median": float(np.median(per_pair_df["diffusion_gain_over_warm"])),
+        "warm_xy_mse_mean": float(np.mean(per_pair_df["warm_xy_mse"])),
+        "full_xy_mse_mean": float(np.mean(per_pair_df["xy_mse"])),
+        "warm_latent_mse_mean": float(np.mean(per_pair_df["warm_latent_mse"])),
+        "full_latent_mse_mean": float(np.mean(per_pair_df["latent_mse"])),
+        "true_delta_raw_norm_mean": float(np.mean(per_pair_df["true_delta_raw_norm"])),
+        "pred_delta_raw_norm_mean": float(np.mean(per_pair_df["pred_delta_raw_norm"])),
+        "diffusion_delta_change_norm_mean": float(np.mean(per_pair_df["diffusion_delta_change_norm"])),
+        "xy_mse_vs_true_delta_raw_norm_corr": _safe_corrcoef(per_pair_df["xy_mse"], per_pair_df["true_delta_raw_norm"]),
+        "xy_mse_vs_pred_delta_raw_norm_corr": _safe_corrcoef(per_pair_df["xy_mse"], per_pair_df["pred_delta_raw_norm"]),
+        "xy_mse_vs_diffusion_delta_change_norm_corr": _safe_corrcoef(per_pair_df["xy_mse"], per_pair_df["diffusion_delta_change_norm"]),
+        "worst_pairs_top10": (
+            per_pair_df.sort_values("xy_mse", ascending=False)
+            .head(10)[
+                [
+                    "pair_index",
+                    "case_num",
+                    "step_curr",
+                    "step_next",
+                    "xy_mse",
+                    "warm_xy_mse",
+                    "diffusion_gain_over_warm",
+                    "latent_mse",
+                    "warm_latent_mse",
+                    "true_delta_raw_norm",
+                    "pred_delta_raw_norm",
+                    "diffusion_delta_change_norm",
+                    "delta_cosine",
+                    "warm_delta_cosine",
+                ]
+            ]
+            .to_dict(orient="records")
+        ),
+    }
+
+
+def collect_rollout_debug_traces(
+    bae_model,
+    unet,
+    warm_start_head,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    *,
+    seed: int,
+):
+    case_init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
+    case_final_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
+    case_nums = np.asarray(trajectory.get("case_nums_np", np.arange(len(case_init_xy), dtype=np.int64)), dtype=np.int64)
+    selected_local_idx = np.asarray(_default_plot_indices(len(case_nums)), dtype=np.int64)
+    if selected_local_idx.size == 0:
+        return pd.DataFrame()
+
+    rng = torch.Generator(device=device)
+    rng.manual_seed(int(seed))
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    target_latents = encode_airfoils(bae_model, case_final_xy[selected_local_idx], device=device)
+    z = torch.from_numpy(encode_airfoils(bae_model, case_init_xy[selected_local_idx], device=device)).to(device).float()
+    condition_paths = [
+        normalize_conditions(np.asarray(trajectory["case_rollout_conditions_list"][int(i)], dtype=np.float32))
+        for i in selected_local_idx
+    ]
+    n_steps_per_case = np.asarray([min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths], dtype=np.int64)
+    max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
+    target_xy_r = np.asarray([renorm_airfoil(x) for x in case_final_xy[selected_local_idx]], dtype=np.float32)
+    rows = []
+
+    unet.eval()
+    if warm_start_head is not None:
+        warm_start_head.eval()
+    with torch.no_grad():
+        for step_idx in range(max_steps):
+            active_local = np.nonzero(n_steps_per_case > step_idx)[0]
+            if len(active_local) == 0:
+                continue
+            active_tensor_idx = torch.as_tensor(active_local, dtype=torch.long, device=device)
+            z_active = z.index_select(0, active_tensor_idx)
+            c_curr_batch = np.concatenate([condition_paths[int(i)][step_idx: step_idx + 1] for i in active_local], axis=0)
+            c_next_batch = np.concatenate([condition_paths[int(i)][step_idx + 1: step_idx + 2] for i in active_local], axis=0)
+            c = torch.from_numpy(build_condition_tensor(c_curr_batch, c_next_batch)).to(device).float()
+            delta_start, alpha_start = predict_warm_start_initial_state(
+                warm_start_head=warm_start_head,
+                z_curr=z_active,
+                c=c,
+                sampler=sampler,
+                rng=rng,
+            )
+            warm_delta_raw = denormalize_delta(torch.clamp(delta_start, 0.0, 1.0), delta_mean, delta_scale)
+            z_warm = z_active + warm_delta_raw
+            delta_norm, _ = sampler.sample_airfoil(unet, delta_start, alpha_start, c, z_active, T=sampler.T)
+            delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
+            z_next_pred = z_active + delta_raw
+
+            z_active_np = z_active.detach().cpu().numpy().astype(np.float32)
+            z_warm_np = z_warm.detach().cpu().numpy().astype(np.float32)
+            z_next_pred_np = z_next_pred.detach().cpu().numpy().astype(np.float32)
+            curr_xy = decode_latents(bae_model, z_active_np, device=device)
+            warm_xy = decode_latents(bae_model, z_warm_np, device=device)
+            pred_xy = decode_latents(bae_model, z_next_pred_np, device=device)
+
+            for pos, local_i in enumerate(active_local):
+                tgt_lat = target_latents[int(local_i)]
+                tgt_xy = target_xy_r[int(local_i)]
+                curr_xy_r = renorm_airfoil(curr_xy[pos])
+                warm_xy_r = renorm_airfoil(warm_xy[pos])
+                pred_xy_r = renorm_airfoil(pred_xy[pos])
+                rows.append(
+                    {
+                        "selected_plot_index": int(selected_local_idx[int(local_i)]),
+                        "case_num": int(case_nums[selected_local_idx[int(local_i)]]),
+                        "rollout_step": int(step_idx),
+                        "z_curr_norm": float(np.linalg.norm(z_active_np[pos].reshape(-1))),
+                        "target_latent_distance_before": float(np.linalg.norm((z_active_np[pos] - tgt_lat).reshape(-1))),
+                        "target_latent_distance_warm": float(np.linalg.norm((z_warm_np[pos] - tgt_lat).reshape(-1))),
+                        "target_latent_distance_after": float(np.linalg.norm((z_next_pred_np[pos] - tgt_lat).reshape(-1))),
+                        "warm_delta_raw_norm": float(np.linalg.norm(warm_delta_raw[pos].detach().cpu().numpy().reshape(-1))),
+                        "pred_delta_raw_norm": float(np.linalg.norm(delta_raw[pos].detach().cpu().numpy().reshape(-1))),
+                        "diffusion_delta_change_norm": float(np.linalg.norm((z_next_pred_np[pos] - z_warm_np[pos]).reshape(-1))),
+                        "target_xy_mse_before": float(np.mean((np.asarray(curr_xy_r, dtype=np.float32) - tgt_xy) ** 2)) if curr_xy_r is not None else float("nan"),
+                        "target_xy_mse_warm": float(np.mean((np.asarray(warm_xy_r, dtype=np.float32) - tgt_xy) ** 2)) if warm_xy_r is not None else float("nan"),
+                        "target_xy_mse_after": float(np.mean((np.asarray(pred_xy_r, dtype=np.float32) - tgt_xy) ** 2)) if pred_xy_r is not None else float("nan"),
+                        "diffusion_gain_over_warm": float(np.mean((np.asarray(warm_xy_r, dtype=np.float32) - tgt_xy) ** 2) - np.mean((np.asarray(pred_xy_r, dtype=np.float32) - tgt_xy) ** 2)) if (warm_xy_r is not None and pred_xy_r is not None) else float("nan"),
+                    }
+                )
+            z[active_tensor_idx] = z_next_pred
+    return pd.DataFrame(rows)
+
+
+def build_rollout_trace_summary(trace_df: pd.DataFrame) -> dict:
+    if trace_df.empty:
+        return {"n_trace_rows": 0}
+    return {
+        "n_trace_rows": int(len(trace_df)),
+        "selected_cases": sorted(int(v) for v in trace_df["case_num"].unique().tolist()),
+        "mean_target_latent_distance_before": float(np.mean(trace_df["target_latent_distance_before"])),
+        "mean_target_latent_distance_after": float(np.mean(trace_df["target_latent_distance_after"])),
+        "mean_target_xy_mse_before": float(np.nanmean(trace_df["target_xy_mse_before"])),
+        "mean_target_xy_mse_after": float(np.nanmean(trace_df["target_xy_mse_after"])),
+        "mean_diffusion_gain_over_warm": float(np.nanmean(trace_df["diffusion_gain_over_warm"])),
+        "diffusion_better_than_warm_fraction": float(np.nanmean(trace_df["diffusion_gain_over_warm"] > 0.0)),
+        "distance_reduced_fraction": float(np.mean(trace_df["target_latent_distance_after"] < trace_df["target_latent_distance_before"])),
+    }
+
+
+def build_rollout_step_debug_metrics(trace_df: pd.DataFrame) -> pd.DataFrame:
+    if trace_df.empty:
+        return pd.DataFrame()
+    grouped = (
+        trace_df.groupby("rollout_step", as_index=False)
+        .agg(
+            n_cases=("case_num", "count"),
+            target_latent_distance_before_mean=("target_latent_distance_before", "mean"),
+            target_latent_distance_warm_mean=("target_latent_distance_warm", "mean"),
+            target_latent_distance_after_mean=("target_latent_distance_after", "mean"),
+            target_xy_mse_before_mean=("target_xy_mse_before", "mean"),
+            target_xy_mse_warm_mean=("target_xy_mse_warm", "mean"),
+            target_xy_mse_after_mean=("target_xy_mse_after", "mean"),
+            diffusion_gain_over_warm_mean=("diffusion_gain_over_warm", "mean"),
+            warm_delta_raw_norm_mean=("warm_delta_raw_norm", "mean"),
+            pred_delta_raw_norm_mean=("pred_delta_raw_norm", "mean"),
+            diffusion_delta_change_norm_mean=("diffusion_delta_change_norm", "mean"),
+        )
+        .sort_values("rollout_step")
+        .reset_index(drop=True)
+    )
+    grouped["drift_over_steps"] = grouped["target_latent_distance_after_mean"] - grouped["target_latent_distance_before_mean"]
+    return grouped
 
 
 def evaluate_generation(bae_model, unet, warm_start_head, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
@@ -1574,8 +1855,12 @@ def main(prepared):
     )
     val_one_step_df.to_csv(csv_dir / "teacher_forced_one_step_val_metrics.csv", index=False)
     test_one_step_df.to_csv(csv_dir / "teacher_forced_one_step_test_metrics.csv", index=False)
+    val_one_step_debug = build_teacher_forced_debug_analysis(val_one_step_df)
+    test_one_step_debug = build_teacher_forced_debug_analysis(test_one_step_df)
     save_json(val_one_step_metrics, output_dir / "metrics" / "teacher_forced_one_step_val_summary.json")
     save_json(test_one_step_metrics, output_dir / "metrics" / "teacher_forced_one_step_test_summary.json")
+    save_json(val_one_step_debug, output_dir / "metrics" / "teacher_forced_one_step_val_debug.json")
+    save_json(test_one_step_debug, output_dir / "metrics" / "teacher_forced_one_step_test_debug.json")
     save_json(
         format_metrics_for_readability(val_one_step_metrics),
         output_dir / "metrics" / "teacher_forced_one_step_val_summary_readable.json",
@@ -1609,11 +1894,27 @@ def main(prepared):
         renorm_airfoil_fn=renorm_airfoil,
         step_compression=STEP_COMPRESSION,
     )
+    rollout_trace_df = collect_rollout_debug_traces(
+        bae_model=bae_model,
+        unet=unet,
+        warm_start_head=warm_start_head,
+        sampler=sampler,
+        trajectory=test_traj,
+        norm_stats=norm_stats,
+        device=device,
+        seed=SEED,
+    )
+    rollout_trace_df.to_csv(csv_dir / "rollout_selected_case_traces.csv", index=False)
+    rollout_trace_summary = build_rollout_trace_summary(rollout_trace_df)
+    rollout_step_debug_df = build_rollout_step_debug_metrics(rollout_trace_df)
+    rollout_step_debug_df.to_csv(csv_dir / "rollout_step_debug_metrics.csv", index=False)
     rollout_per_case_df.to_csv(csv_dir / "rollout_per_case_metrics.csv", index=False)
     rollout_per_case_df.sort_values("xy_mse", ascending=False).head(100).to_csv(csv_dir / "rollout_debug_worst100.csv", index=False)
     save_json(test_metrics, output_dir / "metrics" / "metrics_summary.json")
     save_json(format_metrics_for_readability(test_metrics), output_dir / "metrics" / "metrics_summary_readable.json")
     save_json(debug_analysis, output_dir / "metrics" / "debug_analysis.json")
+    save_json(rollout_trace_summary, output_dir / "metrics" / "rollout_trace_summary.json")
+    save_json(rollout_step_debug_df.to_dict(orient="records"), output_dir / "metrics" / "rollout_step_debug_metrics.json")
     save_json(
         {
             "model": MODEL_ALIAS,
@@ -1627,7 +1928,13 @@ def main(prepared):
             "teacher_forced_one_step_test_csv": "csv/teacher_forced_one_step_test_metrics.csv",
             "teacher_forced_one_step_val_summary": "metrics/teacher_forced_one_step_val_summary.json",
             "teacher_forced_one_step_test_summary": "metrics/teacher_forced_one_step_test_summary.json",
+            "teacher_forced_one_step_val_debug": "metrics/teacher_forced_one_step_val_debug.json",
+            "teacher_forced_one_step_test_debug": "metrics/teacher_forced_one_step_test_debug.json",
             "rollout_per_case_metrics_csv": "csv/rollout_per_case_metrics.csv",
+            "rollout_selected_case_traces_csv": "csv/rollout_selected_case_traces.csv",
+            "rollout_trace_summary": "metrics/rollout_trace_summary.json",
+            "rollout_step_debug_metrics_csv": "csv/rollout_step_debug_metrics.csv",
+            "rollout_step_debug_metrics_json": "metrics/rollout_step_debug_metrics.json",
             "true_vs_generated_plot": "plots/true_vs_generated_bezier_model_b.png",
             "teacher_forced_one_step_val_plot": "plots/teacher_forced_one_step_val.png",
             "teacher_forced_one_step_test_plot": "plots/teacher_forced_one_step_test.png",
