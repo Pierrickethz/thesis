@@ -110,7 +110,7 @@ def _plot_sdf_contours_panel(
         level=0.0,
         min_points=10,
         upsample_factor=8,
-        return_all_contours=True,
+        return_all_contours=False,
     )
     if pts is not None:
         if contour_points_only:
@@ -202,7 +202,7 @@ def plot_forward_diffusion_a(init_sdf_val, target_sdf_val, sampler, spec, sdf_to
     sdf_sample = np.asarray(target_sdf_val[idx:idx + 1], dtype=np.float32)
     init_vis = torch.from_numpy(init_sample).to(device).float()
     sdf_vis = torch.from_numpy(sdf_sample).to(device).float()
-    delta_vis = torch.clamp(sdf_vis - init_vis, -float(spec.clamp), float(spec.clamp))
+    delta_vis = torch.clamp(sdf_vis - init_vis, -2.0 * float(spec.clamp), 2.0 * float(spec.clamp))
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
@@ -320,7 +320,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
 
     x0_cond = torch.from_numpy(init_sample).to(device).float()
     target_tensor = torch.from_numpy(target_sample).to(device).float()
-    target_delta = torch.clamp(target_tensor - x0_cond, -float(spec.clamp), float(spec.clamp))
+    target_delta = torch.clamp(target_tensor - x0_cond, -2.0 * float(spec.clamp), 2.0 * float(spec.clamp))
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
     _, valid_steps, _, _, snapshots = _teacher_forced_delta_chain(
@@ -390,7 +390,7 @@ def plot_sdf_chain_direct_a(
 
     x0_cond = torch.from_numpy(init_sample).to(device).float()
     x_target = torch.from_numpy(target_sample).to(device).float()
-    x_delta_target = torch.clamp(x_target - x0_cond, -float(spec.clamp), float(spec.clamp))
+    x_delta_target = torch.clamp(x_target - x0_cond, -2.0 * float(spec.clamp), 2.0 * float(spec.clamp))
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
     forward_items, valid_reverse, gen_delta, alpha_final, snapshots = _teacher_forced_delta_chain(
@@ -496,7 +496,7 @@ def plot_training_chain_direct_a(
 
     x0_cond = torch.from_numpy(init_sample).to(device).float()
     x_target = torch.from_numpy(target_sample).to(device).float()
-    x_delta_target = torch.clamp(x_target - x0_cond, -float(spec.clamp), float(spec.clamp))
+    x_delta_target = torch.clamp(x_target - x0_cond, -2.0 * float(spec.clamp), 2.0 * float(spec.clamp))
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
     forward_items, valid_reverse, gen_delta, alpha_final, snapshots = _teacher_forced_delta_chain(

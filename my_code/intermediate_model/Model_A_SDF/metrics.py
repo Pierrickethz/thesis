@@ -141,7 +141,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
 
-            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=0.10)
+            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=0.20)
             x0_cond = init_sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
@@ -202,7 +202,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
 
             x0_cond = init_sdf_batch
             alpha_true = c_batch[:, 3:4]
-            target_delta = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=float(spec.clamp))
+            target_delta = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=2.0 * float(spec.clamp))
 
             # Reverse diffusion predicts delta_sdf; compose final SDF afterward.
             gen_delta, alpha_final = sampler.sample(

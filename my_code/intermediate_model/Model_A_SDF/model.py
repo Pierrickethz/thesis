@@ -154,6 +154,7 @@ A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 A_NEW_NOISE_STD_X = 0.1
 A_NEW_NOISE_STD_ALPHA = 0.1
+DELTA_CLAMP = 2.0 * CLAMP
 
 SDF_CHANNELS = 1
 
@@ -238,7 +239,7 @@ def compute_alpha_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str)
 
 
 def clamp_sdf_tensor(x: torch.Tensor) -> torch.Tensor:
-    return torch.clamp(x, -CLAMP, CLAMP)
+    return torch.clamp(x, -DELTA_CLAMP, DELTA_CLAMP)
 
 
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
