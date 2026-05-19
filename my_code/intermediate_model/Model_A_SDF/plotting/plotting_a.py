@@ -6,16 +6,6 @@ import torch
 from pathlib import Path
 from scipy.ndimage import zoom
 try:
-    if __package__:
-        from ..metrics import canonicalize_airfoil_loop
-    else:
-        raise ImportError
-except Exception:
-    try:
-        from metrics import canonicalize_airfoil_loop
-    except Exception:
-        canonicalize_airfoil_loop = None
-try:
     from ..components import SDF
 except Exception:
     import sys
@@ -49,50 +39,6 @@ def normalize_delta01_torch(x: torch.Tensor, delta_clamp: float) -> torch.Tensor
 
 def denormalize_delta01_torch(x01: torch.Tensor, delta_clamp: float) -> torch.Tensor:
     return torch.clamp(x01, 0.0, 1.0) * (2.0 * delta_clamp) - delta_clamp
-
-
-def _normalize_xy(xy):
-    pts = np.asarray(xy, dtype=np.float32)
-    if pts.ndim != 2:
-        return None
-    if pts.shape[0] == 2:
-        return pts
-    if pts.shape[1] == 2:
-        return pts.T
-    return None
-
-
-def _plot_airfoil(ax, xy, color="black", linewidth=1.5, canonicalize=True):
-    pts = _normalize_xy(xy)
-    if pts is None:
-        ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
-    else:
-        if canonicalize and canonicalize_airfoil_loop is not None and pts.shape[1] >= 8:
-            canon = canonicalize_airfoil_loop(pts)
-            if canon is not None:
-                pts = canon
-        ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
-    ax.set_xlim(*AIRFOIL_XLIM)
-    ax.set_ylim(*AIRFOIL_YLIM)
-    ax.set_aspect("equal")
-    ax.axis("off")
-
-
-def _sdf_to_main_airfoil_xy(sdf_img, spec, sdf_to_airfoil_points_xy):
-    sdf_2d = np.asarray(sdf_img, dtype=np.float32)
-    if sdf_2d.ndim == 3:
-        sdf_2d = sdf_2d[0]
-    pts = sdf_to_airfoil_points_xy(
-        sdf_2d,
-        spec=spec,
-        level=0.0,
-        min_points=10,
-        upsample_factor=8,
-        return_all_contours=False,
-    )
-    if pts is None:
-        return None
-    return np.asarray(pts, dtype=np.float32)
 
 
 def plot_near_zero_band(ax, sdf_img, spec):
@@ -1494,35 +1440,18 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
                 closer=row["closer_to_init"],
             )
         )
-    fig, ax = plt.subplots(n_samples, 3, figsize=(12, 2.5 * n_samples))
-    if n_samples == 1:
-        ax = np.asarray([ax])
 
-    for row in range(n_samples):
-        init_xy = _sdf_to_main_airfoil_xy(init_sample[row], spec, sdf_to_airfoil_points_xy)
-        target_xy = _sdf_to_main_airfoil_xy(target_sample[row], spec, sdf_to_airfoil_points_xy)
-        gen_xy = _sdf_to_main_airfoil_xy(gen_sdf_np[row], spec, sdf_to_airfoil_points_xy)
-
-        _plot_airfoil(ax[row, 0], init_xy, color="black")
-        ax[row, 0].set_title("initial")
-        _plot_airfoil(ax[row, 1], target_xy, color="black")
-        ax[row, 1].set_title("target final")
-        _plot_airfoil(ax[row, 2], gen_xy, color="#9467bd")
-        ax[row, 2].set_title("generated final")
-        ax[row, 2].text(
-            0.02,
-            0.95,
-            text_overlays[row][2],
-            transform=ax[row, 2].transAxes,
-            ha="left",
-            va="top",
-            fontsize=8,
-        )
-        ax[row, 0].text(0.02, 0.82, f"i={idx[row]}", transform=ax[row, 0].transAxes, fontsize=10, va="top")
-
-    plt.tight_layout()
-    plt.savefig(plot_dir / filename, dpi=200)
-    plt.close(fig)
+    _plot_airfoil_columns(
+        columns=[init_sample, target_sample, gen_sdf_np],
+        titles=["initial", "target final", "generated final"],
+        plot_dir=plot_dir,
+        filename=filename,
+        spec=spec,
+        sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+        indices=idx,
+        text_overlays=text_overlays,
+        use_chain_contours=True,
+    )
 
 
 def plot_true_vs_generated_airfoils_b(init_sdf, opt_sdf, c_test, c_true, sampler, unet, spec, sdf_to_airfoil_points_xy,
