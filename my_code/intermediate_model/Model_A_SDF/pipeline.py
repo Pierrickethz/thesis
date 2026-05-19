@@ -173,7 +173,7 @@ def build_model_a_pairs(df_split, airfoils_split, split_name: str):
     return {
         "init_airfoils_np": airfoils_np[init_idx],
         "target_airfoils_np": airfoils_np[final_idx],
-        "conditions_np": df_split.loc[final_idx, condition_cols].to_numpy(dtype=np.float32),
+        "conditions_np": df_split.loc[init_idx, condition_cols].to_numpy(dtype=np.float32),
         "pair_case_nums": pair_rows["case_num"].to_numpy(dtype=np.int64),
         "num_initial_rows": int(len(init_rows)),
         "num_final_rows": int(len(final_rows)),

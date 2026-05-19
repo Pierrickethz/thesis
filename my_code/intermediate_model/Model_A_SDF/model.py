@@ -536,7 +536,7 @@ def main(prepared):
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
         save_json(history, metrics_dir / "training_history_direct_sdf.json")
 
-        test_metrics = test_evaluation(unet, sampler, test_loader, device, T)
+        test_metrics = test_evaluation(unet, sampler, test_loader, device, T, delta_clamp=DELTA_CLAMP)
         save_json(test_metrics, metrics_dir / "test_noise_metrics_direct_sdf.json")
 
         if SAVE_TRAINING_PLOTS:

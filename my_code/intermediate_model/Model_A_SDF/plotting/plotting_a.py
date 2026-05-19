@@ -59,7 +59,7 @@ def _all_contours_xy(sdf_img, spec, level=0.0, min_points=3, upsample_factor=1, 
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
     sdf_hi = zoom(sdf_img, zoom=upsample_factor, order=3) if upsample_factor and upsample_factor > 1 else sdf_img
     if _skimage_find_contours is None:
-        pts = sdf_to_airfoil_points_xy(
+        pts = SDF.sdf_to_airfoil_points_xy(
             sdf_img,
             spec=spec,
             level=level,
@@ -206,7 +206,7 @@ def plot_forward_diffusion_a(init_sdf_val, target_sdf_val, sampler, spec, sdf_to
 
     g = torch.Generator(device=device)
     g.manual_seed(seed)
-    eps = torch.randn(delta_vis.shape, generator=g, device=device)
+    eps = sampler.noise_std_x * torch.randn(delta_vis.shape, generator=g, device=device)
 
     valid_steps = []
     for step in snapshot_steps:
@@ -232,8 +232,13 @@ def plot_forward_diffusion_a(init_sdf_val, target_sdf_val, sampler, spec, sdf_to
         )
         ax[0, i].set_title(title)
         ax[0, i].axis("off")
-        ax[1, i].axis("off")
-        ax[1, i].text(0.5, 0.5, "delta field", ha="center", va="center", fontsize=10)
+        composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], sdf_img, clamp=float(spec.clamp))
+        _plot_sdf_contours_panel(
+            ax[1, i],
+            composed_sdf,
+            spec,
+            color="#9467bd",
+        )
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
@@ -1360,15 +1365,49 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
     gen_delta, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_tensor)
     gen_sdf = _compose_final_from_delta(x0_cond, gen_delta, clamp=float(spec.clamp))
     gen_sdf_np = gen_sdf.detach().cpu().numpy()
+    gen_delta_np = gen_delta.detach().cpu().numpy()
     alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
 
     text_overlays = []
+    debug_rows = []
     for row in range(n_samples):
+        sdf_dist_to_init = float(np.mean((gen_sdf_np[row] - init_sample[row]) ** 2))
+        sdf_dist_to_target = float(np.mean((gen_sdf_np[row] - target_sample[row]) ** 2))
+        delta_pred_norm = float(np.sqrt(np.mean(gen_delta_np[row] ** 2)))
+        delta_true = np.clip(target_sample[row] - init_sample[row], -2.0 * float(spec.clamp), 2.0 * float(spec.clamp))
+        delta_true_norm = float(np.sqrt(np.mean(delta_true ** 2)))
+        debug_rows.append({
+            "plot_idx": int(idx[row]),
+            "sdf_dist_to_init": sdf_dist_to_init,
+            "sdf_dist_to_target": sdf_dist_to_target,
+            "delta_pred_norm": delta_pred_norm,
+            "delta_true_norm": delta_true_norm,
+            "closer_to_init": bool(sdf_dist_to_init < sdf_dist_to_target),
+        })
         text_overlays.append([
             "",
             "",
-            f"alpha true={c_sample[row, 3]:.3f}\nalpha gen={alpha_final_np[row]:.3f}",
+            f"alpha true={c_sample[row, 3]:.3f}\n"
+            f"alpha gen={alpha_final_np[row]:.3f}\n"
+            f"d_init={sdf_dist_to_init:.2e}\n"
+            f"d_target={sdf_dist_to_target:.2e}\n"
+            f"|d_pred|={delta_pred_norm:.2e}\n"
+            f"|d_true|={delta_true_norm:.2e}",
         ])
+
+    print("\nModel_A_SDF true_vs_generated debug:")
+    for row in debug_rows:
+        print(
+            "idx={idx} d_init={dinit:.6e} d_target={dtgt:.6e} "
+            "delta_pred={dpred:.6e} delta_true={dtrue:.6e} closer_to_init={closer}".format(
+                idx=row["plot_idx"],
+                dinit=row["sdf_dist_to_init"],
+                dtgt=row["sdf_dist_to_target"],
+                dpred=row["delta_pred_norm"],
+                dtrue=row["delta_true_norm"],
+                closer=row["closer_to_init"],
+            )
+        )
 
     _plot_airfoil_columns(
         columns=[init_sample, target_sample, gen_sdf_np],

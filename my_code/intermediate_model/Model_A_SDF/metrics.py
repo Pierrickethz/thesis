@@ -128,7 +128,7 @@ def sdf_value_stats(sdf_np: np.ndarray):
     }
 
 
-def test_evaluation(unet, sampler, test_loader, device: str, T: int):
+def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp: float):
     unet.eval()
     test_total = 0.0
     test_x = 0.0
@@ -141,7 +141,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
 
-            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=0.20)
+            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=delta_clamp)
             x0_cond = init_sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
@@ -260,6 +260,15 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                 stats_true = airfoil_statistics(pts_true)
                 canon_gen = canonicalize_airfoil_loop(pts_gen)
                 canon_true = canonicalize_airfoil_loop(pts_true)
+                pts_init = sdf_to_airfoil_points_xy(
+                    init_sdf_batch[i].detach().cpu().numpy(),
+                    spec=spec,
+                    level=0.0,
+                    min_points=10,
+                    upsample_factor=8,
+                    return_all_contours=True,
+                )
+                canon_init = canonicalize_airfoil_loop(pts_init)
                 if stats_gen is not None:
                     contour_ok += 1
                     geom_gen_list.append(stats_gen)
@@ -279,6 +288,17 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     'geom_true_ok': stats_true is not None,
                     'contour_extraction_ok': stats_gen is not None,
                 }
+
+                row['sdf_dist_gen_to_init'] = float(np.mean((gen_sdf_np[i] - init_sdf_batch[i].detach().cpu().numpy()) ** 2))
+                row['sdf_dist_gen_to_target'] = float(np.mean((gen_sdf_np[i] - true_sdf_np[i]) ** 2))
+                row['delta_pred_norm'] = float(np.sqrt(np.mean(gen_delta_np[i] ** 2)))
+                row['delta_true_norm'] = float(np.sqrt(np.mean(true_delta_np[i] ** 2)))
+                row['gen_stays_closer_to_init_in_sdf'] = bool(row['sdf_dist_gen_to_init'] < row['sdf_dist_gen_to_target'])
+
+                if canon_gen is not None and canon_true is not None and canon_init is not None and canon_gen.shape == canon_true.shape == canon_init.shape:
+                    row['xy_dist_gen_to_init'] = float(np.mean((canon_gen - canon_init) ** 2))
+                    row['xy_dist_gen_to_target'] = float(np.mean((canon_gen - canon_true) ** 2))
+                    row['gen_stays_closer_to_init_in_xy'] = bool(row['xy_dist_gen_to_init'] < row['xy_dist_gen_to_target'])
 
                 gen_sdf_stats = sdf_value_stats(gen_sdf_np[i])
                 true_sdf_stats = sdf_value_stats(true_sdf_np[i])
@@ -342,7 +362,9 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             print(
                 "sample={sample} "
                 "gen[min={gmin:.4f}, max={gmax:.4f}, mean={gmean:.4f}, neg={gneg:.3f}, near0={gzero:.3f}] "
-                "true[min={tmin:.4f}, max={tmax:.4f}, mean={tmean:.4f}, neg={tneg:.3f}, near0={tzero:.3f}]".format(
+                "true[min={tmin:.4f}, max={tmax:.4f}, mean={tmean:.4f}, neg={tneg:.3f}, near0={tzero:.3f}] "
+                "d_sdf(init)={dinit:.6e} d_sdf(target)={dtgt:.6e} "
+                "delta_pred={dpred:.6e} delta_true={dtrue:.6e}".format(
                     sample=row['sample_index'],
                     gmin=row['gen_sdf_min'],
                     gmax=row['gen_sdf_max'],
@@ -354,6 +376,10 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     tmean=row['true_sdf_mean'],
                     tneg=row['true_sdf_frac_neg'],
                     tzero=row['true_sdf_frac_near_zero_1e-2'],
+                    dinit=row['sdf_dist_gen_to_init'],
+                    dtgt=row['sdf_dist_gen_to_target'],
+                    dpred=row['delta_pred_norm'],
+                    dtrue=row['delta_true_norm'],
                 )
             )
 
