@@ -132,7 +132,7 @@ DEVICE = "auto"
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-EPOCHS = 300
+EPOCHS = 500
 LR = 5e-4
 H = 64
 W = 64
@@ -158,7 +158,7 @@ ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
 DIRECTION_LOSS_WEIGHT = 1.0
 RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_r0"
-MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
+MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
 A_NEW_START_ALPHA = 1e-5
@@ -649,8 +649,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / f"model_b_onestep_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
-        history_path = checkpoint_dir / f"model_b_onestep_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
+        checkpoint_path = checkpoint_dir / f"model_b_sdf_onestep_unet_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.pt"
+        history_path = checkpoint_dir / f"model_b_sdf_onestep_unet_history_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.json"
 
         if checkpoint_path.exists() and history_path.exists() and not FORCE_TRAIN:
             print(f"Loading local DDM checkpoint: {checkpoint_path}")
@@ -697,7 +697,7 @@ def main(prepared):
                         "history": history,
                         "rng_state": collect_rng_state(device),
                     },
-                    checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
+                    checkpoint_dir / f"resume_checkpoint_final_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.pt",
                 )
         metrics_dir.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
@@ -836,9 +836,9 @@ def main(prepared):
                 "cache_target_test": str(cache_target_test),
                 "pair_counts": pair_counts,
                 "seed": SEED,
-                "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
+                "checkpoint_tag": MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG,
                 "representation": "direct_sdf_64x64",
-                "training_target": "delta_sdf_final_minus_initial",
+                "training_target": "delta_sdf_next_minus_current",
                 "input_shape": [SDF_CHANNELS, H, W],
                 "start_x": A_NEW_START_X,
                 "end_x": A_NEW_END_X,
@@ -856,6 +856,7 @@ def main(prepared):
                 "delta_normalization": "[-1,1] with train-set global clip",
                 "sdf_normalization": "raw sdf in [-CLAMP, CLAMP]",
                 "delta_norm_stats_path": str(metrics_dir / "delta_norm_stats_direct_sdf.json"),
+                "step_size": int(step_size) if step_size is not None else None,
             },
             output_dir / "run_metadata.json",
         )

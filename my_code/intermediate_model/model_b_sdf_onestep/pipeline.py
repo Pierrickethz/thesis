@@ -346,7 +346,7 @@ def ensure_dir(path: Path) -> Path:
 
 def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: str) -> dict:
     """Build (curr_row_idx, next_row_idx) pairs where next is `step_size` slices later in
-    the same case. Conditions are read from the curr row.
+    the same case. Conditions are always taken from the initial row of the case.
     """
     df_split = df_split.reset_index(drop=True).copy()
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
@@ -357,10 +357,17 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
     pair_case_nums: list[int] = []
     pair_slice_curr: list[int] = []
     pair_slice_next: list[int] = []
+    pair_conditions_initial: list[np.ndarray] = []
 
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num")
         slice_to_row: dict[int, int] = {}
+        initial_rows = case_df.loc[case_df["initial"] == 1].sort_values("slice_num")
+        if not initial_rows.empty:
+            initial_row_idx = int(initial_rows.iloc[0]["_row_idx"])
+        else:
+            initial_row_idx = int(case_df.iloc[0]["_row_idx"])
+        initial_condition = df_split.loc[initial_row_idx, condition_cols].to_numpy(dtype=np.float32)
         for _, row in case_df.iterrows():
             slice_num = int(row["slice_num"])
             slice_to_row.setdefault(slice_num, int(row["_row_idx"]))
@@ -372,6 +379,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
                 pair_case_nums.append(int(case_num))
                 pair_slice_curr.append(slice_curr)
                 pair_slice_next.append(slice_next)
+                pair_conditions_initial.append(initial_condition)
 
     if len(pair_curr_idx) == 0:
         raise RuntimeError(f"No (curr -> curr+{step_size}) pairs found in split '{split_name}'.")
@@ -382,7 +390,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
     return {
         "pair_curr_idx_np": pair_curr_idx_arr,
         "pair_next_idx_np": pair_next_idx_arr,
-        "pair_conditions_np": df_split.loc[pair_curr_idx_arr, condition_cols].to_numpy(dtype=np.float32),
+        "pair_conditions_np": np.asarray(pair_conditions_initial, dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),

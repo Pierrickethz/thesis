@@ -435,8 +435,8 @@ def plot_sdf_chain_direct_a(
     columns.extend(
         [
             ("generated delta", gen_delta[0, 0].detach().cpu().numpy()),
-            ("generated final", gen_sdf[0, 0].detach().cpu().numpy()),
-            ("target final", target_sample[0, 0]),
+            ("generated next", gen_sdf[0, 0].detach().cpu().numpy()),
+            ("target next", target_sample[0, 0]),
         ]
     )
 
@@ -1280,7 +1280,7 @@ def plot_latent_chain_a_new(
     contour_sdf_row = n_latent_rows
     contour_xy_row = n_latent_rows + 1
 
-    _plot_xy_panel(ax[sdf_row, 0], init_xy, "initial", color="black")
+    _plot_xy_panel(ax[sdf_row, 0], init_xy, "current", color="black")
 
     sdf_im = ax[sdf_row, 1].imshow(
         init_sdf_sample[0, 0],
@@ -1423,7 +1423,7 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
             f"d_true/init={delta_true_vs_init:.2e}",
         ])
 
-    print("\nModel_A_SDF true_vs_generated debug:")
+    print("\nmodel_b_sdf_onestep true_vs_generated debug:")
     for row in debug_rows:
         print(
             "idx={idx} d_init={dinit:.6e} d_target={dtgt:.6e} "
@@ -1443,7 +1443,7 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
 
     _plot_airfoil_columns(
         columns=[init_sample, target_sample, gen_sdf_np],
-        titles=["initial", "target final", "generated final"],
+        titles=["current", "target next", "generated next"],
         plot_dir=plot_dir,
         filename=filename,
         spec=spec,
@@ -1809,7 +1809,7 @@ def plot_true_vs_generated_airfoils_a_new(
 
     _plot_airfoil_columns(
         columns=[init_xy_sample, target_xy_sample, gen_sdf_np],
-        titles=["initial", "target final", "generated final"],
+        titles=["current", "target next", "generated next"],
         plot_dir=plot_dir,
         filename=filename,
         spec=spec,

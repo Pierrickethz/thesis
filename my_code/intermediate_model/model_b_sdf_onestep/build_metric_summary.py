@@ -1,18 +1,8 @@
-"""Aggregate the JSON / CSV outputs of a Model_A_SDF run into one readable summary.
+"""Build one readable metrics summary for a `model_b_sdf_onestep` run.
 
-Mirrors the structure of the reference `metrics_summary_readable.json` used for the
-bezier-latent AE+DDM comparison. The AE block is replaced by an `SDF` block describing
-the direct-SDF representation (grid spec, delta normalization, conditioning normalization).
-The `DDM` block matches field-for-field where possible.
-
-Run on the cluster after a training run:
-
-    python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/Model_A_SDF/build_metric_summary.py \
-        --output-dir /cluster/home/pdeboer/thesis/outputs/Model_A_SDF/frac100
-
-Without --output-dir the script defaults to `<repo_root>/outputs/Model_A_SDF/frac100`.
-
-The script also runs automatically at the end of `model.main()`.
+The goal is to collect the most important outputs of the run into one
+`metrics_summary_readable.json` so results can be inspected without opening
+many separate JSON/CSV files.
 """
 from __future__ import annotations
 
@@ -32,15 +22,6 @@ def _load_json(path: Path) -> dict | None:
 
 
 def compute_plateau(loss_series: np.ndarray, smooth_window: int = 200, future_window: int = 200) -> dict:
-    """Replicate the plateau metrics from the reference summary.
-
-    - Smooths the loss with a centered rolling mean of width `smooth_window`.
-    - `best_epoch_smooth` / `best_loss_smooth` come from the global minimum of the smoothed loss.
-    - `plateau_epoch_rel_Xpct` is the smallest epoch e such that, over the next `future_window`
-      epochs, the smoothed loss is within X% of the future minimum at every step. In other words,
-      the earliest epoch from which the smoothed loss is already "essentially converged" up to
-      a tolerance, looking `future_window` epochs ahead.
-    """
     loss = np.asarray(loss_series, dtype=np.float64)
     n = int(loss.size)
     if n < 2:
@@ -59,12 +40,10 @@ def compute_plateau(loss_series: np.ndarray, smooth_window: int = 200, future_wi
     pad_left = w // 2
     pad_right = w - 1 - pad_left
     padded = np.concatenate([np.full(pad_left, loss[0]), loss, np.full(pad_right, loss[-1])])
-    smooth = np.convolve(padded, kernel, mode="valid")
-    smooth = smooth[: n]
+    smooth = np.convolve(padded, kernel, mode="valid")[:n]
 
     best_idx = int(np.argmin(smooth))
     best_loss = float(smooth[best_idx])
-
     fw = max(1, min(future_window, n))
 
     def first_plateau(rel_tol: float) -> int:
@@ -88,9 +67,115 @@ def compute_plateau(loss_series: np.ndarray, smooth_window: int = 200, future_wi
     }
 
 
+def _safe_float(x):
+    try:
+        return float(x)
+    except Exception:
+        return None
+
+
+def summarize_history(history_json: dict | None, history_csv: Path) -> dict:
+    if history_json is not None and "val_total" in history_json and len(history_json["val_total"]) > 0:
+        plateau = compute_plateau(
+            np.asarray(history_json["val_total"], dtype=np.float64),
+            smooth_window=min(200, len(history_json["val_total"])),
+            future_window=min(200, len(history_json["val_total"])),
+        )
+        return {
+            "n_epochs_recorded": int(len(history_json["val_total"])),
+            "final": {
+                "train_total": _safe_float(history_json["train_total"][-1]) if history_json.get("train_total") else None,
+                "val_total": _safe_float(history_json["val_total"][-1]) if history_json.get("val_total") else None,
+                "train_latent": _safe_float(history_json["train_latent"][-1]) if history_json.get("train_latent") else None,
+                "val_latent": _safe_float(history_json["val_latent"][-1]) if history_json.get("val_latent") else None,
+                "train_delta_recon": _safe_float(history_json["train_delta_recon"][-1]) if history_json.get("train_delta_recon") else None,
+                "val_delta_recon": _safe_float(history_json["val_delta_recon"][-1]) if history_json.get("val_delta_recon") else None,
+                "train_direction": _safe_float(history_json["train_direction"][-1]) if history_json.get("train_direction") else None,
+                "val_direction": _safe_float(history_json["val_direction"][-1]) if history_json.get("val_direction") else None,
+            },
+            "best": {
+                "best_val_total": _safe_float(np.min(history_json["val_total"])) if history_json.get("val_total") else None,
+                "best_val_epoch": int(np.argmin(history_json["val_total"])) if history_json.get("val_total") else None,
+            },
+            "plateau": plateau,
+            "training_history_csv": str(history_csv),
+        }
+
+    if history_csv.exists():
+        df = pd.read_csv(history_csv)
+        out = {"training_history_csv": str(history_csv), "n_epochs_recorded": int(len(df))}
+        if "val_total" in df.columns and len(df) > 0:
+            out["plateau"] = compute_plateau(
+                df["val_total"].to_numpy(dtype=np.float64),
+                smooth_window=min(200, len(df)),
+                future_window=min(200, len(df)),
+            )
+        return out
+
+    return {"note": "no training history available"}
+
+
+def summarize_per_sample_csv(per_sample_csv: Path) -> dict | None:
+    if not per_sample_csv.exists():
+        return None
+
+    df = pd.read_csv(per_sample_csv)
+    if len(df) == 0:
+        return {"n_rows": 0}
+
+    priority_cols = [
+        "xy_mse",
+        "xy_mae",
+        "sdf_mse",
+        "sdf_mae",
+        "delta_mse",
+        "delta_cosine",
+        "delta_pred_norm",
+        "delta_true_norm",
+        "delta_pred_vs_init",
+        "delta_true_vs_init",
+        "sdf_dist_to_init",
+        "sdf_dist_to_target",
+        "closer_to_init",
+        "case_num",
+        "step_curr",
+        "step_next",
+    ]
+    available = [c for c in priority_cols if c in df.columns]
+
+    summary: dict[str, object] = {
+        "n_rows": int(len(df)),
+        "columns_used": available,
+    }
+
+    numeric_summary = {}
+    for col in available:
+        if pd.api.types.is_numeric_dtype(df[col]):
+            series = df[col].dropna()
+            if len(series) == 0:
+                continue
+            numeric_summary[col] = {
+                "mean": _safe_float(series.mean()),
+                "median": _safe_float(series.median()),
+                "std": _safe_float(series.std()),
+                "min": _safe_float(series.min()),
+                "max": _safe_float(series.max()),
+            }
+    summary["numeric"] = numeric_summary
+
+    if "closer_to_init" in df.columns:
+        closer = pd.to_numeric(df["closer_to_init"], errors="coerce").dropna()
+        if len(closer) > 0:
+            summary["closeness"] = {
+                "frac_closer_to_current": _safe_float(closer.mean()),
+                "frac_closer_to_target": _safe_float(1.0 - closer.mean()),
+            }
+
+    return summary
+
+
 def build_summary(output_dir: Path) -> dict:
     metrics_dir = output_dir / "metrics"
-    csv_dir = metrics_dir  # this pipeline keeps CSV and JSON in the same dir
 
     sdf_spec = _load_json(metrics_dir / "sdf_spec_direct_sdf.json")
     delta_norm_stats = _load_json(metrics_dir / "delta_norm_stats_direct_sdf.json")
@@ -102,62 +187,35 @@ def build_summary(output_dir: Path) -> dict:
     ddm_run_config = _load_json(output_dir / "ddm_run_config.json")
     conditioning_response = _load_json(metrics_dir / "conditioning_response_diagnostic.json")
 
-    history_csv = csv_dir / "training_history_direct_sdf.csv"
-    per_sample_csv = csv_dir / "block_a_airfoil_statistics_per_sample_direct_sdf.csv"
-
-    ddm_plateau: dict
-    if history_json is not None and "val_total" in history_json and len(history_json["val_total"]) > 0:
-        ddm_plateau = compute_plateau(
-            np.asarray(history_json["val_total"], dtype=np.float64),
-            smooth_window=min(200, len(history_json["val_total"])),
-            future_window=min(200, len(history_json["val_total"])),
-        )
-    elif history_csv.exists():
-        df = pd.read_csv(history_csv)
-        if "val_total" in df.columns:
-            ddm_plateau = compute_plateau(
-                df["val_total"].to_numpy(dtype=np.float64),
-                smooth_window=min(200, len(df)),
-                future_window=min(200, len(df)),
-            )
-        else:
-            ddm_plateau = {"note": "training_history_direct_sdf.csv has no val_total column"}
-    else:
-        ddm_plateau = {"note": "no training history available"}
-
-    sdf_block = {
-        "representation": "direct sdf 64x64",
-        "spec": sdf_spec,
-        "delta_norm_stats": delta_norm_stats,
-        "condition_norm_stats": condition_norm_stats,
-    }
-
-    ddm_history = {
-        "training_history_csv": str(history_csv.relative_to(output_dir)) if history_csv.exists() else None,
-        "airfoil_statistics_per_sample_csv": str(per_sample_csv.relative_to(output_dir)) if per_sample_csv.exists() else None,
-        "n_epochs_recorded": (
-            int(len(history_json["val_total"]))
-            if history_json is not None and "val_total" in history_json
-            else None
-        ),
-    }
-    if ddm_run_config is not None:
-        ddm_history["ddm_run_config"] = ddm_run_config
-
-    ddm_block = {
-        "test_noise_metrics": test_noise_metrics,
-        "generation_metrics": generation_metrics,
-        "plateau": ddm_plateau,
-        "history": ddm_history,
-        "conditioning_response": conditioning_response,
-    }
+    history_csv = metrics_dir / "training_history_direct_sdf.csv"
+    per_sample_csv = metrics_dir / "block_a_airfoil_statistics_per_sample_direct_sdf.csv"
 
     summary = {
-        "SDF": sdf_block,
-        "DDM": ddm_block,
+        "model": "model_b_sdf_onestep",
+        "representation": {
+            "type": "direct_sdf_64x64",
+            "grid_spec": sdf_spec,
+            "delta_normalization": delta_norm_stats,
+            "condition_normalization": condition_norm_stats,
+        },
+        "training": summarize_history(history_json, history_csv),
+        "test_noise": test_noise_metrics,
+        "one_step_generation": generation_metrics,
+        "per_sample_summary": summarize_per_sample_csv(per_sample_csv),
+        "conditioning_response": conditioning_response,
+        "ddm_run_config": ddm_run_config,
+        "run_metadata": run_metadata,
+        "files": {
+            "training_history_json": str(metrics_dir / "training_history_direct_sdf.json"),
+            "training_history_csv": str(history_csv),
+            "test_noise_metrics_json": str(metrics_dir / "test_noise_metrics_direct_sdf.json"),
+            "generation_metrics_json": str(metrics_dir / "generation_metrics_direct_sdf.json"),
+            "per_sample_csv": str(per_sample_csv),
+            "run_metadata_json": str(output_dir / "run_metadata.json"),
+            "ddm_run_config_json": str(output_dir / "ddm_run_config.json"),
+            "conditioning_response_json": str(metrics_dir / "conditioning_response_diagnostic.json"),
+        },
     }
-    if run_metadata is not None:
-        summary["run_metadata"] = run_metadata
     return summary
 
 
@@ -170,19 +228,18 @@ def write_summary(output_dir: Path) -> Path:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build a readable metric summary for Model_A_SDF.")
+    parser = argparse.ArgumentParser(description="Build a readable metric summary for model_b_sdf_onestep.")
     parser.add_argument(
         "--output-dir",
         type=str,
         default=None,
-        help="Path to a Model_A_SDF run output directory (the parent of metrics/). "
-        "Defaults to <repo_root>/outputs/Model_A_SDF/frac100.",
+        help="Path to a model_b_sdf_onestep run output directory. Defaults to <repo_root>/outputs/Model_B_SDF_onestep/frac100.",
     )
     args = parser.parse_args()
 
     if args.output_dir is None:
         repo_root = Path(__file__).resolve().parents[3]
-        output_dir = repo_root / "outputs" / "Model_A_SDF" / "frac100"
+        output_dir = repo_root / "outputs" / "Model_B_SDF_onestep" / "frac100"
     else:
         output_dir = Path(args.output_dir).expanduser().resolve()
 

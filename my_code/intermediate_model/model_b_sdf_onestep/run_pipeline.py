@@ -16,16 +16,16 @@ fractions = [100]
 
 
 def main():
-    prepared_a = pipeline.prepare_data_a()
+    prepared_b = pipeline.prepare_data_b_onestep()
 
     for fraction in fractions:
-        print(f"\nRunning Model_A_SDF fraction {fraction}%")
+        print(f"\nRunning Model_B_SDF_onestep fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.CACHE_DIR = str(pipeline.cache_dir_a)
         model.DEVICE = "auto"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(pipeline.output_root_a / f"frac{fraction}")
-        model.CHECKPOINT_DIR = str(Path(pipeline.repo_root) / "my_code" / "checkpoints" / "Model_A_SDF")
+        model.CHECKPOINT_DIR = str(Path(pipeline.repo_root) / "my_code" / "checkpoints" / "Model_B_SDF_onestep")
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
         model.H = pipeline.H
@@ -40,8 +40,8 @@ def main():
         model.SAVE_TRAINING_PLOTS = False
         model.SAVE_DIFFUSION_PLOTS = True
         model.SAVE_DIFFUSION_CHECKPOINT = True
-        model.main(prepared_a)
-        print(f"Model_A_SDF output: {Path(model.OUTPUT_DIR)}")
+        model.main(prepared_b)
+        print(f"Model_B_SDF_onestep output: {Path(model.OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":
