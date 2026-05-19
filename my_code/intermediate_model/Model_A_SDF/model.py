@@ -233,6 +233,10 @@ def compute_alpha_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str)
     return F.mse_loss(pred, target)
 
 
+def clamp_sdf_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(x, -CLAMP, CLAMP)
+
+
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
@@ -266,7 +270,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
             x0_cond = init_sdf_batch
-            x_0 = target_sdf_batch
+            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch)
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -308,7 +312,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
                 x0_cond = init_sdf_batch
-                x_0 = target_sdf_batch
+                x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch)
                 alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
@@ -554,6 +558,7 @@ def main(prepared):
             init_sdf_test_for_plot = np.load(cache_init_test, mmap_mode="r")
 
             plot_forward_diffusion_a(
+                init_sdf_val=init_sdf_val_for_plot,
                 target_sdf_val=target_sdf_val_for_plot,
                 sampler=sampler,
                 spec=spec,
@@ -621,6 +626,7 @@ def main(prepared):
                 "seed": SEED,
                 "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
                 "representation": "direct_sdf_64x64",
+                "training_target": "delta_sdf_final_minus_initial",
                 "input_shape": [SDF_CHANNELS, H, W],
                 "start_x": A_NEW_START_X,
                 "end_x": A_NEW_END_X,

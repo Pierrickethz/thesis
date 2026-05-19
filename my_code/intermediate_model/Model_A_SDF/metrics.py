@@ -4,6 +4,10 @@ import torch
 import torch.nn.functional as F
 
 
+def clamp_sdf_tensor(x: torch.Tensor, clamp: float) -> torch.Tensor:
+    return torch.clamp(x, -clamp, clamp)
+
+
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
     if points_xy is None or points_xy.shape[1] < 20:
         return None
@@ -137,7 +141,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int):
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
 
-            x_0 = target_sdf_batch
+            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=0.10)
             x0_cond = init_sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
@@ -198,13 +202,15 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
 
             x0_cond = init_sdf_batch
             alpha_true = c_batch[:, 3:4]
+            target_delta = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=float(spec.clamp))
 
-            #reverse diffusion construct gen_sdf and return the AoA
-            gen_sdf, alpha_final = sampler.sample(
+            # Reverse diffusion predicts delta_sdf; compose final SDF afterward.
+            gen_delta, alpha_final = sampler.sample(
                 model=unet,
                 x0_cond=x0_cond,
                 c=c_batch,
             )
+            gen_sdf = clamp_sdf_tensor(init_sdf_batch + gen_delta, clamp=float(spec.clamp))
 
             bs = c_batch.shape[0]
 
@@ -219,6 +225,8 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             #testbatch to a numpy array
             gen_sdf_np = gen_sdf.detach().cpu().numpy()
             true_sdf_np = target_sdf_batch.detach().cpu().numpy()
+            gen_delta_np = gen_delta.detach().cpu().numpy()
+            true_delta_np = target_delta.detach().cpu().numpy()
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
 
@@ -269,8 +277,12 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
 
                 gen_sdf_stats = sdf_value_stats(gen_sdf_np[i])
                 true_sdf_stats = sdf_value_stats(true_sdf_np[i])
+                gen_delta_stats = sdf_value_stats(gen_delta_np[i])
+                true_delta_stats = sdf_value_stats(true_delta_np[i])
                 row.update({f'gen_sdf_{k}': v for k, v in gen_sdf_stats.items()})
                 row.update({f'true_sdf_{k}': v for k, v in true_sdf_stats.items()})
+                row.update({f'gen_delta_{k}': v for k, v in gen_delta_stats.items()})
+                row.update({f'true_delta_{k}': v for k, v in true_delta_stats.items()})
 
                 if stats_gen is not None:
                     row.update({f'gen_{k}': float(v) for k, v in stats_gen.items()})
@@ -288,6 +300,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     num_sdf_values = n_gen * sdf_numel
     block_a_metrics = {
         'generated_samples': int(n_gen),
+        'metric_definition': 'delta_sdf diffusion composed back to final sdf',
         'sdf_mse': float(sdf_mse_sum / num_sdf_values),
         'sdf_mae': float(sdf_mae_sum / num_sdf_values),
         'xy_mse': float(xy_mse_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
