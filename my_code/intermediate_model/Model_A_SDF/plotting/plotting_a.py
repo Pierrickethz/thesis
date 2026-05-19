@@ -34,11 +34,11 @@ BOUNDARY_EPS = 0.01
 
 
 def normalize_delta01_torch(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp((x + delta_clamp) / (2.0 * delta_clamp), 0.0, 1.0)
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
 
 
 def denormalize_delta01_torch(x01: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * delta_clamp) - delta_clamp
+    return torch.clamp(x01, -1.0, 1.0) * delta_clamp
 
 
 def plot_near_zero_band(ax, sdf_img, spec):
@@ -238,12 +238,12 @@ def plot_forward_diffusion_a(init_sdf_val, target_sdf_val, sampler, spec, sdf_to
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm",
             aspect="auto",
-            vmin=0.0,
+            vmin=-1.0,
             vmax=1.0,
         )
         ax[0, i].set_title(title)
         ax[0, i].axis("off")
-        delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
+        delta_raw_np = (np.clip(np.asarray(sdf_img, dtype=np.float32), -1.0, 1.0) * delta_clamp).astype(np.float32)
         composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
         _plot_sdf_contours_panel(
             ax[1, i],
@@ -367,7 +367,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm",
             aspect="auto",
-            vmin=0.0,
+            vmin=-1.0,
             vmax=1.0,
         )
         ax[0, i].set_title(title)
@@ -445,7 +445,7 @@ def plot_sdf_chain_direct_a(
     for i, (title, sdf_img) in enumerate(columns):
         is_delta = "delta" in title
         if is_delta:
-            delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
+            delta_raw_np = (np.clip(np.asarray(sdf_img, dtype=np.float32), -1.0, 1.0) * delta_clamp).astype(np.float32)
             composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
         else:
             composed_sdf = np.asarray(sdf_img, dtype=np.float32)
@@ -456,7 +456,7 @@ def plot_sdf_chain_direct_a(
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm" if is_delta else "plasma",
             aspect="auto",
-            vmin=(0.0 if is_delta else -float(spec.clamp)),
+            vmin=(-1.0 if is_delta else -float(spec.clamp)),
             vmax=(1.0 if is_delta else float(spec.clamp)),
         )
         ax[0, i].set_title(title)
@@ -554,12 +554,12 @@ def plot_training_chain_direct_a(
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm",
             aspect="auto",
-            vmin=0.0,
+            vmin=-1.0,
             vmax=1.0,
         )
         ax[0, i].set_title(title)
         ax[0, i].axis("off")
-        delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
+        delta_raw_np = (np.clip(np.asarray(sdf_img, dtype=np.float32), -1.0, 1.0) * delta_clamp).astype(np.float32)
         composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
         _plot_sdf_contours_panel(
             ax[1, i],
