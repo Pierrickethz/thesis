@@ -38,7 +38,7 @@ output_root_a = repo_root / "outputs" / "Model_B_SDF_onestep"
 
 # Model B onestep target: predict the optimizer step Δ_SDF over `STEP_SIZE` trajectory
 # slices instead of the full init→final delta. Set to 5 per the thesis spec.
-STEP_SIZE = 5
+STEP_SIZE = 1
 
 # DELTA_CLAMP is computed from the percentile of |delta|. For Model B the step-delta is
 # extremely sparse: ~99 % of pixels are exactly 0 (both `curr` and `next` saturate at
@@ -53,7 +53,7 @@ STEP_DELTA_CLIP_ABS_MIN = 0.05  # never clamp below this, regardless of percenti
 # (optimizer already converged for that trajectory segment). These zero-delta pairs corrupt
 # the training signal because the model sees ~99% zero targets and learns to output a
 # fixed near-zero correction regardless of conditioning.
-ZERO_DELTA_FILTER_THRESHOLD = 1e-6
+ZERO_DELTA_FILTER_THRESHOLD = 1e-4
 
 # Hyperparameter constants used by prepare_data_a(). The actual training entry point is
 # run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
