@@ -34,11 +34,11 @@ BOUNDARY_EPS = 0.01
 
 
 def normalize_delta01_torch(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp((x + delta_clamp) / (2.0 * delta_clamp), 0.0, 1.0)
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
 
 
 def denormalize_delta01_torch(x01: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * delta_clamp) - delta_clamp
+    return torch.clamp(x01, -1.0, 1.0) * delta_clamp
 
 
 def plot_near_zero_band(ax, sdf_img, spec):
@@ -107,10 +107,10 @@ def _plot_sdf_contours_panel(
     show_near_zero_xy=True,
 ):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
-    ax.axis("equal")
-    ax.axis("off")
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
 
     pts = SDF.sdf_to_airfoil_points_xy(
         sdf_img,
@@ -238,12 +238,12 @@ def plot_forward_diffusion_a(init_sdf_val, target_sdf_val, sampler, spec, sdf_to
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm",
             aspect="auto",
-            vmin=0.0,
+            vmin=-1.0,
             vmax=1.0,
         )
         ax[0, i].set_title(title)
         ax[0, i].axis("off")
-        delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
+        delta_raw_np = (np.clip(np.asarray(sdf_img, dtype=np.float32), -1.0, 1.0) * delta_clamp).astype(np.float32)
         composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
         _plot_sdf_contours_panel(
             ax[1, i],
@@ -367,7 +367,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm",
             aspect="auto",
-            vmin=0.0,
+            vmin=-1.0,
             vmax=1.0,
         )
         ax[0, i].set_title(title)
@@ -394,9 +394,6 @@ def plot_sdf_chain_direct_a(
     device: str,
     filename: str,
     delta_clamp: float,
-    current_title: str = "x_0 current",
-    target_title: str = "target final",
-    generated_title: str = "generated final",
     idx: int = 0,
     forward_steps=(0, 10, 40, 99),
     reverse_steps=(99, 40, 10, 0),
@@ -429,7 +426,7 @@ def plot_sdf_chain_direct_a(
     gen_sdf = _compose_final_from_delta(x0_cond_raw, gen_delta_raw, clamp=float(spec.clamp))
 
     columns = [
-        (current_title, init_sample[0, 0]),
+        ("x_0 current", init_sample[0, 0]),
         ("target delta", x_delta_target[0, 0].detach().cpu().numpy()),
     ]
     columns.extend(forward_items)
@@ -438,22 +435,28 @@ def plot_sdf_chain_direct_a(
     columns.extend(
         [
             ("generated delta", gen_delta[0, 0].detach().cpu().numpy()),
-            (generated_title, gen_sdf[0, 0].detach().cpu().numpy()),
-            (target_title, target_sample[0, 0]),
+            ("generated final", gen_sdf[0, 0].detach().cpu().numpy()),
+            ("target final", target_sample[0, 0]),
         ]
     )
 
-    fig, ax = plt.subplots(2, len(columns), figsize=(3.5 * len(columns), 4.0), constrained_layout=True)
+    fig, ax = plt.subplots(3, len(columns), figsize=(3.5 * len(columns), 5.8), constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
     for i, (title, sdf_img) in enumerate(columns):
         is_delta = "delta" in title
+        if is_delta:
+            delta_raw_np = (np.clip(np.asarray(sdf_img, dtype=np.float32), -1.0, 1.0) * delta_clamp).astype(np.float32)
+            composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
+        else:
+            composed_sdf = np.asarray(sdf_img, dtype=np.float32)
+
         im = ax[0, i].imshow(
             sdf_img,
             origin="lower",
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm" if is_delta else "plasma",
             aspect="auto",
-            vmin=(0.0 if is_delta else -float(spec.clamp)),
+            vmin=(-1.0 if is_delta else -float(spec.clamp)),
             vmax=(1.0 if is_delta else float(spec.clamp)),
         )
         ax[0, i].set_title(title)
@@ -461,27 +464,34 @@ def plot_sdf_chain_direct_a(
         if i == 0:
             ax[0, i].text(0.02, 0.98, f"idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
             plt.colorbar(im, ax=ax[:, i], fraction=0.018, pad=0.01)
-        if is_delta:
-            delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
-            composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
-            _plot_sdf_contours_panel(
-                ax[1, i],
-                composed_sdf,
-                spec,
-                color="#9467bd",
-            )
+
+        sdf_im = ax[1, i].imshow(
+            composed_sdf,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+            vmin=-float(spec.clamp),
+            vmax=float(spec.clamp),
+        )
+        ax[1, i].axis("off")
+        if i == 0:
+            ax[1, i].set_title("composed sdf", fontsize=9)
         else:
-            _plot_sdf_contours_panel(
-                ax[1, i],
-                sdf_img,
-                spec,
-                color="#9467bd" if "generated" in title or "forward" in title or "reverse" in title else "black",
-            )
-    ax[1, len(columns) - 2].text(
+            ax[1, i].set_title("sdf", fontsize=9)
+
+        _plot_sdf_contours_panel(
+            ax[2, i],
+            composed_sdf,
+            spec,
+            color="#9467bd" if ("generated" in title or "forward" in title or "reverse" in title or is_delta) else "black",
+        )
+
+    ax[2, len(columns) - 2].text(
         0.02,
         0.95,
         f"alpha true={float(c_sample[0, 3]):.3f}\nalpha gen={float(alpha_final.detach().cpu().view(-1)[0]):.3f}",
-        transform=ax[1, len(columns) - 2].transAxes,
+        transform=ax[2, len(columns) - 2].transAxes,
         ha="left",
         va="top",
         fontsize=8,
@@ -501,8 +511,6 @@ def plot_training_chain_direct_a(
     device: str,
     filename: str,
     delta_clamp: float,
-    target_title: str = "train target final",
-    generated_title: str = "train generated final",
     idx: int = 0,
     forward_steps=(0, 10, 40, 99),
     reverse_steps=(99, 40, 10, 0),
@@ -546,12 +554,12 @@ def plot_training_chain_direct_a(
             extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
             cmap="coolwarm",
             aspect="auto",
-            vmin=0.0,
+            vmin=-1.0,
             vmax=1.0,
         )
         ax[0, i].set_title(title)
         ax[0, i].axis("off")
-        delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
+        delta_raw_np = (np.clip(np.asarray(sdf_img, dtype=np.float32), -1.0, 1.0) * delta_clamp).astype(np.float32)
         composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
         _plot_sdf_contours_panel(
             ax[1, i],
@@ -1096,10 +1104,10 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
     for row in range(n_samples):
         for col, batch in enumerate(columns):
             item = batch[row]
-            ax[row, col].axis("equal")
-            ax[row, col].axis("off")
             ax[row, col].set_xlim(*AIRFOIL_XLIM)
             ax[row, col].set_ylim(*AIRFOIL_YLIM)
+            ax[row, col].set_aspect("equal", adjustable="box")
+            ax[row, col].axis("off")
             if row == 0:
                 ax[row, col].set_title(titles[col], fontsize=14)
             title_l = titles[col].lower()
@@ -1129,10 +1137,10 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
 
 
 def _plot_xy_panel(ax, airfoil_xy, title, color="black"):
-    ax.axis("equal")
-    ax.axis("off")
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
     ax.set_title(title)
     if airfoil_xy is None:
         ax.text(0.5, 0.5, "n/a", transform=ax.transAxes, ha="center", va="center")
@@ -1361,16 +1369,9 @@ def plot_latent_chain_a_new(
 
 
 def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sampler, unet, spec, sdf_to_airfoil_points_xy,
-                                      plot_dir: Path, device: str, filename: str, delta_clamp: float, n_samples: int = 5, seed: int = 42,
-                                      titles=("initial", "target final", "generated final"), debug_label: str = "Model_A_SDF",
-                                      selected_indices=None):
+                                      plot_dir: Path, device: str, filename: str, delta_clamp: float, n_samples: int = 5, seed: int = 42):
     n_samples = max(1, min(n_samples, len(target_sdf_test)))
-    if selected_indices is not None:
-        idx = np.asarray([int(i) for i in selected_indices if 0 <= int(i) < len(target_sdf_test)], dtype=np.int64)
-        if len(idx) == 0:
-            idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
-    else:
-        idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
+    idx = np.random.RandomState(seed).choice(len(target_sdf_test), size=n_samples, replace=False)
 
     init_sample = np.asarray(init_sdf_test[idx], dtype=np.float32)
     target_sample = np.asarray(target_sdf_test[idx], dtype=np.float32)
@@ -1391,45 +1392,58 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
     for row in range(n_samples):
         sdf_dist_to_init = float(np.mean((gen_sdf_np[row] - init_sample[row]) ** 2))
         sdf_dist_to_target = float(np.mean((gen_sdf_np[row] - target_sample[row]) ** 2))
+        init_sdf_norm = float(np.sqrt(np.mean(init_sample[row] ** 2)))
         delta_pred_norm = float(np.sqrt(np.mean(gen_delta_np[row] ** 2)))
         delta_true = np.clip(target_sample[row] - init_sample[row], -delta_clamp, delta_clamp)
         delta_true_norm = float(np.sqrt(np.mean(delta_true ** 2)))
+        delta_pred_vs_init = float(delta_pred_norm / max(init_sdf_norm, 1e-12))
+        delta_true_vs_init = float(delta_true_norm / max(init_sdf_norm, 1e-12))
         debug_rows.append({
             "plot_idx": int(idx[row]),
             "sdf_dist_to_init": sdf_dist_to_init,
             "sdf_dist_to_target": sdf_dist_to_target,
+            "init_sdf_norm": init_sdf_norm,
             "delta_pred_norm": delta_pred_norm,
             "delta_true_norm": delta_true_norm,
-            "closer_to_current": bool(sdf_dist_to_init < sdf_dist_to_target),
+            "delta_pred_vs_init": delta_pred_vs_init,
+            "delta_true_vs_init": delta_true_vs_init,
+            "closer_to_init": bool(sdf_dist_to_init < sdf_dist_to_target),
         })
         text_overlays.append([
             "",
             "",
             f"alpha true={c_sample[row, 3]:.3f}\n"
             f"alpha gen={alpha_final_np[row]:.3f}\n"
-            f"d_current={sdf_dist_to_init:.2e}\n"
+            f"d_init={sdf_dist_to_init:.2e}\n"
             f"d_target={sdf_dist_to_target:.2e}\n"
+            f"|init|={init_sdf_norm:.2e}\n"
             f"|d_pred|={delta_pred_norm:.2e}\n"
-            f"|d_true|={delta_true_norm:.2e}",
+            f"|d_true|={delta_true_norm:.2e}\n"
+            f"d_pred/init={delta_pred_vs_init:.2e}\n"
+            f"d_true/init={delta_true_vs_init:.2e}",
         ])
 
-    print(f"\n{debug_label} true_vs_generated debug:")
+    print("\nModel_A_SDF true_vs_generated debug:")
     for row in debug_rows:
         print(
-            "idx={idx} d_current={dinit:.6e} d_target={dtgt:.6e} "
-            "delta_pred={dpred:.6e} delta_true={dtrue:.6e} closer_to_current={closer}".format(
+            "idx={idx} d_init={dinit:.6e} d_target={dtgt:.6e} "
+            "init_norm={initn:.6e} delta_pred={dpred:.6e} delta_true={dtrue:.6e} "
+            "delta_pred/init={dpredi:.6e} delta_true/init={dtruei:.6e} closer_to_init={closer}".format(
                 idx=row["plot_idx"],
                 dinit=row["sdf_dist_to_init"],
                 dtgt=row["sdf_dist_to_target"],
+                initn=row["init_sdf_norm"],
                 dpred=row["delta_pred_norm"],
                 dtrue=row["delta_true_norm"],
-                closer=row["closer_to_current"],
+                dpredi=row["delta_pred_vs_init"],
+                dtruei=row["delta_true_vs_init"],
+                closer=row["closer_to_init"],
             )
         )
 
     _plot_airfoil_columns(
         columns=[init_sample, target_sample, gen_sdf_np],
-        titles=list(titles),
+        titles=["initial", "target final", "generated final"],
         plot_dir=plot_dir,
         filename=filename,
         spec=spec,

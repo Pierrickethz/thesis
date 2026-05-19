@@ -9,11 +9,11 @@ def clamp_sdf_tensor(x: torch.Tensor, clamp: float) -> torch.Tensor:
 
 
 def normalize_delta01(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp((x + delta_clamp) / (2.0 * delta_clamp), 0.0, 1.0)
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
 
 
-def denormalize_delta01(x01: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * delta_clamp) - delta_clamp
+def denormalize_delta01(x_norm: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x_norm, -1.0, 1.0) * delta_clamp
 
 
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):
@@ -164,10 +164,12 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            # x_0-prediction: head output is x_0_pred, target is x_0 (not the injected noise).
+            # alpha branch is still trained as noise-prediction; target stays alpha_noise.
+            x0_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
-                x_noise=x_noise,
-                x_noise_pred=x_noise_pred,
+                x_noise=x_0,
+                x_noise_pred=x0_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
                 return_components=True,
@@ -179,14 +181,14 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp
             n_test += bs
 
     return {
-        'test_total_loss': test_total / n_test, #weighted loss of the averaged predicted noise of sdf and AoA
-        'test_sdf_noise_loss': test_x / n_test, #averaged predicted noise loss of the sdf
-        'test_aoa_noise_loss': test_alpha / n_test,#average predicted noise of the Aoa
+        'test_total_loss': test_total / n_test,  # weighted total: x_0 MSE on delta + noise MSE on alpha
+        'test_sdf_x0_loss': test_x / n_test,     # MSE between predicted x_0 (normalized delta) and target x_0
+        'test_aoa_noise_loss': test_alpha / n_test,  # alpha branch still uses noise-prediction
         'n_test': int(n_test),
     }
 
 
-def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy, delta_clamp: float, metric_label: str = "teacher-forced one-step next-step sdf"):
+def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy, delta_clamp: float):
     unet.eval()
 
     sdf_mse_sum = 0.0
@@ -196,6 +198,8 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
     xy_pair_count = 0
+    delta_mse_sum = 0.0
+    delta_cosine_sum = 0.0
     n_gen = 0
 
     geom_gen_list = []
@@ -300,16 +304,23 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     'contour_extraction_ok': stats_gen is not None,
                 }
 
-                row['sdf_dist_gen_to_current'] = float(np.mean((gen_sdf_np[i] - init_sdf_batch[i].detach().cpu().numpy()) ** 2))
+                row['sdf_dist_gen_to_init'] = float(np.mean((gen_sdf_np[i] - init_sdf_batch[i].detach().cpu().numpy()) ** 2))
                 row['sdf_dist_gen_to_target'] = float(np.mean((gen_sdf_np[i] - true_sdf_np[i]) ** 2))
+                row['delta_mse'] = float(np.mean((gen_delta_np[i] - true_delta_np[i]) ** 2))
                 row['delta_pred_norm'] = float(np.sqrt(np.mean(gen_delta_np[i] ** 2)))
                 row['delta_true_norm'] = float(np.sqrt(np.mean(true_delta_np[i] ** 2)))
-                row['closer_to_current_in_sdf'] = bool(row['sdf_dist_gen_to_current'] < row['sdf_dist_gen_to_target'])
+                flat_pred = gen_delta_np[i].reshape(-1)
+                flat_true = true_delta_np[i].reshape(-1)
+                denom = float(np.linalg.norm(flat_pred) * np.linalg.norm(flat_true))
+                row['delta_cosine'] = float(np.dot(flat_pred, flat_true) / max(denom, 1e-12))
+                row['gen_stays_closer_to_init_in_sdf'] = bool(row['sdf_dist_gen_to_init'] < row['sdf_dist_gen_to_target'])
+                delta_mse_sum += row['delta_mse']
+                delta_cosine_sum += row['delta_cosine']
 
                 if canon_gen is not None and canon_true is not None and canon_init is not None and canon_gen.shape == canon_true.shape == canon_init.shape:
-                    row['xy_dist_gen_to_current'] = float(np.mean((canon_gen - canon_init) ** 2))
+                    row['xy_dist_gen_to_init'] = float(np.mean((canon_gen - canon_init) ** 2))
                     row['xy_dist_gen_to_target'] = float(np.mean((canon_gen - canon_true) ** 2))
-                    row['closer_to_current_in_xy'] = bool(row['xy_dist_gen_to_current'] < row['xy_dist_gen_to_target'])
+                    row['gen_stays_closer_to_init_in_xy'] = bool(row['xy_dist_gen_to_init'] < row['xy_dist_gen_to_target'])
 
                 gen_sdf_stats = sdf_value_stats(gen_sdf_np[i])
                 true_sdf_stats = sdf_value_stats(true_sdf_np[i])
@@ -336,12 +347,14 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     num_sdf_values = n_gen * sdf_numel
     block_a_metrics = {
         'generated_samples': int(n_gen),
-        'metric_definition': metric_label,
+        'metric_definition': 'delta_sdf diffusion composed back to final sdf',
         'sdf_mse': float(sdf_mse_sum / num_sdf_values),
         'sdf_mae': float(sdf_mae_sum / num_sdf_values),
         'xy_mse': float(xy_mse_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
         'xy_mae': float(xy_mae_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
         'xy_rmse': float((xy_mse_sum / xy_pair_count) ** 0.5) if xy_pair_count > 0 else float('nan'),
+        'delta_mse': float(delta_mse_sum / n_gen),
+        'delta_cosine_mean': float(delta_cosine_sum / n_gen),
         'aoa_mae': float(aoa_mae_sum / n_gen),
         'aoa_rmse': float((aoa_rmse_sum / n_gen) ** 0.5),
         'contour_extraction_success_rate': float(contour_ok / n_gen),
@@ -368,14 +381,15 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     }
 
     if diagnostic_rows:
-        print("\nmodel_b_sdf_onestep diagnostics (first generated samples):")
+        print("\nModel A SDF diagnostics (first generated samples):")
         for row in diagnostic_rows:
             print(
                 "sample={sample} "
                 "gen[min={gmin:.4f}, max={gmax:.4f}, mean={gmean:.4f}, neg={gneg:.3f}, near0={gzero:.3f}] "
                 "true[min={tmin:.4f}, max={tmax:.4f}, mean={tmean:.4f}, neg={tneg:.3f}, near0={tzero:.3f}] "
-                "d_sdf(current)={dinit:.6e} d_sdf(target)={dtgt:.6e} "
-                "delta_pred={dpred:.6e} delta_true={dtrue:.6e}".format(
+                "d_sdf(init)={dinit:.6e} d_sdf(target)={dtgt:.6e} "
+                "delta_pred={dpred:.6e} delta_true={dtrue:.6e} "
+                "delta_mse={dmse:.6e} delta_cos={dcos:.6f}".format(
                     sample=row['sample_index'],
                     gmin=row['gen_sdf_min'],
                     gmax=row['gen_sdf_max'],
@@ -387,10 +401,12 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     tmean=row['true_sdf_mean'],
                     tneg=row['true_sdf_frac_neg'],
                     tzero=row['true_sdf_frac_near_zero_1e-2'],
-                    dinit=row['sdf_dist_gen_to_current'],
+                    dinit=row['sdf_dist_gen_to_init'],
                     dtgt=row['sdf_dist_gen_to_target'],
                     dpred=row['delta_pred_norm'],
                     dtrue=row['delta_true_norm'],
+                    dmse=row['delta_mse'],
+                    dcos=row['delta_cosine'],
                 )
             )
 

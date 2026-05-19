@@ -17,6 +17,8 @@ from torch.utils.data import DataLoader, Dataset, Subset
 if __package__:
     from .components import SDF, sampler2D_a, unet2D_a
     from .metrics import evaluate_block_a, test_evaluation
+    from .build_metric_summary import write_summary as write_metric_summary
+    from .diagnose_conditioning_response import run_conditioning_response_diagnostic
     from .plotting.plotting_a import (
         plot_forward_diffusion_a,
         plot_reverse_diffusion_a,
@@ -31,6 +33,8 @@ else:
         sys.path.insert(0, str(_THIS_DIR))
     from components import SDF, sampler2D_a, unet2D_a
     from metrics import evaluate_block_a, test_evaluation
+    from build_metric_summary import write_summary as write_metric_summary
+    from diagnose_conditioning_response import run_conditioning_response_diagnostic
     from plotting.plotting_a import (
         plot_forward_diffusion_a,
         plot_reverse_diffusion_a,
@@ -143,20 +147,25 @@ SAVE_DIFFUSION_PLOTS = True
 SAVE_DIFFUSION_CHECKPOINT = True
 
 CONDITIONING_MODE = "no_alpha_anywhere"
-ALPHA_LOSS_WEIGHT = 0.5
+# With CONDITIONING_MODE = "no_alpha_anywhere" the U-Net sees alpha_in=0 and c[:,3]=0,
+# so the alpha_head can never recover alpha_noise from its inputs. Keeping alpha_loss
+# active under that mode just adds an untrainable noise term to the gradient. Set both
+# weights to 0 when alpha is fully suppressed; raise them again if you switch to a
+# conditioning mode that lets alpha information into the network.
+ALPHA_LOSS_WEIGHT = 0.0
 ALPHA_LOSS_TYPE = "mse"
-ALPHA_PENALTY_WEIGHT = 1e-5
-RUN_TAG = "sdf_onestep_no_alpha_anywhere_step5_mse_aw0p5_ap1e-05_T100_endx0p01_lr0p0005_ep300_r0"
-MODEL_B_SDF_CHECKPOINT_TAG = RUN_TAG
+ALPHA_PENALTY_WEIGHT = 0.0
+DELTA_RECON_LOSS_WEIGHT = 1.0
+DIRECTION_LOSS_WEIGHT = 1.0
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_r0"
+MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
-A_NEW_END_X = 1e-2
+A_NEW_END_X = 1e-1
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
 A_NEW_NOISE_STD_X = 0.1
 A_NEW_NOISE_STD_ALPHA = 0.1
 DELTA_CLAMP = 2.0 * CLAMP
-STEP_COMPRESSION = 5
-PLOT_SAMPLE_INDICES = [108, 67, 139, 42, 13]
 
 SDF_CHANNELS = 1
 
@@ -175,29 +184,61 @@ def resolve_path_arg(path_arg, base_dir: Path) -> Path:
 
 
 class AirfoilPairConditionSDFDataset(Dataset):
+    """Pairs of (curr_sdf, next_sdf) for Model B onestep. Naming kept identical to the
+    Model A dataset so downstream training/plotting/metrics code is unchanged: `init` is
+    `curr`, `target` is `next` for the step prediction task.
+
+    Two constructor styles are supported:
+      A) pair-aligned caches (Model A legacy): pass init_sdf_cache_path + target_sdf_cache_path.
+      B) full SDF cache + row indices (Model B onestep): pass full_sdf_cache_path +
+         curr_idx + next_idx so each trajectory slice is stored only once on disk.
+    """
+
     def __init__(
         self,
         init_airfoils_np: np.ndarray,
         target_airfoils_np: np.ndarray,
         conditions_np: np.ndarray,
-        init_sdf_cache_path: Path | None = None,
-        target_sdf_cache_path: Path | None = None,
-        init_sdf_np: np.ndarray | None = None,
-        target_sdf_np: np.ndarray | None = None,
+        init_sdf_cache_path=None,
+        target_sdf_cache_path=None,
+        full_sdf_cache_path=None,
+        curr_idx=None,
+        next_idx=None,
     ):
         self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
         self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
         self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
+
+        self.full_sdf_cache_path = Path(full_sdf_cache_path) if full_sdf_cache_path is not None else None
+        self.curr_idx = np.asarray(curr_idx, dtype=np.int64) if curr_idx is not None else None
+        self.next_idx = np.asarray(next_idx, dtype=np.int64) if next_idx is not None else None
+
         self.init_sdf_cache_path = Path(init_sdf_cache_path) if init_sdf_cache_path is not None else None
         self.target_sdf_cache_path = Path(target_sdf_cache_path) if target_sdf_cache_path is not None else None
-        self._init_sdf_np = np.asarray(init_sdf_np, dtype=np.float32) if init_sdf_np is not None else None
-        self._target_sdf_np = np.asarray(target_sdf_np, dtype=np.float32) if target_sdf_np is not None else None
+
+        if self.full_sdf_cache_path is None and (
+            self.init_sdf_cache_path is None or self.target_sdf_cache_path is None
+        ):
+            raise ValueError(
+                "AirfoilPairConditionSDFDataset needs either (init_sdf_cache_path + target_sdf_cache_path) "
+                "or (full_sdf_cache_path + curr_idx + next_idx)."
+            )
+        if self.full_sdf_cache_path is not None and (self.curr_idx is None or self.next_idx is None):
+            raise ValueError("full_sdf_cache_path requires curr_idx and next_idx.")
+
+        self._init_sdf_np = None
+        self._target_sdf_np = None
+        self._full_sdf_np = None
 
     def _ensure_sdf_open(self):
-        if self._init_sdf_np is None and self.init_sdf_cache_path is not None:
-            self._init_sdf_np = np.load(self.init_sdf_cache_path, mmap_mode="r")
-        if self._target_sdf_np is None and self.target_sdf_cache_path is not None:
-            self._target_sdf_np = np.load(self.target_sdf_cache_path, mmap_mode="r")
+        if self.full_sdf_cache_path is not None:
+            if self._full_sdf_np is None:
+                self._full_sdf_np = np.load(self.full_sdf_cache_path, mmap_mode="r")
+        else:
+            if self._init_sdf_np is None:
+                self._init_sdf_np = np.load(self.init_sdf_cache_path, mmap_mode="r")
+            if self._target_sdf_np is None:
+                self._target_sdf_np = np.load(self.target_sdf_cache_path, mmap_mode="r")
 
     def __len__(self):
         return int(self.conditions_np.shape[0])
@@ -207,8 +248,14 @@ class AirfoilPairConditionSDFDataset(Dataset):
         x_init = torch.from_numpy(self.init_airfoils_np[idx].copy())
         x_target = torch.from_numpy(self.target_airfoils_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
-        init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32))
-        target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32))
+        if self.full_sdf_cache_path is not None:
+            curr_row = int(self.curr_idx[idx])
+            next_row = int(self.next_idx[idx])
+            init_sdf = torch.from_numpy(np.asarray(self._full_sdf_np[curr_row], dtype=np.float32).copy())
+            target_sdf = torch.from_numpy(np.asarray(self._full_sdf_np[next_row], dtype=np.float32).copy())
+        else:
+            init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32).copy())
+            target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32).copy())
         return x_init, x_target, c, init_sdf, target_sdf
 
 
@@ -250,12 +297,23 @@ def clamp_delta_tensor(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(x, -DELTA_CLAMP, DELTA_CLAMP)
 
 
-def normalize_delta01(x: torch.Tensor) -> torch.Tensor:
-    return torch.clamp((x + DELTA_CLAMP) / (2.0 * DELTA_CLAMP), 0.0, 1.0)
+def normalize_delta01(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
 
 
-def denormalize_delta01(x01: torch.Tensor) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * DELTA_CLAMP) - DELTA_CLAMP
+def denormalize_delta01(x_norm: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x_norm, -1.0, 1.0) * delta_clamp
+
+
+def reconstruct_x0_from_noise(x_t: torch.Tensor, noise_pred: torch.Tensor, alpha_bars_t: torch.Tensor) -> torch.Tensor:
+    return (x_t - torch.sqrt(1.0 - alpha_bars_t) * noise_pred) / torch.sqrt(torch.clamp(alpha_bars_t, min=1e-8))
+
+
+def cosine_direction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    pred_flat = pred.view(pred.shape[0], -1)
+    target_flat = target.view(target.shape[0], -1)
+    cosine = F.cosine_similarity(pred_flat, target_flat, dim=1, eps=1e-8)
+    return torch.mean(1.0 - cosine)
 
 
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
@@ -263,9 +321,13 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         "train_total": [],
         "train_latent": [],
         "train_alpha": [],
+        "train_delta_recon": [],
+        "train_direction": [],
         "val_total": [],
         "val_latent": [],
         "val_alpha": [],
+        "val_delta_recon": [],
+        "val_direction": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
     checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
@@ -284,6 +346,8 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         train_total = 0.0
         train_x = 0.0
         train_alpha = 0.0
+        train_delta_recon = 0.0
+        train_direction = 0.0
         n_train = 0
 
         for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
@@ -291,7 +355,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
             x0_cond = init_sdf_batch
-            x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
+            x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch), DELTA_CLAMP)
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -301,11 +365,25 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-            loss_x = F.mse_loss(x_noise_pred, x_noise)
+            # x_0-prediction parameterization: the UNet's latent head outputs x_0_pred directly
+            # (rather than eps_pred). The alpha branch is unchanged and still predicts alpha noise.
+            x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            loss_x = F.mse_loss(x0_pred, x_0)
+            x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
+            loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+            loss_direction = cosine_direction_loss(
+                denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
+                denormalize_delta01(x_0, DELTA_CLAMP),
+            )
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
-            total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+            total_loss = (
+                loss_x
+                + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
+                + DIRECTION_LOSS_WEIGHT * loss_direction
+                + ALPHA_LOSS_WEIGHT * loss_alpha
+                + ALPHA_PENALTY_WEIGHT * alpha_penalty
+            )
 
             opt.zero_grad()
             total_loss.backward()
@@ -315,16 +393,22 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             train_total += total_loss.item() * bs
             train_x += loss_x.item() * bs
             train_alpha += loss_alpha.item() * bs
+            train_delta_recon += loss_delta_recon.item() * bs
+            train_direction += loss_direction.item() * bs
             n_train += bs
 
         history["train_total"].append(train_total / n_train)
         history["train_latent"].append(train_x / n_train)
         history["train_alpha"].append(train_alpha / n_train)
+        history["train_delta_recon"].append(train_delta_recon / n_train)
+        history["train_direction"].append(train_direction / n_train)
 
         wrapper_unet.eval()
         val_total = 0.0
         val_x = 0.0
         val_alpha = 0.0
+        val_delta_recon = 0.0
+        val_direction = 0.0
         n_val = 0
 
         with torch.no_grad():
@@ -333,7 +417,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
                 x0_cond = init_sdf_batch
-                x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
+                x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch), DELTA_CLAMP)
                 alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
@@ -343,20 +427,36 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-                loss_x = F.mse_loss(x_noise_pred, x_noise)
+                x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                loss_x = F.mse_loss(x0_pred, x_0)
+                x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
+                loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+                loss_direction = cosine_direction_loss(
+                    denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
+                    denormalize_delta01(x_0, DELTA_CLAMP),
+                )
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
-                total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                total_loss = (
+                    loss_x
+                    + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
+                    + DIRECTION_LOSS_WEIGHT * loss_direction
+                    + ALPHA_LOSS_WEIGHT * loss_alpha
+                    + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                )
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
                 val_alpha += loss_alpha.item() * bs
+                val_delta_recon += loss_delta_recon.item() * bs
+                val_direction += loss_direction.item() * bs
                 n_val += bs
 
         history["val_total"].append(val_total / n_val)
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
+        history["val_delta_recon"].append(val_delta_recon / n_val)
+        history["val_direction"].append(val_direction / n_val)
 
         resume_payload = {
             "epoch": epoch,
@@ -367,6 +467,8 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
                 "T": T,
                 "end_x": A_NEW_END_X,
                 "lr": LR,
@@ -394,9 +496,9 @@ def main(prepared):
     script_path = Path(__file__).resolve()
     repo_root = script_path.parents[3]
     data_dir = resolve_data_dir(repo_root, DATA_DIR)
-    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "model_b_sdf_onestep")
-    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "model_b_sdf_onestep")
-    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "Model_A_SDF")
+    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "Model_B_SDF_onestep")
+    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "Model_B_SDF_onestep")
+    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "Model_B_SDF_onestep")
     plot_dir = ensure_dir(output_dir / "plots")
     sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
     metrics_dir = ensure_dir(output_dir / "metrics")
@@ -413,63 +515,100 @@ def main(prepared):
             device = "cpu"
         elif DEVICE == "cuda":
             if not torch.cuda.is_available():
-                raise RuntimeError("Requested cuda for model_b_sdf_onestep, but CUDA is not available.")
+                raise RuntimeError("Requested cuda for Model_B_SDF_onestep, but CUDA is not available.")
             device = "cuda"
         else:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
 
-        init_airfoils_train_np = prepared["pair_curr_airfoils_train_np"]
-        target_airfoils_train_np = prepared["pair_next_airfoils_train_np"]
-        init_airfoils_val_np = prepared["pair_curr_airfoils_val_np"]
-        target_airfoils_val_np = prepared["pair_next_airfoils_val_np"]
-        init_airfoils_test_np = prepared["pair_curr_airfoils_test_np"]
-        target_airfoils_test_np = prepared["pair_next_airfoils_test_np"]
-        c_train_np = prepared["train_pairs"]["pair_conditions_np"]
-        c_val_np = prepared["val_pairs"]["pair_conditions_np"]
-        c_test_np = prepared["test_pairs"]["pair_conditions_np"]
+        init_airfoils_train_np = prepared["init_airfoils_train_np"]
+        target_airfoils_train_np = prepared["target_airfoils_train_np"]
+        init_airfoils_val_np = prepared["init_airfoils_val_np"]
+        target_airfoils_val_np = prepared["target_airfoils_val_np"]
+        init_airfoils_test_np = prepared["init_airfoils_test_np"]
+        target_airfoils_test_np = prepared["target_airfoils_test_np"]
+        c_train_np = prepared["c_train_np"]
+        c_val_np = prepared["c_val_np"]
+        c_test_np = prepared["c_test_np"]
         spec = prepared["spec"]
         spec_dict = prepared["spec_dict"]
-        pair_counts = {
-            "train": int(prepared["train_pairs"]["num_pairs"]),
-            "val": int(prepared["val_pairs"]["num_pairs"]),
-            "test": int(prepared["test_pairs"]["num_pairs"]),
-        }
+        # Model B onestep cache layout: one full SDF cache per split + per-pair indices.
+        # Fall back to Model A layout (separate init/target caches) if those keys are present.
+        cache_init_train = prepared.get("full_cache_train") or prepared.get("cache_init_train")
+        cache_init_val = prepared.get("full_cache_val") or prepared.get("cache_init_val")
+        cache_init_test = prepared.get("full_cache_test") or prepared.get("cache_init_test")
+        cache_target_train = prepared.get("full_cache_train") or prepared.get("cache_target_train")
+        cache_target_val = prepared.get("full_cache_val") or prepared.get("cache_target_val")
+        cache_target_test = prepared.get("full_cache_test") or prepared.get("cache_target_test")
+        full_cache_train = prepared.get("full_cache_train")
+        full_cache_val = prepared.get("full_cache_val")
+        full_cache_test = prepared.get("full_cache_test")
+        pair_curr_idx_train = prepared.get("pair_curr_idx_train")
+        pair_next_idx_train = prepared.get("pair_next_idx_train")
+        pair_curr_idx_val = prepared.get("pair_curr_idx_val")
+        pair_next_idx_val = prepared.get("pair_next_idx_val")
+        pair_curr_idx_test = prepared.get("pair_curr_idx_test")
+        pair_next_idx_test = prepared.get("pair_next_idx_test")
+        step_size = prepared.get("step_size")
+        pair_counts = prepared.get("pair_counts", {})
         delta_norm_stats = prepared["delta_norm_stats"]
         global DELTA_CLAMP
         DELTA_CLAMP = float(delta_norm_stats["clip_abs"])
 
+        run_label = f"Model_B_SDF_onestep (step_size={step_size})" if step_size is not None else "Model_A_SDF"
         print(
-            "model_b_sdf_onestep delta normalization: "
+            f"{run_label} delta normalization: "
             f"clip_abs={DELTA_CLAMP:.6e}, "
             f"min={delta_norm_stats['min']:.6e}, "
             f"max={delta_norm_stats['max']:.6e}, "
             f"abs_p99.5={delta_norm_stats['abs_p995']:.6e}"
         )
 
-        save_json(spec_dict, metrics_dir / "sdf_spec_model_b_sdf_onestep.json")
-        save_json(delta_norm_stats, metrics_dir / "delta_norm_stats_model_b_sdf_onestep.json")
+        save_json(spec_dict, metrics_dir / "sdf_spec_direct_sdf.json")
+        save_json(delta_norm_stats, metrics_dir / "delta_norm_stats_direct_sdf.json")
+        condition_norm_stats = prepared.get("condition_norm_stats")
+        if condition_norm_stats is not None:
+            save_json(condition_norm_stats, metrics_dir / "condition_norm_stats_direct_sdf.json")
+            print(
+                f"{run_label} conditioning z-score: "
+                f"names={condition_norm_stats['names']}, "
+                f"mean={[f'{x:.4e}' for x in condition_norm_stats['mean']]}, "
+                f"std={[f'{x:.4e}' for x in condition_norm_stats['std']]}, "
+                f"constant_channel_mask={condition_norm_stats['constant_channel_mask']}"
+            )
 
-        train_dataset = AirfoilPairConditionSDFDataset(
-            init_airfoils_train_np,
-            target_airfoils_train_np,
-            c_train_np,
-            init_sdf_np=prepared["pair_curr_sdf_train_np"],
-            target_sdf_np=prepared["pair_next_sdf_train_np"],
+        def _make_dataset(airfoils_curr, airfoils_next, c, full_cache, curr_idx, next_idx, fallback_init, fallback_target):
+            if full_cache is not None and curr_idx is not None and next_idx is not None:
+                return AirfoilPairConditionSDFDataset(
+                    airfoils_curr,
+                    airfoils_next,
+                    c,
+                    full_sdf_cache_path=full_cache,
+                    curr_idx=curr_idx,
+                    next_idx=next_idx,
+                )
+            return AirfoilPairConditionSDFDataset(
+                airfoils_curr,
+                airfoils_next,
+                c,
+                init_sdf_cache_path=fallback_init,
+                target_sdf_cache_path=fallback_target,
+            )
+
+        train_dataset = _make_dataset(
+            init_airfoils_train_np, target_airfoils_train_np, c_train_np,
+            full_cache_train, pair_curr_idx_train, pair_next_idx_train,
+            cache_init_train, cache_target_train,
         )
-        val_dataset = AirfoilPairConditionSDFDataset(
-            init_airfoils_val_np,
-            target_airfoils_val_np,
-            c_val_np,
-            init_sdf_np=prepared["pair_curr_sdf_val_np"],
-            target_sdf_np=prepared["pair_next_sdf_val_np"],
+        val_dataset = _make_dataset(
+            init_airfoils_val_np, target_airfoils_val_np, c_val_np,
+            full_cache_val, pair_curr_idx_val, pair_next_idx_val,
+            cache_init_val, cache_target_val,
         )
-        test_dataset = AirfoilPairConditionSDFDataset(
-            init_airfoils_test_np,
-            target_airfoils_test_np,
-            c_test_np,
-            init_sdf_np=prepared["pair_curr_sdf_test_np"],
-            target_sdf_np=prepared["pair_next_sdf_test_np"],
+        test_dataset = _make_dataset(
+            init_airfoils_test_np, target_airfoils_test_np, c_test_np,
+            full_cache_test, pair_curr_idx_test, pair_next_idx_test,
+            cache_init_test, cache_target_test,
         )
 
         n_train_total = len(train_dataset)
@@ -510,8 +649,8 @@ def main(prepared):
             device=device,
         )
 
-        checkpoint_path = checkpoint_dir / f"model_b_sdf_onestep_unet_{MODEL_B_SDF_CHECKPOINT_TAG}.pt"
-        history_path = checkpoint_dir / f"model_b_sdf_onestep_unet_history_{MODEL_B_SDF_CHECKPOINT_TAG}.json"
+        checkpoint_path = checkpoint_dir / f"model_b_onestep_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
+        history_path = checkpoint_dir / f"model_b_onestep_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
 
         if checkpoint_path.exists() and history_path.exists() and not FORCE_TRAIN:
             print(f"Loading local DDM checkpoint: {checkpoint_path}")
@@ -544,6 +683,8 @@ def main(prepared):
                             "alpha_loss_type": ALPHA_LOSS_TYPE,
                             "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                             "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                            "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                            "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
                             "T": T,
                             "end_x": A_NEW_END_X,
                             "lr": LR,
@@ -556,11 +697,11 @@ def main(prepared):
                         "history": history,
                         "rng_state": collect_rng_state(device),
                     },
-                    checkpoint_dir / f"resume_checkpoint_final_{MODEL_B_SDF_CHECKPOINT_TAG}.pt",
+                    checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
                 )
         metrics_dir.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(history).to_csv(metrics_dir / "training_history_model_b_sdf_onestep.csv", index=False)
-        save_json(history, metrics_dir / "training_history_model_b_sdf_onestep.json")
+        pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
+        save_json(history, metrics_dir / "training_history_direct_sdf.json")
 
         test_metrics = test_evaluation(
             unet,
@@ -571,23 +712,13 @@ def main(prepared):
             delta_clamp=DELTA_CLAMP,
             sdf_clamp=CLAMP,
         )
-        save_json(test_metrics, metrics_dir / "test_noise_metrics_model_b_sdf_onestep.json")
+        save_json(test_metrics, metrics_dir / "test_noise_metrics_direct_sdf.json")
 
         if SAVE_TRAINING_PLOTS:
             history_for_plot = {"train_total": history["train_total"], "val_total": history["val_total"]}
-            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_model_b_sdf_onestep.png")
+            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_direct_sdf.png")
 
-        val_one_step_metrics, val_one_step_df = evaluate_block_a(
-            unet=unet,
-            sampler=sampler,
-            test_loader=val_loader,
-            device=device,
-            spec=spec,
-            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-            delta_clamp=DELTA_CLAMP,
-            metric_label="teacher-forced one-step current->next sdf (val)",
-        )
-        test_one_step_metrics, test_one_step_df = evaluate_block_a(
+        block_a_metrics, airfoil_stats_df = evaluate_block_a(
             unet=unet,
             sampler=sampler,
             test_loader=test_loader,
@@ -595,33 +726,30 @@ def main(prepared):
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
             delta_clamp=DELTA_CLAMP,
-            metric_label="teacher-forced one-step current->next sdf (test)",
         )
-        for df, pair_meta in (
-            (val_one_step_df, prepared["val_pairs"]),
-            (test_one_step_df, prepared["test_pairs"]),
-        ):
-            if len(df) == len(pair_meta["pair_case_nums_np"]):
-                df.insert(1, "case_num", np.asarray(pair_meta["pair_case_nums_np"], dtype=np.int64))
-                df.insert(2, "step_curr", np.asarray(pair_meta["pair_slice_curr_np"], dtype=np.int64))
-                df.insert(3, "step_next", np.asarray(pair_meta["pair_slice_next_np"], dtype=np.int64))
-        save_json(val_one_step_metrics, metrics_dir / "teacher_forced_one_step_val_summary.json")
-        save_json(test_one_step_metrics, metrics_dir / "teacher_forced_one_step_test_summary.json")
-        save_json(test_one_step_metrics, metrics_dir / "generation_metrics_model_b_sdf_onestep.json")
+        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_direct_sdf.json")
+        save_json(block_a_metrics, metrics_dir / "generation_metrics_direct_sdf.json")
         metrics_dir.mkdir(parents=True, exist_ok=True)
-        csv_dir = ensure_dir(metrics_dir / "csv")
-        val_one_step_df.to_csv(csv_dir / "teacher_forced_one_step_val_metrics.csv", index=False)
-        test_one_step_df.to_csv(csv_dir / "teacher_forced_one_step_test_metrics.csv", index=False)
+        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_direct_sdf.csv", index=False)
         save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
         save_torch_payload(collect_rng_state(device), output_dir / "rng_state_final.pt")
 
         if SAVE_DIFFUSION_PLOTS:
-            init_sdf_val_for_plot = np.asarray(prepared["pair_curr_sdf_val_np"], dtype=np.float32)
-            target_sdf_val_for_plot = np.asarray(prepared["pair_next_sdf_val_np"], dtype=np.float32)
-            target_sdf_test_for_plot = np.asarray(prepared["pair_next_sdf_test_np"], dtype=np.float32)
-            init_sdf_test_for_plot = np.asarray(prepared["pair_curr_sdf_test_np"], dtype=np.float32)
-            init_sdf_train_for_plot = np.asarray(prepared["pair_curr_sdf_train_np"], dtype=np.float32)
-            target_sdf_train_for_plot = np.asarray(prepared["pair_next_sdf_train_np"], dtype=np.float32)
+            # For Model B onestep the on-disk cache is the full SDF cache (one entry per
+            # trajectory slice, not per pair). The plotters expect pair-aligned arrays —
+            # build them in RAM by indexing the full cache with pair_curr/next_idx.
+            def _load_pair_aligned(full_cache, pair_idx, fallback_cache):
+                if full_cache is not None and pair_idx is not None:
+                    full = np.load(full_cache, mmap_mode="r")
+                    return np.asarray(full[pair_idx], dtype=np.float32)
+                return np.load(fallback_cache, mmap_mode="r")
+
+            init_sdf_val_for_plot = _load_pair_aligned(full_cache_val, pair_curr_idx_val, cache_init_val)
+            target_sdf_val_for_plot = _load_pair_aligned(full_cache_val, pair_next_idx_val, cache_target_val)
+            init_sdf_test_for_plot = _load_pair_aligned(full_cache_test, pair_curr_idx_test, cache_init_test)
+            target_sdf_test_for_plot = _load_pair_aligned(full_cache_test, pair_next_idx_test, cache_target_test)
+            init_sdf_train_for_plot = _load_pair_aligned(full_cache_train, pair_curr_idx_train, cache_init_train)
+            target_sdf_train_for_plot = _load_pair_aligned(full_cache_train, pair_next_idx_train, cache_target_train)
 
             plot_forward_diffusion_a(
                 init_sdf_val=init_sdf_val_for_plot,
@@ -631,27 +759,9 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=sdf_test_plot_dir,
                 device=device,
-                filename="forward_diffusion_sdf_onestep.png",
+                filename="forward_diffusion_sdf_direct.png",
                 delta_clamp=DELTA_CLAMP,
                 idx=FORWARD_PLOT_IDX,
-            )
-            plot_true_vs_generated_airfoils_a(
-                init_sdf_test=np.asarray(prepared["pair_curr_sdf_val_np"], dtype=np.float32),
-                target_sdf_test=np.asarray(prepared["pair_next_sdf_val_np"], dtype=np.float32),
-                c_test=c_val_np,
-                sampler=sampler,
-                unet=unet,
-                spec=spec,
-                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
-                plot_dir=sdf_test_plot_dir,
-                device=device,
-                filename="teacher_forced_one_step_val.png",
-                delta_clamp=DELTA_CLAMP,
-                seed=SEED,
-                n_samples=5,
-                titles=("current", "target next", "generated next"),
-                debug_label="model_b_sdf_onestep_val",
-                selected_indices=PLOT_SAMPLE_INDICES,
             )
             plot_true_vs_generated_airfoils_a(
                 init_sdf_test=init_sdf_test_for_plot,
@@ -663,13 +773,10 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=sdf_test_plot_dir,
                 device=device,
-                filename="teacher_forced_one_step_test.png",
+                filename="true_vs_generated_airfoils_direct_sdf.png",
                 delta_clamp=DELTA_CLAMP,
                 seed=SEED,
                 n_samples=5,
-                titles=("current", "target next", "generated next"),
-                debug_label="model_b_sdf_onestep",
-                selected_indices=PLOT_SAMPLE_INDICES,
             )
             plot_sdf_chain_direct_a(
                 init_sdf=init_sdf_test_for_plot,
@@ -681,13 +788,10 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=sdf_test_plot_dir,
                 device=device,
-                filename="sdf_chain_model_b_sdf_onestep.png",
+                filename="sdf_chain_direct_a.png",
                 delta_clamp=DELTA_CLAMP,
                 idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
                 seed=SEED,
-                current_title="x_t current",
-                target_title="target next",
-                generated_title="generated next",
             )
             plot_training_chain_direct_a(
                 init_sdf_train=init_sdf_train_for_plot,
@@ -698,12 +802,10 @@ def main(prepared):
                 spec=spec,
                 plot_dir=sdf_test_plot_dir,
                 device=device,
-                filename="training_chain_model_b_sdf_onestep.png",
+                filename="training_chain_direct_a.png",
                 delta_clamp=DELTA_CLAMP,
                 idx=min(FORWARD_PLOT_IDX, len(init_sdf_train_for_plot) - 1),
                 seed=SEED,
-                target_title="train target next",
-                generated_title="train generated next",
             )
             plot_reverse_diffusion_a(
                 init_sdf_val=init_sdf_val_for_plot,
@@ -715,7 +817,7 @@ def main(prepared):
                 sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
                 plot_dir=sdf_test_plot_dir,
                 device=device,
-                filename="reverse_diffusion_sdf_onestep.png",
+                filename="reverse_diffusion_sdf_direct.png",
                 delta_clamp=DELTA_CLAMP,
                 idx=FORWARD_PLOT_IDX,
             )
@@ -726,11 +828,17 @@ def main(prepared):
                 "train_fraction": TRAIN_FRACTION,
                 "n_train_fraction": n_train_fraction,
                 "checkpoint_path": str(checkpoint_path),
+                "cache_init_train": str(cache_init_train),
+                "cache_target_train": str(cache_target_train),
+                "cache_init_val": str(cache_init_val),
+                "cache_target_val": str(cache_target_val),
+                "cache_init_test": str(cache_init_test),
+                "cache_target_test": str(cache_target_test),
                 "pair_counts": pair_counts,
                 "seed": SEED,
-                "checkpoint_tag": MODEL_B_SDF_CHECKPOINT_TAG,
+                "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
                 "representation": "direct_sdf_64x64",
-                "training_target": "delta_sdf_next_minus_current",
+                "training_target": "delta_sdf_final_minus_initial",
                 "input_shape": [SDF_CHANNELS, H, W],
                 "start_x": A_NEW_START_X,
                 "end_x": A_NEW_END_X,
@@ -742,12 +850,12 @@ def main(prepared):
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
                 "delta_clamp": DELTA_CLAMP,
-                "delta_normalization": "[0,1] with train-set global clip",
-                "step_compression": STEP_COMPRESSION,
-                "delta_norm_stats_path": str(metrics_dir / "delta_norm_stats_model_b_sdf_onestep.json"),
-                "teacher_forced_val_summary": "metrics/teacher_forced_one_step_val_summary.json",
-                "teacher_forced_test_summary": "metrics/teacher_forced_one_step_test_summary.json",
+                "delta_normalization": "[-1,1] with train-set global clip",
+                "sdf_normalization": "raw sdf in [-CLAMP, CLAMP]",
+                "delta_norm_stats_path": str(metrics_dir / "delta_norm_stats_direct_sdf.json"),
             },
             output_dir / "run_metadata.json",
         )
@@ -757,6 +865,8 @@ def main(prepared):
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
                 "T": T,
                 "end_x": A_NEW_END_X,
                 "noise_std_x": A_NEW_NOISE_STD_X,
@@ -768,6 +878,25 @@ def main(prepared):
             },
             output_dir / "ddm_run_config.json",
         )
+
+        try:
+            run_conditioning_response_diagnostic(
+                unet=unet,
+                sampler=sampler,
+                test_loader=test_loader,
+                device=device,
+                output_dir=Path(output_dir),
+                n_samples=8,
+                seed=SEED,
+            )
+        except Exception as exc:
+            print(f"WARNING: failed to run conditioning response diagnostic: {exc}")
+
+        try:
+            summary_path = write_metric_summary(Path(output_dir))
+            print(f"Wrote metric summary: {summary_path}")
+        except Exception as exc:
+            print(f"WARNING: failed to write metric summary: {exc}")
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr

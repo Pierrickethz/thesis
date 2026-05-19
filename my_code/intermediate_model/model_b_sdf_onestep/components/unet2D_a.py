@@ -21,26 +21,50 @@ def time_embed(t, dim, device=None):
 
 
 class ConditionalResBlock2D(nn.Module):
+    """ResBlock with FiLM (feature-wise linear modulation) conditioning.
+
+    The previous version added `emb_proj(emb) + cond_proj(cond_vec)` *before* GroupNorm.
+    Because that bias is spatially constant, GroupNorm subtracted (most of) it away —
+    only the per-channel deviation from each group's bias mean survived. The
+    conditioning-response diagnostic confirmed the model was ignoring c (pixel
+    correlation 0.99 across true / zeroed / shuffled c). This block applies the
+    modulation *after* affine-free GroupNorm as `(1 + scale) * h + shift`, with
+    scale/shift produced per output channel from `[emb, cond_vec]`. FiLM weights
+    are zero-initialized so the block starts at identity modulation and the loss
+    pushes it toward useful conditioning during training.
+    """
+
     def __init__(self, in_ch, out_ch, emb_dim, cond_dim):
         super().__init__()
         self.conv1 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
         self.conv2 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1)
-        self.norm1 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
-        self.norm2 = nn.GroupNorm(num_groups=8, num_channels=out_ch)
+        self.norm1 = nn.GroupNorm(num_groups=8, num_channels=out_ch, affine=False)
+        self.norm2 = nn.GroupNorm(num_groups=8, num_channels=out_ch, affine=False)
         self.act = nn.GELU()
-        self.emb_proj = nn.Linear(emb_dim, out_ch)
-        self.cond_proj = nn.Linear(cond_dim, out_ch)
+        self.film1 = nn.Linear(emb_dim + cond_dim, 2 * out_ch)
+        self.film2 = nn.Linear(emb_dim + cond_dim, 2 * out_ch)
+        nn.init.zeros_(self.film1.weight)
+        nn.init.zeros_(self.film1.bias)
+        nn.init.zeros_(self.film2.weight)
+        nn.init.zeros_(self.film2.bias)
         self.skip = nn.Conv2d(in_ch, out_ch, kernel_size=1) if in_ch != out_ch else nn.Identity()
 
+    def _modulate(self, h: torch.Tensor, film: nn.Linear, cv: torch.Tensor) -> torch.Tensor:
+        scale, shift = film(cv).chunk(2, dim=1)
+        scale = scale.unsqueeze(-1).unsqueeze(-1)
+        shift = shift.unsqueeze(-1).unsqueeze(-1)
+        return (1.0 + scale) * h + shift
+
     def forward(self, x, emb, cond_vec):
-        cond_bias = self.emb_proj(emb) + self.cond_proj(cond_vec)
-        cond_bias = cond_bias.unsqueeze(-1).unsqueeze(-1)
+        cv = torch.cat([emb, cond_vec], dim=1)
 
         h = self.conv1(x)
-        h = self.norm1(h + cond_bias)
+        h = self.norm1(h)
+        h = self._modulate(h, self.film1, cv)
         h = self.act(h)
         h = self.conv2(h)
-        h = self.norm2(h + cond_bias)
+        h = self.norm2(h)
+        h = self._modulate(h, self.film2, cv)
         h = self.act(h)
         return h + self.skip(x)
 

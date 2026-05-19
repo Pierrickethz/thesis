@@ -18,8 +18,6 @@ else:
     import model
 
 
-fractions = [100]
-
 repo_root = Path(__file__).resolve().parents[3]
 
 
@@ -35,16 +33,17 @@ data_dir_a = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
     repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
 )
-cache_dir_a = repo_root / "my_code" / "cache" / "Model_A_SDF"
-output_root_a = repo_root / "outputs" / "model_b_sdf_onestep"
+cache_dir_a = repo_root / "my_code" / "cache" / "Model_B_SDF_onestep"
+output_root_a = repo_root / "outputs" / "Model_B_SDF_onestep"
 
-force_train = True
+# Model B onestep target: predict the optimizer step Δ_SDF over `STEP_SIZE` trajectory
+# slices instead of the full init→final delta. Set to 5 per the thesis spec.
+STEP_SIZE = 5
 
+# Hyperparameter constants used by prepare_data_a(). The actual training entry point is
+# run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
+# here that aren't read by prepare_data_a(); they will silently diverge from run_pipeline.
 batch_size = 32
-epochs = 300
-epochs_a = 300
-t_a = 100
-lr = 4e-4
 H = 64
 W = 64
 T = 100
@@ -55,7 +54,6 @@ sdf_cache_chunk_size = 512
 seed = 42
 
 DELTA_CLIP_PERCENTILE = 99.5
-STEP_COMPRESSION = 5
 
 def build_sdf_spec(*airfoil_arrays):
     if len(airfoil_arrays) == 0:
@@ -136,70 +134,70 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
     return cache_path
 
 
+CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha"]
+
+
+def build_condition_norm_stats(c_train: np.ndarray) -> dict:
+    """Compute per-channel z-score statistics from the train split.
+
+    Channels with zero variance (e.g. alpha is a constant 2.5 in this dataset) keep
+    std=1 so that standardization is a centering-only operation and never divides by 0.
+    """
+    c_train = np.asarray(c_train, dtype=np.float64)
+    mean = c_train.mean(axis=0)
+    std = c_train.std(axis=0)
+    std_safe = np.where(std < 1e-8, 1.0, std)
+    return {
+        "names": list(CONDITION_NAMES),
+        "mean": mean.astype(np.float32).tolist(),
+        "std": std.astype(np.float32).tolist(),
+        "std_used_for_division": std_safe.astype(np.float32).tolist(),
+        "constant_channel_mask": (std < 1e-8).astype(np.int32).tolist(),
+    }
+
+
+def apply_condition_norm(c: np.ndarray, stats: dict) -> np.ndarray:
+    mean = np.asarray(stats["mean"], dtype=np.float32)
+    std_safe = np.asarray(stats["std_used_for_division"], dtype=np.float32)
+    return ((np.asarray(c, dtype=np.float32) - mean) / std_safe).astype(np.float32)
+
+
+def build_delta_norm_stats_from_array(delta: np.ndarray, clamp_value: float):
+    delta = np.asarray(delta, dtype=np.float32)
+    delta_flat = delta.reshape(-1)
+    abs_delta_flat = np.abs(delta_flat)
+    q_low = float(np.percentile(delta_flat, 100.0 - DELTA_CLIP_PERCENTILE))
+    q_high = float(np.percentile(delta_flat, DELTA_CLIP_PERCENTILE))
+    clip_abs = max(
+        1e-6,
+        float(np.percentile(abs_delta_flat, DELTA_CLIP_PERCENTILE)),
+        abs(q_low),
+        abs(q_high),
+    )
+    return {
+        "clip_abs": clip_abs,
+        "percentile": float(DELTA_CLIP_PERCENTILE),
+        "min": float(np.min(delta_flat)),
+        "max": float(np.max(delta_flat)),
+        "mean": float(np.mean(delta_flat)),
+        "std": float(np.std(delta_flat)),
+        "p01": float(np.percentile(delta_flat, 1.0)),
+        "p05": float(np.percentile(delta_flat, 5.0)),
+        "p50": float(np.percentile(delta_flat, 50.0)),
+        "p95": float(np.percentile(delta_flat, 95.0)),
+        "p99": float(np.percentile(delta_flat, 99.0)),
+        "p995": float(np.percentile(delta_flat, 99.5)),
+        "abs_p99": float(np.percentile(abs_delta_flat, 99.0)),
+        "abs_p995": float(np.percentile(abs_delta_flat, 99.5)),
+        "raw_theoretical_max": float(2.0 * clamp_value),
+    }
+
+
 def build_delta_norm_stats(init_cache_path: Path, target_cache_path: Path, clamp_value: float):
     init_sdf = np.load(init_cache_path, mmap_mode="r")
     target_sdf = np.load(target_cache_path, mmap_mode="r")
     delta = np.asarray(target_sdf - init_sdf, dtype=np.float32)
-    delta_flat = delta.reshape(-1)
-    abs_delta_flat = np.abs(delta_flat)
-
-    q_low = float(np.percentile(delta_flat, 100.0 - DELTA_CLIP_PERCENTILE))
-    q_high = float(np.percentile(delta_flat, DELTA_CLIP_PERCENTILE))
-    clip_abs = max(
-        1e-6,
-        float(np.percentile(abs_delta_flat, DELTA_CLIP_PERCENTILE)),
-        abs(q_low),
-        abs(q_high),
-    )
-
-    return {
-        "clip_abs": clip_abs,
-        "percentile": float(DELTA_CLIP_PERCENTILE),
-        "min": float(np.min(delta_flat)),
-        "max": float(np.max(delta_flat)),
-        "mean": float(np.mean(delta_flat)),
-        "std": float(np.std(delta_flat)),
-        "p01": float(np.percentile(delta_flat, 1.0)),
-        "p05": float(np.percentile(delta_flat, 5.0)),
-        "p50": float(np.percentile(delta_flat, 50.0)),
-        "p95": float(np.percentile(delta_flat, 95.0)),
-        "p99": float(np.percentile(delta_flat, 99.0)),
-        "p995": float(np.percentile(delta_flat, 99.5)),
-        "abs_p99": float(np.percentile(abs_delta_flat, 99.0)),
-        "abs_p995": float(np.percentile(abs_delta_flat, 99.5)),
-        "raw_theoretical_max": float(2.0 * clamp_value),
-    }
-
-
-def build_delta_norm_stats_from_pair_sdf(curr_sdf_np: np.ndarray, next_sdf_np: np.ndarray, clamp_value: float):
-    delta = np.asarray(next_sdf_np - curr_sdf_np, dtype=np.float32)
-    delta_flat = delta.reshape(-1)
-    abs_delta_flat = np.abs(delta_flat)
-    q_low = float(np.percentile(delta_flat, 100.0 - DELTA_CLIP_PERCENTILE))
-    q_high = float(np.percentile(delta_flat, DELTA_CLIP_PERCENTILE))
-    clip_abs = max(
-        1e-6,
-        float(np.percentile(abs_delta_flat, DELTA_CLIP_PERCENTILE)),
-        abs(q_low),
-        abs(q_high),
-    )
-    return {
-        "clip_abs": clip_abs,
-        "percentile": float(DELTA_CLIP_PERCENTILE),
-        "min": float(np.min(delta_flat)),
-        "max": float(np.max(delta_flat)),
-        "mean": float(np.mean(delta_flat)),
-        "std": float(np.std(delta_flat)),
-        "p01": float(np.percentile(delta_flat, 1.0)),
-        "p05": float(np.percentile(delta_flat, 5.0)),
-        "p50": float(np.percentile(delta_flat, 50.0)),
-        "p95": float(np.percentile(delta_flat, 95.0)),
-        "p99": float(np.percentile(delta_flat, 99.0)),
-        "p995": float(np.percentile(delta_flat, 99.5)),
-        "abs_p99": float(np.percentile(abs_delta_flat, 99.0)),
-        "abs_p995": float(np.percentile(abs_delta_flat, 99.5)),
-        "raw_theoretical_max": float(2.0 * clamp_value),
-    }
+    return build_delta_norm_stats_from_array(delta, clamp_value)
 
 
 def create_noisy_initial_sdf(clean_sdf_np, rng, clamp_value: float, noise_std_frac: float):
@@ -319,22 +317,12 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
         raise RuntimeError(f"No Model B trajectory pairs found in split '{split_name}'.")
 
     case_conditions_np = np.asarray(case_conditions, dtype=np.float32) if case_conditions else np.zeros((0, len(condition_cols)), dtype=np.float32)
-    case_nums_np = np.asarray(case_nums, dtype=np.int64)
-    pair_conditions_np = []
-    pair_next_conditions_np = []
-    case_to_initial_condition = {int(case_nums_np[i]): case_conditions_np[i] for i in range(len(case_nums_np))}
-    for case_num in pair_case_nums:
-        cond = case_to_initial_condition[int(case_num)]
-        pair_conditions_np.append(cond)
-        pair_next_conditions_np.append(cond)
 
     return {
-        "pair_curr_idx_np": np.asarray(pair_curr_idx, dtype=np.int64),
-        "pair_next_idx_np": np.asarray(pair_next_idx, dtype=np.int64),
         "pair_curr_sdf_np": np.asarray(sdf_np[pair_curr_idx], dtype=np.float32),
         "pair_next_sdf_np": np.asarray(sdf_np[pair_next_idx], dtype=np.float32),
-        "pair_conditions_np": np.asarray(pair_conditions_np, dtype=np.float32),
-        "pair_next_conditions_np": np.asarray(pair_next_conditions_np, dtype=np.float32),
+        "pair_conditions_np": df_split.loc[pair_curr_idx, condition_cols].to_numpy(dtype=np.float32),
+        "pair_next_conditions_np": df_split.loc[pair_next_idx, condition_cols].to_numpy(dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
@@ -345,7 +333,7 @@ def build_model_b_trajectory_data(df_split, sdf_np, step_compression: int, split
         "case_conditions_np": case_conditions_np,
         "case_final_conditions_np": df_split.loc[case_final_idx, condition_cols].to_numpy(dtype=np.float32),
         "case_inference_steps_np": np.asarray(case_inference_steps, dtype=np.int64),
-        "case_nums_np": case_nums_np,
+        "case_nums_np": np.asarray(case_nums, dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),
         "num_cases": int(len(case_nums)),
     }
@@ -356,7 +344,69 @@ def ensure_dir(path: Path) -> Path:
     return path
 
 
-def prepare_data_b():
+def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: str) -> dict:
+    """Build (curr_row_idx, next_row_idx) pairs where next is `step_size` slices later in
+    the same case. Conditions are read from the curr row.
+    """
+    df_split = df_split.reset_index(drop=True).copy()
+    df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
+    condition_cols = ["mach", "reynolds", "cl_target", "alpha"]
+
+    pair_curr_idx: list[int] = []
+    pair_next_idx: list[int] = []
+    pair_case_nums: list[int] = []
+    pair_slice_curr: list[int] = []
+    pair_slice_next: list[int] = []
+
+    for case_num, case_df in df_split.groupby("case_num", sort=True):
+        case_df = case_df.sort_values("slice_num")
+        slice_to_row: dict[int, int] = {}
+        for _, row in case_df.iterrows():
+            slice_num = int(row["slice_num"])
+            slice_to_row.setdefault(slice_num, int(row["_row_idx"]))
+        for slice_curr in sorted(slice_to_row.keys()):
+            slice_next = slice_curr + step_size
+            if slice_next in slice_to_row:
+                pair_curr_idx.append(slice_to_row[slice_curr])
+                pair_next_idx.append(slice_to_row[slice_next])
+                pair_case_nums.append(int(case_num))
+                pair_slice_curr.append(slice_curr)
+                pair_slice_next.append(slice_next)
+
+    if len(pair_curr_idx) == 0:
+        raise RuntimeError(f"No (curr -> curr+{step_size}) pairs found in split '{split_name}'.")
+
+    pair_curr_idx_arr = np.asarray(pair_curr_idx, dtype=np.int64)
+    pair_next_idx_arr = np.asarray(pair_next_idx, dtype=np.int64)
+
+    return {
+        "pair_curr_idx_np": pair_curr_idx_arr,
+        "pair_next_idx_np": pair_next_idx_arr,
+        "pair_conditions_np": df_split.loc[pair_curr_idx_arr, condition_cols].to_numpy(dtype=np.float32),
+        "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
+        "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
+        "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
+        "num_pairs": int(len(pair_curr_idx)),
+    }
+
+
+def compute_step_delta_norm_stats(full_cache_path: Path, curr_idx: np.ndarray, next_idx: np.ndarray, clamp_value: float) -> dict:
+    """Compute the (next - curr) delta statistics from a full SDF cache + pair indices."""
+    full_sdf = np.load(full_cache_path, mmap_mode="r")
+    curr = np.asarray(full_sdf[curr_idx], dtype=np.float32)
+    next_ = np.asarray(full_sdf[next_idx], dtype=np.float32)
+    delta = next_ - curr
+    return build_delta_norm_stats_from_array(delta, clamp_value)
+
+
+def prepare_data_b_onestep():
+    """Model B onestep: predict the SDF delta between trajectory slice `t` and `t + STEP_SIZE`.
+
+    Builds one full SDF cache per split (every trajectory slice, not just init/final) and
+    pairs (curr, next) via `build_step_pair_indices`. The Dataset class in model.py reads
+    SDFs by row index from the full cache rather than from a pair-aligned cache, so disk
+    usage stays roughly equal to the data size instead of 2x.
+    """
     model.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_a / "train_test_val_airfoils.pkl")
@@ -365,78 +415,88 @@ def prepare_data_b():
     airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
     airfoils_test_np = np.asarray(airfoils_test, dtype=np.float32)
 
+    train_idx = build_step_pair_indices(df_train, STEP_SIZE, "train")
+    val_idx = build_step_pair_indices(df_val, STEP_SIZE, "val")
+    test_idx = build_step_pair_indices(df_test, STEP_SIZE, "test")
+
+    c_train_raw_np = train_idx["pair_conditions_np"]
+    c_val_raw_np = val_idx["pair_conditions_np"]
+    c_test_raw_np = test_idx["pair_conditions_np"]
+
+    condition_norm_stats = build_condition_norm_stats(c_train_raw_np)
+    c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)
+    c_val_np = apply_condition_norm(c_val_raw_np, condition_norm_stats)
+    c_test_np = apply_condition_norm(c_test_raw_np, condition_norm_stats)
+
     spec, spec_dict, spec_key = build_sdf_spec(airfoils_train_np, airfoils_val_np, airfoils_test_np)
     ensure_dir(cache_dir_a)
 
-    cache_train = load_or_create_sdf_cache(cache_dir_a, "sdf_b_all", "train", airfoils_train_np, spec, spec_key)
-    cache_val = load_or_create_sdf_cache(cache_dir_a, "sdf_b_all", "val", airfoils_val_np, spec, spec_key)
-    cache_test = load_or_create_sdf_cache(cache_dir_a, "sdf_b_all", "test", airfoils_test_np, spec, spec_key)
+    # Full SDF cache per split: contains every trajectory slice in the same order as
+    # airfoils_<split>_np / df_<split>. The pair indices above index directly into this.
+    full_cache_train = load_or_create_sdf_cache(
+        cache_dir_a, f"sdf_b_full_step{STEP_SIZE}", "train", airfoils_train_np, spec, spec_key
+    )
+    full_cache_val = load_or_create_sdf_cache(
+        cache_dir_a, f"sdf_b_full_step{STEP_SIZE}", "val", airfoils_val_np, spec, spec_key
+    )
+    full_cache_test = load_or_create_sdf_cache(
+        cache_dir_a, f"sdf_b_full_step{STEP_SIZE}", "test", airfoils_test_np, spec, spec_key
+    )
 
-    sdf_train_np = np.load(cache_train, mmap_mode="r")
-    sdf_val_np = np.load(cache_val, mmap_mode="r")
-    sdf_test_np = np.load(cache_test, mmap_mode="r")
-
-    train_pairs = build_model_b_trajectory_data(df_train, sdf_train_np, STEP_COMPRESSION, "train")
-    val_pairs = build_model_b_trajectory_data(df_val, sdf_val_np, STEP_COMPRESSION, "val")
-    test_pairs = build_model_b_trajectory_data(df_test, sdf_test_np, STEP_COMPRESSION, "test")
-    delta_norm_stats = build_delta_norm_stats_from_pair_sdf(
-        train_pairs["pair_curr_sdf_np"],
-        train_pairs["pair_next_sdf_np"],
-        clamp,
+    delta_norm_stats = compute_step_delta_norm_stats(
+        full_cache_train, train_idx["pair_curr_idx_np"], train_idx["pair_next_idx_np"], clamp
     )
 
     return {
-        "pair_curr_sdf_train_np": train_pairs["pair_curr_sdf_np"],
-        "pair_next_sdf_train_np": train_pairs["pair_next_sdf_np"],
-        "pair_curr_sdf_val_np": val_pairs["pair_curr_sdf_np"],
-        "pair_next_sdf_val_np": val_pairs["pair_next_sdf_np"],
-        "pair_curr_sdf_test_np": test_pairs["pair_curr_sdf_np"],
-        "pair_next_sdf_test_np": test_pairs["pair_next_sdf_np"],
-        "pair_curr_airfoils_train_np": airfoils_train_np[train_pairs["pair_curr_idx_np"]],
-        "pair_next_airfoils_train_np": airfoils_train_np[train_pairs["pair_next_idx_np"]],
-        "pair_curr_airfoils_val_np": airfoils_val_np[val_pairs["pair_curr_idx_np"]],
-        "pair_next_airfoils_val_np": airfoils_val_np[val_pairs["pair_next_idx_np"]],
-        "pair_curr_airfoils_test_np": airfoils_test_np[test_pairs["pair_curr_idx_np"]],
-        "pair_next_airfoils_test_np": airfoils_test_np[test_pairs["pair_next_idx_np"]],
+        # Airfoils per pair (curr / next), in (x, y) coordinates — used by plotting only.
+        "init_airfoils_train_np": airfoils_train_np[train_idx["pair_curr_idx_np"]],
+        "target_airfoils_train_np": airfoils_train_np[train_idx["pair_next_idx_np"]],
+        "init_airfoils_val_np": airfoils_val_np[val_idx["pair_curr_idx_np"]],
+        "target_airfoils_val_np": airfoils_val_np[val_idx["pair_next_idx_np"]],
+        "init_airfoils_test_np": airfoils_test_np[test_idx["pair_curr_idx_np"]],
+        "target_airfoils_test_np": airfoils_test_np[test_idx["pair_next_idx_np"]],
+        # Conditions (z-scored, plus raw for debug).
+        "c_train_np": c_train_np,
+        "c_val_np": c_val_np,
+        "c_test_np": c_test_np,
+        "c_train_raw_np": c_train_raw_np,
+        "c_val_raw_np": c_val_raw_np,
+        "c_test_raw_np": c_test_raw_np,
+        "condition_norm_stats": condition_norm_stats,
+        # SDF grid + delta normalization.
         "spec": spec,
         "spec_dict": spec_dict,
-        "cache_train": cache_train,
-        "cache_val": cache_val,
-        "cache_test": cache_test,
         "delta_norm_stats": delta_norm_stats,
-        "train_pairs": train_pairs,
-        "val_pairs": val_pairs,
-        "test_pairs": test_pairs,
-        "step_compression": STEP_COMPRESSION,
+        # Model B onestep cache layout: full SDF cache + pair row indices.
+        "full_cache_train": full_cache_train,
+        "full_cache_val": full_cache_val,
+        "full_cache_test": full_cache_test,
+        "pair_curr_idx_train": train_idx["pair_curr_idx_np"],
+        "pair_next_idx_train": train_idx["pair_next_idx_np"],
+        "pair_curr_idx_val": val_idx["pair_curr_idx_np"],
+        "pair_next_idx_val": val_idx["pair_next_idx_np"],
+        "pair_curr_idx_test": test_idx["pair_curr_idx_np"],
+        "pair_next_idx_test": test_idx["pair_next_idx_np"],
+        # Step metadata.
+        "step_size": int(STEP_SIZE),
+        "pair_slice_curr_train": train_idx["pair_slice_curr_np"],
+        "pair_slice_next_train": train_idx["pair_slice_next_np"],
+        "pair_case_nums_train": train_idx["pair_case_nums_np"],
+        "pair_slice_curr_val": val_idx["pair_slice_curr_np"],
+        "pair_slice_next_val": val_idx["pair_slice_next_np"],
+        "pair_slice_curr_test": test_idx["pair_slice_curr_np"],
+        "pair_slice_next_test": test_idx["pair_slice_next_np"],
+        "pair_counts": {
+            "train": train_idx["num_pairs"],
+            "val": val_idx["num_pairs"],
+            "test": test_idx["num_pairs"],
+        },
     }
 
 
-def main():
-    prepared_b = prepare_data_b()
-
-    for fraction in fractions:
-        print(f"\nRunning model_b_sdf_onestep fraction {fraction}%")
-        model.DATA_DIR = str(data_dir_a)
-        model.CACHE_DIR = str(cache_dir_a)
-        model.TRAIN_FRACTION = fraction
-        model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "model_b_sdf_onestep")
-        model.SEED = seed
-        model.BATCH_SIZE = batch_size
-        model.H = H
-        model.W = W
-        model.T = t_a
-        model.CLAMP = clamp
-        model.PAD_X_FRAC = pad_x_frac
-        model.PAD_Y_FRAC = pad_y_frac
-        model.FORCE_TRAIN = True
-        model.SAVE_TRAINING_PLOTS = False
-        model.SAVE_DIFFUSION_PLOTS = True
-        model.SAVE_DIFFUSION_CHECKPOINT = True
-        model.STEP_COMPRESSION = STEP_COMPRESSION
-        model.main(prepared_b)
-        print(f"model_b_sdf_onestep output: {Path(model.OUTPUT_DIR)}")
+# Backward-compat alias so downstream code calling prepare_data_a() still works.
+prepare_data_a = prepare_data_b_onestep
 
 
-if __name__ == "__main__":
-    main()
+# Entry point lives in run_pipeline.py. This module only provides prepare_data_b_onestep()
+# and the data-building helpers above.
