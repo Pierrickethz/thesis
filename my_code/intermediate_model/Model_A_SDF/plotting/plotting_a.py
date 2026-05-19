@@ -1392,15 +1392,21 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
     for row in range(n_samples):
         sdf_dist_to_init = float(np.mean((gen_sdf_np[row] - init_sample[row]) ** 2))
         sdf_dist_to_target = float(np.mean((gen_sdf_np[row] - target_sample[row]) ** 2))
+        init_sdf_norm = float(np.sqrt(np.mean(init_sample[row] ** 2)))
         delta_pred_norm = float(np.sqrt(np.mean(gen_delta_np[row] ** 2)))
         delta_true = np.clip(target_sample[row] - init_sample[row], -delta_clamp, delta_clamp)
         delta_true_norm = float(np.sqrt(np.mean(delta_true ** 2)))
+        delta_pred_vs_init = float(delta_pred_norm / max(init_sdf_norm, 1e-12))
+        delta_true_vs_init = float(delta_true_norm / max(init_sdf_norm, 1e-12))
         debug_rows.append({
             "plot_idx": int(idx[row]),
             "sdf_dist_to_init": sdf_dist_to_init,
             "sdf_dist_to_target": sdf_dist_to_target,
+            "init_sdf_norm": init_sdf_norm,
             "delta_pred_norm": delta_pred_norm,
             "delta_true_norm": delta_true_norm,
+            "delta_pred_vs_init": delta_pred_vs_init,
+            "delta_true_vs_init": delta_true_vs_init,
             "closer_to_init": bool(sdf_dist_to_init < sdf_dist_to_target),
         })
         text_overlays.append([
@@ -1410,20 +1416,27 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
             f"alpha gen={alpha_final_np[row]:.3f}\n"
             f"d_init={sdf_dist_to_init:.2e}\n"
             f"d_target={sdf_dist_to_target:.2e}\n"
+            f"|init|={init_sdf_norm:.2e}\n"
             f"|d_pred|={delta_pred_norm:.2e}\n"
-            f"|d_true|={delta_true_norm:.2e}",
+            f"|d_true|={delta_true_norm:.2e}\n"
+            f"d_pred/init={delta_pred_vs_init:.2e}\n"
+            f"d_true/init={delta_true_vs_init:.2e}",
         ])
 
     print("\nModel_A_SDF true_vs_generated debug:")
     for row in debug_rows:
         print(
             "idx={idx} d_init={dinit:.6e} d_target={dtgt:.6e} "
-            "delta_pred={dpred:.6e} delta_true={dtrue:.6e} closer_to_init={closer}".format(
+            "init_norm={initn:.6e} delta_pred={dpred:.6e} delta_true={dtrue:.6e} "
+            "delta_pred/init={dpredi:.6e} delta_true/init={dtruei:.6e} closer_to_init={closer}".format(
                 idx=row["plot_idx"],
                 dinit=row["sdf_dist_to_init"],
                 dtgt=row["sdf_dist_to_target"],
+                initn=row["init_sdf_norm"],
                 dpred=row["delta_pred_norm"],
                 dtrue=row["delta_true_norm"],
+                dpredi=row["delta_pred_vs_init"],
+                dtruei=row["delta_true_vs_init"],
                 closer=row["closer_to_init"],
             )
         )
