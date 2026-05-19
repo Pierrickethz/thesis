@@ -246,6 +246,64 @@ def _compose_final_from_delta(init_sdf_tensor, delta_tensor, clamp: float):
     return torch.clamp(init_sdf_tensor + delta_tensor, -clamp, clamp)
 
 
+def _teacher_forced_delta_chain(
+    delta_target: torch.Tensor,
+    alpha_target: torch.Tensor,
+    x0_cond: torch.Tensor,
+    c_tensor: torch.Tensor,
+    sampler,
+    unet,
+    forward_steps,
+    reverse_steps,
+    seed: int,
+):
+    device = delta_target.device
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    eps_x = sampler.noise_std_x * torch.randn(delta_target.shape, generator=g, device=device)
+    eps_alpha = sampler.noise_std_alpha * torch.randn(alpha_target.shape, generator=g, device=device)
+
+    valid_forward = []
+    for step in forward_steps:
+        step_i = min(max(int(step), 0), sampler.T - 1)
+        if step_i not in valid_forward:
+            valid_forward.append(step_i)
+
+    valid_reverse = []
+    for step in reverse_steps:
+        step_i = min(max(int(step), 0), sampler.T - 1)
+        if step_i not in valid_reverse:
+            valid_reverse.append(step_i)
+
+    start_t = max(valid_reverse) if valid_reverse else (max(valid_forward) if valid_forward else sampler.T - 1)
+    t_start = torch.tensor([start_t], device=device, dtype=torch.long)
+
+    alpha_bar_x = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t_start, delta_target.shape)
+    delta_start = torch.sqrt(alpha_bar_x) * delta_target + torch.sqrt(1.0 - alpha_bar_x) * eps_x
+
+    alpha_bar_a = sampler.schedule_alpha.get(sampler.schedule_alpha.alpha_bars, t_start, alpha_target.shape)
+    alpha_start = torch.sqrt(alpha_bar_a) * alpha_target + torch.sqrt(1.0 - alpha_bar_a) * eps_alpha
+
+    forward_items = []
+    for step in valid_forward:
+        t = torch.tensor([step], device=device, dtype=torch.long)
+        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, delta_target.shape)
+        x_noisy = torch.sqrt(alpha_bar_t) * delta_target + torch.sqrt(1.0 - alpha_bar_t) * eps_x
+        forward_items.append((f"delta forward t={step}", x_noisy[0, 0].detach().cpu().numpy()))
+
+    gen_delta, alpha_final, snapshots = sampler.sample_from_state(
+        model=unet,
+        x_start=delta_start,
+        x0_cond=x0_cond,
+        c=c_tensor,
+        start_t=start_t,
+        alpha_start=alpha_start,
+        snapshot_steps=valid_reverse,
+        return_snapshots=True,
+    )
+    return forward_items, valid_reverse, gen_delta, alpha_final, snapshots
+
+
 def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet, spec, sdf_to_airfoil_points_xy,
                              plot_dir: Path, device: str, filename: str, idx: int = 222,
                              snapshot_steps=(49, 30, 20, 10, 5, 0)):
@@ -259,39 +317,42 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
     target_delta = torch.clamp(target_tensor - x0_cond, -float(spec.clamp), float(spec.clamp))
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
-    valid_steps = []
-    for step in snapshot_steps:
-        step_i = int(step)
-        if 0 <= step_i < sampler.T and step_i not in valid_steps:
-            valid_steps.append(step_i)
-
-    _, _, snapshots = sampler.sample(
-        model=unet,
+    _, valid_steps, _, _, snapshots = _teacher_forced_delta_chain(
+        delta_target=target_delta,
+        alpha_target=c_tensor[:, 3:4],
         x0_cond=x0_cond,
-        c=c_tensor,
-        snapshot_steps=valid_steps,
-        return_snapshots=True,
+        c_tensor=c_tensor,
+        sampler=sampler,
+        unet=unet,
+        forward_steps=(),
+        reverse_steps=snapshot_steps,
+        seed=0,
     )
 
     columns = [("target delta", target_delta[0, 0].detach().cpu().numpy())]
     for step in valid_steps:
-        columns.append((f"delta t={step}", snapshots[step]["x"][0, 0].detach().cpu().numpy()))
+        columns.append((f"delta reverse t={step}", snapshots[step]["x"][0, 0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
     for i, (title, sdf_img) in enumerate(columns):
-        im = _plot_sdf_snapshot_row(
-            ax[0, i],
-            ax[1, i],
-            sdf_img,
-            spec,
-            sdf_to_airfoil_points_xy,
-            title,
-            show_all_contours=(i > 0),
-            overlay_near_zero=(i > 0),
-            contour_points_only=(i > 0),
-            show_near_zero_xy=(i > 0),
-            max_contours=5,
+        delta_abs = max(
+            1e-6,
+            float(torch.max(torch.abs(target_delta)).item()),
+            max((float(torch.max(torch.abs(snapshots[step]["x"])).item()) for step in valid_steps), default=1e-6),
         )
+        im = ax[0, i].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="coolwarm",
+            aspect="auto",
+            vmin=-delta_abs,
+            vmax=delta_abs,
+        )
+        ax[0, i].set_title(title)
+        ax[0, i].axis("off")
+        ax[1, i].axis("off")
+        ax[1, i].text(0.5, 0.5, "delta field", ha="center", va="center", fontsize=10)
         if i == 0:
             plt.colorbar(im, ax=ax[0, i], location="left")
 
@@ -326,35 +387,16 @@ def plot_sdf_chain_direct_a(
     x_delta_target = torch.clamp(x_target - x0_cond, -float(spec.clamp), float(spec.clamp))
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
-    g = torch.Generator(device=device)
-    g.manual_seed(seed)
-    eps = torch.randn(x_delta_target.shape, generator=g, device=device)
-
-    valid_forward = []
-    for step in forward_steps:
-        step_i = min(max(int(step), 0), sampler.T - 1)
-        if step_i not in valid_forward:
-            valid_forward.append(step_i)
-
-    forward_items = []
-    for step in valid_forward:
-        t = torch.tensor([step], device=device, dtype=torch.long)
-        alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_delta_target.shape)
-        x_noisy = torch.sqrt(alpha_bar_t) * x_delta_target + torch.sqrt(1.0 - alpha_bar_t) * eps
-        forward_items.append((f"delta forward t={step}", x_noisy[0, 0].detach().cpu().numpy()))
-
-    valid_reverse = []
-    for step in reverse_steps:
-        step_i = min(max(int(step), 0), sampler.T - 1)
-        if step_i not in valid_reverse:
-            valid_reverse.append(step_i)
-
-    gen_delta, alpha_final, snapshots = sampler.sample(
-        model=unet,
+    forward_items, valid_reverse, gen_delta, alpha_final, snapshots = _teacher_forced_delta_chain(
+        delta_target=x_delta_target,
+        alpha_target=c_tensor[:, 3:4],
         x0_cond=x0_cond,
-        c=c_tensor,
-        snapshot_steps=valid_reverse,
-        return_snapshots=True,
+        c_tensor=c_tensor,
+        sampler=sampler,
+        unet=unet,
+        forward_steps=forward_steps,
+        reverse_steps=reverse_steps,
+        seed=seed,
     )
     gen_sdf = _compose_final_from_delta(x0_cond, gen_delta, clamp=float(spec.clamp))
 
@@ -417,6 +459,81 @@ def plot_sdf_chain_direct_a(
         va="top",
         fontsize=8,
     )
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_training_chain_direct_a(
+    init_sdf_train,
+    target_sdf_train,
+    c_train,
+    sampler,
+    unet,
+    spec,
+    plot_dir: Path,
+    device: str,
+    filename: str,
+    idx: int = 0,
+    forward_steps=(0, 10, 40, 99),
+    reverse_steps=(99, 40, 10, 0),
+    seed: int = 0,
+):
+    idx = max(0, min(idx, len(target_sdf_train) - 1))
+    init_sample = np.asarray(init_sdf_train[idx:idx + 1], dtype=np.float32)
+    target_sample = np.asarray(target_sdf_train[idx:idx + 1], dtype=np.float32)
+    c_sample = np.asarray(c_train[idx:idx + 1], dtype=np.float32)
+
+    x0_cond = torch.from_numpy(init_sample).to(device).float()
+    x_target = torch.from_numpy(target_sample).to(device).float()
+    x_delta_target = torch.clamp(x_target - x0_cond, -float(spec.clamp), float(spec.clamp))
+    c_tensor = torch.from_numpy(c_sample).to(device).float()
+
+    forward_items, valid_reverse, gen_delta, alpha_final, snapshots = _teacher_forced_delta_chain(
+        delta_target=x_delta_target,
+        alpha_target=c_tensor[:, 3:4],
+        x0_cond=x0_cond,
+        c_tensor=c_tensor,
+        sampler=sampler,
+        unet=unet,
+        forward_steps=forward_steps,
+        reverse_steps=reverse_steps,
+        seed=seed,
+    )
+
+    columns = [("train target delta", x_delta_target[0, 0].detach().cpu().numpy())]
+    columns.extend(forward_items)
+    for step in valid_reverse:
+        columns.append((f"train delta reverse t={step}", snapshots[step]["x"][0, 0].detach().cpu().numpy()))
+    columns.append(("train generated delta", gen_delta[0, 0].detach().cpu().numpy()))
+
+    delta_abs = max(
+        1e-6,
+        float(torch.max(torch.abs(x_delta_target)).item()),
+        float(torch.max(torch.abs(gen_delta)).item()),
+        max((float(torch.max(torch.abs(snapshots[step]["x"])).item()) for step in valid_reverse), default=1e-6),
+        max((float(np.max(np.abs(img))) for _, img in forward_items), default=1e-6),
+    )
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(3.8 * len(columns), 3.8))
+    for i, (title, sdf_img) in enumerate(columns):
+        im = ax[0, i].imshow(
+            sdf_img,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="coolwarm",
+            aspect="auto",
+            vmin=-delta_abs,
+            vmax=delta_abs,
+        )
+        ax[0, i].set_title(title)
+        ax[0, i].axis("off")
+        ax[1, i].axis("off")
+        ax[1, i].text(0.5, 0.5, "delta field", ha="center", va="center", fontsize=10)
+        if i == 0:
+            ax[0, i].text(0.02, 0.98, f"train idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
+            plt.colorbar(im, ax=ax[0, i], location="left")
+
+    plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)
     plt.close(fig)
 

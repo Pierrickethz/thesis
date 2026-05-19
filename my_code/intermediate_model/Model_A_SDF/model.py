@@ -21,6 +21,7 @@ if __package__:
         plot_forward_diffusion_a,
         plot_reverse_diffusion_a,
         plot_sdf_chain_direct_a,
+        plot_training_chain_direct_a,
         plot_training_curves,
         plot_true_vs_generated_airfoils_a,
     )
@@ -34,6 +35,7 @@ else:
         plot_forward_diffusion_a,
         plot_reverse_diffusion_a,
         plot_sdf_chain_direct_a,
+        plot_training_chain_direct_a,
         plot_training_curves,
         plot_true_vs_generated_airfoils_a,
     )
@@ -150,6 +152,8 @@ A_NEW_START_X = 1e-4
 A_NEW_END_X = 3e-3
 A_NEW_START_ALPHA = 1e-5
 A_NEW_END_ALPHA = 1.5e-3
+A_NEW_NOISE_STD_X = 0.1
+A_NEW_NOISE_STD_ALPHA = 0.1
 
 SDF_CHANNELS = 1
 
@@ -474,6 +478,8 @@ def main(prepared):
             end_x=A_NEW_END_X,
             start_alpha=A_NEW_START_ALPHA,
             end_alpha=A_NEW_END_ALPHA,
+            noise_std_x=A_NEW_NOISE_STD_X,
+            noise_std_alpha=A_NEW_NOISE_STD_ALPHA,
             device=device,
         )
 
@@ -556,6 +562,8 @@ def main(prepared):
             target_sdf_val_for_plot = np.load(cache_target_val, mmap_mode="r")
             target_sdf_test_for_plot = np.load(cache_target_test, mmap_mode="r")
             init_sdf_test_for_plot = np.load(cache_init_test, mmap_mode="r")
+            init_sdf_train_for_plot = np.load(cache_init_train, mmap_mode="r")
+            target_sdf_train_for_plot = np.load(cache_target_train, mmap_mode="r")
 
             plot_forward_diffusion_a(
                 init_sdf_val=init_sdf_val_for_plot,
@@ -596,6 +604,19 @@ def main(prepared):
                 idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
                 seed=SEED,
             )
+            plot_training_chain_direct_a(
+                init_sdf_train=init_sdf_train_for_plot,
+                target_sdf_train=target_sdf_train_for_plot,
+                c_train=c_train_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                plot_dir=sdf_test_plot_dir,
+                device=device,
+                filename="training_chain_direct_a.png",
+                idx=min(FORWARD_PLOT_IDX, len(init_sdf_train_for_plot) - 1),
+                seed=SEED,
+            )
             plot_reverse_diffusion_a(
                 init_sdf_val=init_sdf_val_for_plot,
                 target_sdf_val=target_sdf_val_for_plot,
@@ -632,6 +653,8 @@ def main(prepared):
                 "end_x": A_NEW_END_X,
                 "start_alpha": A_NEW_START_ALPHA,
                 "end_alpha": A_NEW_END_ALPHA,
+                "noise_std_x": A_NEW_NOISE_STD_X,
+                "noise_std_alpha": A_NEW_NOISE_STD_ALPHA,
                 "conditioning_mode": CONDITIONING_MODE,
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
@@ -647,6 +670,8 @@ def main(prepared):
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
                 "T": T,
                 "end_x": A_NEW_END_X,
+                "noise_std_x": A_NEW_NOISE_STD_X,
+                "noise_std_alpha": A_NEW_NOISE_STD_ALPHA,
                 "lr": LR,
                 "epochs": EPOCHS,
                 "run_tag": RUN_TAG,
