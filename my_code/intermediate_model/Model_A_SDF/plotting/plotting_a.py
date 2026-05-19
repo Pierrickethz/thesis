@@ -107,10 +107,10 @@ def _plot_sdf_contours_panel(
     show_near_zero_xy=True,
 ):
     sdf_img = np.asarray(sdf_img, dtype=np.float32)
-    ax.axis("equal")
-    ax.axis("off")
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
 
     pts = SDF.sdf_to_airfoil_points_xy(
         sdf_img,
@@ -1104,10 +1104,10 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
     for row in range(n_samples):
         for col, batch in enumerate(columns):
             item = batch[row]
-            ax[row, col].axis("equal")
-            ax[row, col].axis("off")
             ax[row, col].set_xlim(*AIRFOIL_XLIM)
             ax[row, col].set_ylim(*AIRFOIL_YLIM)
+            ax[row, col].set_aspect("equal", adjustable="box")
+            ax[row, col].axis("off")
             if row == 0:
                 ax[row, col].set_title(titles[col], fontsize=14)
             title_l = titles[col].lower()
@@ -1137,10 +1137,10 @@ def _plot_airfoil_columns(columns, titles, plot_dir: Path, filename: str, spec, 
 
 
 def _plot_xy_panel(ax, airfoil_xy, title, color="black"):
-    ax.axis("equal")
-    ax.axis("off")
     ax.set_xlim(*AIRFOIL_XLIM)
     ax.set_ylim(*AIRFOIL_YLIM)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
     ax.set_title(title)
     if airfoil_xy is None:
         ax.text(0.5, 0.5, "n/a", transform=ax.transAxes, ha="center", va="center")
