@@ -440,10 +440,16 @@ def plot_sdf_chain_direct_a(
         ]
     )
 
-    fig, ax = plt.subplots(2, len(columns), figsize=(3.5 * len(columns), 4.0), constrained_layout=True)
+    fig, ax = plt.subplots(3, len(columns), figsize=(3.5 * len(columns), 5.8), constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.06, h_pad=0.05, wspace=0.06, hspace=0.04)
     for i, (title, sdf_img) in enumerate(columns):
         is_delta = "delta" in title
+        if is_delta:
+            delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
+            composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
+        else:
+            composed_sdf = np.asarray(sdf_img, dtype=np.float32)
+
         im = ax[0, i].imshow(
             sdf_img,
             origin="lower",
@@ -458,27 +464,34 @@ def plot_sdf_chain_direct_a(
         if i == 0:
             ax[0, i].text(0.02, 0.98, f"idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
             plt.colorbar(im, ax=ax[:, i], fraction=0.018, pad=0.01)
-        if is_delta:
-            delta_raw_np = (np.asarray(sdf_img, dtype=np.float32) * (2.0 * delta_clamp) - delta_clamp).astype(np.float32)
-            composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], delta_raw_np, clamp=float(spec.clamp))
-            _plot_sdf_contours_panel(
-                ax[1, i],
-                composed_sdf,
-                spec,
-                color="#9467bd",
-            )
+
+        sdf_im = ax[1, i].imshow(
+            composed_sdf,
+            origin="lower",
+            extent=[spec.x_min, spec.x_max, spec.y_min, spec.y_max],
+            cmap="plasma",
+            aspect="auto",
+            vmin=-float(spec.clamp),
+            vmax=float(spec.clamp),
+        )
+        ax[1, i].axis("off")
+        if i == 0:
+            ax[1, i].set_title("composed sdf", fontsize=9)
         else:
-            _plot_sdf_contours_panel(
-                ax[1, i],
-                sdf_img,
-                spec,
-                color="#9467bd" if "generated" in title or "forward" in title or "reverse" in title else "black",
-            )
-    ax[1, len(columns) - 2].text(
+            ax[1, i].set_title("sdf", fontsize=9)
+
+        _plot_sdf_contours_panel(
+            ax[2, i],
+            composed_sdf,
+            spec,
+            color="#9467bd" if ("generated" in title or "forward" in title or "reverse" in title or is_delta) else "black",
+        )
+
+    ax[2, len(columns) - 2].text(
         0.02,
         0.95,
         f"alpha true={float(c_sample[0, 3]):.3f}\nalpha gen={float(alpha_final.detach().cpu().view(-1)[0]):.3f}",
-        transform=ax[1, len(columns) - 2].transAxes,
+        transform=ax[2, len(columns) - 2].transAxes,
         ha="left",
         va="top",
         fontsize=8,
