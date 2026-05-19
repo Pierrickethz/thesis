@@ -98,10 +98,22 @@ def channel_contribution_after_standardization(c_np: np.ndarray, cond_dim: int =
 
 def main() -> None:
     prepared = pipeline.prepare_data_a()
-    c_train = prepared["c_train_np"]
-    c_val = prepared["c_val_np"]
-    c_test = prepared["c_test_np"]
+    # `c_*_np` are now z-scored inside prepare_data_a(). The diagnostic should report
+    # the original physical values, so read the `c_*_raw_np` keys when available and
+    # fall back to the standardized keys for older prepared dicts (then the "raw"
+    # section will be the post-standardization view).
+    c_train = prepared.get("c_train_raw_np", prepared["c_train_np"])
+    c_val = prepared.get("c_val_raw_np", prepared["c_val_np"])
+    c_test = prepared.get("c_test_raw_np", prepared["c_test_np"])
+    standardized_in_pipeline = "c_train_raw_np" in prepared
 
+    if standardized_in_pipeline:
+        print(
+            "NOTE: pipeline.prepare_data_a() applies z-score standardization to c_train/val/test "
+            "before returning. The 'raw' section below reads c_train_raw_np (physical units) so "
+            "the diagnosis still shows the pre-standardization scale problem; the 'after z-score' "
+            "section reproduces what the U-Net actually receives."
+        )
     print("\n=== Raw conditioning statistics (train split) ===")
     train_stats = per_channel_stats(c_train)
     for name, s in train_stats.items():
