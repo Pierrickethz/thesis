@@ -242,14 +242,6 @@ def clamp_raw_sdf_tensor(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(x, -CLAMP, CLAMP)
 
 
-def normalize_sdf01(x: torch.Tensor) -> torch.Tensor:
-    return torch.clamp((x + CLAMP) / (2.0 * CLAMP), 0.0, 1.0)
-
-
-def denormalize_sdf01(x01: torch.Tensor) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * CLAMP) - CLAMP
-
-
 def clamp_delta_tensor(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(x, -DELTA_CLAMP, DELTA_CLAMP)
 
@@ -294,7 +286,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            x0_cond = normalize_sdf01(init_sdf_batch)
+            x0_cond = init_sdf_batch
             x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
             alpha_0 = c_batch[:, 3:4]
 
@@ -336,7 +328,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 c_batch = c_batch.to(device).float()
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
-                x0_cond = normalize_sdf01(init_sdf_batch)
+                x0_cond = init_sdf_batch
                 x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
                 alpha_0 = c_batch[:, 3:4]
 

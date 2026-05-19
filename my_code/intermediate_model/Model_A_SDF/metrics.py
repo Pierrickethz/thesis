@@ -8,10 +8,6 @@ def clamp_sdf_tensor(x: torch.Tensor, clamp: float) -> torch.Tensor:
     return torch.clamp(x, -clamp, clamp)
 
 
-def normalize_sdf01(x: torch.Tensor, clamp: float) -> torch.Tensor:
-    return torch.clamp((x + clamp) / (2.0 * clamp), 0.0, 1.0)
-
-
 def normalize_delta01(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
     return torch.clamp((x + delta_clamp) / (2.0 * delta_clamp), 0.0, 1.0)
 
@@ -157,7 +153,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp
                 clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=delta_clamp),
                 delta_clamp=delta_clamp,
             )
-            x0_cond = normalize_sdf01(init_sdf_batch, clamp=sdf_clamp)
+            x0_cond = init_sdf_batch
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -215,7 +211,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
 
-            x0_cond = normalize_sdf01(init_sdf_batch, clamp=float(spec.clamp))
+            x0_cond = init_sdf_batch
             alpha_true = c_batch[:, 3:4]
             target_delta = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch, clamp=delta_clamp)
             # Reverse diffusion predicts delta_sdf; compose final SDF afterward.

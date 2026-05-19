@@ -33,11 +33,6 @@ AIRFOIL_YLIM = (-0.18, 0.18)
 BOUNDARY_EPS = 0.01
 
 
-def normalize_sdf01_np(x, clamp: float):
-    x = np.asarray(x, dtype=np.float32)
-    return np.clip((x + clamp) / (2.0 * clamp), 0.0, 1.0).astype(np.float32)
-
-
 def normalize_delta01_torch(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
     return torch.clamp((x + delta_clamp) / (2.0 * delta_clamp), 0.0, 1.0)
 
@@ -344,7 +339,7 @@ def plot_reverse_diffusion_a(init_sdf_val, target_sdf_val, c_val, sampler, unet,
     x0_cond_raw = torch.from_numpy(init_sample).to(device).float()
     target_tensor = torch.from_numpy(target_sample).to(device).float()
     target_delta_raw = torch.clamp(target_tensor - x0_cond_raw, -delta_clamp, delta_clamp)
-    x0_cond = torch.from_numpy(normalize_sdf01_np(init_sample, clamp=float(spec.clamp))).to(device).float()
+    x0_cond = x0_cond_raw
     target_delta = normalize_delta01_torch(target_delta_raw, delta_clamp=delta_clamp)
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
@@ -412,7 +407,7 @@ def plot_sdf_chain_direct_a(
     x0_cond_raw = torch.from_numpy(init_sample).to(device).float()
     x_target = torch.from_numpy(target_sample).to(device).float()
     x_delta_target_raw = torch.clamp(x_target - x0_cond_raw, -delta_clamp, delta_clamp)
-    x0_cond = torch.from_numpy(normalize_sdf01_np(init_sample, clamp=float(spec.clamp))).to(device).float()
+    x0_cond = x0_cond_raw
     x_delta_target = normalize_delta01_torch(x_delta_target_raw, delta_clamp=delta_clamp)
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
@@ -516,7 +511,7 @@ def plot_training_chain_direct_a(
     x0_cond_raw = torch.from_numpy(init_sample).to(device).float()
     x_target = torch.from_numpy(target_sample).to(device).float()
     x_delta_target_raw = torch.clamp(x_target - x0_cond_raw, -delta_clamp, delta_clamp)
-    x0_cond = torch.from_numpy(normalize_sdf01_np(init_sample, clamp=float(spec.clamp))).to(device).float()
+    x0_cond = x0_cond_raw
     x_delta_target = normalize_delta01_torch(x_delta_target_raw, delta_clamp=delta_clamp)
     c_tensor = torch.from_numpy(c_sample).to(device).float()
 
@@ -1370,7 +1365,7 @@ def plot_true_vs_generated_airfoils_a(init_sdf_test, target_sdf_test, c_test, sa
     c_sample = np.asarray(c_test[idx], dtype=np.float32)
 
     x0_cond_raw = torch.from_numpy(init_sample).to(device).float()
-    x0_cond = torch.from_numpy(normalize_sdf01_np(init_sample, clamp=float(spec.clamp))).to(device).float()
+    x0_cond = x0_cond_raw
     c_tensor = torch.from_numpy(c_sample).to(device).float()
     gen_delta_norm, alpha_final = sampler.sample(model=unet, x0_cond=x0_cond, c=c_tensor)
     gen_delta = denormalize_delta01_torch(gen_delta_norm, delta_clamp=delta_clamp)
