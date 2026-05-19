@@ -30,7 +30,7 @@ def main():
         model.BATCH_SIZE = pipeline.batch_size
         model.H = pipeline.H
         model.W = pipeline.W
-        model.EPOCHS = 500
+        model.EPOCHS = 800
         model.LR = 5e-4
         model.T = 100
         model.CLAMP = pipeline.clamp

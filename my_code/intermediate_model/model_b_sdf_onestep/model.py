@@ -157,11 +157,13 @@ ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
 DIRECTION_LOSS_WEIGHT = 1.0
+SCALE_LOSS_WEIGHT = 1.0       # weight for amplitude-matching loss
+SCALE_LOSS_MIN_NORM = 0.5     # min L2 norm of true delta to include a sample in scale loss
 DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_wsampler1to1_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep800_wsampler1to1_scale1_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -320,6 +322,18 @@ def cosine_direction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Ten
     return (1.0 - cosine).mean()
 
 
+def amplitude_scale_loss(pred: torch.Tensor, target: torch.Tensor, min_true_norm: float = 0.5) -> torch.Tensor:
+    """Penalise amplitude mismatch: |‖pred‖/‖true‖ - 1| for active samples only."""
+    pred_flat = pred.view(pred.shape[0], -1)
+    target_flat = target.view(target.shape[0], -1)
+    true_norm = target_flat.norm(dim=1)
+    active = true_norm > min_true_norm
+    if active.sum() == 0:
+        return torch.zeros((), device=pred.device, dtype=pred.dtype)
+    ratio = pred_flat[active].norm(dim=1) / true_norm[active]
+    return (ratio - 1.0).abs().mean()
+
+
 def build_delta_weight_map(current_sdf_raw: torch.Tensor, delta_true_raw: torch.Tensor) -> torch.Tensor:
     """Emphasize rare active delta pixels and the band around the current airfoil.
 
@@ -353,11 +367,13 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         "train_alpha": [],
         "train_delta_recon": [],
         "train_direction": [],
+        "train_scale": [],
         "val_total": [],
         "val_latent": [],
         "val_alpha": [],
         "val_delta_recon": [],
         "val_direction": [],
+        "val_scale": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
     checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR) / RUN_TAG)
@@ -378,6 +394,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         train_alpha = 0.0
         train_delta_recon = 0.0
         train_direction = 0.0
+        train_scale = 0.0
         n_train = 0
 
         for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
@@ -404,12 +421,14 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
             loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
             loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
+            loss_scale = amplitude_scale_loss(delta_pred_raw, delta_true_raw, SCALE_LOSS_MIN_NORM)
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = (
                 loss_x
                 + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
                 + DIRECTION_LOSS_WEIGHT * loss_direction
+                + SCALE_LOSS_WEIGHT * loss_scale
                 + ALPHA_LOSS_WEIGHT * loss_alpha
                 + ALPHA_PENALTY_WEIGHT * alpha_penalty
             )
@@ -424,6 +443,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             train_alpha += loss_alpha.item() * bs
             train_delta_recon += loss_delta_recon.item() * bs
             train_direction += loss_direction.item() * bs
+            train_scale += loss_scale.item() * bs
             n_train += bs
 
         history["train_total"].append(train_total / n_train)
@@ -431,6 +451,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         history["train_alpha"].append(train_alpha / n_train)
         history["train_delta_recon"].append(train_delta_recon / n_train)
         history["train_direction"].append(train_direction / n_train)
+        history["train_scale"].append(train_scale / n_train)
 
         # ---- Periodic training-loop diagnostic (every 50 epochs, plus epoch 1) ----
         if epoch == 1 or epoch % 50 == 0 or epoch == EPOCHS:
@@ -511,6 +532,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         val_alpha = 0.0
         val_delta_recon = 0.0
         val_direction = 0.0
+        val_scale = 0.0
         n_val = 0
 
         with torch.no_grad():
@@ -536,12 +558,14 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
                 loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
                 loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
+                loss_scale = amplitude_scale_loss(delta_pred_raw, delta_true_raw, SCALE_LOSS_MIN_NORM)
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = (
                     loss_x
                     + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
                     + DIRECTION_LOSS_WEIGHT * loss_direction
+                    + SCALE_LOSS_WEIGHT * loss_scale
                     + ALPHA_LOSS_WEIGHT * loss_alpha
                     + ALPHA_PENALTY_WEIGHT * alpha_penalty
                 )
@@ -551,6 +575,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 val_alpha += loss_alpha.item() * bs
                 val_delta_recon += loss_delta_recon.item() * bs
                 val_direction += loss_direction.item() * bs
+                val_scale += loss_scale.item() * bs
                 n_val += bs
 
         history["val_total"].append(val_total / n_val)
@@ -558,6 +583,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         history["val_alpha"].append(val_alpha / n_val)
         history["val_delta_recon"].append(val_delta_recon / n_val)
         history["val_direction"].append(val_direction / n_val)
+        history["val_scale"].append(val_scale / n_val)
 
         if epoch == 1 or epoch % 50 == 0 or epoch == EPOCHS:
             print(
@@ -565,11 +591,13 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 f"    TRAIN | total={history['train_total'][-1]:.4f}"
                 f"  mse={history['train_latent'][-1]:.4f}"
                 f"  delta_recon={history['train_delta_recon'][-1]:.4f}"
-                f"  direction={history['train_direction'][-1]:.4f}\n"
+                f"  direction={history['train_direction'][-1]:.4f}"
+                f"  scale={history['train_scale'][-1]:.4f}\n"
                 f"    VAL   | total={history['val_total'][-1]:.4f}"
                 f"  mse={history['val_latent'][-1]:.4f}"
                 f"  delta_recon={history['val_delta_recon'][-1]:.4f}"
                 f"  direction={history['val_direction'][-1]:.4f}"
+                f"  scale={history['val_scale'][-1]:.4f}"
             )
 
         resume_payload = {
