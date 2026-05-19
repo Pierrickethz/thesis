@@ -161,7 +161,7 @@ DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_zdfilter1e4_maskdir_cosLR_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_zdfilter1e4_maskdir_cosLR_bestval_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -879,6 +879,18 @@ def main(prepared):
                     },
                     checkpoint_dir / f"resume_checkpoint_final_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.pt",
                 )
+        # Reload best-val checkpoint before generation — training leaves unet at the
+        # final epoch, but the best val checkpoint may be significantly earlier.
+        _best_resume = Path(CHECKPOINT_DIR) / RUN_TAG / "resume_checkpoint_best_val.pt"
+        if _best_resume.exists():
+            _best_payload = torch.load(_best_resume, map_location=device)
+            unet.load_state_dict(_best_payload["model_state_dict"])
+            _best_ep = _best_payload.get("epoch", "?")
+            _best_val = _best_payload["history"]["val_total"][_best_ep - 1] if isinstance(_best_ep, int) else float("nan")
+            print(f"[generation] loaded best-val checkpoint: epoch={_best_ep}, val_total={_best_val:.4f}")
+        else:
+            print("[generation] best-val checkpoint not found, using final epoch weights")
+
         metrics_dir.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
         save_json(history, metrics_dir / "training_history_direct_sdf.json")
