@@ -249,7 +249,7 @@ def clamp_delta_tensor(x: torch.Tensor) -> torch.Tensor:
 
 
 def normalize_delta01(x: torch.Tensor) -> torch.Tensor:
-    return torch.clamp((x + DELTA_CLAMP) / (2.0 * DELTA_CLAMP), 0.0, 1.0)
+    return torch.clamp((x + DELTA_CLAMP) / (2.0 * DELTA_CLAMP), -1.0, 1.0)
 
 
 def denormalize_delta01(x01: torch.Tensor) -> torch.Tensor:
