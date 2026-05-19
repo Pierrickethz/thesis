@@ -230,6 +230,11 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
             alpha_final_np = alpha_final.detach().cpu().view(-1).numpy()
             alpha_true_np = alpha_true.detach().cpu().view(-1).numpy()
 
+            if np.all(np.abs(true_sdf_np) < 1e-8):
+                raise RuntimeError(
+                    "Target SDF batch is identically zero. This indicates a broken or stale SDF cache, not a model failure."
+                )
+
             #convert sdf back to its original form 
             for i in range(bs):
                 #first the generated one

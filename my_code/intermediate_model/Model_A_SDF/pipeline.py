@@ -91,16 +91,36 @@ def build_sdf_spec(*airfoil_arrays):
 #returns the path of stored cache (sdf bundle)
 def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, spec_key):
     cache_path = cache_dir / f"{prefix}_{split_name}_{H}x{W}_cl{clamp}_{spec_key}.npy"
+    expected_shape = (int(airfoils_np.shape[0]), 1, spec.H, spec.W)
+
+    def _cache_looks_valid(arr) -> bool:
+        if tuple(arr.shape) != expected_shape:
+            return False
+        sample_ids = sorted(set([0, max(0, len(arr) // 2), max(0, len(arr) - 1)]))
+        nontrivial = 0
+        for idx in sample_ids:
+            sample = np.asarray(arr[idx], dtype=np.float32)
+            if not np.all(np.isfinite(sample)):
+                return False
+            if float(sample.max()) - float(sample.min()) > 1e-5:
+                nontrivial += 1
+        return nontrivial >= 1
+
     if cache_path.exists():
         sdf_np = np.load(cache_path, mmap_mode="r")
-        print(f"loaded {split_name} sdf: {sdf_np.shape}")
-    else:
+        if _cache_looks_valid(sdf_np):
+            print(f"loaded {split_name} sdf: {sdf_np.shape}")
+            return cache_path
+        print(f"rebuilding invalid {split_name} sdf cache: {cache_path}")
+        cache_path.unlink()
+
+    if not cache_path.exists():
         n_samples = int(airfoils_np.shape[0])
         sdf_np = np.lib.format.open_memmap(
             cache_path,
             mode="w+",
             dtype=np.float32,
-            shape=(n_samples, 1, spec.H, spec.W),
+            shape=expected_shape,
         )
         for start in range(0, n_samples, sdf_cache_chunk_size):
             end = min(start + sdf_cache_chunk_size, n_samples)
@@ -108,6 +128,8 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
             sdf_np.flush()
 
         sdf_np = np.load(cache_path, mmap_mode="r")
+        if not _cache_looks_valid(sdf_np):
+            raise RuntimeError(f"Created invalid SDF cache at {cache_path}")
     return cache_path
 
 
