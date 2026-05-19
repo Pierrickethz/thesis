@@ -53,7 +53,7 @@ STEP_DELTA_CLIP_ABS_MIN = 0.05  # never clamp below this, regardless of percenti
 # (optimizer already converged for that trajectory segment). These zero-delta pairs corrupt
 # the training signal because the model sees ~99% zero targets and learns to output a
 # fixed near-zero correction regardless of conditioning.
-ZERO_DELTA_FILTER_THRESHOLD = 1e-4
+ZERO_DELTA_FILTER_THRESHOLD = 1e-6
 
 # Hyperparameter constants used by prepare_data_a(). The actual training entry point is
 # run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
