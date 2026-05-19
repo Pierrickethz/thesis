@@ -143,12 +143,12 @@ SAVE_DIFFUSION_PLOTS = True
 SAVE_DIFFUSION_CHECKPOINT = True
 
 CONDITIONING_MODE = "no_alpha_anywhere"
-ALPHA_LOSS_WEIGHT = 0.5
+ALPHA_LOSS_WEIGHT = 0.1
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
 DELTA_RECON_LOSS_WEIGHT = 5.0
 DIRECTION_LOSS_WEIGHT = 5.0
-RUN_TAG = "direct_sdf_no_alpha_anywhere_mse_aw0p5_ap1e-05_T100_endx0p1_lr0p0005_ep300_r0"
+RUN_TAG = "direct_sdf_no_alpha_anywhere_mse_aw0p1_ap1e-05_dr5_dir5_T100_endx0p1_lr0p0005_ep300_r0"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -205,8 +205,8 @@ class AirfoilPairConditionSDFDataset(Dataset):
         x_init = torch.from_numpy(self.init_airfoils_np[idx].copy())
         x_target = torch.from_numpy(self.target_airfoils_np[idx].copy())
         c = torch.from_numpy(self.conditions_np[idx].copy())
-        init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32))
-        target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32))
+        init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32).copy())
+        target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32).copy())
         return x_init, x_target, c, init_sdf, target_sdf
 
 
