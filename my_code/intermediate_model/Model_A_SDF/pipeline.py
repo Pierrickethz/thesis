@@ -18,8 +18,6 @@ else:
     import model
 
 
-fractions = [100]
-
 repo_root = Path(__file__).resolve().parents[3]
 
 
@@ -38,13 +36,10 @@ data_dir_a = resolve_existing_dir(
 cache_dir_a = repo_root / "my_code" / "cache" / "Model_A_SDF"
 output_root_a = repo_root / "outputs" / "Model_A_SDF"
 
-force_train = True
-
+# Hyperparameter constants used by prepare_data_a(). The actual training entry point is
+# run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
+# here that aren't read by prepare_data_a(); they will silently diverge from run_pipeline.
 batch_size = 32
-epochs = 300
-epochs_a = 300
-t_a = 100
-lr = 4e-4
 H = 64
 W = 64
 T = 100
@@ -371,31 +366,5 @@ def prepare_data_a():
     }
 
 
-def main():
-    prepared_a = prepare_data_a()
-
-    for fraction in fractions:
-        print(f"\nRunning Model_A_SDF fraction {fraction}%")
-        model.DATA_DIR = str(data_dir_a)
-        model.CACHE_DIR = str(cache_dir_a)
-        model.TRAIN_FRACTION = fraction
-        model.OUTPUT_DIR = str(output_root_a / f"frac{fraction}")
-        model.CHECKPOINT_DIR = str(repo_root / "my_code" / "checkpoints" / "Model_A_SDF")
-        model.SEED = seed
-        model.BATCH_SIZE = batch_size
-        model.H = H
-        model.W = W
-        model.T = t_a
-        model.CLAMP = clamp
-        model.PAD_X_FRAC = pad_x_frac
-        model.PAD_Y_FRAC = pad_y_frac
-        model.FORCE_TRAIN = True
-        model.SAVE_TRAINING_PLOTS = False
-        model.SAVE_DIFFUSION_PLOTS = True
-        model.SAVE_DIFFUSION_CHECKPOINT = True
-        model.main(prepared_a)
-        print(f"Model_A_SDF output: {Path(model.OUTPUT_DIR)}")
-
-
-if __name__ == "__main__":
-    main()
+# Entry point lives in run_pipeline.py. This module only provides prepare_data_a()
+# and the data-building helpers above.

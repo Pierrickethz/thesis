@@ -80,12 +80,25 @@ class SpatialSampler_AoA_a_new:
         if debug and not debug_steps:
             debug_steps = {self.T - 1, max(0, self.T // 2), max(0, self.T // 5), 0}
 
-        x = self.noise_std_x * torch.randn_like(x0_cond)
-        alpha = (
-            self.noise_std_alpha * torch.randn(batch_size, 1, device=device)
-            if alpha_start is None
-            else alpha_start.clone()
-        )
+        # Match the training distribution at t=T-1: x_{T-1} contains a small residual signal
+        # term (sqrt(alpha_bar_{T-1}) * x_0) plus noise of std sqrt(1 - alpha_bar_{T-1}) * noise_std.
+        # Starting from `noise_std * randn` would over-estimate variance by ~sqrt(1/(1-alpha_bar)),
+        # which the model has never seen — small with this schedule, but unambiguously wrong.
+        t_last = torch.full((batch_size,), self.T - 1, device=device, dtype=torch.long)
+        alpha_bar_last_x = self.schedule_x.get(self.schedule_x.alpha_bars, t_last, x0_cond.shape)
+        x = torch.sqrt(1.0 - alpha_bar_last_x) * self.noise_std_x * torch.randn_like(x0_cond)
+
+        if alpha_start is None:
+            alpha_bar_last_a = self.schedule_alpha.get(
+                self.schedule_alpha.alpha_bars, t_last, (batch_size, 1)
+            )
+            alpha = (
+                torch.sqrt(1.0 - alpha_bar_last_a)
+                * self.noise_std_alpha
+                * torch.randn(batch_size, 1, device=device)
+            )
+        else:
+            alpha = alpha_start.clone()
 
         if debug:
             prefix = f"{debug_label} " if debug_label else ""

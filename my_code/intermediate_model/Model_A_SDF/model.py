@@ -143,12 +143,17 @@ SAVE_DIFFUSION_PLOTS = True
 SAVE_DIFFUSION_CHECKPOINT = True
 
 CONDITIONING_MODE = "no_alpha_anywhere"
-ALPHA_LOSS_WEIGHT = 0.1
+# With CONDITIONING_MODE = "no_alpha_anywhere" the U-Net sees alpha_in=0 and c[:,3]=0,
+# so the alpha_head can never recover alpha_noise from its inputs. Keeping alpha_loss
+# active under that mode just adds an untrainable noise term to the gradient. Set both
+# weights to 0 when alpha is fully suppressed; raise them again if you switch to a
+# conditioning mode that lets alpha information into the network.
+ALPHA_LOSS_WEIGHT = 0.0
 ALPHA_LOSS_TYPE = "mse"
-ALPHA_PENALTY_WEIGHT = 1e-5
+ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 5.0
 DIRECTION_LOSS_WEIGHT = 5.0
-RUN_TAG = "direct_sdf_no_alpha_anywhere_mse_aw0p1_ap1e-05_dr5_dir5_T100_endx0p1_lr0p0005_ep300_r0"
+RUN_TAG = "direct_sdf_no_alpha_anywhere_mse_aw0_ap0_dr5_dir5_T100_endx0p1_lr0p0005_ep300_r0"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -754,7 +759,7 @@ def main(prepared):
                 "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                 "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
                 "delta_clamp": DELTA_CLAMP,
-                "delta_normalization": "[0,1] with train-set global clip",
+                "delta_normalization": "[-1,1] with train-set global clip",
                 "sdf_normalization": "raw sdf in [-CLAMP, CLAMP]",
                 "delta_norm_stats_path": str(metrics_dir / "delta_norm_stats_direct_sdf.json"),
             },
