@@ -12,7 +12,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Subset, WeightedRandomSampler
 
 if __package__:
     from .components import SDF, sampler2D_a, unet2D_a
@@ -161,7 +161,7 @@ DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_zdfilter1e4_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_wsampler1to1_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -360,7 +360,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         "val_direction": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
-    checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
+    checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR) / RUN_TAG)
     latest_resume_path = checkpoint_root / "resume_checkpoint_latest.pt"
     best_resume_path = checkpoint_root / "resume_checkpoint_best_val.pt"
     best_val_total = float("inf")
@@ -755,18 +755,48 @@ def main(prepared):
         n_train_total = len(train_dataset)
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
-        train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
-        train_subset = Subset(train_dataset, train_idx)
+        train_idx_arr = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction]
+        train_subset = Subset(train_dataset, train_idx_arr.tolist())
 
-        loader_generator = torch.Generator()
-        loader_generator.manual_seed(SEED)
-        train_loader = DataLoader(
-            train_subset,
-            batch_size=BATCH_SIZE,
-            shuffle=True,
-            drop_last=len(train_subset) >= BATCH_SIZE,
-            generator=loader_generator,
-        )
+        pair_weights_all = prepared.get("pair_sample_weights_train")
+        num_samples_epoch = prepared.get("num_train_samples_per_epoch", n_train_fraction)
+        n_active_train = prepared.get("n_active_train", n_train_fraction)
+
+        if pair_weights_all is not None:
+            # Weighted sampler: active pairs dominate each epoch, near-zero pairs are drawn
+            # proportionally to ZERO_PAIR_SAMPLE_RATIO (set in pipeline.py).
+            subset_weights = torch.tensor(
+                pair_weights_all[train_idx_arr], dtype=torch.float32
+            )
+            num_samples_draw = min(num_samples_epoch, len(train_subset))
+            train_sampler = WeightedRandomSampler(
+                weights=subset_weights,
+                num_samples=num_samples_draw,
+                replacement=True,
+            )
+            train_loader = DataLoader(
+                train_subset,
+                batch_size=BATCH_SIZE,
+                sampler=train_sampler,
+                drop_last=num_samples_draw >= BATCH_SIZE,
+            )
+            print(
+                f"[train loader] WeightedRandomSampler: {n_train_fraction} pairs in pool, "
+                f"{num_samples_draw} drawn/epoch "
+                f"(≈{n_active_train} active + {num_samples_draw - n_active_train} near-zero), "
+                f"{num_samples_draw // BATCH_SIZE} batches/epoch"
+            )
+        else:
+            loader_generator = torch.Generator()
+            loader_generator.manual_seed(SEED)
+            train_loader = DataLoader(
+                train_subset,
+                batch_size=BATCH_SIZE,
+                shuffle=True,
+                drop_last=len(train_subset) >= BATCH_SIZE,
+                generator=loader_generator,
+            )
+
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
@@ -806,9 +836,6 @@ def main(prepared):
                 "val_alpha": [],
             }
             optimizer = None
-            if SAVE_DIFFUSION_CHECKPOINT and not checkpoint_path.exists():
-                torch.save(unet.state_dict(), checkpoint_path)
-                save_json(history, history_path)
         else:
             history, optimizer = train_ddm_config(unet, sampler, train_loader, val_loader, device)
             if SAVE_DIFFUSION_CHECKPOINT:

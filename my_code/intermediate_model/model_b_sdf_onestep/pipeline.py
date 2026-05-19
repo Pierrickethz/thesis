@@ -49,11 +49,15 @@ STEP_SIZE = 5
 STEP_DELTA_CLIP_PERCENTILE = 99.99
 STEP_DELTA_CLIP_ABS_MIN = 0.05  # never clamp below this, regardless of percentile result
 
-# Training pairs where |delta_sdf|.max < this are discarded: the airfoil hasn't moved
-# (optimizer already converged for that trajectory segment). These zero-delta pairs corrupt
-# the training signal because the model sees ~99% zero targets and learns to output a
-# fixed near-zero correction regardless of conditioning.
+# Pairs where |delta_sdf|.max < this threshold are considered "near-zero" (optimizer has
+# already converged for that segment). They are NOT discarded — instead a WeightedRandomSampler
+# down-samples them so that active pairs dominate each epoch while the model still sees some
+# "no change needed" signal from converged segments.
 ZERO_DELTA_FILTER_THRESHOLD = 1e-4
+
+# Ratio of near-zero to active pairs drawn per epoch.  1.0 = equal numbers; 0.5 = half as
+# many near-zero as active.  Actual epoch length = n_active * (1 + ZERO_PAIR_SAMPLE_RATIO).
+ZERO_PAIR_SAMPLE_RATIO = 1.0
 
 # Hyperparameter constants used by prepare_data_a(). The actual training entry point is
 # run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
@@ -503,32 +507,34 @@ def prepare_data_b_onestep():
         cache_dir_a, f"sdf_b_full_step{STEP_SIZE}", "test", airfoils_test_np, spec, spec_key
     )
 
-    # ---- Zero-delta pair filtering (train only) -------------------------------------
-    # Remove pairs where the SDF doesn't change between curr and next slice. These arise
-    # in trajectory segments where the optimizer has already converged, so curr_sdf ≈
-    # next_sdf. They make up the majority of pairs (~98% zero pixels) and teach the model
-    # to always predict near-zero regardless of conditioning.
+    # ---- Weighted sampler weights (train only) ---------------------------------------
+    # Instead of discarding near-zero pairs, we assign them a low sample weight so that
+    # the DataLoader's WeightedRandomSampler draws mostly active pairs each epoch while
+    # still showing some "no change needed" examples from converged trajectory segments.
+    # Active pairs: weight = 1.0.  Near-zero pairs: weight = n_active/n_zero * RATIO.
+    # This makes the expected active:zero draw ratio per epoch equal to 1:RATIO.
     _full_sdf_train = np.load(full_cache_train, mmap_mode="r")
     _curr_arr = np.asarray(_full_sdf_train[train_idx["pair_curr_idx_np"]], dtype=np.float32)
     _next_arr = np.asarray(_full_sdf_train[train_idx["pair_next_idx_np"]], dtype=np.float32)
     _delta_max = np.max(np.abs(_next_arr - _curr_arr), axis=(1, 2, 3))
     del _curr_arr, _next_arr
     _active = _delta_max > ZERO_DELTA_FILTER_THRESHOLD
-    n_before = int(len(_active))
-    n_after = int(_active.sum())
+    n_active = int(_active.sum())
+    n_total = int(len(_active))
+    n_zero = n_total - n_active
+    zero_weight = float(n_active) / max(n_zero, 1) * ZERO_PAIR_SAMPLE_RATIO
+    pair_sample_weights_train = np.where(_active, 1.0, zero_weight).astype(np.float32)
+    num_train_samples_per_epoch = int(n_active * (1 + ZERO_PAIR_SAMPLE_RATIO))
     print(
-        f"[train zero-delta filter] {n_before} -> {n_after} pairs "
-        f"({n_before - n_after} removed = {(n_before - n_after) / max(n_before, 1) * 100:.1f}%, "
-        f"threshold={ZERO_DELTA_FILTER_THRESHOLD:.1e})"
+        f"[train weighted sampler] {n_total} total pairs: {n_active} active "
+        f"(|Δ|>{ZERO_DELTA_FILTER_THRESHOLD:.0e}), {n_zero} near-zero. "
+        f"zero_weight={zero_weight:.4f}, samples/epoch={num_train_samples_per_epoch} "
+        f"(≈{n_active} active + {int(n_active * ZERO_PAIR_SAMPLE_RATIO)} near-zero per epoch)"
     )
-    for _key in ["pair_curr_idx_np", "pair_next_idx_np", "pair_conditions_np",
-                 "pair_case_nums_np", "pair_slice_curr_np", "pair_slice_next_np"]:
-        train_idx[_key] = train_idx[_key][_active]
-    train_idx["num_pairs"] = n_after
-    # Re-derive condition arrays from the filtered pairs (norm stats kept from pre-filter
-    # so normalization is stable and comparable across runs).
-    c_train_raw_np = train_idx["pair_conditions_np"]
-    c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)
+    # Delta norm stats and DELTA_CLAMP computed from active pairs only so that near-zero
+    # pairs do not drive the clip threshold toward zero.
+    _active_curr = train_idx["pair_curr_idx_np"][_active]
+    _active_next = train_idx["pair_next_idx_np"][_active]
     # ---------------------------------------------------------------------------------
 
     # ---- Data-pipeline sanity checks ------------------------------------------------
@@ -582,7 +588,7 @@ def prepare_data_b_onestep():
     # ----------------------------------------------------------------------------------
 
     delta_norm_stats = compute_step_delta_norm_stats(
-        full_cache_train, train_idx["pair_curr_idx_np"], train_idx["pair_next_idx_np"], clamp
+        full_cache_train, _active_curr, _active_next, clamp
     )
 
     return {
@@ -629,6 +635,10 @@ def prepare_data_b_onestep():
             "val": val_idx["num_pairs"],
             "test": test_idx["num_pairs"],
         },
+        # Weighted sampler: per-pair sampling weights (train only) and expected epoch size.
+        "pair_sample_weights_train": pair_sample_weights_train,
+        "num_train_samples_per_epoch": num_train_samples_per_epoch,
+        "n_active_train": n_active,
     }
 
 
