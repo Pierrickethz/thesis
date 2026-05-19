@@ -49,6 +49,12 @@ STEP_SIZE = 5
 STEP_DELTA_CLIP_PERCENTILE = 99.99
 STEP_DELTA_CLIP_ABS_MIN = 0.05  # never clamp below this, regardless of percentile result
 
+# Training pairs where |delta_sdf|.max < this are discarded: the airfoil hasn't moved
+# (optimizer already converged for that trajectory segment). These zero-delta pairs corrupt
+# the training signal because the model sees ~99% zero targets and learns to output a
+# fixed near-zero correction regardless of conditioning.
+ZERO_DELTA_FILTER_THRESHOLD = 1e-4
+
 # Hyperparameter constants used by prepare_data_a(). The actual training entry point is
 # run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
 # here that aren't read by prepare_data_a(); they will silently diverge from run_pipeline.
@@ -496,6 +502,34 @@ def prepare_data_b_onestep():
     full_cache_test = load_or_create_sdf_cache(
         cache_dir_a, f"sdf_b_full_step{STEP_SIZE}", "test", airfoils_test_np, spec, spec_key
     )
+
+    # ---- Zero-delta pair filtering (train only) -------------------------------------
+    # Remove pairs where the SDF doesn't change between curr and next slice. These arise
+    # in trajectory segments where the optimizer has already converged, so curr_sdf ≈
+    # next_sdf. They make up the majority of pairs (~98% zero pixels) and teach the model
+    # to always predict near-zero regardless of conditioning.
+    _full_sdf_train = np.load(full_cache_train, mmap_mode="r")
+    _curr_arr = np.asarray(_full_sdf_train[train_idx["pair_curr_idx_np"]], dtype=np.float32)
+    _next_arr = np.asarray(_full_sdf_train[train_idx["pair_next_idx_np"]], dtype=np.float32)
+    _delta_max = np.max(np.abs(_next_arr - _curr_arr), axis=(1, 2, 3))
+    del _curr_arr, _next_arr
+    _active = _delta_max > ZERO_DELTA_FILTER_THRESHOLD
+    n_before = int(len(_active))
+    n_after = int(_active.sum())
+    print(
+        f"[train zero-delta filter] {n_before} -> {n_after} pairs "
+        f"({n_before - n_after} removed = {(n_before - n_after) / max(n_before, 1) * 100:.1f}%, "
+        f"threshold={ZERO_DELTA_FILTER_THRESHOLD:.1e})"
+    )
+    for _key in ["pair_curr_idx_np", "pair_next_idx_np", "pair_conditions_np",
+                 "pair_case_nums_np", "pair_slice_curr_np", "pair_slice_next_np"]:
+        train_idx[_key] = train_idx[_key][_active]
+    train_idx["num_pairs"] = n_after
+    # Re-derive condition arrays from the filtered pairs (norm stats kept from pre-filter
+    # so normalization is stable and comparable across runs).
+    c_train_raw_np = train_idx["pair_conditions_np"]
+    c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)
+    # ---------------------------------------------------------------------------------
 
     # ---- Data-pipeline sanity checks ------------------------------------------------
     def _sanity_check_step_pairs(split_name: str, pairs: dict, full_cache: Path, airfoils_np: np.ndarray):
