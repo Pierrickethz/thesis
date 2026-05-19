@@ -157,6 +157,10 @@ ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
 DIRECTION_LOSS_WEIGHT = 1.0
+DELTA_WEIGHT_LAMBDA = 2.0
+DELTA_WEIGHT_MAX = 10.0
+AIRFOIL_BAND_EPS = 0.02
+AIRFOIL_BAND_WEIGHT = 2.0
 RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
@@ -316,6 +320,32 @@ def cosine_direction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Ten
     return torch.mean(1.0 - cosine)
 
 
+def build_delta_weight_map(current_sdf_raw: torch.Tensor, delta_true_raw: torch.Tensor) -> torch.Tensor:
+    """Emphasize rare active delta pixels and the band around the current airfoil.
+
+    Most delta pixels are ~0, so a plain global MSE is dominated by background and
+    encourages conservative near-zero predictions. The weight map combines:
+    1. magnitude weighting from |delta_true|
+    2. an additional boost near the current airfoil zero-level band
+    """
+    abs_delta = torch.abs(delta_true_raw)
+    mean_abs = abs_delta.mean(dim=(1, 2, 3), keepdim=True).clamp_min(1e-8)
+    scale = abs_delta / mean_abs
+    airfoil_band = (torch.abs(current_sdf_raw) < AIRFOIL_BAND_EPS).float()
+    weights = 1.0 + DELTA_WEIGHT_LAMBDA * scale + AIRFOIL_BAND_WEIGHT * airfoil_band
+    return torch.clamp(weights, 1.0, DELTA_WEIGHT_MAX)
+
+
+def weighted_delta_recon_loss(
+    delta_pred_raw: torch.Tensor,
+    delta_true_raw: torch.Tensor,
+    current_sdf_raw: torch.Tensor,
+) -> torch.Tensor:
+    weights = build_delta_weight_map(current_sdf_raw, delta_true_raw)
+    sq_err = (delta_pred_raw - delta_true_raw) ** 2
+    return (sq_err * weights).mean()
+
+
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
@@ -370,10 +400,12 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             loss_x = F.mse_loss(x0_pred, x_0)
             x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
-            loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+            delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
+            delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
+            loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
             loss_direction = cosine_direction_loss(
-                denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
-                denormalize_delta01(x_0, DELTA_CLAMP),
+                delta_pred_raw,
+                delta_true_raw,
             )
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
@@ -430,10 +462,12 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 loss_x = F.mse_loss(x0_pred, x_0)
                 x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
-                loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+                delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
+                delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
+                loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
                 loss_direction = cosine_direction_loss(
-                    denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
-                    denormalize_delta01(x_0, DELTA_CLAMP),
+                    delta_pred_raw,
+                    delta_true_raw,
                 )
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
@@ -469,6 +503,10 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
                 "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                 "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                "delta_weight_lambda": DELTA_WEIGHT_LAMBDA,
+                "delta_weight_max": DELTA_WEIGHT_MAX,
+                "airfoil_band_eps": AIRFOIL_BAND_EPS,
+                "airfoil_band_weight": AIRFOIL_BAND_WEIGHT,
                 "T": T,
                 "end_x": A_NEW_END_X,
                 "lr": LR,
@@ -685,6 +723,10 @@ def main(prepared):
                             "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
                             "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                             "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                            "delta_weight_lambda": DELTA_WEIGHT_LAMBDA,
+                            "delta_weight_max": DELTA_WEIGHT_MAX,
+                            "airfoil_band_eps": AIRFOIL_BAND_EPS,
+                            "airfoil_band_weight": AIRFOIL_BAND_WEIGHT,
                             "T": T,
                             "end_x": A_NEW_END_X,
                             "lr": LR,
@@ -852,6 +894,10 @@ def main(prepared):
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
                 "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                 "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                "delta_weight_lambda": DELTA_WEIGHT_LAMBDA,
+                "delta_weight_max": DELTA_WEIGHT_MAX,
+                "airfoil_band_eps": AIRFOIL_BAND_EPS,
+                "airfoil_band_weight": AIRFOIL_BAND_WEIGHT,
                 "delta_clamp": DELTA_CLAMP,
                 "delta_normalization": "[-1,1] with train-set global clip",
                 "sdf_normalization": "raw sdf in [-CLAMP, CLAMP]",
@@ -868,6 +914,10 @@ def main(prepared):
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
                 "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                 "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                "delta_weight_lambda": DELTA_WEIGHT_LAMBDA,
+                "delta_weight_max": DELTA_WEIGHT_MAX,
+                "airfoil_band_eps": AIRFOIL_BAND_EPS,
+                "airfoil_band_weight": AIRFOIL_BAND_WEIGHT,
                 "T": T,
                 "end_x": A_NEW_END_X,
                 "noise_std_x": A_NEW_NOISE_STD_X,
