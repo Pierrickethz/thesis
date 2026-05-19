@@ -17,6 +17,8 @@ from torch.utils.data import DataLoader, Dataset, Subset
 if __package__:
     from .components import SDF, sampler2D_a, unet2D_a
     from .metrics import evaluate_block_a, test_evaluation
+    from .build_metric_summary import write_summary as write_metric_summary
+    from .diagnose_conditioning_response import run_conditioning_response_diagnostic
     from .plotting.plotting_a import (
         plot_forward_diffusion_a,
         plot_reverse_diffusion_a,
@@ -31,6 +33,8 @@ else:
         sys.path.insert(0, str(_THIS_DIR))
     from components import SDF, sampler2D_a, unet2D_a
     from metrics import evaluate_block_a, test_evaluation
+    from build_metric_summary import write_summary as write_metric_summary
+    from diagnose_conditioning_response import run_conditioning_response_diagnostic
     from plotting.plotting_a import (
         plot_forward_diffusion_a,
         plot_reverse_diffusion_a,
@@ -794,6 +798,25 @@ def main(prepared):
             },
             output_dir / "ddm_run_config.json",
         )
+
+        try:
+            run_conditioning_response_diagnostic(
+                unet=unet,
+                sampler=sampler,
+                test_loader=test_loader,
+                device=device,
+                output_dir=Path(output_dir),
+                n_samples=8,
+                seed=SEED,
+            )
+        except Exception as exc:
+            print(f"WARNING: failed to run conditioning response diagnostic: {exc}")
+
+        try:
+            summary_path = write_metric_summary(Path(output_dir))
+            print(f"Wrote metric summary: {summary_path}")
+        except Exception as exc:
+            print(f"WARNING: failed to write metric summary: {exc}")
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr
