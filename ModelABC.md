@@ -4957,3 +4957,233 @@ This also strengthens the motivation for:
 - manifold-stabilized rollout variants
 - SDF-based comparisons
 - and ultimately Model C as a decomposition of the full mixed optimizer step
+
+#### 18.101 Current `Model_A_SDF` Baseline
+
+To obtain a cleaner comparison with topology optimization, a direct-SDF baseline was built under `Model_A_SDF`.
+
+This version does **not** use an autoencoder.
+Instead it works directly on a `64 x 64` signed-distance-field grid.
+
+Its current role is deliberately narrow:
+
+- it is **not** yet a trajectory rollout model
+- it is a feasibility test for learning an SDF update field
+- it predicts the **full initial-to-final delta**
+
+So the present task is:
+
+- input: raw initial SDF `x_init`
+- condition: fixed `c_initial`
+- target: `delta_sdf = x_final - x_init`
+
+This was chosen to isolate one scientific question first:
+
+- can a diffusion model learn a meaningful SDF update field at all before true step-wise rollout is introduced?
+
+#### 18.102 Current Normalization and Conditioning
+
+The present `Model_A_SDF` setup uses the following design choices:
+
+- only `delta_sdf` is normalized
+- `x_init` remains in raw SDF space
+- normalization maps `delta_sdf` to `[0, 1]`
+- the delta clip is no longer hardcoded
+- instead it is computed globally from the **train-set delta distribution**
+
+This is important because earlier versions mixed together:
+
+- fixed hand-chosen clamping
+- plot scaling
+- and actual model normalization
+
+The present version now keeps those roles separate.
+
+Also, conditions are now consistently taken from the **initial row of each case**:
+
+- `Mach`
+- `Reynolds`
+- `Cl_target`
+- `Area_target`
+
+So the SDF baseline now matches the current thesis assumption that the case definition remains fixed along a trajectory.
+
+#### 18.103 Forward/Reverse Debugging Was Made Teacher-Forced and Consistent
+
+An important debugging mistake in earlier SDF plots was that forward and reverse were not directly comparable.
+
+That has now been fixed.
+
+The current debug chain does:
+
+1. take the true `delta_sdf`
+2. add forward diffusion noise at timestep `t`
+3. start reverse denoising **from that noisy true delta**
+4. compose the denoised delta back with `x_init`
+
+So the present chain plots test:
+
+- whether the model can actually denoise a corrupted true step
+
+and no longer mix this up with:
+
+- unconditional generation from fresh random noise
+
+The chain plot now also shows three levels per column:
+
+- the delta field
+- the composed SDF `x_init + delta`
+- the resulting extracted XY contour
+
+This turned out to be very helpful because a noisy delta field can still yield a visually reasonable contour once it is added back to the initial SDF.
+
+#### 18.104 Current `Model_A_SDF` Diagnostics
+
+Several debugging signals were added to `Model_A_SDF`.
+
+The current outputs now track:
+
+- distance from generated final SDF to initial SDF
+- distance from generated final SDF to target SDF
+- predicted delta norm
+- true delta norm
+- predicted-vs-true delta ratio
+- per-sample `delta_mse`
+- per-sample `delta_cosine`
+- aggregate `delta_mse`
+- aggregate mean `delta_cosine`
+
+In addition, the training loss now no longer optimizes only the DDPM noise loss.
+
+A direct delta reconstruction loss was added:
+
+- reconstruct normalized `delta_sdf` from noisy input plus predicted noise
+- compare reconstructed delta directly against the true normalized delta
+
+So the current training objective is no longer:
+
+- only “predict the diffusion noise”
+
+but now also:
+
+- “reconstruct the correct update field itself”
+
+This matters because the previous hypothesis was that pure noise prediction may not be enough to learn the correct optimizer-update structure.
+
+#### 18.105 Important Current Result: The Delta Is Not Too Small
+
+One of the main recent questions was whether the generated update stayed too close to the initial design simply because the predicted delta magnitude was too small.
+
+The latest diagnostics suggest that this is **not** the main problem.
+
+Instead, the current evidence indicates:
+
+- the predicted delta norm is often **larger** than the true delta norm
+- yet the generated final SDF is still often closer to the initial state than to the target state
+
+This is a very important distinction.
+
+It means the dominant failure mode is likely **not**:
+
+- “the model predicts too little change”
+
+but rather:
+
+- “the model predicts a change of the wrong structure or wrong direction”
+
+So the current interpretation is:
+
+- amplitude alone is not the bottleneck
+- directional correctness of the delta field is the more likely issue
+
+This is exactly why `delta_mse` and `delta_cosine` were added as explicit diagnostics.
+
+#### 18.106 Why the Composed SDF Can Still Look Similar Even When the Delta Field Is Noisy
+
+The new three-row SDF chain plot revealed another important insight.
+
+Even when the top-row delta field becomes strongly noisy at high timestep `t`, the composed SDF:
+
+- `x_init + delta`
+
+can still remain visually quite similar to the initial SDF.
+
+This happens because:
+
+- the initial SDF is a strong smooth base field
+- the delta is a correction field added on top
+- the zero-level contour is much less sensitive than the full pixel-wise field
+
+So the apparent contradiction:
+
+- “the delta looks very noisy”
+- “but the airfoil still looks reasonable”
+
+is not actually inconsistent.
+
+It reflects the difference between:
+
+- pixel-wise field corruption
+- and contour-level geometric robustness
+
+This was one reason why adding the intermediate composed-SDF row was necessary.
+
+#### 18.107 Current Role of `model_b_sdf_onestep`
+
+A new folder `model_b_sdf_onestep` was created as the next staged SDF model.
+
+This is intended to be the fair SDF counterpart to the current Bézier one-step `Model B`.
+
+Its task is no longer initial-to-final only.
+
+Instead it uses trajectory step pairs:
+
+- `x_t`
+- `x_{t+5}`
+- `delta_t = x_{t+5} - x_t`
+
+with:
+
+- fixed `c_initial` for the whole case
+
+So the model learns:
+
+- `(x_t, c_initial) -> delta_t`
+
+This is the first true SDF version of the intended Model B formulation.
+
+It is still deliberately restricted to:
+
+- teacher-forced one-step prediction
+
+and does **not yet** perform full autoregressive rollout.
+
+That was a deliberate choice so that three questions can be separated:
+
+1. is initial-to-final SDF-delta learning feasible?
+2. is a local one-step SDF optimizer update learnable?
+3. only after that: is SDF rollout stable?
+
+#### 18.108 Updated SDF-to-Model-B Roadmap
+
+The current staged roadmap is now:
+
+1. stabilize `Model_A_SDF` as a direct initial-to-final delta-SDF diffusion baseline
+2. evaluate `model_b_sdf_onestep` on true local step pairs `x_t -> x_{t+5}`
+3. only if the one-step SDF model behaves sensibly, build `model_b_sdf_rollout`
+
+This is now the cleanest path toward the central comparison:
+
+- `Bezier latent + learned optimizer step`
+versus
+- `direct SDF field + learned optimizer step`
+
+The point is no longer just to “make SDF work somehow”.
+
+The point is to determine whether the stronger spatial locality of SDF updates makes optimizer-step prediction:
+
+- more learnable
+- more directional
+- and more rollout-stable
+
+than the corresponding Bézier-latent formulation.
