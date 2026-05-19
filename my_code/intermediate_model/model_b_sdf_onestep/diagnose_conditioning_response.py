@@ -97,29 +97,61 @@ def run_conditioning_response_diagnostic(
 
     unet.eval()
 
-    # Collect first `n_samples` test samples.
-    collected_c, collected_init, collected_target = [], [], []
-    total = 0
+    # Collect test samples — for Model B onestep every pair from the same case shares the
+    # SAME initial-condition vector, so reading the first N rows of test_loader would give
+    # a degenerate diagnostic where `c_shuf == c_true` bit-identically (all c's equal).
+    # Instead, walk the loader, keep one sample per *distinct c row*, until we have
+    # n_samples diverse conditioning vectors.
+    collected_c_dedup: list[torch.Tensor] = []
+    collected_init_dedup: list[torch.Tensor] = []
+    collected_target_dedup: list[torch.Tensor] = []
+    seen_c_keys: set[tuple] = set()
     for _, _, c_batch, init_sdf_batch, target_sdf_batch in test_loader:
-        collected_c.append(c_batch)
-        collected_init.append(init_sdf_batch)
-        collected_target.append(target_sdf_batch)
-        total += int(c_batch.shape[0])
-        if total >= n_samples:
+        for i in range(c_batch.shape[0]):
+            c_row = c_batch[i].detach().cpu().numpy()
+            key = tuple(np.round(c_row.astype(np.float64), 6).tolist())
+            if key in seen_c_keys:
+                continue
+            seen_c_keys.add(key)
+            collected_c_dedup.append(c_batch[i : i + 1])
+            collected_init_dedup.append(init_sdf_batch[i : i + 1])
+            collected_target_dedup.append(target_sdf_batch[i : i + 1])
+            if len(collected_c_dedup) >= n_samples:
+                break
+        if len(collected_c_dedup) >= n_samples:
             break
-    if total == 0:
+
+    if not collected_c_dedup:
         raise RuntimeError("test_loader produced no batches; cannot run conditioning response diagnostic.")
-    n_used = min(n_samples, total)
-    c_all = torch.cat(collected_c, dim=0)[:n_used].to(device).float()
-    init_all = torch.cat(collected_init, dim=0)[:n_used].to(device).float()
-    target_all = torch.cat(collected_target, dim=0)[:n_used].to(device).float()
+
+    n_used = len(collected_c_dedup)
+    if n_used < 2:
+        print(
+            f"  WARNING: only {n_used} distinct c row(s) found in the test loader — "
+            f"`c_shuf == c_true` will be degenerate. Verdict will be unreliable."
+        )
+
+    c_all = torch.cat(collected_c_dedup, dim=0).to(device).float()
+    init_all = torch.cat(collected_init_dedup, dim=0).to(device).float()
+    target_all = torch.cat(collected_target_dedup, dim=0).to(device).float()
+
+    # Print the c diversity so the user can see whether the diagnostic is meaningful.
+    c_np_dbg = c_all.detach().cpu().numpy()
+    print(
+        f"  conditioning-response c diversity: n_used={n_used}, "
+        f"per-channel std across batch = {[float(s) for s in np.std(c_np_dbg, axis=0)]}"
+    )
 
     c_true = c_all
     c_zero = torch.zeros_like(c_all)
     c_shuf = torch.roll(c_all, shifts=1, dims=0)
-    # Avoid the rare case n_used == 1 where shuffled == true.
+    # Avoid the degenerate case n_used == 1.
     if n_used == 1:
         c_shuf = c_zero.clone()
+    # Final guard: if rolling happened to produce identical rows (e.g. n_used==2 and the
+    # two rows are equal) emit a clear warning.
+    if torch.allclose(c_shuf, c_true):
+        print("  WARNING: c_shuf is bit-identical to c_true after roll — diagnostic is degenerate.")
 
     out_true = _seeded_sample(unet, sampler, init_all, c_true, device, seed)
     out_zero = _seeded_sample(unet, sampler, init_all, c_zero, device, seed)

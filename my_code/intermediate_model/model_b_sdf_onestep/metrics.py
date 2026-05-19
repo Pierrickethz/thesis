@@ -381,6 +381,28 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     }
 
     if diagnostic_rows:
+        # Quick aggregate health-check across the per-sample rows. If `pred_over_true_ratio`
+        # is near 0 or `closer_to_init_count` == n_rows, the model produced trivial output.
+        n_rows = len(rows)
+        pred_norms = np.array([r["delta_pred_norm"] for r in rows], dtype=np.float64)
+        true_norms = np.array([r["delta_true_norm"] for r in rows], dtype=np.float64)
+        ratio = pred_norms / np.maximum(true_norms, 1e-12)
+        closer_init_count = int(sum(bool(r.get("gen_stays_closer_to_init_in_sdf", False)) for r in rows))
+        print(
+            "\nModel_B_SDF_onestep aggregate diagnostic (across "
+            f"{n_rows} test pairs): "
+            f"mean(delta_pred/delta_true)={float(ratio.mean()):.4f}, "
+            f"median={float(np.median(ratio)):.4f}, "
+            f"closer_to_init={closer_init_count}/{n_rows} "
+            f"({closer_init_count / max(n_rows,1) * 100:.1f}%)."
+        )
+        if float(ratio.mean()) < 0.2:
+            print(
+                "  ⚠ The mean predicted-to-true magnitude ratio is below 20%. The model is "
+                "predicting essentially zero everywhere — most likely a DELTA_CLAMP / loss "
+                "weighting / parameterization issue rather than a learning issue."
+            )
+
         print("\nModel A SDF diagnostics (first generated samples):")
         for row in diagnostic_rows:
             print(

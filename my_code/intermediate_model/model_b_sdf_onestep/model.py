@@ -435,6 +435,52 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         history["train_delta_recon"].append(train_delta_recon / n_train)
         history["train_direction"].append(train_direction / n_train)
 
+        # ---- Periodic training-loop diagnostic (every 50 epochs, plus epoch 1) ----
+        # Pull one train batch and report tensor statistics: are x_0 and x0_pred non-trivial?
+        # If x0_pred RMS goes to ~0 the model has collapsed to "predict nothing".
+        if epoch == 1 or epoch % 50 == 0 or epoch == EPOCHS:
+            wrapper_unet.eval()
+            with torch.no_grad():
+                for _, _, c_dbg, init_dbg, target_dbg in train_loader:
+                    c_dbg = c_dbg.to(device).float()
+                    init_dbg = init_dbg.to(device).float()
+                    target_dbg = target_dbg.to(device).float()
+                    x0_cond_dbg = init_dbg
+                    x_0_dbg = normalize_delta01(
+                        clamp_delta_tensor(target_dbg - init_dbg), DELTA_CLAMP
+                    )
+                    bs_dbg = c_dbg.shape[0]
+                    t_mid = torch.full((bs_dbg,), T // 2, device=device, dtype=torch.long)
+                    x_noisy_dbg, _ = sampler.schedule_x.forward_diffusion_sample(x_0_dbg, t_mid)
+                    alpha_dbg = c_dbg[:, 3:4]
+                    x0_pred_dbg, _ = wrapper_unet(x_noisy_dbg, alpha_dbg, c_dbg, x0_cond_dbg, t_mid)
+                    abs_x0 = x_0_dbg.abs()
+                    abs_pred = x0_pred_dbg.abs()
+                    band_mask = abs_x0 > 0.05
+                    n_band = int(band_mask.sum().item())
+                    print(
+                        f"\n  [epoch {epoch}] train-batch diagnostic (t=T/2):"
+                        f" x_0 RMS={float((x_0_dbg ** 2).mean().sqrt()):.4e},"
+                        f" min/max=({float(x_0_dbg.min()):.4f}/{float(x_0_dbg.max()):.4f}),"
+                        f" frac(|x_0|>0.05)={float(band_mask.float().mean()):.4f}"
+                    )
+                    print(
+                        f"    x0_pred RMS={float((x0_pred_dbg ** 2).mean().sqrt()):.4e},"
+                        f" min/max=({float(x0_pred_dbg.min()):.4f}/{float(x0_pred_dbg.max()):.4f}),"
+                        f" pred/target RMS ratio={float((x0_pred_dbg ** 2).mean().sqrt() / max(float((x_0_dbg ** 2).mean().sqrt()), 1e-12)):.4f}"
+                    )
+                    if n_band > 0:
+                        pred_band_rms = float((x0_pred_dbg[band_mask] ** 2).mean().sqrt())
+                        true_band_rms = float((x_0_dbg[band_mask] ** 2).mean().sqrt())
+                        print(
+                            f"    band-only (|x_0|>0.05, n={n_band}):"
+                            f" x_0 RMS={true_band_rms:.4f}, x0_pred RMS={pred_band_rms:.4f},"
+                            f" ratio={pred_band_rms / max(true_band_rms, 1e-12):.4f}"
+                        )
+                    break  # single batch only
+            wrapper_unet.train()
+        # --------------------------------------------------------------------------
+
         wrapper_unet.eval()
         val_total = 0.0
         val_x = 0.0
@@ -649,6 +695,29 @@ def main(prepared):
             cache_init_test, cache_target_test,
         )
 
+        # ---- Dataset-level sanity check ---------------------------------------
+        # Pull a few samples from train and confirm they look like real (curr, next) pairs
+        # rather than e.g. (curr, curr) duplicates.
+        print("Model_B_SDF_onestep dataset sanity (first 3 train samples after Subset):")
+        for sample_pos in range(min(3, len(train_dataset))):
+            _, _, c_dbg, curr_sdf_dbg, next_sdf_dbg = train_dataset[sample_pos]
+            curr_np = curr_sdf_dbg.detach().cpu().numpy()
+            next_np = next_sdf_dbg.detach().cpu().numpy()
+            d = next_np - curr_np
+            print(
+                f"  ds[{sample_pos}]: curr_sdf min/max=({float(curr_np.min()):.4f}/{float(curr_np.max()):.4f}) "
+                f"next_sdf min/max=({float(next_np.min()):.4f}/{float(next_np.max()):.4f}) "
+                f"|Δ|.max={float(np.max(np.abs(d))):.4e} |Δ|.mean={float(np.mean(np.abs(d))):.4e} "
+                f"frac(|Δ|>1e-6)={float(np.mean(np.abs(d) > 1e-6)):.4f}  "
+                f"c[z-scored]={[float(x) for x in c_dbg.detach().cpu().numpy()]}"
+            )
+        if step_size is not None:
+            print(
+                f"  step_size={step_size}, DELTA_CLAMP={DELTA_CLAMP:.4e}, "
+                f"i.e. true Δ is clipped to ±{DELTA_CLAMP:.4e} before normalization to [-1, 1]."
+            )
+        # ----------------------------------------------------------------------
+
         n_train_total = len(train_dataset)
         n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
         n_train_fraction = max(1, min(n_train_total, n_train_fraction))
@@ -792,6 +861,54 @@ def main(prepared):
             target_sdf_test_for_plot = _load_pair_aligned(full_cache_test, pair_next_idx_test, cache_target_test)
             init_sdf_train_for_plot = _load_pair_aligned(full_cache_train, pair_curr_idx_train, cache_init_train)
             target_sdf_train_for_plot = _load_pair_aligned(full_cache_train, pair_next_idx_train, cache_target_train)
+
+            # ---- Plot-array sanity check -----------------------------------------
+            # The pair-aligned arrays must match the same pair ordering as c_<split>_np,
+            # the per-pair airfoils, and the curr/next idx arrays. We verify by spot-
+            # checking that the SDF at position FORWARD_PLOT_IDX in init_sdf_*_for_plot
+            # actually equals full_sdf[pair_curr_idx[FORWARD_PLOT_IDX]] for each split.
+            def _check_plot_alignment(split: str, full_cache, pair_curr, pair_next, init_arr, target_arr):
+                if full_cache is None or pair_curr is None:
+                    return
+                full = np.load(full_cache, mmap_mode="r")
+                n_pairs = int(len(pair_curr))
+                if n_pairs == 0:
+                    print(f"  [{split} plot align] WARNING: no pairs.")
+                    return
+                idx = min(FORWARD_PLOT_IDX, n_pairs - 1)
+                ref_curr = np.asarray(full[int(pair_curr[idx])], dtype=np.float32)
+                ref_next = np.asarray(full[int(pair_next[idx])], dtype=np.float32)
+                plot_curr = np.asarray(init_arr[idx], dtype=np.float32)
+                plot_next = np.asarray(target_arr[idx], dtype=np.float32)
+                curr_err = float(np.max(np.abs(ref_curr - plot_curr)))
+                next_err = float(np.max(np.abs(ref_next - plot_next)))
+                same_slice = bool(np.array_equal(plot_curr, plot_next))
+                print(
+                    f"  [{split} plot align] idx={idx} curr_err={curr_err:.4e}, "
+                    f"next_err={next_err:.4e}, curr==next? {same_slice}, "
+                    f"|Δ|.max={float(np.max(np.abs(plot_next - plot_curr))):.4e}"
+                )
+                if curr_err > 1e-6 or next_err > 1e-6:
+                    print(f"    !! plot array at idx={idx} disagrees with the full cache via pair_idx.")
+                if same_slice:
+                    print(
+                        f"    !! curr_sdf == next_sdf for pair idx={idx} — pair builder produced "
+                        "a degenerate pair (no step happened)."
+                    )
+
+            _check_plot_alignment(
+                "train", full_cache_train, pair_curr_idx_train, pair_next_idx_train,
+                init_sdf_train_for_plot, target_sdf_train_for_plot,
+            )
+            _check_plot_alignment(
+                "val", full_cache_val, pair_curr_idx_val, pair_next_idx_val,
+                init_sdf_val_for_plot, target_sdf_val_for_plot,
+            )
+            _check_plot_alignment(
+                "test", full_cache_test, pair_curr_idx_test, pair_next_idx_test,
+                init_sdf_test_for_plot, target_sdf_test_for_plot,
+            )
+            # ----------------------------------------------------------------------
 
             plot_forward_diffusion_a(
                 init_sdf_val=init_sdf_val_for_plot,

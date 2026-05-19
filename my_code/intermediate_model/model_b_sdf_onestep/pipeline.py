@@ -40,6 +40,15 @@ output_root_a = repo_root / "outputs" / "Model_B_SDF_onestep"
 # slices instead of the full init→final delta. Set to 5 per the thesis spec.
 STEP_SIZE = 5
 
+# DELTA_CLAMP is computed from the percentile of |delta|. For Model B the step-delta is
+# extremely sparse: ~99 % of pixels are exactly 0 (both `curr` and `next` saturate at
+# ±CLAMP far from the airfoil) and the remaining ~1 % carry the actual signal up to ~CLAMP.
+# A 99.5-percentile clip (the Model A default) lands at ~3e-3, which throws away ~97 % of
+# the magnitude information in the band pixels. Use a much higher percentile here and an
+# absolute floor.
+STEP_DELTA_CLIP_PERCENTILE = 99.99
+STEP_DELTA_CLIP_ABS_MIN = 0.05  # never clamp below this, regardless of percentile result
+
 # Hyperparameter constants used by prepare_data_a(). The actual training entry point is
 # run_pipeline.py — it overrides model.* attributes directly. Do NOT add hyperparameters
 # here that aren't read by prepare_data_a(); they will silently diverge from run_pipeline.
@@ -399,12 +408,49 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
 
 
 def compute_step_delta_norm_stats(full_cache_path: Path, curr_idx: np.ndarray, next_idx: np.ndarray, clamp_value: float) -> dict:
-    """Compute the (next - curr) delta statistics from a full SDF cache + pair indices."""
+    """Compute the (next - curr) delta statistics from a full SDF cache + pair indices.
+
+    Uses STEP_DELTA_CLIP_PERCENTILE (99.99 by default) and an absolute floor
+    STEP_DELTA_CLIP_ABS_MIN to avoid the sparse-delta failure mode where a 99.5-percentile
+    clip lands at numerical noise and throws away the actual band signal.
+    """
     full_sdf = np.load(full_cache_path, mmap_mode="r")
     curr = np.asarray(full_sdf[curr_idx], dtype=np.float32)
     next_ = np.asarray(full_sdf[next_idx], dtype=np.float32)
     delta = next_ - curr
-    return build_delta_norm_stats_from_array(delta, clamp_value)
+    delta_flat = delta.reshape(-1)
+    abs_delta_flat = np.abs(delta_flat)
+
+    abs_percentile = float(np.percentile(abs_delta_flat, STEP_DELTA_CLIP_PERCENTILE))
+    raw_abs_max = float(np.max(abs_delta_flat))
+    chosen_clip_abs = max(STEP_DELTA_CLIP_ABS_MIN, abs_percentile, 1e-6)
+
+    base = build_delta_norm_stats_from_array(delta, clamp_value)
+    # Override `clip_abs` with the step-aware choice.
+    base_clip_abs = float(base["clip_abs"])
+    base["clip_abs"] = chosen_clip_abs
+    base["step_clip_abs_floor"] = STEP_DELTA_CLIP_ABS_MIN
+    base["step_clip_percentile"] = STEP_DELTA_CLIP_PERCENTILE
+    base["step_clip_abs_from_percentile"] = abs_percentile
+    base["step_clip_abs_raw_max"] = raw_abs_max
+    base["legacy_99p5_clip_abs"] = base_clip_abs
+
+    n_total = int(delta_flat.size)
+    n_nonzero = int(np.count_nonzero(np.abs(delta_flat) > 1e-9))
+    n_above_clip = int(np.count_nonzero(abs_delta_flat > chosen_clip_abs))
+    print(
+        "Model_B_SDF_onestep step-delta stats: "
+        f"n_pixels={n_total:,}, n_nonzero(>1e-9)={n_nonzero:,} ({n_nonzero / max(n_total,1):.6%}), "
+        f"abs_max={raw_abs_max:.4e}, abs_p99.99={abs_percentile:.4e}, "
+        f"chosen_clip_abs={chosen_clip_abs:.4e} (floor={STEP_DELTA_CLIP_ABS_MIN}), "
+        f"n_above_clip={n_above_clip:,} ({n_above_clip / max(n_total,1):.6%})."
+    )
+    print(
+        "  -> Bei diesem clip_abs werden "
+        f"{n_above_clip / max(n_total, 1) * 100:.4f}% der Pixel beim Training geclamped. "
+        f"Vorher (legacy 99.5) wären es {(abs_delta_flat > base_clip_abs).sum() / max(n_total,1) * 100:.4f}% gewesen."
+    )
+    return base
 
 
 def prepare_data_b_onestep():
@@ -450,6 +496,56 @@ def prepare_data_b_onestep():
     full_cache_test = load_or_create_sdf_cache(
         cache_dir_a, f"sdf_b_full_step{STEP_SIZE}", "test", airfoils_test_np, spec, spec_key
     )
+
+    # ---- Data-pipeline sanity checks ------------------------------------------------
+    def _sanity_check_step_pairs(split_name: str, pairs: dict, full_cache: Path, airfoils_np: np.ndarray):
+        slice_curr = pairs["pair_slice_curr_np"]
+        slice_next = pairs["pair_slice_next_np"]
+        case_nums = pairs["pair_case_nums_np"]
+        curr_idx = pairs["pair_curr_idx_np"]
+        next_idx = pairs["pair_next_idx_np"]
+        n = len(curr_idx)
+        diffs = slice_next - slice_curr
+        bad_diffs = int(np.count_nonzero(diffs != STEP_SIZE))
+        if bad_diffs > 0:
+            raise RuntimeError(
+                f"[{split_name}] {bad_diffs}/{n} pairs have next-curr != STEP_SIZE — pair builder bug."
+            )
+        # check curr_idx and next_idx are distinct row indices
+        same_row = int(np.count_nonzero(curr_idx == next_idx))
+        if same_row > 0:
+            raise RuntimeError(
+                f"[{split_name}] {same_row}/{n} pairs have curr_idx == next_idx — pair builder bug."
+            )
+        # check a handful of pairs end-to-end: load curr_sdf / next_sdf and confirm they differ
+        full_sdf = np.load(full_cache, mmap_mode="r")
+        sample_check_idx = np.linspace(0, n - 1, num=min(5, n), dtype=np.int64)
+        print(f"[{split_name}] step-pair sanity (first/mid/last few pairs):")
+        for s in sample_check_idx:
+            ci = int(curr_idx[s])
+            ni = int(next_idx[s])
+            curr_sdf = np.asarray(full_sdf[ci], dtype=np.float32)
+            next_sdf = np.asarray(full_sdf[ni], dtype=np.float32)
+            delta = next_sdf - curr_sdf
+            curr_air = airfoils_np[ci]
+            next_air = airfoils_np[ni]
+            air_dx = float(np.mean((curr_air - next_air) ** 2))
+            print(
+                f"  pair[{s:6d}]  case={int(case_nums[s])} "
+                f"slice {int(slice_curr[s]):3d}->{int(slice_next[s]):3d} (Δslice={int(diffs[s])}) "
+                f"|Δ_sdf|.max={float(np.max(np.abs(delta))):.4e}  |Δ_sdf|.mean={float(np.mean(np.abs(delta))):.4e}  "
+                f"airfoil_xy_mse(curr,next)={air_dx:.4e}"
+            )
+        print(
+            f"[{split_name}] num_pairs={n}, unique cases={int(np.unique(case_nums).size)}, "
+            f"slice_curr in [{int(slice_curr.min())}, {int(slice_curr.max())}], "
+            f"slice_next in [{int(slice_next.min())}, {int(slice_next.max())}]."
+        )
+
+    _sanity_check_step_pairs("train", train_idx, full_cache_train, airfoils_train_np)
+    _sanity_check_step_pairs("val", val_idx, full_cache_val, airfoils_val_np)
+    _sanity_check_step_pairs("test", test_idx, full_cache_test, airfoils_test_np)
+    # ----------------------------------------------------------------------------------
 
     delta_norm_stats = compute_step_delta_norm_stats(
         full_cache_train, train_idx["pair_curr_idx_np"], train_idx["pair_next_idx_np"], clamp
