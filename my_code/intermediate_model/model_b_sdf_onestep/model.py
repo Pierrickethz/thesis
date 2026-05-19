@@ -161,7 +161,7 @@ DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_zdfilter1e4_maskdir_cosLR_bestval_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_zdfilter1e4_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -313,32 +313,11 @@ def reconstruct_x0_from_noise(x_t: torch.Tensor, noise_pred: torch.Tensor, alpha
     return (x_t - torch.sqrt(1.0 - alpha_bars_t) * noise_pred) / torch.sqrt(torch.clamp(alpha_bars_t, min=1e-8))
 
 
-def cosine_direction_loss(
-    pred: torch.Tensor,
-    target: torch.Tensor,
-    t: torch.Tensor = None,
-    T_max: int = 100,
-    min_norm: float = 0.5,
-) -> torch.Tensor:
-    """Cosine direction loss with two fixes over the naive version:
-
-    1. Per-sample norm filter: skip samples where |delta_true| is too small to
-       give a meaningful direction (avoids undefined cosine on near-zero vectors).
-    2. Noise-level weighting: weight each sample by (1 - t/T) so that high-noise
-       timesteps (where x0_pred is unreliable) contribute less to the gradient.
-    """
+def cosine_direction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     pred_flat = pred.view(pred.shape[0], -1)
     target_flat = target.view(target.shape[0], -1)
-    active = target_flat.norm(dim=1) > min_norm
-    if active.sum() == 0:
-        return torch.zeros((), device=pred.device, dtype=pred.dtype)
-    cosine = F.cosine_similarity(pred_flat[active], target_flat[active], dim=1, eps=1e-8)
-    loss_per = 1.0 - cosine
-    if t is not None:
-        w = (1.0 - t[active].float() / T_max).clamp(min=0.0)
-        denom = w.sum().clamp_min(1e-8)
-        return (loss_per * w).sum() / denom
-    return loss_per.mean()
+    cosine = F.cosine_similarity(pred_flat, target_flat, dim=1, eps=1e-8)
+    return (1.0 - cosine).mean()
 
 
 def build_delta_weight_map(current_sdf_raw: torch.Tensor, delta_true_raw: torch.Tensor) -> torch.Tensor:
@@ -381,7 +360,6 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         "val_direction": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS, eta_min=1e-5)
     checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
     latest_resume_path = checkpoint_root / "resume_checkpoint_latest.pt"
     best_resume_path = checkpoint_root / "resume_checkpoint_best_val.pt"
@@ -425,12 +403,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
             delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
             loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
-            loss_direction = cosine_direction_loss(
-                delta_pred_raw,
-                delta_true_raw,
-                t=t,
-                T_max=T,
-            )
+            loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = (
@@ -562,12 +535,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
                 delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
                 loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
-                loss_direction = cosine_direction_loss(
-                    delta_pred_raw,
-                    delta_true_raw,
-                    t=t,
-                    T_max=T,
-                )
+                loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = (
@@ -591,12 +559,9 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         history["val_delta_recon"].append(val_delta_recon / n_val)
         history["val_direction"].append(val_direction / n_val)
 
-        scheduler.step()
-
         if epoch == 1 or epoch % 50 == 0 or epoch == EPOCHS:
-            current_lr = scheduler.get_last_lr()[0]
             print(
-                f"  [epoch {epoch}/{EPOCHS}] LOSS SUMMARY | LR={current_lr:.2e}\n"
+                f"  [epoch {epoch}/{EPOCHS}] LOSS SUMMARY | LR={LR:.2e}\n"
                 f"    TRAIN | total={history['train_total'][-1]:.4f}"
                 f"  mse={history['train_latent'][-1]:.4f}"
                 f"  delta_recon={history['train_delta_recon'][-1]:.4f}"
@@ -879,18 +844,6 @@ def main(prepared):
                     },
                     checkpoint_dir / f"resume_checkpoint_final_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.pt",
                 )
-        # Reload best-val checkpoint before generation — training leaves unet at the
-        # final epoch, but the best val checkpoint may be significantly earlier.
-        _best_resume = Path(CHECKPOINT_DIR) / RUN_TAG / "resume_checkpoint_best_val.pt"
-        if _best_resume.exists():
-            _best_payload = torch.load(_best_resume, map_location=device)
-            unet.load_state_dict(_best_payload["model_state_dict"])
-            _best_ep = _best_payload.get("epoch", "?")
-            _best_val = _best_payload["history"]["val_total"][_best_ep - 1] if isinstance(_best_ep, int) else float("nan")
-            print(f"[generation] loaded best-val checkpoint: epoch={_best_ep}, val_total={_best_val:.4f}")
-        else:
-            print("[generation] best-val checkpoint not found, using final epoch weights")
-
         metrics_dir.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
         save_json(history, metrics_dir / "training_history_direct_sdf.json")
