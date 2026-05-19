@@ -130,6 +130,34 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
     return cache_path
 
 
+CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha"]
+
+
+def build_condition_norm_stats(c_train: np.ndarray) -> dict:
+    """Compute per-channel z-score statistics from the train split.
+
+    Channels with zero variance (e.g. alpha is a constant 2.5 in this dataset) keep
+    std=1 so that standardization is a centering-only operation and never divides by 0.
+    """
+    c_train = np.asarray(c_train, dtype=np.float64)
+    mean = c_train.mean(axis=0)
+    std = c_train.std(axis=0)
+    std_safe = np.where(std < 1e-8, 1.0, std)
+    return {
+        "names": list(CONDITION_NAMES),
+        "mean": mean.astype(np.float32).tolist(),
+        "std": std.astype(np.float32).tolist(),
+        "std_used_for_division": std_safe.astype(np.float32).tolist(),
+        "constant_channel_mask": (std < 1e-8).astype(np.int32).tolist(),
+    }
+
+
+def apply_condition_norm(c: np.ndarray, stats: dict) -> np.ndarray:
+    mean = np.asarray(stats["mean"], dtype=np.float32)
+    std_safe = np.asarray(stats["std_used_for_division"], dtype=np.float32)
+    return ((np.asarray(c, dtype=np.float32) - mean) / std_safe).astype(np.float32)
+
+
 def build_delta_norm_stats(init_cache_path: Path, target_cache_path: Path, clamp_value: float):
     init_sdf = np.load(init_cache_path, mmap_mode="r")
     target_sdf = np.load(target_cache_path, mmap_mode="r")
@@ -324,9 +352,18 @@ def prepare_data_a():
     target_airfoils_val_np = val_pairs["target_airfoils_np"]
     init_airfoils_test_np = test_pairs["init_airfoils_np"]
     target_airfoils_test_np = test_pairs["target_airfoils_np"]
-    c_train_np = train_pairs["conditions_np"]
-    c_val_np = val_pairs["conditions_np"]
-    c_test_np = test_pairs["conditions_np"]
+    c_train_raw_np = train_pairs["conditions_np"]
+    c_val_raw_np = val_pairs["conditions_np"]
+    c_test_raw_np = test_pairs["conditions_np"]
+
+    # Z-score the conditioning vector using train-split statistics. Raw values span
+    # mach ~ O(1), reynolds ~ 10^6, cl_target ~ O(1), alpha = constant 2.5 here. Without
+    # standardization, reynolds takes 100% of the variance through the first Linear(4, *)
+    # layer and the rest of the channels never reach the network (see diagnose_conditioning.py).
+    condition_norm_stats = build_condition_norm_stats(c_train_raw_np)
+    c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)
+    c_val_np = apply_condition_norm(c_val_raw_np, condition_norm_stats)
+    c_test_np = apply_condition_norm(c_test_raw_np, condition_norm_stats)
 
     spec, spec_dict, spec_key = build_sdf_spec(init_airfoils_train_np, target_airfoils_train_np)
     ensure_dir(cache_dir_a)
@@ -346,9 +383,13 @@ def prepare_data_a():
         "target_airfoils_val_np": target_airfoils_val_np,
         "init_airfoils_test_np": init_airfoils_test_np,
         "target_airfoils_test_np": target_airfoils_test_np,
-        "c_train_np": c_train_np, #conditions(mach,rey)
+        "c_train_np": c_train_np,  # z-scored conditions, train statistics
         "c_val_np": c_val_np,
         "c_test_np": c_test_np,
+        "c_train_raw_np": c_train_raw_np,  # untouched conditions, kept for logging/debug only
+        "c_val_raw_np": c_val_raw_np,
+        "c_test_raw_np": c_test_raw_np,
+        "condition_norm_stats": condition_norm_stats,
         "spec": spec,
         "spec_dict": spec_dict,
         "cache_init_train": cache_init_train,

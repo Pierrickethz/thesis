@@ -503,6 +503,16 @@ def main(prepared):
 
         save_json(spec_dict, metrics_dir / "sdf_spec_direct_sdf.json")
         save_json(delta_norm_stats, metrics_dir / "delta_norm_stats_direct_sdf.json")
+        condition_norm_stats = prepared.get("condition_norm_stats")
+        if condition_norm_stats is not None:
+            save_json(condition_norm_stats, metrics_dir / "condition_norm_stats_direct_sdf.json")
+            print(
+                "Model_A_SDF conditioning z-score: "
+                f"names={condition_norm_stats['names']}, "
+                f"mean={[f'{x:.4e}' for x in condition_norm_stats['mean']]}, "
+                f"std={[f'{x:.4e}' for x in condition_norm_stats['std']]}, "
+                f"constant_channel_mask={condition_norm_stats['constant_channel_mask']}"
+            )
 
         train_dataset = AirfoilPairConditionSDFDataset(
             init_airfoils_train_np,
