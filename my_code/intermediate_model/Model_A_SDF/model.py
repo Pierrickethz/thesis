@@ -306,7 +306,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
             x0_cond = init_sdf_batch
-            x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
+            x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch), DELTA_CLAMP)
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -321,7 +321,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_0.shape)
             x0_recon = torch.clamp(reconstruct_x0_from_noise(x_noisy, x_noise_pred, alpha_bar_t), 0.0, 1.0)
             loss_delta_recon = F.mse_loss(x0_recon, x_0)
-            loss_direction = cosine_direction_loss(denormalize_delta01(x0_recon), denormalize_delta01(x_0))
+            loss_direction = cosine_direction_loss(denormalize_delta01(x0_recon, DELTA_CLAMP), denormalize_delta01(x_0, DELTA_CLAMP))
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = (
@@ -364,7 +364,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
                 x0_cond = init_sdf_batch
-                x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
+                x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch), DELTA_CLAMP)
                 alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
@@ -379,7 +379,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_0.shape)
                 x0_recon = torch.clamp(reconstruct_x0_from_noise(x_noisy, x_noise_pred, alpha_bar_t), 0.0, 1.0)
                 loss_delta_recon = F.mse_loss(x0_recon, x_0)
-                loss_direction = cosine_direction_loss(denormalize_delta01(x0_recon), denormalize_delta01(x_0))
+                loss_direction = cosine_direction_loss(denormalize_delta01(x0_recon, DELTA_CLAMP), denormalize_delta01(x_0, DELTA_CLAMP))
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = (
