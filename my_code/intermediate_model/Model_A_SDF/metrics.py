@@ -9,11 +9,11 @@ def clamp_sdf_tensor(x: torch.Tensor, clamp: float) -> torch.Tensor:
 
 
 def normalize_delta01(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp((x + delta_clamp) / (2.0 * delta_clamp), 0.0, 1.0)
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
 
 
-def denormalize_delta01(x01: torch.Tensor, delta_clamp: float) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * delta_clamp) - delta_clamp
+def denormalize_delta01(x_norm: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x_norm, -1.0, 1.0) * delta_clamp
 
 
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3):

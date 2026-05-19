@@ -248,12 +248,12 @@ def clamp_delta_tensor(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(x, -DELTA_CLAMP, DELTA_CLAMP)
 
 
-def normalize_delta01(x: torch.Tensor) -> torch.Tensor:
-    return torch.clamp((x + DELTA_CLAMP) / (2.0 * DELTA_CLAMP), -1.0, 1.0)
+def normalize_delta01(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
 
 
-def denormalize_delta01(x01: torch.Tensor) -> torch.Tensor:
-    return torch.clamp(x01, 0.0, 1.0) * (2.0 * DELTA_CLAMP) - DELTA_CLAMP
+def denormalize_delta01(x_norm: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x_norm, -1.0, 1.0) * delta_clamp
 
 
 def reconstruct_x0_from_noise(x_t: torch.Tensor, noise_pred: torch.Tensor, alpha_bars_t: torch.Tensor) -> torch.Tensor:
