@@ -246,6 +246,12 @@ def _compose_final_from_delta(init_sdf_tensor, delta_tensor, clamp: float):
     return torch.clamp(init_sdf_tensor + delta_tensor, -clamp, clamp)
 
 
+def _compose_final_np_from_delta(init_sdf_np, delta_sdf_np, clamp: float):
+    init_sdf_np = np.asarray(init_sdf_np, dtype=np.float32)
+    delta_sdf_np = np.asarray(delta_sdf_np, dtype=np.float32)
+    return np.clip(init_sdf_np + delta_sdf_np, -clamp, clamp).astype(np.float32)
+
+
 def _teacher_forced_delta_chain(
     delta_target: torch.Tensor,
     alpha_target: torch.Tensor,
@@ -441,8 +447,13 @@ def plot_sdf_chain_direct_a(
             ax[0, i].text(0.02, 0.98, f"idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
             plt.colorbar(im, ax=ax[:, i], fraction=0.018, pad=0.01)
         if is_delta:
-            ax[1, i].axis("off")
-            ax[1, i].text(0.5, 0.5, "delta field", ha="center", va="center", fontsize=10)
+            composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], sdf_img, clamp=float(spec.clamp))
+            _plot_sdf_contours_panel(
+                ax[1, i],
+                composed_sdf,
+                spec,
+                color="#9467bd",
+            )
         else:
             _plot_sdf_contours_panel(
                 ax[1, i],
@@ -527,8 +538,13 @@ def plot_training_chain_direct_a(
         )
         ax[0, i].set_title(title)
         ax[0, i].axis("off")
-        ax[1, i].axis("off")
-        ax[1, i].text(0.5, 0.5, "delta field", ha="center", va="center", fontsize=10)
+        composed_sdf = _compose_final_np_from_delta(init_sample[0, 0], sdf_img, clamp=float(spec.clamp))
+        _plot_sdf_contours_panel(
+            ax[1, i],
+            composed_sdf,
+            spec,
+            color="#9467bd",
+        )
         if i == 0:
             ax[0, i].text(0.02, 0.98, f"train idx={idx}", transform=ax[0, i].transAxes, va="top", fontsize=10)
             plt.colorbar(im, ax=ax[0, i], location="left")
