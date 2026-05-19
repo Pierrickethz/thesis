@@ -305,8 +305,8 @@ def plot_sdf_chain_direct_a(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 25, 100, 299),
-    reverse_steps=(299, 100, 25, 0),
+    forward_steps=(0, 10, 40, 99),
+    reverse_steps=(99, 40, 10, 0),
     seed: int = 0,
 ):
     idx = max(0, min(idx, len(target_sdf) - 1))

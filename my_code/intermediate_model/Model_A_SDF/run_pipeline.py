@@ -32,7 +32,7 @@ def main():
         model.W = pipeline.W
         model.EPOCHS = 300
         model.LR = 5e-4
-        model.T = 300
+        model.T = 100
         model.CLAMP = pipeline.clamp
         model.PAD_X_FRAC = pipeline.pad_x_frac
         model.PAD_Y_FRAC = pipeline.pad_y_frac
