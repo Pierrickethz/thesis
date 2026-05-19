@@ -157,7 +157,7 @@ ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
 DIRECTION_LOSS_WEIGHT = 1.0
-RUN_TAG = "direct_sdf_film_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_r0"
+RUN_TAG = "direct_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_r0"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -325,12 +325,16 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-            loss_x = F.mse_loss(x_noise_pred, x_noise)
-            alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_0.shape)
-            x0_recon = torch.clamp(reconstruct_x0_from_noise(x_noisy, x_noise_pred, alpha_bar_t), -1.0, 1.0)
-            loss_delta_recon = F.mse_loss(x0_recon, x_0)
-            loss_direction = cosine_direction_loss(denormalize_delta01(x0_recon, DELTA_CLAMP), denormalize_delta01(x_0, DELTA_CLAMP))
+            # x_0-prediction parameterization: the UNet's latent head outputs x_0_pred directly
+            # (rather than eps_pred). The alpha branch is unchanged and still predicts alpha noise.
+            x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            loss_x = F.mse_loss(x0_pred, x_0)
+            x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
+            loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+            loss_direction = cosine_direction_loss(
+                denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
+                denormalize_delta01(x_0, DELTA_CLAMP),
+            )
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = (
@@ -383,12 +387,14 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 alpha_noisy = alpha_noisy.view(bs, 1)
                 alpha_noise = alpha_noise.view(bs, 1)
 
-                x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-                loss_x = F.mse_loss(x_noise_pred, x_noise)
-                alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_0.shape)
-                x0_recon = torch.clamp(reconstruct_x0_from_noise(x_noisy, x_noise_pred, alpha_bar_t), -1.0, 1.0)
-                loss_delta_recon = F.mse_loss(x0_recon, x_0)
-                loss_direction = cosine_direction_loss(denormalize_delta01(x0_recon, DELTA_CLAMP), denormalize_delta01(x_0, DELTA_CLAMP))
+                x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                loss_x = F.mse_loss(x0_pred, x_0)
+                x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
+                loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+                loss_direction = cosine_direction_loss(
+                    denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
+                    denormalize_delta01(x_0, DELTA_CLAMP),
+                )
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = (

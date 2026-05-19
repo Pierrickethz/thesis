@@ -114,16 +114,22 @@ class SpatialSampler_AoA_a_new:
 
         for i in reversed(range(self.T)):
             t = torch.full((batch_size,), i, device=device, dtype=torch.long)
-            x_noise_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
+            x0_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
 
             gamma_t_x = self.schedule_x.get(self.schedule_x.gammas, t, x.shape)
             alpha_t_x = self.schedule_x.get(self.schedule_x.alphas, t, x.shape)
             alpha_bar_t_x = self.schedule_x.get(self.schedule_x.alpha_bars, t, x.shape)
+            # x_0-parameterization: convert predicted clean signal back to an implicit noise
+            # estimate so we can reuse the standard DDPM eps reverse step.
+            implicit_noise_x = (x - torch.sqrt(alpha_bar_t_x) * x0_pred) / torch.sqrt(
+                torch.clamp(1.0 - alpha_bar_t_x, min=1e-8)
+            )
             z_x = self.noise_std_x * torch.randn_like(x) if i > 0 else torch.zeros_like(x)
             x = (1.0 / torch.sqrt(alpha_t_x)) * (
-                x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
+                x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * implicit_noise_x
             ) + torch.sqrt(gamma_t_x) * z_x
 
+            # alpha branch is still trained as a noise-prediction head — leave the formula intact.
             gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)
             alpha_t_a = self.schedule_alpha.get(self.schedule_alpha.alphas, t, alpha.shape)
             alpha_bar_t_a = self.schedule_alpha.get(self.schedule_alpha.alpha_bars, t, alpha.shape)
@@ -137,7 +143,7 @@ class SpatialSampler_AoA_a_new:
                 print(
                     f"{prefix}sampler_t={i} "
                     f"x={torch.norm(x).item():.6e} "
-                    f"x_noise_pred={torch.norm(x_noise_pred).item():.6e} "
+                    f"x0_pred={torch.norm(x0_pred).item():.6e} "
                     f"alpha={torch.norm(alpha).item():.6e} "
                     f"alpha_noise_pred={torch.norm(alpha_noise_pred).item():.6e}"
                 )
@@ -179,14 +185,17 @@ class SpatialSampler_AoA_a_new:
 
         for i in reversed(range(start_t + 1)):
             t = torch.full((batch_size,), i, device=device, dtype=torch.long)
-            x_noise_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
+            x0_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
 
             gamma_t_x = self.schedule_x.get(self.schedule_x.gammas, t, x.shape)
             alpha_t_x = self.schedule_x.get(self.schedule_x.alphas, t, x.shape)
             alpha_bar_t_x = self.schedule_x.get(self.schedule_x.alpha_bars, t, x.shape)
+            implicit_noise_x = (x - torch.sqrt(alpha_bar_t_x) * x0_pred) / torch.sqrt(
+                torch.clamp(1.0 - alpha_bar_t_x, min=1e-8)
+            )
             z_x = self.noise_std_x * torch.randn_like(x) if i > 0 else torch.zeros_like(x)
             x = (1.0 / torch.sqrt(alpha_t_x)) * (
-                x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * x_noise_pred
+                x - (gamma_t_x / torch.sqrt(1.0 - alpha_bar_t_x)) * implicit_noise_x
             ) + torch.sqrt(gamma_t_x) * z_x
 
             gamma_t_a = self.schedule_alpha.get(self.schedule_alpha.gammas, t, alpha.shape)

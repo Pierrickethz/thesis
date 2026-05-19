@@ -164,10 +164,12 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
-            x_noise_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            # x_0-prediction: head output is x_0_pred, target is x_0 (not the injected noise).
+            # alpha branch is still trained as noise-prediction; target stays alpha_noise.
+            x0_pred, alpha_noise_pred = unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             total_loss, loss_x, loss_alpha = sampler.loss(
-                x_noise=x_noise,
-                x_noise_pred=x_noise_pred,
+                x_noise=x_0,
+                x_noise_pred=x0_pred,
                 alpha_noise=alpha_noise,
                 alpha_noise_pred=alpha_noise_pred,
                 return_components=True,
@@ -179,9 +181,9 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp
             n_test += bs
 
     return {
-        'test_total_loss': test_total / n_test, #weighted loss of the averaged predicted noise of sdf and AoA
-        'test_sdf_noise_loss': test_x / n_test, #averaged predicted noise loss of the sdf
-        'test_aoa_noise_loss': test_alpha / n_test,#average predicted noise of the Aoa
+        'test_total_loss': test_total / n_test,  # weighted total: x_0 MSE on delta + noise MSE on alpha
+        'test_sdf_x0_loss': test_x / n_test,     # MSE between predicted x_0 (normalized delta) and target x_0
+        'test_aoa_noise_loss': test_alpha / n_test,  # alpha branch still uses noise-prediction
         'n_test': int(n_test),
     }
 
