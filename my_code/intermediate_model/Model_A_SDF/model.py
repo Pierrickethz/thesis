@@ -238,8 +238,28 @@ def compute_alpha_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str)
     return F.mse_loss(pred, target)
 
 
-def clamp_sdf_tensor(x: torch.Tensor) -> torch.Tensor:
+def clamp_raw_sdf_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(x, -CLAMP, CLAMP)
+
+
+def normalize_sdf01(x: torch.Tensor) -> torch.Tensor:
+    return torch.clamp((x + CLAMP) / (2.0 * CLAMP), 0.0, 1.0)
+
+
+def denormalize_sdf01(x01: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(x01, 0.0, 1.0) * (2.0 * CLAMP) - CLAMP
+
+
+def clamp_delta_tensor(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(x, -DELTA_CLAMP, DELTA_CLAMP)
+
+
+def normalize_delta01(x: torch.Tensor) -> torch.Tensor:
+    return torch.clamp((x + DELTA_CLAMP) / (2.0 * DELTA_CLAMP), 0.0, 1.0)
+
+
+def denormalize_delta01(x01: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(x01, 0.0, 1.0) * (2.0 * DELTA_CLAMP) - DELTA_CLAMP
 
 
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
@@ -274,8 +294,8 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             c_batch = c_batch.to(device).float()
             init_sdf_batch = init_sdf_batch.to(device).float()
             target_sdf_batch = target_sdf_batch.to(device).float()
-            x0_cond = init_sdf_batch
-            x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch)
+            x0_cond = normalize_sdf01(init_sdf_batch)
+            x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
             alpha_0 = c_batch[:, 3:4]
 
             bs = c_batch.shape[0]
@@ -316,8 +336,8 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 c_batch = c_batch.to(device).float()
                 init_sdf_batch = init_sdf_batch.to(device).float()
                 target_sdf_batch = target_sdf_batch.to(device).float()
-                x0_cond = init_sdf_batch
-                x_0 = clamp_sdf_tensor(target_sdf_batch - init_sdf_batch)
+                x0_cond = normalize_sdf01(init_sdf_batch)
+                x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch))
                 alpha_0 = c_batch[:, 3:4]
 
                 bs = c_batch.shape[0]
@@ -421,8 +441,20 @@ def main(prepared):
         cache_init_test = prepared["cache_init_test"]
         cache_target_test = prepared["cache_target_test"]
         pair_counts = prepared.get("pair_counts", {})
+        delta_norm_stats = prepared["delta_norm_stats"]
+        global DELTA_CLAMP
+        DELTA_CLAMP = float(delta_norm_stats["clip_abs"])
+
+        print(
+            "Model_A_SDF delta normalization: "
+            f"clip_abs={DELTA_CLAMP:.6e}, "
+            f"min={delta_norm_stats['min']:.6e}, "
+            f"max={delta_norm_stats['max']:.6e}, "
+            f"abs_p99.5={delta_norm_stats['abs_p995']:.6e}"
+        )
 
         save_json(spec_dict, metrics_dir / "sdf_spec_direct_sdf.json")
+        save_json(delta_norm_stats, metrics_dir / "delta_norm_stats_direct_sdf.json")
 
         train_dataset = AirfoilPairConditionSDFDataset(
             init_airfoils_train_np,
@@ -536,7 +568,15 @@ def main(prepared):
         pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
         save_json(history, metrics_dir / "training_history_direct_sdf.json")
 
-        test_metrics = test_evaluation(unet, sampler, test_loader, device, T, delta_clamp=DELTA_CLAMP)
+        test_metrics = test_evaluation(
+            unet,
+            sampler,
+            test_loader,
+            device,
+            T,
+            delta_clamp=DELTA_CLAMP,
+            sdf_clamp=CLAMP,
+        )
         save_json(test_metrics, metrics_dir / "test_noise_metrics_direct_sdf.json")
 
         if SAVE_TRAINING_PLOTS:
@@ -550,6 +590,7 @@ def main(prepared):
             device=device,
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            delta_clamp=DELTA_CLAMP,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_direct_sdf.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_direct_sdf.json")
@@ -575,6 +616,7 @@ def main(prepared):
                 plot_dir=sdf_test_plot_dir,
                 device=device,
                 filename="forward_diffusion_sdf_direct.png",
+                delta_clamp=DELTA_CLAMP,
                 idx=FORWARD_PLOT_IDX,
             )
             plot_true_vs_generated_airfoils_a(
@@ -588,6 +630,7 @@ def main(prepared):
                 plot_dir=sdf_test_plot_dir,
                 device=device,
                 filename="true_vs_generated_airfoils_direct_sdf.png",
+                delta_clamp=DELTA_CLAMP,
                 seed=SEED,
                 n_samples=5,
             )
@@ -602,6 +645,7 @@ def main(prepared):
                 plot_dir=sdf_test_plot_dir,
                 device=device,
                 filename="sdf_chain_direct_a.png",
+                delta_clamp=DELTA_CLAMP,
                 idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
                 seed=SEED,
             )
@@ -615,6 +659,7 @@ def main(prepared):
                 plot_dir=sdf_test_plot_dir,
                 device=device,
                 filename="training_chain_direct_a.png",
+                delta_clamp=DELTA_CLAMP,
                 idx=min(FORWARD_PLOT_IDX, len(init_sdf_train_for_plot) - 1),
                 seed=SEED,
             )
@@ -629,6 +674,7 @@ def main(prepared):
                 plot_dir=sdf_test_plot_dir,
                 device=device,
                 filename="reverse_diffusion_sdf_direct.png",
+                delta_clamp=DELTA_CLAMP,
                 idx=FORWARD_PLOT_IDX,
             )
 
@@ -660,6 +706,10 @@ def main(prepared):
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_clamp": DELTA_CLAMP,
+                "delta_normalization": "[0,1] with train-set global clip",
+                "sdf_normalization": "[0,1] from [-CLAMP, CLAMP]",
+                "delta_norm_stats_path": str(metrics_dir / "delta_norm_stats_direct_sdf.json"),
             },
             output_dir / "run_metadata.json",
         )
@@ -676,6 +726,7 @@ def main(prepared):
                 "lr": LR,
                 "epochs": EPOCHS,
                 "run_tag": RUN_TAG,
+                "delta_clamp": DELTA_CLAMP,
             },
             output_dir / "ddm_run_config.json",
         )

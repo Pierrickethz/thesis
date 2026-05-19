@@ -54,6 +54,8 @@ pad_y_frac = 0.10
 sdf_cache_chunk_size = 512
 seed = 42
 
+DELTA_CLIP_PERCENTILE = 99.5
+
 def build_sdf_spec(*airfoil_arrays):
     if len(airfoil_arrays) == 0:
         raise ValueError("build_sdf_spec requires at least one airfoil array.")
@@ -131,6 +133,41 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
         if not _cache_looks_valid(sdf_np):
             raise RuntimeError(f"Created invalid SDF cache at {cache_path}")
     return cache_path
+
+
+def build_delta_norm_stats(init_cache_path: Path, target_cache_path: Path, clamp_value: float):
+    init_sdf = np.load(init_cache_path, mmap_mode="r")
+    target_sdf = np.load(target_cache_path, mmap_mode="r")
+    delta = np.asarray(target_sdf - init_sdf, dtype=np.float32)
+    delta_flat = delta.reshape(-1)
+    abs_delta_flat = np.abs(delta_flat)
+
+    q_low = float(np.percentile(delta_flat, 100.0 - DELTA_CLIP_PERCENTILE))
+    q_high = float(np.percentile(delta_flat, DELTA_CLIP_PERCENTILE))
+    clip_abs = max(
+        1e-6,
+        float(np.percentile(abs_delta_flat, DELTA_CLIP_PERCENTILE)),
+        abs(q_low),
+        abs(q_high),
+    )
+
+    return {
+        "clip_abs": clip_abs,
+        "percentile": float(DELTA_CLIP_PERCENTILE),
+        "min": float(np.min(delta_flat)),
+        "max": float(np.max(delta_flat)),
+        "mean": float(np.mean(delta_flat)),
+        "std": float(np.std(delta_flat)),
+        "p01": float(np.percentile(delta_flat, 1.0)),
+        "p05": float(np.percentile(delta_flat, 5.0)),
+        "p50": float(np.percentile(delta_flat, 50.0)),
+        "p95": float(np.percentile(delta_flat, 95.0)),
+        "p99": float(np.percentile(delta_flat, 99.0)),
+        "p995": float(np.percentile(delta_flat, 99.5)),
+        "abs_p99": float(np.percentile(abs_delta_flat, 99.0)),
+        "abs_p995": float(np.percentile(abs_delta_flat, 99.5)),
+        "raw_theoretical_max": float(2.0 * clamp_value),
+    }
 
 
 def create_noisy_initial_sdf(clean_sdf_np, rng, clamp_value: float, noise_std_frac: float):
@@ -305,6 +342,7 @@ def prepare_data_a():
     cache_target_val = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "val", target_airfoils_val_np, spec, spec_key)
     cache_init_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_init_new", "test", init_airfoils_test_np, spec, spec_key)
     cache_target_test = load_or_create_sdf_cache(cache_dir_a, "sdf_a_target_new", "test", target_airfoils_test_np, spec, spec_key)
+    delta_norm_stats = build_delta_norm_stats(cache_init_train, cache_target_train, clamp)
 
     return {
         "init_airfoils_train_np": init_airfoils_train_np,
@@ -324,6 +362,7 @@ def prepare_data_a():
         "cache_target_val": cache_target_val,
         "cache_init_test": cache_init_test,
         "cache_target_test": cache_target_test,
+        "delta_norm_stats": delta_norm_stats,
         "pair_counts": {
             "train": train_pairs["num_pairs"],
             "val": val_pairs["num_pairs"],
