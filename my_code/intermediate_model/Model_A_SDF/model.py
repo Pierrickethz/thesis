@@ -146,6 +146,7 @@ CONDITIONING_MODE = "no_alpha_anywhere"
 ALPHA_LOSS_WEIGHT = 0.5
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 1e-5
+DELTA_RECON_LOSS_WEIGHT = 1.0
 RUN_TAG = "direct_sdf_no_alpha_anywhere_mse_aw0p5_ap1e-05_T100_endx0p1_lr0p0005_ep300_r0"
 MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
@@ -254,14 +255,20 @@ def denormalize_delta01(x01: torch.Tensor) -> torch.Tensor:
     return torch.clamp(x01, 0.0, 1.0) * (2.0 * DELTA_CLAMP) - DELTA_CLAMP
 
 
+def reconstruct_x0_from_noise(x_t: torch.Tensor, noise_pred: torch.Tensor, alpha_bars_t: torch.Tensor) -> torch.Tensor:
+    return (x_t - torch.sqrt(1.0 - alpha_bars_t) * noise_pred) / torch.sqrt(torch.clamp(alpha_bars_t, min=1e-8))
+
+
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
         "train_latent": [],
         "train_alpha": [],
+        "train_delta_recon": [],
         "val_total": [],
         "val_latent": [],
         "val_alpha": [],
+        "val_delta_recon": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
     checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
@@ -280,6 +287,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         train_total = 0.0
         train_x = 0.0
         train_alpha = 0.0
+        train_delta_recon = 0.0
         n_train = 0
 
         for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
@@ -299,9 +307,17 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
 
             x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
             loss_x = F.mse_loss(x_noise_pred, x_noise)
+            alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_0.shape)
+            x0_recon = torch.clamp(reconstruct_x0_from_noise(x_noisy, x_noise_pred, alpha_bar_t), 0.0, 1.0)
+            loss_delta_recon = F.mse_loss(x0_recon, x_0)
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
-            total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+            total_loss = (
+                loss_x
+                + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
+                + ALPHA_LOSS_WEIGHT * loss_alpha
+                + ALPHA_PENALTY_WEIGHT * alpha_penalty
+            )
 
             opt.zero_grad()
             total_loss.backward()
@@ -311,16 +327,19 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             train_total += total_loss.item() * bs
             train_x += loss_x.item() * bs
             train_alpha += loss_alpha.item() * bs
+            train_delta_recon += loss_delta_recon.item() * bs
             n_train += bs
 
         history["train_total"].append(train_total / n_train)
         history["train_latent"].append(train_x / n_train)
         history["train_alpha"].append(train_alpha / n_train)
+        history["train_delta_recon"].append(train_delta_recon / n_train)
 
         wrapper_unet.eval()
         val_total = 0.0
         val_x = 0.0
         val_alpha = 0.0
+        val_delta_recon = 0.0
         n_val = 0
 
         with torch.no_grad():
@@ -341,18 +360,28 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
 
                 x_noise_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
                 loss_x = F.mse_loss(x_noise_pred, x_noise)
+                alpha_bar_t = sampler.schedule_x.get(sampler.schedule_x.alpha_bars, t, x_0.shape)
+                x0_recon = torch.clamp(reconstruct_x0_from_noise(x_noisy, x_noise_pred, alpha_bar_t), 0.0, 1.0)
+                loss_delta_recon = F.mse_loss(x0_recon, x_0)
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
-                total_loss = loss_x + ALPHA_LOSS_WEIGHT * loss_alpha + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                total_loss = (
+                    loss_x
+                    + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
+                    + ALPHA_LOSS_WEIGHT * loss_alpha
+                    + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                )
 
                 val_total += total_loss.item() * bs
                 val_x += loss_x.item() * bs
                 val_alpha += loss_alpha.item() * bs
+                val_delta_recon += loss_delta_recon.item() * bs
                 n_val += bs
 
         history["val_total"].append(val_total / n_val)
         history["val_latent"].append(val_x / n_val)
         history["val_alpha"].append(val_alpha / n_val)
+        history["val_delta_recon"].append(val_delta_recon / n_val)
 
         resume_payload = {
             "epoch": epoch,
@@ -363,6 +392,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                 "T": T,
                 "end_x": A_NEW_END_X,
                 "lr": LR,
@@ -542,6 +572,7 @@ def main(prepared):
                             "alpha_loss_type": ALPHA_LOSS_TYPE,
                             "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                             "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                            "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                             "T": T,
                             "end_x": A_NEW_END_X,
                             "lr": LR,
@@ -698,6 +729,7 @@ def main(prepared):
                 "alpha_loss_type": ALPHA_LOSS_TYPE,
                 "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
                 "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
                 "delta_clamp": DELTA_CLAMP,
                 "delta_normalization": "[0,1] with train-set global clip",
                 "sdf_normalization": "[0,1] from [-CLAMP, CLAMP]",

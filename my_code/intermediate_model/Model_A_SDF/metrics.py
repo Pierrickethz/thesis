@@ -196,6 +196,8 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     xy_mse_sum = 0.0
     xy_mae_sum = 0.0
     xy_pair_count = 0
+    delta_mse_sum = 0.0
+    delta_cosine_sum = 0.0
     n_gen = 0
 
     geom_gen_list = []
@@ -302,9 +304,16 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
 
                 row['sdf_dist_gen_to_init'] = float(np.mean((gen_sdf_np[i] - init_sdf_batch[i].detach().cpu().numpy()) ** 2))
                 row['sdf_dist_gen_to_target'] = float(np.mean((gen_sdf_np[i] - true_sdf_np[i]) ** 2))
+                row['delta_mse'] = float(np.mean((gen_delta_np[i] - true_delta_np[i]) ** 2))
                 row['delta_pred_norm'] = float(np.sqrt(np.mean(gen_delta_np[i] ** 2)))
                 row['delta_true_norm'] = float(np.sqrt(np.mean(true_delta_np[i] ** 2)))
+                flat_pred = gen_delta_np[i].reshape(-1)
+                flat_true = true_delta_np[i].reshape(-1)
+                denom = float(np.linalg.norm(flat_pred) * np.linalg.norm(flat_true))
+                row['delta_cosine'] = float(np.dot(flat_pred, flat_true) / max(denom, 1e-12))
                 row['gen_stays_closer_to_init_in_sdf'] = bool(row['sdf_dist_gen_to_init'] < row['sdf_dist_gen_to_target'])
+                delta_mse_sum += row['delta_mse']
+                delta_cosine_sum += row['delta_cosine']
 
                 if canon_gen is not None and canon_true is not None and canon_init is not None and canon_gen.shape == canon_true.shape == canon_init.shape:
                     row['xy_dist_gen_to_init'] = float(np.mean((canon_gen - canon_init) ** 2))
@@ -342,6 +351,8 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
         'xy_mse': float(xy_mse_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
         'xy_mae': float(xy_mae_sum / xy_pair_count) if xy_pair_count > 0 else float('nan'),
         'xy_rmse': float((xy_mse_sum / xy_pair_count) ** 0.5) if xy_pair_count > 0 else float('nan'),
+        'delta_mse': float(delta_mse_sum / n_gen),
+        'delta_cosine_mean': float(delta_cosine_sum / n_gen),
         'aoa_mae': float(aoa_mae_sum / n_gen),
         'aoa_rmse': float((aoa_rmse_sum / n_gen) ** 0.5),
         'contour_extraction_success_rate': float(contour_ok / n_gen),
@@ -375,7 +386,8 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                 "gen[min={gmin:.4f}, max={gmax:.4f}, mean={gmean:.4f}, neg={gneg:.3f}, near0={gzero:.3f}] "
                 "true[min={tmin:.4f}, max={tmax:.4f}, mean={tmean:.4f}, neg={tneg:.3f}, near0={tzero:.3f}] "
                 "d_sdf(init)={dinit:.6e} d_sdf(target)={dtgt:.6e} "
-                "delta_pred={dpred:.6e} delta_true={dtrue:.6e}".format(
+                "delta_pred={dpred:.6e} delta_true={dtrue:.6e} "
+                "delta_mse={dmse:.6e} delta_cos={dcos:.6f}".format(
                     sample=row['sample_index'],
                     gmin=row['gen_sdf_min'],
                     gmax=row['gen_sdf_max'],
@@ -391,6 +403,8 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                     dtgt=row['sdf_dist_gen_to_target'],
                     dpred=row['delta_pred_norm'],
                     dtrue=row['delta_true_norm'],
+                    dmse=row['delta_mse'],
+                    dcos=row['delta_cosine'],
                 )
             )
 
