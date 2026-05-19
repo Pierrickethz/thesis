@@ -38,7 +38,7 @@ output_root_a = repo_root / "outputs" / "Model_B_SDF_onestep"
 
 # Model B onestep target: predict the optimizer step Δ_SDF over `STEP_SIZE` trajectory
 # slices instead of the full init→final delta. Set to 5 per the thesis spec.
-STEP_SIZE = 1
+STEP_SIZE = 5
 
 # DELTA_CLAMP is computed from the percentile of |delta|. For Model B the step-delta is
 # extremely sparse: ~99 % of pixels are exactly 0 (both `curr` and `next` saturate at
