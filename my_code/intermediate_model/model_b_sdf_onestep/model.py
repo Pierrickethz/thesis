@@ -164,6 +164,7 @@ DELTA_WEIGHT_LAMBDA = 5.0     # was 2.0 — stronger emphasis on high-delta pixe
 DELTA_WEIGHT_MAX = 50.0       # was 10.0
 AIRFOIL_BAND_EPS = 0.03       # slightly wider band (was 0.02)
 AIRFOIL_BAND_WEIGHT = 20.0    # was 2.0 — 20× weight inside the narrow SDF band
+BAND_ONLY_LOSS = True         # restrict all losses to band pixels (|SDF_curr| < AIRFOIL_BAND_EPS)
 
 # Classifier-Free Guidance (CFG)
 # During training, c is zeroed with probability CFG_DROP_PROB so the model learns both
@@ -171,13 +172,13 @@ AIRFOIL_BAND_WEIGHT = 20.0    # was 2.0 — 20× weight inside the narrow SDF ba
 #   pred_guided = pred_uncond + CFG_GUIDANCE_SCALE * (pred_cond - pred_uncond)
 # This pulls the prediction away from the unconditional mean, fixing constant-amplitude collapse.
 CFG_DROP_PROB = 0.10          # fraction of training batches where c → zeros
-CFG_GUIDANCE_SCALE = 2.0      # inference guidance strength (1.0 = no guidance)
+CFG_GUIDANCE_SCALE = 1.0      # inference guidance strength (1.0 = no guidance); was 2.0 but CFG hurt when conditioning is WEAK
 
 # Learning-rate schedule
 LR_SCHEDULE = "cosine"        # "cosine" | "none"
 LR_MIN_FACTOR = 0.01          # eta_min = LR * LR_MIN_FACTOR for cosine schedule
 
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_cfg0p1_g2_bw20_cosLR_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_cfg0p1_g1_bw20_cosLR_bandonly_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -374,6 +375,16 @@ def weighted_delta_recon_loss(
     return (sq_err * weights).mean()
 
 
+def band_pixel_mse(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    band_mask: torch.Tensor,
+) -> torch.Tensor:
+    """MSE averaged over band pixels only (not total grid pixels)."""
+    n_band = band_mask.sum().clamp_min(1.0)
+    return ((pred - target) ** 2 * band_mask).sum() / n_band
+
+
 def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
     history = {
         "train_total": [],
@@ -437,12 +448,21 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             # x_0-prediction parameterization: the UNet's latent head outputs x_0_pred directly
             # (rather than eps_pred). The alpha branch is unchanged and still predicts alpha noise.
             x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_train, x0_cond, t)
-            loss_x = F.mse_loss(x0_pred, x_0)
             x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
             delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
             delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
-            loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
-            loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
+            if BAND_ONLY_LOSS:
+                band_mask = (torch.abs(x0_cond) < AIRFOIL_BAND_EPS).float()
+                x_0_tgt = x_0 * band_mask
+                loss_x = band_pixel_mse(x0_pred, x_0_tgt, band_mask)
+                delta_true_band = delta_true_raw * band_mask
+                delta_pred_band = delta_pred_raw * band_mask
+                loss_delta_recon = band_pixel_mse(delta_pred_band, delta_true_band, band_mask)
+                loss_direction = cosine_direction_loss(delta_pred_band, delta_true_band)
+            else:
+                loss_x = F.mse_loss(x0_pred, x_0)
+                loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
+                loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
             # Scale loss in normalized x_0 space ([-1,1]): active pairs have norm ~2-5,
             # near-zero pairs have norm ~0, so SCALE_LOSS_MIN_NORM=1.0 filters correctly.
             loss_scale = amplitude_scale_loss(x0_pred_clamped, x_0, SCALE_LOSS_MIN_NORM)
@@ -586,12 +606,21 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 alpha_noise = alpha_noise.view(bs, 1)
 
                 x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
-                loss_x = F.mse_loss(x0_pred, x_0)
                 x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
                 delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
                 delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
-                loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
-                loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
+                if BAND_ONLY_LOSS:
+                    band_mask = (torch.abs(x0_cond) < AIRFOIL_BAND_EPS).float()
+                    x_0_tgt = x_0 * band_mask
+                    loss_x = band_pixel_mse(x0_pred, x_0_tgt, band_mask)
+                    delta_true_band = delta_true_raw * band_mask
+                    delta_pred_band = delta_pred_raw * band_mask
+                    loss_delta_recon = band_pixel_mse(delta_pred_band, delta_true_band, band_mask)
+                    loss_direction = cosine_direction_loss(delta_pred_band, delta_true_band)
+                else:
+                    loss_x = F.mse_loss(x0_pred, x_0)
+                    loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
+                    loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
                 loss_scale = amplitude_scale_loss(x0_pred_clamped, x_0, SCALE_LOSS_MIN_NORM)
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
