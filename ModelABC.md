@@ -5187,3 +5187,150 @@ The point is to determine whether the stronger spatial locality of SDF updates m
 - and more rollout-stable
 
 than the corresponding Bézier-latent formulation.
+
+---
+
+## 19. `model_b_sdf_onestep` — Training Experiments and Architecture Iterations
+
+### 19.1 Problem Setup Recap
+
+The model predicts `delta_SDF = SDF_{t+5} - SDF_t` (step_size=5) in x0-prediction parameterization. The input to the U-Net is `(x_noisy, x0_cond=SDF_curr, c, t)` where `x_noisy` is the noisy delta. The model outputs `(x0_pred_delta, alpha_pred)`. Conditions `c` are z-scored `[mach, reynolds, cl_target, alpha]`.
+
+Key normalization: true delta is clamped to `±DELTA_CLAMP` (set at 99.99-percentile of active pairs, floor 0.05) then divided by `DELTA_CLAMP` to land in `[-1, 1]`.
+
+### 19.2 Dataset Imbalance — Weighted Sampler
+
+**Problem:** 14 055 near-zero pairs (optimizer already converged) vs 291 active pairs (`|delta|.max > 1e-4`). With uniform sampling, the model saw near-zero pairs ~98% of the time and collapsed to predicting ~zero everywhere.
+
+**Fix:** `WeightedRandomSampler` with `ZERO_PAIR_SAMPLE_RATIO = 1.0`. Each epoch draws ~582 samples: 291 active (weight=1.0) and 291 near-zero (weight=0.021). Near-zero pairs are kept so the model still sees "no change needed" signal from converged segments.
+
+### 19.3 Loss Components
+
+| Loss | Weight | Purpose |
+|---|---|---|
+| MSE on x0 (normalized delta) | 1.0 (always) | Main learning signal |
+| Weighted delta recon loss | `DELTA_RECON_LOSS_WEIGHT=1.0` | Emphasizes band pixels and high-delta pixels |
+| Cosine direction loss | `DIRECTION_LOSS_WEIGHT=1.0` | Encourages correct direction of delta |
+| Amplitude scale loss | `SCALE_LOSS_WEIGHT=0.0` | Disabled (see §19.4) |
+| Alpha / penalty | 0.0 (no_alpha_anywhere mode) | Off |
+
+**Delta weight map:** `weights = 1 + 2 * |delta| / mean(|delta|) + 2 * band_indicator` clamped to [1, 10], where `band_indicator = |SDF_curr| < 0.02`.
+
+### 19.4 Amplitude Scale Loss — Experiments and Failure
+
+An `amplitude_scale_loss = mean(|‖pred‖ / ‖true‖ - 1|)` was implemented to penalize amplitude mismatch.
+
+**Attempt 1 — raw delta space, SCALE_LOSS_MIN_NORM=0.5, weight=1.0:**  
+Failed silently. True L2 norms in raw delta space are ~0.006 — far below the 0.5 threshold. Almost no samples were active, so scale loss did nothing.
+
+**Attempt 2 — normalized x0 space, SCALE_LOSS_MIN_NORM=1.0, weight=1.0, 1200 ep:**  
+Active pair norms in normalized space are ~2–5 (threshold now works). At 800 ep ratio was ~1.34× (still over-predicting, loss barely moved). At 1200 ep the loss had driven the model to severe under-prediction: ratio ~0.35–0.70×, `closer_to_init` jumped from 49% to 72.3% (worse — model now predicts barely any change).
+
+**Conclusion:** Scale loss weight=1.0 is too strong and pushes amplitude to collapse. Disabled (`SCALE_LOSS_WEIGHT=0.0`) for subsequent experiments.
+
+### 19.5 Architecture Upgrades
+
+#### FiLM conditioning (ConditionalResBlock2D)
+
+Previous version added `emb_proj(emb) + cond_proj(c)` before GroupNorm. Because the bias is spatially constant, GroupNorm subtracted most of it away. Conditioning response diagnostic showed pixel correlation 0.99 across true / zeroed / shuffled `c` — model was ignoring the condition vector.
+
+Fix: FiLM (Feature-wise Linear Modulation) applied *after* affine-free GroupNorm:
+```
+h = norm(conv(h))
+scale, shift = linear([emb, c]).chunk(2)
+h = (1 + scale) * h + shift
+```
+FiLM weights are zero-initialized so the block starts as identity and is pulled toward useful conditioning.
+
+#### SelfAttention2D at the bottleneck
+
+Added a self-attention block after the mid ResBlock (at 16×16 spatial resolution):
+- Pre-norm: affine GroupNorm
+- Flatten H×W → sequence → MultiheadAttention (8 heads, batch_first=True)
+- Output projection zero-initialized → starts as identity
+- Residual connection
+
+Controlled by `use_mid_attn` flag (default False for backward compat).
+
+#### hid_dim 64 → 128
+
+4× parameter increase in all conv layers. Bottleneck goes from 128→256 channels.
+
+### 19.6 Experiment Results Summary
+
+| Run | hid_dim | attn | scale_w | epochs | closer_to_init | xy_rmse | notes |
+|---|---|---|---|---|---|---|---|
+| Baseline wsampler | 64 | No | 0 | 500 | 49% | ~0.018 | reference |
+| scale=1.0 normspace | 64 | No | 1.0 | 800 | 54.7% | 0.01661 | slight improvement |
+| scale=1.0 normspace | 64 | No | 1.0 | 1200 | 72.3% | — | collapsed to under-prediction |
+| hid128 + midattn | 128 | Yes | 0 | 1200 | **43.4%** | best | **best run so far** |
+
+The hid128+attn run (43.4% closer_to_init = 56.6% closer_to_target) is the best result to date. Direction cosine at t=10 was 0.998 (excellent). Conditioning response: MODERATE (improvement over IGNORED).
+
+### 19.7 Residual Problem — Constant Amplitude
+
+Despite best direction cosine, the model predicts the same L2 norm for every sample:
+- `delta_pred_norm ≈ 9.4e-3` for all test pairs (std ~1%)
+- True delta norm varies ±20%
+
+**Root cause:** MSE optimizes for the conditional mean. The model cannot tell whether a given pair needs a large or near-zero delta. It settles on the average norm and just gets the direction right.
+
+**Why this is hard:** The model's condition vector `c = [mach, reynolds, cl_target, alpha]` describes the aerodynamic objective but not *how far along* the optimizer is. Early pairs need large deltas; late (nearly-converged) pairs need near-zero deltas. Without that information, amplitude modulation is impossible.
+
+### 19.8 SDF MSE vs. XY Accuracy Gap
+
+SDF MSE looks good (very small) but xy_rmse remains ~0.016 (≈ 1 pixel on a 64×64 grid, pixel size ~0.017).
+
+**Why:**
+1. SDF MSE is diluted across all 4096 pixels — the ~98% background pixels near `±CLAMP` dominate and drive MSE down even if the zero-crossing is wrong.
+2. XY extraction (marching squares at 8× upsample) is nonlinear. A 1-pixel error in the zero-crossing location = ~0.017 shift in xy_rmse. Sub-pixel SDF accuracy near the zero level is needed for xy_mse ~1e-4.
+
+### 19.9 Progress Condition — Implementation (2026-05-20)
+
+**Motivation:** The model needs to know "how far along the optimization trajectory is this pair?" to modulate amplitude. Early pairs (slice 0/200) need large deltas; late pairs (slice 195/200) need near-zero deltas.
+
+**Signal:** `progress = slice_curr / max_slice_in_case ∈ [0, 1]`
+
+**Changes made:**
+
+*pipeline.py:*
+- `build_step_pair_indices` now records `max_slice` per case and returns `pair_max_slice_np`
+- `prepare_data_b_onestep` computes `slice_curr / max_slice` and appends it as the 5th condition column
+- `CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress"]`
+- All three splits (train/val/test) have 5-column conditions; z-scoring applies normally
+
+*model.py:*
+- `c_dim=5` (was 4) — U-Net `c_mlp` now has 5 inputs
+- New `RUN_TAG` includes `_progress_` to ensure a fresh checkpoint directory
+- `ConditioningModeWrapper._transform` is unchanged — it zeros c[:,3] (alpha) and preserves c[:,4] (progress)
+- `alpha_0 = c_batch[:, 3:4]` still correct (alpha is still column 3)
+
+### 19.10 Phase 1 Diagnostics Added (2026-05-20)
+
+**model.py — per-sample L2 norm std (50-epoch block):**  
+Now prints per-sample delta norm mean, std, and coefficient of variation for both pred and true:
+```
+per-sample L2 norm | pred: mean=9.4e-3  std=1.2e-4  cv=0.013
+                   | true: mean=8.1e-3  std=2.1e-3  cv=0.259
+```
+A pred cv << true cv is the signature of the constant-amplitude problem.
+
+**metrics.py — active/near-zero split:**  
+`evaluate_block_a` now splits test pairs by `delta_true_norm > 1e-3` and reports separately:
+- `xy_rmse_active`, `xy_rmse_nearzero`
+- `n_active_pairs`, `n_nearzero_pairs`
+- `closer_to_init_frac_active`, `closer_to_init_frac_nearzero`
+
+This is critical for debugging: a low overall xy_rmse might be inflated by near-zero pairs (trivially easy — model predicts nothing, airfoil doesn't move, distance to "target" is small).
+
+### 19.11 Next Steps (Planned)
+
+| Phase | Action | Goal |
+|---|---|---|
+| **Phase 1** | Run hid128+attn+progress 1200 ep | Diagnose if progress fixes amplitude cv |
+| **Phase 2** | Hard filter (active-only loader) + `SCALE_LOSS_WEIGHT=0.1` | Force model to focus on non-trivial pairs |
+| **Phase 3** | Classifier-Free Guidance (CFG) | p=0.1 zero-condition dropout during training, guided inference `pred_guided = pred_zero + γ*(pred_cond - pred_zero)` |
+| **Phase 4** | 128×128 SDF resolution | Break the 1-pixel ceiling on xy accuracy |
+
+Current best checkpoint: `step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_r0`  
+Current run (in progress): `step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_r0`

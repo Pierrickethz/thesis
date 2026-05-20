@@ -188,7 +188,7 @@ def test_evaluation(unet, sampler, test_loader, device: str, T: int, delta_clamp
     }
 
 
-def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy, delta_clamp: float):
+def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfoil_points_xy, delta_clamp: float, guidance_scale: float = 1.0):
     unet.eval()
 
     sdf_mse_sum = 0.0
@@ -223,6 +223,7 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                 model=unet,
                 x0_cond=x0_cond,
                 c=c_batch,
+                guidance_scale=guidance_scale,
             )
             gen_delta = denormalize_delta01(gen_delta_norm, delta_clamp=delta_clamp)
             gen_sdf = clamp_sdf_tensor(init_sdf_batch + gen_delta, clamp=float(spec.clamp))

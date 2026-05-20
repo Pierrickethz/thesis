@@ -70,6 +70,7 @@ class SpatialSampler_AoA_a_new:
         debug=False,
         debug_label="",
         debug_steps=None,
+        guidance_scale=1.0,
     ):
         batch_size = x0_cond.shape[0]
         device = x0_cond.device
@@ -114,7 +115,14 @@ class SpatialSampler_AoA_a_new:
 
         for i in reversed(range(self.T)):
             t = torch.full((batch_size,), i, device=device, dtype=torch.long)
-            x0_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
+            if guidance_scale != 1.0:
+                x0_pred_cond, alpha_noise_pred_cond = model(x, alpha, c, x0_cond, t)
+                c_zero = torch.zeros_like(c)
+                x0_pred_uncond, alpha_noise_pred_uncond = model(x, alpha, c_zero, x0_cond, t)
+                x0_pred = x0_pred_uncond + guidance_scale * (x0_pred_cond - x0_pred_uncond)
+                alpha_noise_pred = alpha_noise_pred_uncond + guidance_scale * (alpha_noise_pred_cond - alpha_noise_pred_uncond)
+            else:
+                x0_pred, alpha_noise_pred = model(x, alpha, c, x0_cond, t)
 
             gamma_t_x = self.schedule_x.get(self.schedule_x.gammas, t, x.shape)
             alpha_t_x = self.schedule_x.get(self.schedule_x.alphas, t, x.shape)

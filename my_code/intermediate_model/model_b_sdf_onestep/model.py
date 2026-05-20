@@ -160,11 +160,24 @@ DIRECTION_LOSS_WEIGHT = 1.0
 SCALE_LOSS_WEIGHT = 0.0       # weight for amplitude-matching loss (disabled: 1.0 overcorrects to under-prediction)
 SCALE_LOSS_MIN_NORM = 1.0     # min L2 norm of true x_0 (normalized, in [-1,1]) to include a sample in scale loss
                                # active pairs: norm ~2-5, near-zero pairs: norm ~0-0.1
-DELTA_WEIGHT_LAMBDA = 2.0
-DELTA_WEIGHT_MAX = 10.0
-AIRFOIL_BAND_EPS = 0.02
-AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_r0"
+DELTA_WEIGHT_LAMBDA = 5.0     # was 2.0 — stronger emphasis on high-delta pixels
+DELTA_WEIGHT_MAX = 50.0       # was 10.0
+AIRFOIL_BAND_EPS = 0.03       # slightly wider band (was 0.02)
+AIRFOIL_BAND_WEIGHT = 20.0    # was 2.0 — 20× weight inside the narrow SDF band
+
+# Classifier-Free Guidance (CFG)
+# During training, c is zeroed with probability CFG_DROP_PROB so the model learns both
+# the conditional and unconditional distributions. At inference, guided prediction is:
+#   pred_guided = pred_uncond + CFG_GUIDANCE_SCALE * (pred_cond - pred_uncond)
+# This pulls the prediction away from the unconditional mean, fixing constant-amplitude collapse.
+CFG_DROP_PROB = 0.10          # fraction of training batches where c → zeros
+CFG_GUIDANCE_SCALE = 2.0      # inference guidance strength (1.0 = no guidance)
+
+# Learning-rate schedule
+LR_SCHEDULE = "cosine"        # "cosine" | "none"
+LR_MIN_FACTOR = 0.01          # eta_min = LR * LR_MIN_FACTOR for cosine schedule
+
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_cfg0p1_g2_bw20_cosLR_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -377,10 +390,15 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         "val_scale": [],
     }
     opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
+    if LR_SCHEDULE == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS, eta_min=LR * LR_MIN_FACTOR)
+    else:
+        scheduler = None
     checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR) / RUN_TAG)
     latest_resume_path = checkpoint_root / "resume_checkpoint_latest.pt"
     best_resume_path = checkpoint_root / "resume_checkpoint_best_val.pt"
     best_val_total = float("inf")
+    best_val_epoch = 1
 
     for epoch in range(1, EPOCHS + 1):
         if epoch == 1:
@@ -413,9 +431,12 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             alpha_noisy = alpha_noisy.view(bs, 1)
             alpha_noise = alpha_noise.view(bs, 1)
 
+            # CFG: randomly zero the full condition vector so the model learns the unconditional
+            # distribution. At inference, guided prediction = uncond + scale*(cond - uncond).
+            c_train = torch.zeros_like(c_batch) if (CFG_DROP_PROB > 0.0 and random.random() < CFG_DROP_PROB) else c_batch
             # x_0-prediction parameterization: the UNet's latent head outputs x_0_pred directly
             # (rather than eps_pred). The alpha branch is unchanged and still predicts alpha noise.
-            x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_train, x0_cond, t)
             loss_x = F.mse_loss(x0_pred, x_0)
             x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
             delta_pred_raw = denormalize_delta01(x0_pred_clamped, DELTA_CLAMP)
@@ -599,8 +620,9 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         history["val_scale"].append(val_scale / n_val)
 
         if epoch == 1 or epoch % 50 == 0 or epoch == EPOCHS:
+            current_lr = opt.param_groups[0]["lr"]
             print(
-                f"  [epoch {epoch}/{EPOCHS}] LOSS SUMMARY | LR={LR:.2e}\n"
+                f"  [epoch {epoch}/{EPOCHS}] LOSS SUMMARY | LR={current_lr:.2e}\n"
                 f"    TRAIN | total={history['train_total'][-1]:.4f}"
                 f"  mse={history['train_latent'][-1]:.4f}"
                 f"  delta_recon={history['train_delta_recon'][-1]:.4f}"
@@ -645,10 +667,15 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
         current_val_total = history["val_total"][-1]
         if current_val_total < best_val_total:
             best_val_total = current_val_total
+            best_val_epoch = epoch
             save_torch_payload(resume_payload, best_resume_path)
 
+        if scheduler is not None:
+            scheduler.step()
+
     print()
-    return history, opt
+    print(f"  [training done] best_val_epoch={best_val_epoch}, best_val_total={best_val_total:.4f}")
+    return history, opt, best_val_epoch, best_resume_path
 
 
 def main(prepared):
@@ -865,6 +892,7 @@ def main(prepared):
         checkpoint_path = checkpoint_dir / f"model_b_sdf_onestep_unet_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.pt"
         history_path = checkpoint_dir / f"model_b_sdf_onestep_unet_history_{MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG}.json"
 
+        best_val_epoch_used = None
         if checkpoint_path.exists() and history_path.exists() and not FORCE_TRAIN:
             print(f"Loading local DDM checkpoint: {checkpoint_path}")
             state_dict = torch.load(checkpoint_path, map_location=device)
@@ -879,7 +907,17 @@ def main(prepared):
             }
             optimizer = None
         else:
-            history, optimizer = train_ddm_config(unet, sampler, train_loader, val_loader, device)
+            history, optimizer, best_val_epoch_used, best_resume_path_train = train_ddm_config(
+                unet, sampler, train_loader, val_loader, device
+            )
+            # Load best-val checkpoint for evaluation instead of the final (potentially overfit) epoch.
+            if best_resume_path_train.exists():
+                best_payload = torch.load(best_resume_path_train, map_location=device)
+                unet.load_state_dict(best_payload["model_state_dict"])
+                print(
+                    f"Evaluation uses best-val checkpoint: epoch {best_val_epoch_used},"
+                    f" val_total={min(history['val_total']):.4f}"
+                )
             if SAVE_DIFFUSION_CHECKPOINT:
                 torch.save(unet.state_dict(), checkpoint_path)
                 save_json(history, history_path)
@@ -940,6 +978,7 @@ def main(prepared):
             spec=spec,
             sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
             delta_clamp=DELTA_CLAMP,
+            guidance_scale=CFG_GUIDANCE_SCALE,
         )
         save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_direct_sdf.json")
         save_json(block_a_metrics, metrics_dir / "generation_metrics_direct_sdf.json")
