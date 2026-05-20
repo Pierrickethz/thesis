@@ -158,12 +158,13 @@ ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
 DIRECTION_LOSS_WEIGHT = 1.0
 SCALE_LOSS_WEIGHT = 1.0       # weight for amplitude-matching loss
-SCALE_LOSS_MIN_NORM = 0.5     # min L2 norm of true delta to include a sample in scale loss
+SCALE_LOSS_MIN_NORM = 1.0     # min L2 norm of true x_0 (normalized, in [-1,1]) to include a sample in scale loss
+                               # active pairs: norm ~2-5, near-zero pairs: norm ~0-0.1
 DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep800_wsampler1to1_scale1_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep800_wsampler1to1_scale1_normspace_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -421,7 +422,9 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
             delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
             loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
             loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
-            loss_scale = amplitude_scale_loss(delta_pred_raw, delta_true_raw, SCALE_LOSS_MIN_NORM)
+            # Scale loss in normalized x_0 space ([-1,1]): active pairs have norm ~2-5,
+            # near-zero pairs have norm ~0, so SCALE_LOSS_MIN_NORM=1.0 filters correctly.
+            loss_scale = amplitude_scale_loss(x0_pred_clamped, x_0, SCALE_LOSS_MIN_NORM)
             loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
             alpha_penalty = torch.mean(alpha_noise_pred ** 2)
             total_loss = (
@@ -558,7 +561,7 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                 delta_true_raw = denormalize_delta01(x_0, DELTA_CLAMP)
                 loss_delta_recon = weighted_delta_recon_loss(delta_pred_raw, delta_true_raw, x0_cond)
                 loss_direction = cosine_direction_loss(delta_pred_raw, delta_true_raw)
-                loss_scale = amplitude_scale_loss(delta_pred_raw, delta_true_raw, SCALE_LOSS_MIN_NORM)
+                loss_scale = amplitude_scale_loss(x0_pred_clamped, x_0, SCALE_LOSS_MIN_NORM)
                 loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
                 alpha_penalty = torch.mean(alpha_noise_pred ** 2)
                 total_loss = (
