@@ -157,14 +157,14 @@ ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
 DIRECTION_LOSS_WEIGHT = 1.0
-SCALE_LOSS_WEIGHT = 1.0       # weight for amplitude-matching loss
+SCALE_LOSS_WEIGHT = 0.0       # weight for amplitude-matching loss (disabled: 1.0 overcorrects to under-prediction)
 SCALE_LOSS_MIN_NORM = 1.0     # min L2 norm of true x_0 (normalized, in [-1,1]) to include a sample in scale loss
                                # active pairs: norm ~2-5, near-zero pairs: norm ~0-0.1
 DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale1_normspace_hid128_midattn_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
