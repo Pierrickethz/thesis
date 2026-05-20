@@ -895,7 +895,7 @@ def main(prepared):
         best_val_epoch_used = None
         if checkpoint_path.exists() and history_path.exists() and not FORCE_TRAIN:
             print(f"Loading local DDM checkpoint: {checkpoint_path}")
-            state_dict = torch.load(checkpoint_path, map_location=device)
+            state_dict = torch.load(checkpoint_path, map_location=device, weights_only=False)
             unet.load_state_dict(state_dict)
             history = load_json(history_path) if history_path.exists() else {
                 "train_total": [],
@@ -912,7 +912,7 @@ def main(prepared):
             )
             # Load best-val checkpoint for evaluation instead of the final (potentially overfit) epoch.
             if best_resume_path_train.exists():
-                best_payload = torch.load(best_resume_path_train, map_location=device)
+                best_payload = torch.load(best_resume_path_train, map_location=device, weights_only=False)
                 unet.load_state_dict(best_payload["model_state_dict"])
                 print(
                     f"Evaluation uses best-val checkpoint: epoch {best_val_epoch_used},"
