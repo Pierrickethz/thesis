@@ -153,7 +153,7 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
     return cache_path
 
 
-CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha"]
+CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress"]
 
 
 def build_condition_norm_stats(c_train: np.ndarray) -> dict:
@@ -376,6 +376,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
     pair_case_nums: list[int] = []
     pair_slice_curr: list[int] = []
     pair_slice_next: list[int] = []
+    pair_max_slice: list[int] = []
     pair_conditions_initial: list[np.ndarray] = []
 
     for case_num, case_df in df_split.groupby("case_num", sort=True):
@@ -390,6 +391,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
         for _, row in case_df.iterrows():
             slice_num = int(row["slice_num"])
             slice_to_row.setdefault(slice_num, int(row["_row_idx"]))
+        max_slice = max(slice_to_row.keys())
         for slice_curr in sorted(slice_to_row.keys()):
             slice_next = slice_curr + step_size
             if slice_next in slice_to_row:
@@ -398,6 +400,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
                 pair_case_nums.append(int(case_num))
                 pair_slice_curr.append(slice_curr)
                 pair_slice_next.append(slice_next)
+                pair_max_slice.append(max_slice)
                 pair_conditions_initial.append(initial_condition)
 
     if len(pair_curr_idx) == 0:
@@ -413,6 +416,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
+        "pair_max_slice_np": np.asarray(pair_max_slice, dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),
     }
 
@@ -483,9 +487,17 @@ def prepare_data_b_onestep():
     val_idx = build_step_pair_indices(df_val, STEP_SIZE, "val")
     test_idx = build_step_pair_indices(df_test, STEP_SIZE, "test")
 
-    c_train_raw_np = train_idx["pair_conditions_np"]
-    c_val_raw_np = val_idx["pair_conditions_np"]
-    c_test_raw_np = test_idx["pair_conditions_np"]
+    # Append slice_progress = slice_curr / max_slice_in_case as 5th condition column.
+    # This gives the model a [0,1] signal for "how far along the optimization trajectory
+    # is this pair?" — early pairs have large deltas, late pairs near-zero.
+    def _progress_col(pairs: dict) -> np.ndarray:
+        curr = pairs["pair_slice_curr_np"].astype(np.float32)
+        mx = np.maximum(pairs["pair_max_slice_np"].astype(np.float32), 1.0)
+        return np.clip(curr / mx, 0.0, 1.0).reshape(-1, 1)
+
+    c_train_raw_np = np.concatenate([train_idx["pair_conditions_np"], _progress_col(train_idx)], axis=1)
+    c_val_raw_np = np.concatenate([val_idx["pair_conditions_np"], _progress_col(val_idx)], axis=1)
+    c_test_raw_np = np.concatenate([test_idx["pair_conditions_np"], _progress_col(test_idx)], axis=1)
 
     condition_norm_stats = build_condition_norm_stats(c_train_raw_np)
     c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)

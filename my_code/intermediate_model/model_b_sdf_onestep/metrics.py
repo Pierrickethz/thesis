@@ -344,6 +344,24 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
     if n_gen == 0 or sdf_numel is None:
         raise RuntimeError('No samples evaluated in Block A.')
 
+    # Active / near-zero split: separate metrics for pairs where the true delta is
+    # non-trivial (active) vs already-converged (near-zero). Threshold on delta_true_norm
+    # (RMS of true delta in raw SDF units) — values near 1e-3 separate the two groups well.
+    ACTIVE_DELTA_THRESHOLD = 1e-3
+    active_rows = [r for r in rows if r.get("delta_true_norm", 0.0) > ACTIVE_DELTA_THRESHOLD]
+    nearzero_rows = [r for r in rows if r.get("delta_true_norm", 0.0) <= ACTIVE_DELTA_THRESHOLD]
+
+    def _mean_xy_mse(rlist):
+        vals = [r["xy_dist_gen_to_target"] for r in rlist if "xy_dist_gen_to_target" in r]
+        return float(np.mean(vals)) if vals else float("nan")
+
+    def _closer_to_init_frac(rlist):
+        flags = [r.get("gen_stays_closer_to_init_in_sdf", False) for r in rlist]
+        return float(sum(flags) / max(len(flags), 1))
+
+    xy_mse_active = _mean_xy_mse(active_rows)
+    xy_mse_nearzero = _mean_xy_mse(nearzero_rows)
+
     num_sdf_values = n_gen * sdf_numel
     block_a_metrics = {
         'generated_samples': int(n_gen),
@@ -358,6 +376,14 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
         'aoa_mae': float(aoa_mae_sum / n_gen),
         'aoa_rmse': float((aoa_rmse_sum / n_gen) ** 0.5),
         'contour_extraction_success_rate': float(contour_ok / n_gen),
+        'n_active_pairs': len(active_rows),
+        'n_nearzero_pairs': len(nearzero_rows),
+        'xy_mse_active': xy_mse_active,
+        'xy_mse_nearzero': xy_mse_nearzero,
+        'xy_rmse_active': float(xy_mse_active ** 0.5) if np.isfinite(xy_mse_active) else float('nan'),
+        'xy_rmse_nearzero': float(xy_mse_nearzero ** 0.5) if np.isfinite(xy_mse_nearzero) else float('nan'),
+        'closer_to_init_frac_active': _closer_to_init_frac(active_rows),
+        'closer_to_init_frac_nearzero': _closer_to_init_frac(nearzero_rows),
         'airfoil_statistics_generated_vs_true': {
             'max_thickness_generated': mean_stat(geom_gen_list, 'max_thickness'),
             'max_thickness_true': mean_stat(geom_true_list, 'max_thickness'),
@@ -402,6 +428,14 @@ def evaluate_block_a(unet, sampler, test_loader, device: str, spec, sdf_to_airfo
                 "predicting essentially zero everywhere — most likely a DELTA_CLAMP / loss "
                 "weighting / parameterization issue rather than a learning issue."
             )
+
+        print(
+            f"\n  Active/near-zero split (threshold delta_true_norm > {ACTIVE_DELTA_THRESHOLD:.0e}):\n"
+            f"    n_active={len(active_rows)},   xy_rmse_active={block_a_metrics['xy_rmse_active']:.4e},"
+            f"  closer_to_init={_closer_to_init_frac(active_rows)*100:.1f}%\n"
+            f"    n_nearzero={len(nearzero_rows)}, xy_rmse_nearzero={block_a_metrics['xy_rmse_nearzero']:.4e},"
+            f"  closer_to_init={_closer_to_init_frac(nearzero_rows)*100:.1f}%"
+        )
 
         print("\nModel A SDF diagnostics (first generated samples):")
         for row in diagnostic_rows:

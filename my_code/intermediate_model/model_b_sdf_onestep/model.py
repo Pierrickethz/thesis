@@ -164,7 +164,7 @@ DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -525,6 +525,16 @@ def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: st
                         f"  true_max={float(dt_mid.abs().max()):.4f}"
                         f"  pred_max={float(dp_mid.abs().max()):.4f}"
                     )
+                    pred_norms = dp_mid.view(bs_dbg, -1).norm(dim=1)
+                    true_norms = dt_mid.view(bs_dbg, -1).norm(dim=1)
+                    pred_cv = float(pred_norms.std() / max(float(pred_norms.mean()), 1e-12))
+                    true_cv = float(true_norms.std() / max(float(true_norms.mean()), 1e-12))
+                    print(
+                        f"    per-sample L2 norm | pred: mean={float(pred_norms.mean()):.4e}"
+                        f"  std={float(pred_norms.std()):.4e}  cv={pred_cv:.3f}"
+                        f" | true: mean={float(true_norms.mean()):.4e}"
+                        f"  std={float(true_norms.std()):.4e}  cv={true_cv:.3f}"
+                    )
                     break  # single batch only
             wrapper_unet.train()
         # --------------------------------------------------------------------------
@@ -833,7 +843,7 @@ def main(prepared):
 
         base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
             latent_channels=SDF_CHANNELS,
-            c_dim=4,
+            c_dim=5,
             hid_dim=128,
             time_dim=64,
             cond_dim=32,
