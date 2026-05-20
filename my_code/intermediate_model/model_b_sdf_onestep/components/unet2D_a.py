@@ -69,6 +69,35 @@ class ConditionalResBlock2D(nn.Module):
         return h + self.skip(x)
 
 
+class SelfAttention2D(nn.Module):
+    """Multi-head self-attention over spatial tokens at the bottleneck.
+
+    Flattens H×W into a sequence, applies multi-head self-attention, and
+    adds the result back as a residual. Placed after the mid ResBlock so
+    the model can reason about global shape coherence before decoding.
+    GroupNorm (affine) is used as pre-norm; weights are zero-initialized
+    so the block starts as identity and is pulled toward useful attention
+    patterns by the loss.
+    """
+
+    def __init__(self, channels: int, num_heads: int = 8):
+        super().__init__()
+        self.norm = nn.GroupNorm(num_groups=8, num_channels=channels, affine=True)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=channels, num_heads=num_heads, batch_first=True
+        )
+        nn.init.zeros_(self.attn.out_proj.weight)
+        nn.init.zeros_(self.attn.out_proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        h = self.norm(x)
+        h = h.view(B, C, H * W).transpose(1, 2)   # [B, H*W, C]
+        h, _ = self.attn(h, h, h)
+        h = h.transpose(1, 2).view(B, C, H, W)
+        return x + h
+
+
 class SpatialLatentUNetAoAInit_a_new(nn.Module):
     def __init__(
         self,
@@ -77,12 +106,14 @@ class SpatialLatentUNetAoAInit_a_new(nn.Module):
         hid_dim=64,
         time_dim=64,
         cond_dim=32,
+        use_mid_attn=False,
     ):
         super().__init__()
         self.latent_channels = latent_channels
         self.c_dim = c_dim
         self.time_dim = time_dim
         self.cond_dim = cond_dim
+        self.use_mid_attn = use_mid_attn
 
         self.c_mlp = nn.Sequential(
             nn.Linear(c_dim, cond_dim),
@@ -113,6 +144,8 @@ class SpatialLatentUNetAoAInit_a_new(nn.Module):
         self.pool2 = nn.AvgPool2d(2)
 
         self.mid = ConditionalResBlock2D(hid_dim * 2, hid_dim * 2, hid_dim, block_cond_dim)
+        # num_heads must divide hid_dim*2; 8 works for hid_dim∈{64,128} (128→16, 256→32 per head)
+        self.mid_attn = SelfAttention2D(hid_dim * 2, num_heads=8) if use_mid_attn else nn.Identity()
         self.dec2 = ConditionalResBlock2D(hid_dim * 4, hid_dim, hid_dim, block_cond_dim)
         self.dec1 = ConditionalResBlock2D(hid_dim * 2, hid_dim, hid_dim, block_cond_dim)
 
@@ -160,6 +193,7 @@ class SpatialLatentUNetAoAInit_a_new(nn.Module):
         h3 = self.pool2(s2)
 
         h3 = self.mid(h3, emb, cond_vec)
+        h3 = self.mid_attn(h3)
 
         h3 = F.interpolate(h3, size=s2.shape[-2:], mode="nearest")
         h3 = torch.cat([h3, s2], dim=1)

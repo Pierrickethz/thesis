@@ -164,7 +164,7 @@ DELTA_WEIGHT_LAMBDA = 2.0
 DELTA_WEIGHT_MAX = 10.0
 AIRFOIL_BAND_EPS = 0.02
 AIRFOIL_BAND_WEIGHT = 2.0
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale1_normspace_r0"
+RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale1_normspace_hid128_midattn_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -834,9 +834,10 @@ def main(prepared):
         base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
             latent_channels=SDF_CHANNELS,
             c_dim=4,
-            hid_dim=64,
+            hid_dim=128,
             time_dim=64,
             cond_dim=32,
+            use_mid_attn=True,
         ).to(device)
         unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
 
