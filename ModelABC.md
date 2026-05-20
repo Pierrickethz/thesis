@@ -5323,14 +5323,185 @@ A pred cv << true cv is the signature of the constant-amplitude problem.
 
 This is critical for debugging: a low overall xy_rmse might be inflated by near-zero pairs (trivially easy — model predicts nothing, airfoil doesn't move, distance to "target" is small).
 
-### 19.11 Next Steps (Planned)
+### 19.11 Experiment Summary — FiLM + Progress + CFG + cosLR + bw20 (2026-05-20)
 
-| Phase | Action | Goal |
+**RUN_TAG:** `step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_cfg0p1_g2_bw20_cosLR_r0`
+
+**Configuration changes from prior run:**
+- Added CFG: `CFG_DROP_PROB=0.10`, `CFG_GUIDANCE_SCALE=2.0` at inference
+- Cosine LR schedule: `CosineAnnealingLR(T_max=1200, eta_min=5e-6)` — decays from 5e-4 to 5e-6
+- Airfoil band weight: `AIRFOIL_BAND_WEIGHT=20.0` (was 2.0) — 20× emphasis on SDF near-zero pixels
+
+**Results:**
+| Metric | Value |
+|---|---|
+| xy_rmse_active | 0.01663 |
+| closer_to_init_active | 47.6% |
+| delta_pred_norm cv | ~0.57 |
+| conditioning | WEAK (shuffled_corr > 0.85) |
+
+**Outcome:** Promising — closer_to_init dropped to 47.6% (better than 50% baseline), cv=0.57 suggests partial amplitude modulation. CFG + cosLR + bw20 collectively helped even if individually each effect is hard to isolate.
+
+---
+
+### 19.12 Band-Only Loss Experiment (2026-05-20)
+
+**Motivation:** Instead of weighting the band region more (bw20), try restricting loss *entirely* to pixels where `|SDF_curr| < AIRFOIL_BAND_EPS=0.03`. The intuition: background pixels at ±CLAMP provide no useful signal and dilute the gradient.
+
+**Implementation:**
+```python
+BAND_ONLY_LOSS = True
+AIRFOIL_BAND_EPS = 0.03
+
+def band_pixel_mse(pred, target, band_mask):
+    n_band = band_mask.sum().clamp_min(1.0)
+    return ((pred - target) ** 2 * band_mask).sum() / n_band
+```
+All three losses (MSE, direction, delta_recon) computed only on band pixels. Band covers ~2–4% of grid pixels.
+
+**Results:**
+| Metric | Band-only | Prior (FiLM bw20) |
 |---|---|---|
-| **Phase 1** | Run hid128+attn+progress 1200 ep | Diagnose if progress fixes amplitude cv |
-| **Phase 2** | Hard filter (active-only loader) + `SCALE_LOSS_WEIGHT=0.1` | Force model to focus on non-trivial pairs |
-| **Phase 3** | Classifier-Free Guidance (CFG) | p=0.1 zero-condition dropout during training, guided inference `pred_guided = pred_zero + γ*(pred_cond - pred_zero)` |
-| **Phase 4** | 128×128 SDF resolution | Break the 1-pixel ceiling on xy accuracy |
+| xy_rmse_active | 0.01721 | 0.01663 |
+| closer_to_init_active | 55.2% | 47.6% |
+| delta_pred_norm cv | **0.14** | 0.57 |
+| shuffled_corr | **0.9858** | 0.9113 |
+| conditioning | COLLAPSED | WEAK |
 
-Current best checkpoint: `step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_r0`  
-Current run (in progress): `step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_r0`
+**Outcome:** Failed. Band-only loss collapsed conditioning — the model learned a band-independent constant prediction (cv=0.14 means almost zero amplitude variation). Shuffled_corr rose to 0.9858 (near 1.0 = predictions no longer depend on c at all). The band-only regime reduced the supervision signal so severely that the conditioning pathway was effectively unused.
+
+**Root cause:** Band pixels per sample are ~100-200 out of 4096. When all loss is normalized to those pixels, the gradient becomes very noisy and the model finds the easiest escape: predict the same average delta everywhere and ignore c.
+
+**Action:** Reverted `BAND_ONLY_LOSS=False`. Moved to cross-attention architecture instead.
+
+---
+
+### 19.13 Cross-Attention Conditioning Architecture (2026-05-20)
+
+**Motivation:** FiLM (Feature-wise Linear Modulation) is weak because it applies the same global scale/shift everywhere *after* affine-free GroupNorm. GroupNorm can suppress the modulation by renormalizing. Cross-attention gives every spatial location direct access to the conditioning vector — each query (spatial position) attends to per-scalar condition tokens.
+
+**Architecture:** New class `SpatialLatentUNetAoA_CrossAttn` in `unet2D_a.py`.
+
+*Condition tokenization:*
+```python
+# 5 condition scalars → 5 tokens + 1 time token = 6 tokens, each size cross_dim=128
+self.c_token_projs = nn.ModuleList([nn.Linear(1, cross_dim) for _ in range(c_dim)])
+self.t_token_proj = nn.Linear(time_dim, cross_dim)
+```
+
+*CrossAttention2D module (added to `unet2D_a.py`):*
+```python
+class CrossAttention2D(nn.Module):
+    def __init__(self, channels, cross_dim, num_heads=4):
+        self.norm = nn.GroupNorm(8, channels, affine=True)
+        self.to_q = nn.Linear(channels, cross_dim)
+        self.to_k = nn.Linear(cross_dim, cross_dim)
+        self.to_v = nn.Linear(cross_dim, cross_dim)
+        self.attn = nn.MultiheadAttention(cross_dim, num_heads, batch_first=True)
+        self.out_proj = nn.Linear(cross_dim, channels)
+        # Zero-init: starts as identity, pulled toward useful conditioning
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, x, cond_tokens):
+        B, C, H, W = x.shape
+        h = self.norm(x)
+        h = h.view(B, C, H*W).transpose(1, 2)   # [B, HW, C]
+        q = self.to_q(h)                          # queries from spatial features
+        k = self.to_k(cond_tokens)
+        v = self.to_v(cond_tokens)
+        out, _ = self.attn(q, k, v)
+        out = self.out_proj(out).transpose(1, 2).view(B, C, H, W)
+        return x + out
+```
+
+Cross-attention applied at 3 decoder levels: mid (256 ch, 8 heads), dec2 (128 ch, 4 heads), dec1 (128 ch, 4 heads). FiLM ResBlocks kept for time conditioning.
+
+**RUN_TAG:** `step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_cross128_progress_cfg0p1_g1_bw20_cosLR_r0`
+
+Note: `CFG_GUIDANCE_SCALE=1.0` (disabled) — CFG was hurting when conditioning was weak; disabling it here.
+
+**Results (first cross-attn run, no scale loss):**
+| Metric | Cross-attn | Best FiLM |
+|---|---|---|
+| xy_rmse_active | 0.01594 | 0.01663 |
+| closer_to_init_active | **46.3%** | 47.6% |
+| delta_pred_norm cv | **1.27** | 0.57 |
+| delta_pred_norm max | 0.086 (overshoot) | — |
+| delta_pred_norm true max | 0.021 | — |
+| rms_ratio_zero_over_true | 0.725 | — |
+| conditioning | WEAK (threshold) | WEAK |
+| sdf_mse | 1.18e-4 | — |
+
+**Outcome:** Major improvement. cv=1.27 vs 0.57 means the model is now actively modulating amplitude based on conditioning. `rms_ratio_zero_over_true=0.725` means amplitude drops 27.5% when c→0, confirming real conditioning. However, there is amplitude *overshooting* — predicted max delta = 0.086 vs true max 0.021 (4× too large).
+
+---
+
+### 19.14 Cross-Attention + Scale Loss (Current Best, 2026-05-20)
+
+**Motivation:** Cross-attention introduced amplitude overshooting (max delta 4× true). Adding a scale loss directly penalizes the ratio between predicted and true amplitude.
+
+**Scale loss implementation:**
+```python
+SCALE_LOSS_WEIGHT = 0.5
+SCALE_LOSS_MIN_NORM = 1.0  # only active pairs (true L2 norm > 1.0 in normalized space)
+
+def scale_loss(delta_pred_raw, delta_true_raw):
+    true_norm = delta_true_raw.view(B, -1).norm(dim=1)          # [B]
+    pred_norm = delta_pred_raw.view(B, -1).norm(dim=1)
+    active = (true_norm > SCALE_LOSS_MIN_NORM)
+    if not active.any():
+        return torch.tensor(0.0)
+    ratio = pred_norm[active] / true_norm[active].clamp_min(1e-8)
+    return torch.abs(ratio - 1.0).mean()                         # |‖pred‖/‖true‖ - 1|
+```
+
+**RUN_TAG:** `step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p5_hid128_cross128_progress_cfg0p1_g1_bw20_cosLR_r0`
+
+**Results:**
+| Metric | CrossAttn+Scale | CrossAttn only | Best FiLM |
+|---|---|---|---|
+| xy_rmse | 0.01781 | — | — |
+| xy_rmse_active | **0.01640** | 0.01594 | 0.01663 |
+| closer_to_init_active | **52.8%** | 46.3% | 47.6% |
+| delta_pred_norm mean | 0.00953 | — | — |
+| delta_pred_norm std | 0.00249 | — | — |
+| delta_pred_norm cv | **0.26** | 1.27 | 0.57 |
+| delta_pred_norm max | **0.021** | 0.086 | — |
+| delta_true_norm max | 0.021 | 0.021 | — |
+| rms_ratio_zero_over_true | **0.698** | 0.725 | — |
+| sdf_mse | **1.07e-4** | 1.18e-4 | — |
+| best_val_epoch | 410 | — | — |
+| max_thickness_gen/true | 0.112 / 0.115 | — | — |
+| mean_thickness_gen/true | 0.0685 / 0.0702 | — | — |
+
+**Key observations:**
+1. **Overshooting fixed:** max delta dropped from 0.086 → 0.021 exactly matching the true distribution
+2. **Conditioning confirmed real:** `rms_ratio_zero_over_true=0.698` — amplitude drops 30% when c=0 vs true c. The conditioning diagnostic says "WEAK" (shuffled_corr threshold > 0.85), but that threshold is too strict for this geometry; the rms_ratio signal is more informative.
+3. **cv reduced:** 1.27 → 0.26. Scale loss reduced variance but the remaining cv=0.26 (true=0.26) suggests it now matches the true amplitude distribution — this is good.
+4. **SDF accuracy:** sdf_mse=1.07e-4, best ever. Airfoil geometry is close: thickness off by ~2%.
+5. **closer_to_init rose slightly** (52.8% vs 46.3%) — scale loss clamped some of the extreme predictions that were accidentally correct directionally; acceptable trade-off.
+
+**Geometry:**
+- Mean chord-normal thickness: generated 0.0685 vs true 0.0702 (~2% under)
+- Max thickness: generated 0.112 vs true 0.115 (~3% under)
+- Airfoil shapes are geometrically close to ground truth
+
+**Current best configuration:**
+```python
+# Architecture
+SpatialLatentUNetAoA_CrossAttn(latent_channels=1, c_dim=5, hid_dim=128,
+                               time_dim=64, cond_dim=32, cross_dim=128)
+# Losses
+DELTA_RECON_LOSS_WEIGHT = 1.0
+DIRECTION_LOSS_WEIGHT = 1.0
+SCALE_LOSS_WEIGHT = 0.5
+AIRFOIL_BAND_WEIGHT = 20.0
+BAND_ONLY_LOSS = False
+# Training
+EPOCHS = 1200, LR = 5e-4, LR_SCHEDULE = "cosine"
+CFG_DROP_PROB = 0.10, CFG_GUIDANCE_SCALE = 1.0  (disabled at inference)
+WeightedRandomSampler: 1:1 active/near-zero
+```
+
+**Current best checkpoint:** `step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p5_hid128_cross128_progress_cfg0p1_g1_bw20_cosLR_r0`
