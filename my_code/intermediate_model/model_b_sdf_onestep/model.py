@@ -164,7 +164,7 @@ DELTA_WEIGHT_LAMBDA = 5.0     # was 2.0 — stronger emphasis on high-delta pixe
 DELTA_WEIGHT_MAX = 50.0       # was 10.0
 AIRFOIL_BAND_EPS = 0.03       # slightly wider band (was 0.02)
 AIRFOIL_BAND_WEIGHT = 20.0    # was 2.0 — 20× weight inside the narrow SDF band
-BAND_ONLY_LOSS = True         # restrict all losses to band pixels (|SDF_curr| < AIRFOIL_BAND_EPS)
+BAND_ONLY_LOSS = False        # band-only hurt (conditioning collapsed); back to full-grid loss
 
 # Classifier-Free Guidance (CFG)
 # During training, c is zeroed with probability CFG_DROP_PROB so the model learns both
@@ -178,7 +178,7 @@ CFG_GUIDANCE_SCALE = 1.0      # inference guidance strength (1.0 = no guidance);
 LR_SCHEDULE = "cosine"        # "cosine" | "none"
 LR_MIN_FACTOR = 0.01          # eta_min = LR * LR_MIN_FACTOR for cosine schedule
 
-RUN_TAG = "step5_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_midattn_progress_cfg0p1_g1_bw20_cosLR_bandonly_r0"
+RUN_TAG = "step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0_hid128_cross128_progress_cfg0p1_g1_bw20_cosLR_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -897,13 +897,13 @@ def main(prepared):
         val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
         test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
 
-        base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
+        base_unet = unet2D_a.SpatialLatentUNetAoA_CrossAttn(
             latent_channels=SDF_CHANNELS,
             c_dim=5,
             hid_dim=128,
             time_dim=64,
             cond_dim=32,
-            use_mid_attn=True,
+            cross_dim=128,
         ).to(device)
         unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
 
