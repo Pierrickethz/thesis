@@ -156,8 +156,8 @@ ALPHA_LOSS_WEIGHT = 0.0
 ALPHA_LOSS_TYPE = "mse"
 ALPHA_PENALTY_WEIGHT = 0.0
 DELTA_RECON_LOSS_WEIGHT = 1.0
-DIRECTION_LOSS_WEIGHT = 2.0   # was 1.0 — direction cosine mean only 0.274, doubling to improve alignment
-SCALE_LOSS_WEIGHT = 0.1       # was 0.5 — scale0p5 suppressed deformations (visually near-zero); reducing to loosen amplitude constraint
+DIRECTION_LOSS_WEIGHT = 1.5   # sweep winner: dir1.5 + cfg1.5 gave best xy_rmse_active (0.01158, -29% vs baseline)
+SCALE_LOSS_WEIGHT = 0.5       # sweep winner: scale=0.5 kept (scale=0.1 caused early best_val_epoch=101, unreliable)
 SCALE_LOSS_MIN_NORM = 1.0     # min L2 norm of true x_0 (normalized, in [-1,1]) to include a sample in scale loss
                                # active pairs: norm ~2-5, near-zero pairs: norm ~0-0.1
 DELTA_WEIGHT_LAMBDA = 5.0     # was 2.0 — stronger emphasis on high-delta pixels
@@ -172,13 +172,13 @@ BAND_ONLY_LOSS = False        # band-only hurt (conditioning collapsed); back to
 #   pred_guided = pred_uncond + CFG_GUIDANCE_SCALE * (pred_cond - pred_uncond)
 # This pulls the prediction away from the unconditional mean, fixing constant-amplitude collapse.
 CFG_DROP_PROB = 0.10          # fraction of training batches where c → zeros
-CFG_GUIDANCE_SCALE = 1.5      # was 1.0 — re-enabling CFG now that rms_ratio_zero=0.698 confirms real conditioning signal
+CFG_GUIDANCE_SCALE = 1.5      # sweep winner: cfg=1.5 helps when dir=1.5 (amplifies better-trained direction signal)
 
 # Learning-rate schedule
 LR_SCHEDULE = "cosine"        # "cosine" | "none"
 LR_MIN_FACTOR = 0.01          # eta_min = LR * LR_MIN_FACTOR for cosine schedule
 
-RUN_TAG = "step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir2_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p1_hid128_cross128_progress_cfg0p1_g1p5_bw20_cosLR_r0"
+RUN_TAG = "step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1p5_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p5_hid128_cross128_progress_cfg0p1_g1p5_bw20_cosLR_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
