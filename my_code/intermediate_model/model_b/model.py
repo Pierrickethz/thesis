@@ -106,21 +106,21 @@ WARM_START_ENABLE = True
 WARM_START_HIDDEN_DIM = 512
 WARM_START_LOSS_WEIGHT = 0.01
 
-CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_error_rel", "min_area", "progress"]
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"]
 CONDITION_PRESET = "full"
 CONDITION_PRESETS = {
-    "full": ["mach", "reynolds", "cl_error_rel", "min_area", "progress"],
-    "mach_cl": ["mach", "cl_error_rel"],
-    "mach_cl_min_area": ["mach", "cl_error_rel", "min_area"],
-    "mach_cl_min_area_progress": ["mach", "cl_error_rel", "min_area", "progress"],
+    "full": ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"],
+    "mach_cl": ["mach", "cl_target"],
+    "mach_cl_progress": ["mach", "cl_target", "progress"],
+    "mach_cl_progress_clcon": ["mach", "cl_target", "progress", "cl_con"],
 }
 MACH_CONDITION_SCALE = 2.5
 CL_TARGET_CONDITION_SCALE = 1.0
 USE_CONDITION_DELTAS = True
 DELTA_CL_TARGET_CONDITION_SCALE = 1.0
 USE_CL_TARGET_SPECIAL_BRANCH = False
-USE_RELATIVE_CL_ERROR = True
-USE_INITIAL_CASE_CONDITIONS_ONLY = True
+USE_RELATIVE_CL_ERROR = False  # now using cl_con directly, not derived cl_error_rel
+USE_INITIAL_CASE_CONDITIONS_ONLY = False  # dynamic cols (cl_con, area_con, cd_val) from current slice
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 
@@ -173,8 +173,6 @@ DDM_STATS_PATH = None
 
 def _variant_suffix() -> str:
     parts = []
-    if USE_RELATIVE_CL_ERROR:
-        parts.append("clerrrel")
     if USE_CONDITION_DELTAS:
         parts.append("withdelta")
     if DDM_DECODED_THICKNESS_WEIGHT > 0.0 or DDM_DECODED_FRONT_CONTOUR_WEIGHT > 0.0:
@@ -187,10 +185,6 @@ def _variant_suffix() -> str:
         parts.append(f"machx{int(round(float(MACH_CONDITION_SCALE) * 100)):03d}")
     if abs(float(CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
         parts.append(f"clx{int(round(float(CL_TARGET_CONDITION_SCALE) * 100)):03d}")
-    if USE_CONDITION_DELTAS and "cl_error_rel" in ACTIVE_CONDITION_NAMES and abs(float(DELTA_CL_TARGET_CONDITION_SCALE) - 1.0) > 1e-8:
-        parts.append(f"dclx{int(round(float(DELTA_CL_TARGET_CONDITION_SCALE) * 100)):03d}")
-    if USE_INITIAL_CASE_CONDITIONS_ONLY:
-        parts.append("initcond")
     if not parts:
         return "base"
     return "_".join(parts)
