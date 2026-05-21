@@ -1872,21 +1872,29 @@ class _CFGWrapper:
 
     pred_guided = uncond + scale * (cond - uncond).  scale=1.0 reduces to plain cond.
     Null condition is zeros (conditions are z-score normalized so zero ≈ mean).
+    Exposes both __call__ (for the training-style noise prediction path) and infer
+    (which the sampler calls during reverse diffusion).
     """
     def __init__(self, unet, guidance_scale: float):
         self.unet = unet
         self.guidance_scale = float(guidance_scale)
 
-    def __call__(self, x, alpha, c, x0, t):
+    def _guide(self, fn, x, alpha, c, x0, t):
         if self.guidance_scale == 1.0:
-            return self.unet(x, alpha, c, x0, t)
-        noise_cond, alpha_cond = self.unet(x, alpha, c, x0, t)
-        noise_uncond, alpha_uncond = self.unet(x, alpha, torch.zeros_like(c), x0, t)
+            return fn(x, alpha, c, x0, t)
+        noise_cond, alpha_cond = fn(x, alpha, c, x0, t)
+        noise_uncond, alpha_uncond = fn(x, alpha, torch.zeros_like(c), x0, t)
         s = self.guidance_scale
         return (
             noise_uncond + s * (noise_cond - noise_uncond),
             alpha_uncond + s * (alpha_cond - alpha_uncond),
         )
+
+    def __call__(self, x, alpha, c, x0, t):
+        return self._guide(self.unet.__call__, x, alpha, c, x0, t)
+
+    def infer(self, x, alpha, c, x0, t):
+        return self._guide(self.unet.infer, x, alpha, c, x0, t)
 
     def eval(self):
         self.unet.eval()
