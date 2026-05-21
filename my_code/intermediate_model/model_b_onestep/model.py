@@ -177,6 +177,9 @@ DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 
+DDM_DIAG_SAMPLE_EVERY = 10
+DDM_DIAG_SAMPLE_BATCH = 64
+
 SAMPLER_CFG = {
     "T": 150,
     "start_x": 1e-4,
@@ -753,6 +756,115 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int):
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=False)
 
 
+def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device, max_samples: int = 64, every_epoch: bool = True):
+    """Run the actual diffusion sampling chain on a small val batch — mirrors inference, not one-step recon.
+
+    Returns a dict of diagnostics. Returns NaNs (skipping work) when every_epoch=False.
+    """
+    nan_result = {
+        "smpl_cos": float("nan"),
+        "smpl_mag": float("nan"),
+        "smpl_closer": float("nan"),
+        "smpl_z_ratio": float("nan"),
+        "smpl_xy_rmse": float("nan"),
+        "smpl_decoded_thick": float("nan"),
+        "smpl_decoded_camber": float("nan"),
+        "smpl_true_thick": float("nan"),
+        "smpl_true_camber": float("nan"),
+    }
+    if not every_epoch:
+        return nan_result
+
+    unet.eval()
+    bae_model.eval()
+    cos_chunks, mag_chunks, closer_chunks = [], [], []
+    z_pred_norms, z_true_norms = [], []
+    xy_rmse_per = []
+    gen_thick, gen_camber, true_thick, true_camber = [], [], [], []
+    n_done = 0
+
+    with torch.no_grad():
+        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next in val_loader:
+            if n_done >= max_samples:
+                break
+            z_curr = z_curr.to(device).float()
+            z_next = z_next.to(device).float()
+            c = c_input.to(device).float()
+            bs = z_curr.shape[0]
+            take = min(bs, max_samples - n_done)
+            if take < bs:
+                z_curr = z_curr[:take]
+                z_next = z_next[:take]
+                c = c[:take]
+                x_next_true = x_next_true[:take]
+                bs = take
+
+            noise_delta = sampler.noise_std_x * torch.randn(z_curr.shape, device=device)
+            alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
+            delta_norm, _ = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm_clamped = torch.clamp(delta_norm, 0.0, 1.0)
+            delta_raw = denormalize_delta(delta_norm_clamped, delta_mean, delta_scale)
+            z_pred_next = z_curr + delta_raw
+
+            true_delta_raw = z_next - z_curr
+            pred_flat = delta_raw.flatten(1)
+            true_flat = true_delta_raw.flatten(1)
+            p_n = torch.linalg.vector_norm(pred_flat, dim=1)
+            t_n = torch.linalg.vector_norm(true_flat, dim=1)
+            cos_chunks.append((torch.sum(pred_flat * true_flat, dim=1) / torch.clamp(p_n * t_n, min=1e-6)).cpu())
+            mag_chunks.append((p_n / torch.clamp(t_n, min=1e-6)).cpu())
+            d_pred = torch.sum((z_pred_next - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
+            d_curr = torch.sum((z_curr - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
+            closer_chunks.append((d_pred < d_curr).float().cpu())
+            z_pred_norms.append(torch.linalg.vector_norm(z_pred_next.flatten(1), dim=1).cpu())
+            z_true_norms.append(torch.linalg.vector_norm(z_next.flatten(1), dim=1).cpu())
+
+            try:
+                xy_pred_t, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+                xy_pred_np = xy_pred_t.detach().cpu().numpy()
+            except Exception as exc:
+                print(f"  [diag] decode failed: {exc}")
+                xy_pred_np = None
+            x_next_np = x_next_true.detach().cpu().numpy() if torch.is_tensor(x_next_true) else np.asarray(x_next_true)
+            if xy_pred_np is not None:
+                for i in range(bs):
+                    try:
+                        xy_g_r = renorm_airfoil(xy_pred_np[i])
+                        if xy_g_r is not None:
+                            s_g = airfoil_statistics(xy_g_r)
+                            if s_g is not None:
+                                gen_thick.append(float(s_g.get("max_thickness", float("nan"))))
+                                gen_camber.append(float(s_g.get("max_camber_abs", float("nan"))))
+                    except Exception:
+                        pass
+                    try:
+                        xy_t_r = renorm_airfoil(x_next_np[i])
+                        if xy_t_r is not None:
+                            s_t = airfoil_statistics(xy_t_r)
+                            if s_t is not None:
+                                true_thick.append(float(s_t.get("max_thickness", float("nan"))))
+                                true_camber.append(float(s_t.get("max_camber_abs", float("nan"))))
+                    except Exception:
+                        pass
+                    xy_rmse_per.append(float(np.sqrt(np.mean((xy_pred_np[i] - x_next_np[i]) ** 2))))
+            n_done += bs
+
+    if n_done == 0:
+        return nan_result
+
+    return {
+        "smpl_cos": float(torch.cat(cos_chunks).mean().item()),
+        "smpl_mag": float(torch.cat(mag_chunks).mean().item()),
+        "smpl_closer": float(torch.cat(closer_chunks).mean().item()),
+        "smpl_z_ratio": float((torch.cat(z_pred_norms) / torch.clamp(torch.cat(z_true_norms), min=1e-6)).mean().item()),
+        "smpl_xy_rmse": float(np.mean(xy_rmse_per)) if xy_rmse_per else float("nan"),
+        "smpl_decoded_thick": float(np.mean(gen_thick)) if gen_thick else float("nan"),
+        "smpl_decoded_camber": float(np.mean(gen_camber)) if gen_camber else float("nan"),
+        "smpl_true_thick": float(np.mean(true_thick)) if true_thick else float("nan"),
+        "smpl_true_camber": float(np.mean(true_camber)) if true_camber else float("nan"),
+    }
+
+
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
     if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
@@ -779,6 +891,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_xy_recon": [],
         "train_do_no_harm": [],
         "train_delta_magnitude_guard": [],
+        "train_mag_ratio": [],
+        "train_closer_frac": [],
+        "train_clamp_frac": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -788,12 +903,22 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_xy_recon": [],
         "val_do_no_harm": [],
         "val_delta_magnitude_guard": [],
+        "val_mag_ratio": [],
+        "val_closer_frac": [],
+        "val_clamp_frac": [],
+        "smpl_cos": [],
+        "smpl_mag": [],
+        "smpl_closer": [],
+        "smpl_z_ratio": [],
+        "smpl_xy_rmse": [],
+        "smpl_decoded_thick": [],
+        "smpl_decoded_camber": [],
     }
 
     def run_epoch(loader, training: bool):
         unet.train(training)
         bae_model.eval()
-        totals = np.zeros(9, dtype=np.float64)
+        totals = np.zeros(12, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -853,6 +978,19 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     torch.nn.utils.clip_grad_norm_(unet.parameters(), DDM_GRAD_CLIP)
                     opt.step()
 
+                with torch.no_grad():
+                    _dp_raw = delta_pred.detach()
+                    _dp = _dp_raw.flatten(1)
+                    _dt = delta.detach().flatten(1)
+                    _pred_l2 = torch.linalg.vector_norm(_dp, dim=1)
+                    _true_l2 = torch.linalg.vector_norm(_dt, dim=1)
+                    mag_ratio_val = (_pred_l2 / torch.clamp(_true_l2, min=1e-6)).mean().item()
+                    clamp_frac_val = ((_dp_raw < 0.0) | (_dp_raw > 1.0)).float().mean().item()
+                    _z_pred = z_curr.detach() + denormalize_delta(_dp_raw, delta_mean, delta_scale)
+                    _d_pred = torch.sum((_z_pred - z_next.detach()) ** 2, dim=tuple(range(1, z_next.ndim)))
+                    _d_curr = torch.sum((z_curr.detach() - z_next.detach()) ** 2, dim=tuple(range(1, z_next.ndim)))
+                    closer_frac_val = (_d_pred < _d_curr).float().mean().item()
+
                 totals += np.asarray(
                     [
                         total.item(),
@@ -864,6 +1002,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         loss_xy_recon.item(),
                         loss_do_no_harm.item(),
                         loss_delta_magnitude_guard.item(),
+                        mag_ratio_val,
+                        closer_frac_val,
+                        clamp_frac_val,
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -886,6 +1027,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 "train_xy_recon",
                 "train_do_no_harm",
                 "train_delta_magnitude_guard",
+                "train_mag_ratio",
+                "train_closer_frac",
+                "train_clamp_frac",
             ),
             train_vals,
         ):
@@ -901,16 +1045,37 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 "val_xy_recon",
                 "val_do_no_harm",
                 "val_delta_magnitude_guard",
+                "val_mag_ratio",
+                "val_closer_frac",
+                "val_clamp_frac",
             ),
             val_vals,
         ):
             history[key].append(float(value))
+
+        smpl = _val_sampling_diagnostic(
+            bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device,
+            max_samples=DDM_DIAG_SAMPLE_BATCH,
+            every_epoch=epoch % DDM_DIAG_SAMPLE_EVERY == 0 or epoch == 1 or epoch == DDM_TRAIN_EPOCHS,
+        )
+        for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
+            history[key].append(float(smpl.get(key, float("nan"))))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
-            f"delta={val_vals[3]:.2e}, dir={val_vals[4]:.2e}, norm={val_vals[5]:.2e}, "
-            f"xy={val_vals[6]:.2e}, harm={val_vals[7]:.2e}, guard={val_vals[8]:.2e}"
+            f"delta={val_vals[3]:.2e}, dir={val_vals[4]:.2e}(cos={1.0-val_vals[4]:.3f}), "
+            f"norm={val_vals[5]:.2e}, xy={val_vals[6]:.2e}, harm={val_vals[7]:.2e}, "
+            f"mag={val_vals[9]:.2f}, closer={val_vals[10]:.3f}, clamp={val_vals[11]:.3f}"
         )
+        if not np.isnan(smpl.get("smpl_cos", float("nan"))):
+            print(
+                f"  SAMPLE[{epoch}] "
+                f"cos={smpl['smpl_cos']:.3f}, mag={smpl['smpl_mag']:.2f}, "
+                f"closer={smpl['smpl_closer']:.3f}, z_ratio={smpl['smpl_z_ratio']:.2f}, "
+                f"xy_rmse={smpl['smpl_xy_rmse']:.3f}, "
+                f"gen_thick={smpl['smpl_decoded_thick']:.3f}(true={smpl.get('smpl_true_thick', float('nan')):.3f}), "
+                f"gen_camber={smpl['smpl_decoded_camber']:.3f}(true={smpl.get('smpl_true_camber', float('nan')):.3f})"
+            )
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b_onestep.csv", index=False)
     torch.save(unet.state_dict(), DDM_STATE_PATH)
