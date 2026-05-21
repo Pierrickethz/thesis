@@ -190,6 +190,9 @@ SAMPLER_CFG = {
     "noise_std_alpha": 0.1,
 }
 
+CFG_DROP_PROB = 0.1
+CFG_GUIDANCE_SCALE = 2.0
+
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
@@ -801,7 +804,7 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
 
             noise_delta = sampler.noise_std_x * torch.randn(z_curr.shape, device=device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
-            delta_norm, _ = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm, _ = sampler.sample_airfoil(_maybe_cfg(unet), noise_delta, alpha_noise, c, z_curr, T=sampler.T)
             delta_norm_clamped = torch.clamp(delta_norm, 0.0, 1.0)
             delta_raw = denormalize_delta(delta_norm_clamped, delta_mean, delta_scale)
             z_pred_next = z_curr + delta_raw
@@ -932,6 +935,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 delta = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
 
                 bs = z_curr.shape[0]
+                if training and CFG_DROP_PROB > 0.0:
+                    drop_mask = (torch.rand(bs, device=device) < CFG_DROP_PROB).view(bs, *([1] * (c.ndim - 1)))
+                    c = torch.where(drop_mask, torch.zeros_like(c), c)
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
                     delta,
@@ -1133,7 +1139,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = sampler.noise_std_x * torch.randn(z_active.shape, generator=rng, device=device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
-            delta_norm, alpha_pred = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_active, T=sampler.T)
+            delta_norm, alpha_pred = sampler.sample_airfoil(_maybe_cfg(unet), noise_delta, alpha_noise, c, z_active, T=sampler.T)
             delta_norm = apply_eval_delta_scaling(delta_norm, c)
             delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
             z[active_tensor_idx] = z_active + delta_raw
@@ -1325,7 +1331,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         c = torch.from_numpy(c_np).to(device).float()
         noise_delta = torch.randn_like(z_curr)
         alpha_noise = torch.randn((len(pair_indices), 1), device=device)
-        delta_norm, alpha_pred_norm = sampler.sample_airfoil(unet, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        delta_norm, alpha_pred_norm = sampler.sample_airfoil(_maybe_cfg(unet), noise_delta, alpha_noise, c, z_curr, T=sampler.T)
         delta_norm = apply_eval_delta_scaling(delta_norm, c)
         delta_raw = denormalize_delta(torch.clamp(delta_norm, 0.0, 1.0), delta_mean, delta_scale)
         z_gen = z_curr + delta_raw
@@ -1861,6 +1867,42 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
     return resolved
 
 
+class _CFGWrapper:
+    """Wraps the UNET so the diffusion sampler calls cond + uncond + interpolates.
+
+    pred_guided = uncond + scale * (cond - uncond).  scale=1.0 reduces to plain cond.
+    Null condition is zeros (conditions are z-score normalized so zero ≈ mean).
+    """
+    def __init__(self, unet, guidance_scale: float):
+        self.unet = unet
+        self.guidance_scale = float(guidance_scale)
+
+    def __call__(self, x, alpha, c, x0, t):
+        if self.guidance_scale == 1.0:
+            return self.unet(x, alpha, c, x0, t)
+        noise_cond, alpha_cond = self.unet(x, alpha, c, x0, t)
+        noise_uncond, alpha_uncond = self.unet(x, alpha, torch.zeros_like(c), x0, t)
+        s = self.guidance_scale
+        return (
+            noise_uncond + s * (noise_cond - noise_uncond),
+            alpha_uncond + s * (alpha_cond - alpha_uncond),
+        )
+
+    def eval(self):
+        self.unet.eval()
+        return self
+
+    def train(self, mode: bool = True):
+        self.unet.train(mode)
+        return self
+
+
+def _maybe_cfg(unet):
+    if CFG_GUIDANCE_SCALE == 1.0:
+        return unet
+    return _CFGWrapper(unet, CFG_GUIDANCE_SCALE)
+
+
 def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, start_from=None, init_noise_std: float = 0.5):
     requested = {int(s) for s in requested_steps}
     if start_from is not None:
@@ -1870,12 +1912,13 @@ def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, s
         delta = sampler.noise_std_x * torch.randn_like(z_curr)
         alpha = sampler.noise_std_alpha * torch.randn(z_curr.shape[0], 1, device=device)
     snapshots = {}
+    cfg_unet = _maybe_cfg(unet)
     with torch.no_grad():
         for i in range(sampler.T - 1, -1, -1):
             if i in requested:
                 snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
             t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
-            delta, alpha = sampler.sample_timestep(unet, delta, alpha, c, z_curr, t)
+            delta, alpha = sampler.sample_timestep(cfg_unet, delta, alpha, c, z_curr, t)
         snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
     return delta, alpha, snapshots
 
