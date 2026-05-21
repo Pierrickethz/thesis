@@ -178,7 +178,7 @@ CFG_GUIDANCE_SCALE = 1.5      # sweep winner: cfg=1.5 helps when dir=1.5 (amplif
 LR_SCHEDULE = "cosine"        # "cosine" | "none"
 LR_MIN_FACTOR = 0.01          # eta_min = LR * LR_MIN_FACTOR for cosine schedule
 
-RUN_TAG = "step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1p5_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p5_hid128_cross128_progress_cfg0p1_g1p5_bw20_cosLR_clres_cdval_r0"
+RUN_TAG = "step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1p5_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p5_hid128_cross128_progress_cfg0p1_g1p5_bw20_cosLR_alpha_clcon_areacon_cdval_r0"
 MODEL_B_SDF_ONESTEP_CHECKPOINT_TAG = RUN_TAG
 A_NEW_START_X = 1e-4
 A_NEW_END_X = 1e-1
@@ -899,7 +899,7 @@ def main(prepared):
 
         base_unet = unet2D_a.SpatialLatentUNetAoA_CrossAttn(
             latent_channels=SDF_CHANNELS,
-            c_dim=7,  # mach, reynolds, cl_target, alpha, progress, cl_residual, cd_val
+            c_dim=8,  # mach, reynolds, cl_target, alpha_curr, progress, cl_con, area_con, cd_val
             hid_dim=128,
             time_dim=64,
             cond_dim=32,

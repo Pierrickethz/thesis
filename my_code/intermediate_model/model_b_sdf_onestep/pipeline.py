@@ -153,7 +153,14 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
     return cache_path
 
 
-CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress", "cl_residual", "cd_val"]
+# Conditions: 3 static (constant per case) + 5 dynamic (current-slice optimization state)
+#   mach, reynolds, cl_target  — problem spec, never change within a case
+#   alpha                      — current angle of attack (optimization variable, changes per step)
+#   progress                   — slice_curr / max_slice ∈ [0,1]
+#   cl_con                     — optimizer's Cl constraint error (pre-computed, cleaner than cl_val)
+#   area_con                   — current area ratio relative to constraint (clean bounded signal)
+#   cd_val                     — drag counts at current slice (winsorized before z-scoring)
+CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress", "cl_con", "area_con", "cd_val"]
 
 
 def build_condition_norm_stats(c_train: np.ndarray) -> dict:
@@ -364,12 +371,16 @@ def ensure_dir(path: Path) -> Path:
 
 
 def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: str) -> dict:
-    """Build (curr_row_idx, next_row_idx) pairs where next is `step_size` slices later in
-    the same case. Conditions are always taken from the initial row of the case.
+    """Build (curr_row_idx, next_row_idx) pairs where next is `step_size` slices later.
+
+    Static conditions (mach, reynolds, cl_target) come from the initial row — they never
+    change within a case. Dynamic conditions (alpha, cl_con, area_con, cd_val) come from
+    the CURRENT slice — they are the optimizer's state at that step.
     """
     df_split = df_split.reset_index(drop=True).copy()
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
-    condition_cols = ["mach", "reynolds", "cl_target", "alpha"]
+    static_cols  = ["mach", "reynolds", "cl_target"]   # constant per case
+    dynamic_cols = ["alpha", "cl_con", "area_con", "cd_val"]  # change per slice
 
     pair_curr_idx: list[int] = []
     pair_next_idx: list[int] = []
@@ -377,9 +388,8 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
     pair_slice_curr: list[int] = []
     pair_slice_next: list[int] = []
     pair_max_slice: list[int] = []
-    pair_conditions_initial: list[np.ndarray] = []
-    pair_state_conditions: list[np.ndarray] = []   # cl_val, cd_val from current slice
-    state_cols = ["cl_val", "cd_val"]
+    pair_static_cond: list[np.ndarray] = []
+    pair_dynamic_cond: list[np.ndarray] = []
 
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num")
@@ -389,7 +399,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
             initial_row_idx = int(initial_rows.iloc[0]["_row_idx"])
         else:
             initial_row_idx = int(case_df.iloc[0]["_row_idx"])
-        initial_condition = df_split.loc[initial_row_idx, condition_cols].to_numpy(dtype=np.float32)
+        static_cond = df_split.loc[initial_row_idx, static_cols].to_numpy(dtype=np.float32)
         for _, row in case_df.iterrows():
             slice_num = int(row["slice_num"])
             slice_to_row.setdefault(slice_num, int(row["_row_idx"]))
@@ -404,9 +414,9 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
                 pair_slice_curr.append(slice_curr)
                 pair_slice_next.append(slice_next)
                 pair_max_slice.append(max_slice)
-                pair_conditions_initial.append(initial_condition)
-                pair_state_conditions.append(
-                    df_split.loc[curr_row_idx, state_cols].to_numpy(dtype=np.float32)
+                pair_static_cond.append(static_cond)
+                pair_dynamic_cond.append(
+                    df_split.loc[curr_row_idx, dynamic_cols].to_numpy(dtype=np.float32)
                 )
 
     if len(pair_curr_idx) == 0:
@@ -416,14 +426,14 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
     pair_next_idx_arr = np.asarray(pair_next_idx, dtype=np.int64)
 
     return {
-        "pair_curr_idx_np": pair_curr_idx_arr,
-        "pair_next_idx_np": pair_next_idx_arr,
-        "pair_conditions_np": np.asarray(pair_conditions_initial, dtype=np.float32),
-        "pair_state_conditions_np": np.asarray(pair_state_conditions, dtype=np.float32),
-        "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
-        "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
-        "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
-        "pair_max_slice_np": np.asarray(pair_max_slice, dtype=np.int64),
+        "pair_curr_idx_np":    pair_curr_idx_arr,
+        "pair_next_idx_np":    pair_next_idx_arr,
+        "pair_static_cond_np": np.asarray(pair_static_cond,  dtype=np.float32),  # [mach, reynolds, cl_target]
+        "pair_dynamic_cond_np":np.asarray(pair_dynamic_cond, dtype=np.float32),  # [alpha, cl_con, area_con, cd_val]
+        "pair_case_nums_np":   np.asarray(pair_case_nums,  dtype=np.int64),
+        "pair_slice_curr_np":  np.asarray(pair_slice_curr, dtype=np.int64),
+        "pair_slice_next_np":  np.asarray(pair_slice_next, dtype=np.int64),
+        "pair_max_slice_np":   np.asarray(pair_max_slice,  dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),
     }
 
@@ -494,30 +504,40 @@ def prepare_data_b_onestep():
     val_idx = build_step_pair_indices(df_val, STEP_SIZE, "val")
     test_idx = build_step_pair_indices(df_test, STEP_SIZE, "test")
 
-    # Build 7D condition vector per pair:
-    #   [mach, reynolds, cl_target, alpha]  — problem spec (constant per case)
-    #   [progress]                           — slice_curr / max_slice ∈ [0, 1]
-    #   [cl_residual]                        — cl_target - cl_val at current slice
-    #   [cd_val]                             — drag at current slice
+    # Build 8D condition vector per pair:
+    #   mach, reynolds, cl_target  — static problem spec (from initial row, constant per case)
+    #   alpha                      — current AoA per slice (optimization variable, changes!)
+    #   progress                   — slice_curr / max_slice in [0, 1]
+    #   cl_con                     — optimizer's Cl constraint error (clean, bounded signal)
+    #   area_con                   — current area ratio relative to constraint
+    #   cd_val                     — drag counts at current slice (winsorized to remove outliers)
     def _progress_col(pairs: dict) -> np.ndarray:
         curr = pairs["pair_slice_curr_np"].astype(np.float32)
         mx = np.maximum(pairs["pair_max_slice_np"].astype(np.float32), 1.0)
         return np.clip(curr / mx, 0.0, 1.0).reshape(-1, 1)
 
-    def _extra_state_cols(pairs: dict, base_cond: np.ndarray):
-        cl_target = base_cond[:, 2:3]                          # column 2 = cl_target
-        state = pairs["pair_state_conditions_np"]               # [cl_val, cd_val]
-        cl_residual = cl_target - state[:, 0:1]
-        cd_val_col  = state[:, 1:2]
-        return cl_residual, cd_val_col
+    # Winsorize cd_val using train-set 1st/99th percentiles.
+    # Unconverged early iterations can have extreme Cd values that inflate std and
+    # make all z-scores near-zero, turning this signal into noise.
+    cd_raw_train = train_idx["pair_dynamic_cond_np"][:, 3:4]  # cd_val is column 3
+    cd_p01 = float(np.percentile(cd_raw_train, 1))
+    cd_p99 = float(np.percentile(cd_raw_train, 99))
+    print(f"[cd_val winsorize] p01={cd_p01:.2f}  p99={cd_p99:.2f}  "
+          f"raw_mean={float(cd_raw_train.mean()):.2f}  raw_std={float(cd_raw_train.std()):.2f}")
 
-    cl_res_tr, cd_tr = _extra_state_cols(train_idx, train_idx["pair_conditions_np"])
-    cl_res_va, cd_va = _extra_state_cols(val_idx,   val_idx["pair_conditions_np"])
-    cl_res_te, cd_te = _extra_state_cols(test_idx,  test_idx["pair_conditions_np"])
+    def _build_raw_cond(pairs: dict) -> np.ndarray:
+        static   = pairs["pair_static_cond_np"]            # [mach, reynolds, cl_target]
+        dynamic  = pairs["pair_dynamic_cond_np"]            # [alpha, cl_con, area_con, cd_val]
+        alpha_col    = dynamic[:, 0:1]
+        cl_con_col   = dynamic[:, 1:2]
+        area_con_col = dynamic[:, 2:3]
+        cd_col       = np.clip(dynamic[:, 3:4], cd_p01, cd_p99)
+        progress     = _progress_col(pairs)
+        return np.concatenate([static, alpha_col, progress, cl_con_col, area_con_col, cd_col], axis=1)
 
-    c_train_raw_np = np.concatenate([train_idx["pair_conditions_np"], _progress_col(train_idx), cl_res_tr, cd_tr], axis=1)
-    c_val_raw_np   = np.concatenate([val_idx["pair_conditions_np"],   _progress_col(val_idx),   cl_res_va, cd_va], axis=1)
-    c_test_raw_np  = np.concatenate([test_idx["pair_conditions_np"],  _progress_col(test_idx),  cl_res_te, cd_te], axis=1)
+    c_train_raw_np = _build_raw_cond(train_idx)
+    c_val_raw_np   = _build_raw_cond(val_idx)
+    c_test_raw_np  = _build_raw_cond(test_idx)
 
     condition_norm_stats = build_condition_norm_stats(c_train_raw_np)
     c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)
