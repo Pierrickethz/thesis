@@ -1808,33 +1808,6 @@ def plot_model_b_loss_history(history, plot_dir: Path):
     plt.close(fig)
 
 
-def _sample_delta_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device):
-    requested = {int(s) for s in requested_steps}
-    delta = torch.randn_like(z_curr)
-    alpha = torch.randn(z_curr.shape[0], 1, device=device)
-    snapshots = {}
-    with torch.no_grad():
-        for i in range(sampler.T - 1, -1, -1):
-            if i in requested:
-                snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
-            t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
-            delta, alpha = sampler.sample_timestep(unet, delta, alpha, c, z_curr, t)
-        snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
-    return delta, alpha, snapshots
-
-
-def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = None):
-    slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
-    mask = slice_curr == int(step_idx)
-    if case_num is not None and "pair_case_nums_np" in trajectory:
-        case_nums = np.asarray(trajectory["pair_case_nums_np"], dtype=np.int64)
-        mask = mask & (case_nums == int(case_num))
-    hits = np.where(mask)[0]
-    if len(hits):
-        return int(hits[0])
-    return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
-
-
 def export_case_step_metrics(
     bae_model,
     unet,
@@ -1887,6 +1860,134 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
             }
         )
     return resolved
+
+
+def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device):
+    requested = {int(s) for s in requested_steps}
+    delta = torch.randn_like(z_curr)
+    alpha = torch.randn(z_curr.shape[0], 1, device=device)
+    snapshots = {}
+    with torch.no_grad():
+        for i in range(sampler.T - 1, -1, -1):
+            if i in requested:
+                snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
+            t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
+            delta, alpha = sampler.sample_timestep(unet, delta, alpha, c, z_curr, t)
+        snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
+    return delta, alpha, snapshots
+
+
+def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = None):
+    slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    mask = slice_curr == int(step_idx)
+    if case_num is not None and "pair_case_nums_np" in trajectory:
+        case_nums = np.asarray(trajectory["pair_case_nums_np"], dtype=np.int64)
+        mask = mask & (case_nums == int(case_num))
+    hits = np.where(mask)[0]
+    if len(hits):
+        return int(hits[0])
+    return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
+
+
+def plot_step_chain(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    case_num: int | None = None,
+    step_indices=(0, 5, 10),
+    filename: str = "chainplot.png",
+):
+    """Compact diffusion chain plot: one row per step, 5 columns (current, two reverse snapshots, generated, target)."""
+    ensure_dir(plot_dir)
+    if len(trajectory["pair_curr_airfoils_np"]) == 0:
+        return None
+
+    step_indices = tuple(step_indices)[:3]
+    if not step_indices:
+        return None
+
+    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+
+    t_high = sampler.T - 1
+    t_mid = sampler.T // 2
+
+    fig, ax = plt.subplots(len(step_indices), 5, figsize=(15, 3 * len(step_indices)))
+    if len(step_indices) == 1:
+        ax = np.asarray(ax).reshape(1, 5)
+
+    unet.eval()
+    bae_model.eval()
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    try:
+        for row_idx, step_idx in enumerate(step_indices):
+            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
+            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            c_np = build_condition_inputs(
+                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
+                max_slice=max_slice,
+            )
+            c = torch.from_numpy(c_np).to(device).float()
+            slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
+            slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
+
+            with torch.no_grad():
+                curr_xy = torch.from_numpy(curr_xy_np).to(device)
+                z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
+                delta_pred_norm, _, snapshots = _sample_chain_snapshots(
+                    unet=unet, sampler=sampler, c=c, z_curr=z_curr,
+                    requested_steps=(t_high, t_mid), device=device,
+                )
+                delta_pred_norm = apply_eval_delta_scaling(delta_pred_norm, c)
+                z_gen = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
+                gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
+
+                snap_xys = {}
+                for t_value in (t_high, t_mid):
+                    snap = snapshots.get(int(t_value))
+                    if snap is None:
+                        snap_xys[t_value] = None
+                        continue
+                    snap_delta = apply_eval_delta_scaling(snap["delta"], c)
+                    z_snap = z_curr + denormalize_delta(torch.clamp(snap_delta, 0.0, 1.0), delta_mean_t, delta_scale_t)
+                    snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
+                    snap_xys[t_value] = snap_xy[0]
+
+            columns = [
+                (f"current x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black"),
+                (f"reverse t={t_high}", renorm_airfoil(snap_xys[t_high]) if snap_xys[t_high] is not None else None, "#9467bd"),
+                (f"reverse t={t_mid}", renorm_airfoil(snap_xys[t_mid]) if snap_xys[t_mid] is not None else None, "#9467bd"),
+                (f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"),
+                (f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"),
+            ]
+
+            for col_idx, (title, xy, color) in enumerate(columns):
+                axis = ax[row_idx, col_idx]
+                if xy is not None:
+                    axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
+                axis.set_title(title, fontsize=10)
+                axis.set_aspect("equal", adjustable="box")
+                axis.axis("off")
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+
+    plt.tight_layout()
+    out_path = plot_dir / filename
+    plt.savefig(out_path, dpi=200)
+    plt.close(fig)
+    return out_path
 
 
 def collect_selected_case_step_metrics(
@@ -2006,186 +2107,6 @@ def collect_selected_case_step_metrics(
         "readable_md": f"csv/{readable_path.name}",
         "rows": rows,
     }
-
-
-def plot_model_b_step_chain(
-    bae_model,
-    unet,
-    sampler,
-    trajectory,
-    norm_stats,
-    device: str,
-    plot_dir: Path,
-    filename: str = "bezier_model_b_onestep_chain.png",
-    step_indices=(0, 5, 10, 15),
-    case_num: int | None = None,
-    step_metric_rows=None,
-    forward_steps=(0, 10, 50, 149),
-    backward_steps=(149, 50, 10, 0),
-):
-    ensure_dir(plot_dir)
-    if len(trajectory["pair_curr_airfoils_np"]) == 0:
-        return
-
-    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
-    columns_per_row = 2 + len(forward_steps) + len(backward_steps) + 2
-    fig, ax = plt.subplots(
-        2 * len(step_indices),
-        columns_per_row,
-        figsize=(2.55 * columns_per_row, 4.7 * len(step_indices)),
-    )
-    if len(step_indices) == 1:
-        ax = np.asarray(ax).reshape(2, columns_per_row)
-
-    unet.eval()
-    bae_model.eval()
-    metrics_by_pair = {}
-    if step_metric_rows:
-        metrics_by_pair = {int(row["pair_index"]): row for row in step_metric_rows}
-    plot_trace_rows = []
-    old_auto_batch = getattr(bae_model, "auto_batch", False)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(True)
-    try:
-        for row_idx, step_idx in enumerate(step_indices):
-            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
-            if "pair_slice_curr_np" in trajectory:
-                actual_step_curr = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
-                if actual_step_curr != int(step_idx):
-                    raise RuntimeError(
-                        f"Chain plot step mismatch for case {case_num}: requested step {int(step_idx)} "
-                        f"but selected pair_idx {int(pair_idx)} has step_curr={actual_step_curr}."
-                    )
-            if case_num is not None and "pair_case_nums_np" in trajectory:
-                actual_case = int(np.asarray(trajectory["pair_case_nums_np"])[pair_idx])
-                if actual_case != int(case_num):
-                    raise RuntimeError(
-                        f"Chain plot case mismatch: requested case {int(case_num)} "
-                        f"but selected pair_idx {int(pair_idx)} belongs to case {actual_case}."
-                    )
-            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            c_np = build_condition_inputs(
-                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
-                max_slice=max_slice,
-            )
-            c = torch.from_numpy(c_np).to(device).float()
-
-            with torch.no_grad():
-                curr_xy = torch.from_numpy(curr_xy_np).to(device)
-                next_xy = torch.from_numpy(next_xy_np).to(device)
-                z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
-                z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
-                curr_recon, _, _ = bae_model.decode_z(z_curr, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-                delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
-
-            with torch.no_grad():
-                forward_items = []
-                for t_value in forward_steps:
-                    t_i = min(max(int(t_value), 0), sampler.T - 1)
-                    t = torch.tensor([t_i], device=device, dtype=torch.long)
-                    noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
-                        delta_true_norm,
-                        t,
-                        device=device,
-                        noise_std=sampler.noise_std_x,
-                    )
-                    noisy_latent = z_curr + denormalize_delta(torch.clamp(noisy_delta, 0.0, 1.0), delta_mean_t, delta_scale_t)
-                    noisy_xy = decode_latents(bae_model, noisy_latent.detach().cpu().numpy(), device=device)
-                    forward_items.append(
-                        (f"forward t={int(t_value)}", renorm_airfoil(noisy_xy[0]), noisy_delta[0].detach().cpu().numpy())
-                    )
-
-                delta_pred_norm, _, reverse_snapshots = _sample_delta_chain_snapshots(
-                    unet=unet,
-                    sampler=sampler,
-                    c=c,
-                    z_curr=z_curr,
-                    requested_steps=backward_steps,
-                    device=device,
-                )
-                delta_pred_norm = apply_eval_delta_scaling(delta_pred_norm, c)
-                z_generated = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
-
-                backward_items = []
-                for t_value in backward_steps:
-                    t_i = min(max(int(t_value), 0), sampler.T - 1)
-                    snap = reverse_snapshots.get(t_i)
-                    if snap is None:
-                        continue
-                    delta_snap = apply_eval_delta_scaling(snap["delta"], c)
-                    z_snap = z_curr + denormalize_delta(torch.clamp(delta_snap, 0.0, 1.0), delta_mean_t, delta_scale_t)
-                    snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
-                    backward_items.append(
-                        (f"reverse t={int(t_value)}", renorm_airfoil(snap_xy[0]), delta_snap[0].detach().cpu().numpy())
-                    )
-
-                generated_xy = decode_latents(bae_model, z_generated.detach().cpu().numpy(), device=device)
-                delta_generated_norm = normalize_delta(z_generated - z_curr, delta_mean_t, delta_scale_t)
-            row_title = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx]) if "pair_slice_curr_np" in trajectory else int(step_idx)
-            next_title = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx]) if "pair_slice_next_np" in trajectory else row_title + STEP_COMPRESSION
-            actual_case = int(np.asarray(trajectory["pair_case_nums_np"])[pair_idx]) if "pair_case_nums_np" in trajectory else None
-            plot_trace_rows.append(
-                {
-                    "row_index": int(row_idx),
-                    "requested_case_num": None if case_num is None else int(case_num),
-                    "actual_case_num": actual_case,
-                    "requested_step_curr": int(step_idx),
-                    "actual_step_curr": int(row_title),
-                    "actual_step_next": int(next_title),
-                    "pair_index": int(pair_idx),
-                }
-            )
-            columns = [
-                (f"x_{row_title} current", renorm_airfoil(curr_xy_np[0]), z_curr[0].detach().cpu().numpy(), "black"),
-                ("encoded", renorm_airfoil(curr_recon[0].detach().cpu().numpy()), delta_true_norm[0].detach().cpu().numpy(), "#9467bd"),
-            ]
-            columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in forward_items])
-            columns.extend([(title, xy, heat, "#9467bd") for title, xy, heat in backward_items])
-            columns.extend(
-                [
-                    (f"generated x_{next_title}", renorm_airfoil(generated_xy[0]), delta_generated_norm[0].detach().cpu().numpy(), "#9467bd"),
-                    (f"target next x_{next_title}", renorm_airfoil(next_xy_np[0]), delta_true_norm[0].detach().cpu().numpy(), "black"),
-                ]
-            )
-
-            airfoil_row = 2 * row_idx
-            heatmap_row = airfoil_row + 1
-            for col_idx, (title, xy, heatmap, color) in enumerate(columns):
-                _plot_airfoil(ax[airfoil_row, col_idx], xy, color=color)
-                ax[airfoil_row, col_idx].set_title(title)
-                _plot_latent_heatmap(ax[heatmap_row, col_idx], heatmap, title="gradient map")
-            if pair_idx in metrics_by_pair:
-                row_metrics = metrics_by_pair[pair_idx]
-                ax[airfoil_row, 0].text(
-                    0.0,
-                    1.22,
-                    (
-                        f"case {int(row_metrics['case_num'])} | "
-                        f"xy_mse={row_metrics['xy_mse']:.2e} | "
-                        f"latent_mse={row_metrics['latent_mse']:.2e} | "
-                        f"aoa_err={row_metrics['aoa_error']:.2f}"
-                    ),
-                    transform=ax[airfoil_row, 0].transAxes,
-                    ha="left",
-                    va="bottom",
-                    fontsize=8,
-                    color="black",
-                )
-    finally:
-        if hasattr(bae_model, "change_auto_batch"):
-            bae_model.change_auto_batch(old_auto_batch)
-
-    plt.tight_layout()
-    out_path = plot_dir / filename
-    plt.savefig(out_path, dpi=200)
-    plt.close(fig)
-    save_json({"plot_filename": str(out_path.name), "rows": plot_trace_rows}, plot_dir / f"{Path(filename).stem}_trace.json")
 
 
 def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None):
@@ -2340,11 +2261,9 @@ def main(prepared):
         csv_dir=csv_dir,
         selected_specs=selected_chain_specs,
     )
-    selected_chain_plots = []
-    selected_rows = selected_case_step_metrics["rows"]
+    selected_case_debug_plots = []
     for spec in selected_chain_specs:
         case_num = int(spec["case_num"])
-        case_rows = [row for row in selected_rows if int(row["case_num"]) == case_num]
         debug_plot = plot_case_step_debug(
             bae_model=bae_model,
             unet=unet,
@@ -2357,8 +2276,20 @@ def main(prepared):
             step_indices=spec["step_indices"],
             filename=f"case{case_num}_step_debug.png",
         )
-        chain_filename = f"bezier_model_b_onestep_case{case_num}_chain.png"
-        plot_model_b_step_chain(
+        selected_case_debug_plots.append(
+            {
+                "case_num": case_num,
+                "step_indices": [int(s) for s in spec["step_indices"]],
+                "debug_plot": str(Path(debug_plot).relative_to(output_dir)) if debug_plot else None,
+            }
+        )
+
+    chain_plot_path = None
+    if selected_chain_specs:
+        first_spec = selected_chain_specs[0]
+        chain_step_indices = tuple(first_spec["step_indices"])[:3]
+        set_seed(SEED)
+        chain_plot_path = plot_step_chain(
             bae_model=bae_model,
             unet=unet,
             sampler=sampler,
@@ -2366,19 +2297,11 @@ def main(prepared):
             norm_stats=norm_stats,
             device=device,
             plot_dir=plot_dir,
-            filename=chain_filename,
-            step_indices=spec["step_indices"],
-            case_num=case_num,
-            step_metric_rows=case_rows,
+            case_num=int(first_spec["case_num"]),
+            step_indices=chain_step_indices,
+            filename="chainplot.png",
         )
-        selected_chain_plots.append(
-            {
-                "case_num": case_num,
-                "step_indices": [int(s) for s in spec["step_indices"]],
-                "chain_plot": f"plots/{chain_filename}",
-                "debug_plot": str(Path(debug_plot).relative_to(output_dir)) if debug_plot else None,
-            }
-        )
+
     summary = {
         "AE": {
             "model": MODEL_ALIAS,
@@ -2428,7 +2351,8 @@ def main(prepared):
                 "readable_md": selected_case_step_metrics["readable_md"],
                 "selected_cases": selected_case_step_metrics["selected_cases"],
             },
-            "selected_chain_plots": selected_chain_plots,
+            "selected_case_debug_plots": selected_case_debug_plots,
+            "chain_plot": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
