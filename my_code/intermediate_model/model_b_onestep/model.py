@@ -1889,6 +1889,15 @@ def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = 
     return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
 
 
+def _resolve_chain_step_list(steps, T: int):
+    seen = []
+    for s in steps:
+        v = int(min(max(int(s), 0), T - 1))
+        if v not in seen:
+            seen.append(v)
+    return seen
+
+
 def plot_step_chain(
     bae_model,
     unet,
@@ -1899,9 +1908,15 @@ def plot_step_chain(
     plot_dir: Path,
     case_num: int | None = None,
     step_indices=(0, 5, 10),
+    forward_steps=None,
+    reverse_steps=None,
     filename: str = "chainplot.png",
 ):
-    """Compact diffusion chain plot: one row per step, 5 columns (current, two reverse snapshots, generated, target)."""
+    """SDF-style chain plot: initial | forward t=... | reverse t=... | generated | target.
+
+    One row per optimizer step in `step_indices` (default first 3). Default forward/reverse
+    timestep lists are auto-scaled to sampler.T.
+    """
     ensure_dir(plot_dir)
     if len(trajectory["pair_curr_airfoils_np"]) == 0:
         return None
@@ -1910,16 +1925,23 @@ def plot_step_chain(
     if not step_indices:
         return None
 
+    T = int(sampler.T)
+    if forward_steps is None:
+        forward_steps = (0, T // 3, 2 * T // 3, T - 1)
+    if reverse_steps is None:
+        reverse_steps = (T - 1, 2 * T // 3, T // 3)
+    fwd_list = _resolve_chain_step_list(forward_steps, T)
+    rev_list = _resolve_chain_step_list(reverse_steps, T)
+
     delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
 
-    t_high = sampler.T - 1
-    t_mid = sampler.T // 2
-
-    fig, ax = plt.subplots(len(step_indices), 5, figsize=(15, 3 * len(step_indices)))
-    if len(step_indices) == 1:
-        ax = np.asarray(ax).reshape(1, 5)
+    n_cols = 1 + len(fwd_list) + len(rev_list) + 2
+    n_rows = len(step_indices)
+    fig, ax = plt.subplots(n_rows, n_cols, figsize=(2.4 * n_cols, 2.6 * n_rows))
+    if n_rows == 1:
+        ax = np.asarray(ax).reshape(1, n_cols)
 
     unet.eval()
     bae_model.eval()
@@ -1944,39 +1966,52 @@ def plot_step_chain(
 
             with torch.no_grad():
                 curr_xy = torch.from_numpy(curr_xy_np).to(device)
+                next_xy = torch.from_numpy(next_xy_np).to(device)
                 z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
+                z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+                delta_true_norm = normalize_delta(z_next - z_curr, delta_mean_t, delta_scale_t)
+
+                fwd_xys = {}
+                for t_value in fwd_list:
+                    t = torch.tensor([t_value], device=device, dtype=torch.long)
+                    noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
+                        delta_true_norm, t, device=device, noise_std=sampler.noise_std_x,
+                    )
+                    z_noisy = z_curr + denormalize_delta(torch.clamp(noisy_delta, 0.0, 1.0), delta_mean_t, delta_scale_t)
+                    fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
+
                 delta_pred_norm, _, snapshots = _sample_chain_snapshots(
                     unet=unet, sampler=sampler, c=c, z_curr=z_curr,
-                    requested_steps=(t_high, t_mid), device=device,
+                    requested_steps=rev_list, device=device,
                 )
                 delta_pred_norm = apply_eval_delta_scaling(delta_pred_norm, c)
                 z_gen = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
                 gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
 
-                snap_xys = {}
-                for t_value in (t_high, t_mid):
+                rev_xys = {}
+                for t_value in rev_list:
                     snap = snapshots.get(int(t_value))
                     if snap is None:
-                        snap_xys[t_value] = None
+                        rev_xys[t_value] = None
                         continue
                     snap_delta = apply_eval_delta_scaling(snap["delta"], c)
                     z_snap = z_curr + denormalize_delta(torch.clamp(snap_delta, 0.0, 1.0), delta_mean_t, delta_scale_t)
-                    snap_xy = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)
-                    snap_xys[t_value] = snap_xy[0]
+                    rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
 
-            columns = [
-                (f"current x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black"),
-                (f"reverse t={t_high}", renorm_airfoil(snap_xys[t_high]) if snap_xys[t_high] is not None else None, "#9467bd"),
-                (f"reverse t={t_mid}", renorm_airfoil(snap_xys[t_mid]) if snap_xys[t_mid] is not None else None, "#9467bd"),
-                (f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"),
-                (f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"),
-            ]
+            columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
+            for t_value in fwd_list:
+                columns.append((f"fwd t={t_value}", renorm_airfoil(fwd_xys[t_value]), "#9467bd"))
+            for t_value in rev_list:
+                xy = rev_xys[t_value]
+                columns.append((f"rev t={t_value}", renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
+            columns.append((f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
+            columns.append((f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"))
 
             for col_idx, (title, xy, color) in enumerate(columns):
                 axis = ax[row_idx, col_idx]
                 if xy is not None:
                     axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
-                axis.set_title(title, fontsize=10)
+                axis.set_title(title, fontsize=9)
                 axis.set_aspect("equal", adjustable="box")
                 axis.axis("off")
     finally:
