@@ -181,7 +181,7 @@ DDM_DIAG_SAMPLE_EVERY = 10
 DDM_DIAG_SAMPLE_BATCH = 64
 
 SAMPLER_CFG = {
-    "T": 150,
+    "T": 30,
     "start_x": 1e-4,
     "end_x": 0.02,
     "start_alpha": 1e-5,
