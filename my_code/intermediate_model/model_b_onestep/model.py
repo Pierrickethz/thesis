@@ -126,16 +126,16 @@ AE_Y_SCALER = [0.0, 5.0]
 
 STEP_COMPRESSION = 5
 TRAJECTORY_PAIR_MODE = "local_step"
-USE_INITIAL_CASE_CONDITIONS_ONLY = True
-CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "cl_error_rel", "min_area"]
+USE_INITIAL_CASE_CONDITIONS_ONLY = False  # dynamic cols (cl_con, area_con, cd_val, alpha) from current slice
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"]
 CONDITION_PRESETS = {
-    "mach_re_cltarget_minarea": ["mach", "reynolds", "cl_target", "min_area"],
-    "mach_cltarget_minarea": ["mach", "cl_target", "min_area"],
-    "mach_re_clerr_minarea": ["mach", "reynolds", "cl_error_rel", "min_area"],
-    "mach_clerr_minarea": ["mach", "cl_error_rel", "min_area"],
+    "full": ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"],
+    "mach_cl_progress": ["mach", "cl_target", "progress"],
+    "mach_cl_progress_clcon": ["mach", "cl_target", "progress", "cl_con"],
+    "mach_re_cltarget_progress": ["mach", "reynolds", "cl_target", "progress"],
 }
-CONDITION_PRESET = "mach_re_clerr_minarea"
-USE_PROGRESS_CONDITION = True
+CONDITION_PRESET = "full"
+USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
@@ -258,8 +258,15 @@ def set_run_variant_tag(tag: str) -> None:
 
 
 def set_use_progress_condition(enabled: bool) -> None:
+    # Progress is now embedded in the 7D condition vector (index 3).
+    # Enabling the separate append would double-count it and corrupt c_dim.
+    if bool(enabled):
+        raise ValueError(
+            "USE_PROGRESS_CONDITION cannot be enabled: progress is already at index 3 "
+            "of CONDITION_COLUMN_NAMES_FULL and handled inside _conditions_for_rows."
+        )
     global USE_PROGRESS_CONDITION
-    USE_PROGRESS_CONDITION = bool(enabled)
+    USE_PROGRESS_CONDITION = False
     update_condition_dim()
     refresh_checkpoint_paths()
 

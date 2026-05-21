@@ -223,6 +223,15 @@ def prepare_data_b():
     df_train, df_test, df_val = pd.read_pickle(data_dir_b / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_b / "train_test_val_airfoils.pkl")
 
+    # Guard: verify that the required dynamic condition columns are present.
+    required_cols = ["cl_con", "area_con", "cd_val", "alpha"]
+    missing = [c for c in required_cols if c not in df_train.columns]
+    if missing:
+        raise RuntimeError(
+            f"model_b pipeline: required columns missing from pkl: {missing}. "
+            f"Available columns: {sorted(df_train.columns.tolist())}"
+        )
+
     # Winsorize cd_val using train-set 1st/99th percentiles (computed once, applied to all splits)
     _CD_P01 = float(np.percentile(df_train["cd_val"].to_numpy(dtype=np.float32), 1))
     _CD_P99 = float(np.percentile(df_train["cd_val"].to_numpy(dtype=np.float32), 99))

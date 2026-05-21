@@ -71,32 +71,52 @@ def _initial_row_by_case(df_split):
     return initial_row_by_case
 
 
+_CD_P01: float | None = None
+_CD_P99: float | None = None
+
+
 def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_case):
+    """Build 7D condition vector per row.
+
+    Static (from initial row): mach, reynolds, cl_target
+    Computed: progress
+    Dynamic (from current slice): cl_con, area_con, cd_val (winsorized)
+
+    Order matches CONDITION_COLUMN_NAMES_FULL in model.py.
+    """
     rows = df_split.loc[row_indices]
-    if getattr(model, "USE_INITIAL_CASE_CONDITIONS_ONLY", True):
-        source_rows = [initial_row_by_case[int(case_num)] for case_num in rows["case_num"]]
-        mach = np.asarray([row["mach"] for row in source_rows], dtype=np.float32)
-        reynolds = np.asarray([row["reynolds"] for row in source_rows], dtype=np.float32)
-        cl_target = np.asarray([row["cl_target"] for row in source_rows], dtype=np.float32)
-        cl_val = np.asarray([row["cl_val"] for row in source_rows], dtype=np.float32)
-        area_target = np.asarray([row["area_target"] for row in source_rows], dtype=np.float32)
-    else:
-        mach = rows["mach"].to_numpy(dtype=np.float32)
-        reynolds = rows["reynolds"].to_numpy(dtype=np.float32)
-        cl_target = rows["cl_target"].to_numpy(dtype=np.float32)
-        cl_val = rows["cl_val"].to_numpy(dtype=np.float32)
-        area_target = rows["area_target"].to_numpy(dtype=np.float32)
-    area_initial = np.asarray([area_by_case[int(case_num)] for case_num in rows["case_num"]], dtype=np.float32)
-    min_area = area_target * area_initial
-    cl_error_rel = (cl_target - cl_val) / (np.abs(cl_target) + 1e-6)
+
+    # Static: always from initial row of the case
+    static_rows = [initial_row_by_case[int(cn)] for cn in rows["case_num"]]
+    mach      = np.asarray([r["mach"]      for r in static_rows], dtype=np.float32)
+    reynolds  = np.asarray([r["reynolds"]  for r in static_rows], dtype=np.float32)
+    cl_target = np.asarray([r["cl_target"] for r in static_rows], dtype=np.float32)
+
+    # Progress: computed from slice position within each case
+    progress = np.zeros(len(rows), dtype=np.float32)
+    for case_num in rows["case_num"].astype(int).unique():
+        case_mask = rows["case_num"].to_numpy(dtype=np.int64) == int(case_num)
+        case_rows_full = df_split.loc[df_split["case_num"] == int(case_num)]
+        slice_vals = case_rows_full["slice_num"].to_numpy(dtype=np.float32)
+        if len(slice_vals) == 0:
+            continue
+        slice_min = float(np.min(slice_vals))
+        slice_max = float(np.max(slice_vals))
+        denom = max(slice_max - slice_min, 1e-6)
+        progress[case_mask] = np.clip(
+            (rows.loc[case_mask, "slice_num"].to_numpy(dtype=np.float32) - slice_min) / denom,
+            0.0, 1.0,
+        )
+
+    # Dynamic: from the actual (current or next) slice row
+    cl_con_col   = rows["cl_con"].to_numpy(dtype=np.float32)
+    area_con_col = rows["area_con"].to_numpy(dtype=np.float32)
+    cd_col       = rows["cd_val"].to_numpy(dtype=np.float32)
+    if _CD_P01 is not None and _CD_P99 is not None:
+        cd_col = np.clip(cd_col, _CD_P01, _CD_P99)
+
     return np.column_stack(
-        [
-            mach,
-            reynolds,
-            cl_target,
-            cl_error_rel.astype(np.float32),
-            min_area.astype(np.float32),
-        ]
+        [mach, reynolds, cl_target, progress, cl_con_col, area_con_col, cd_col]
     ).astype(np.float32)
 
 
@@ -227,9 +247,25 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
 
 
 def prepare_data_b():
+    global _CD_P01, _CD_P99
+
     model.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_b / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_b / "train_test_val_airfoils.pkl")
+
+    # Guard: verify that the required dynamic condition columns are present.
+    required_cols = ["cl_con", "area_con", "cd_val", "alpha"]
+    missing = [c for c in required_cols if c not in df_train.columns]
+    if missing:
+        raise RuntimeError(
+            f"model_b_onestep pipeline: required columns missing from pkl: {missing}. "
+            f"Available columns: {sorted(df_train.columns.tolist())}"
+        )
+
+    # Winsorize cd_val using train-set 1st/99th percentiles (computed once, applied to all splits)
+    _CD_P01 = float(np.percentile(df_train["cd_val"].to_numpy(dtype=np.float32), 1))
+    _CD_P99 = float(np.percentile(df_train["cd_val"].to_numpy(dtype=np.float32), 99))
+    print(f"cd_val winsorization: [{_CD_P01:.4f}, {_CD_P99:.4f}]")
 
     train_trajectory = build_bezier_model_b_trajectory_data(df_train, airfoils_train, model.STEP_COMPRESSION, "train")
     val_trajectory = build_bezier_model_b_trajectory_data(df_val, airfoils_val, model.STEP_COMPRESSION, "val")

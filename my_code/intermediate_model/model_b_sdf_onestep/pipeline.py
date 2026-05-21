@@ -166,8 +166,9 @@ CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress", "cl_con
 def build_condition_norm_stats(c_train: np.ndarray) -> dict:
     """Compute per-channel z-score statistics from the train split.
 
-    Channels with zero variance (e.g. alpha is a constant 2.5 in this dataset) keep
-    std=1 so that standardization is a centering-only operation and never divides by 0.
+    Channels with zero variance keep std=1 so that standardization is a centering-only
+    operation and never divides by 0.  All 8 channels now vary per slice (alpha comes
+    from the current optimizer slice, not the fixed initial value).
     """
     c_train = np.asarray(c_train, dtype=np.float64)
     mean = c_train.mean(axis=0)
@@ -495,6 +496,15 @@ def prepare_data_b_onestep():
     model.set_seed(seed)
     df_train, df_test, df_val = pd.read_pickle(data_dir_a / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir_a / "train_test_val_airfoils.pkl")
+
+    # Guard: all 8 condition columns must exist in the pkl.
+    required_cols = ["alpha", "cl_con", "area_con", "cd_val"]
+    missing = [c for c in required_cols if c not in df_train.columns]
+    if missing:
+        raise RuntimeError(
+            f"model_b_sdf_onestep pipeline: required columns missing from pkl: {missing}. "
+            f"Available columns: {sorted(df_train.columns.tolist())}"
+        )
 
     airfoils_train_np = np.asarray(airfoils_train, dtype=np.float32)
     airfoils_val_np = np.asarray(airfoils_val, dtype=np.float32)
