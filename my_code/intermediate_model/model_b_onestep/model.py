@@ -1861,10 +1861,14 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
     return resolved
 
 
-def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device):
+def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, start_from=None, init_noise_std: float = 0.5):
     requested = {int(s) for s in requested_steps}
-    delta = torch.randn_like(z_curr)
-    alpha = torch.randn(z_curr.shape[0], 1, device=device)
+    if start_from is not None:
+        delta = start_from + init_noise_std * torch.randn_like(start_from)
+        alpha = 0.5 + init_noise_std * torch.randn(z_curr.shape[0], 1, device=device)
+    else:
+        delta = sampler.noise_std_x * torch.randn_like(z_curr)
+        alpha = sampler.noise_std_alpha * torch.randn(z_curr.shape[0], 1, device=device)
     snapshots = {}
     with torch.no_grad():
         for i in range(sampler.T - 1, -1, -1):
@@ -1982,6 +1986,7 @@ def plot_step_chain(
                 delta_pred_norm, _, snapshots = _sample_chain_snapshots(
                     unet=unet, sampler=sampler, c=c, z_curr=z_curr,
                     requested_steps=rev_list, device=device,
+                    start_from=delta_true_norm, init_noise_std=0.5,
                 )
                 delta_pred_norm = apply_eval_delta_scaling(delta_pred_norm, c)
                 z_gen = z_curr + denormalize_delta(torch.clamp(delta_pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
