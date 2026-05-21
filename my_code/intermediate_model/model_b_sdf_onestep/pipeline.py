@@ -153,7 +153,7 @@ def load_or_create_sdf_cache(cache_dir, prefix, split_name, airfoils_np, spec, s
     return cache_path
 
 
-CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress"]
+CONDITION_NAMES = ["mach", "reynolds", "cl_target", "alpha", "progress", "cl_residual", "cd_val"]
 
 
 def build_condition_norm_stats(c_train: np.ndarray) -> dict:
@@ -378,6 +378,8 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
     pair_slice_next: list[int] = []
     pair_max_slice: list[int] = []
     pair_conditions_initial: list[np.ndarray] = []
+    pair_state_conditions: list[np.ndarray] = []   # cl_val, cd_val from current slice
+    state_cols = ["cl_val", "cd_val"]
 
     for case_num, case_df in df_split.groupby("case_num", sort=True):
         case_df = case_df.sort_values("slice_num")
@@ -395,13 +397,17 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
         for slice_curr in sorted(slice_to_row.keys()):
             slice_next = slice_curr + step_size
             if slice_next in slice_to_row:
-                pair_curr_idx.append(slice_to_row[slice_curr])
+                curr_row_idx = slice_to_row[slice_curr]
+                pair_curr_idx.append(curr_row_idx)
                 pair_next_idx.append(slice_to_row[slice_next])
                 pair_case_nums.append(int(case_num))
                 pair_slice_curr.append(slice_curr)
                 pair_slice_next.append(slice_next)
                 pair_max_slice.append(max_slice)
                 pair_conditions_initial.append(initial_condition)
+                pair_state_conditions.append(
+                    df_split.loc[curr_row_idx, state_cols].to_numpy(dtype=np.float32)
+                )
 
     if len(pair_curr_idx) == 0:
         raise RuntimeError(f"No (curr -> curr+{step_size}) pairs found in split '{split_name}'.")
@@ -413,6 +419,7 @@ def build_step_pair_indices(df_split: pd.DataFrame, step_size: int, split_name: 
         "pair_curr_idx_np": pair_curr_idx_arr,
         "pair_next_idx_np": pair_next_idx_arr,
         "pair_conditions_np": np.asarray(pair_conditions_initial, dtype=np.float32),
+        "pair_state_conditions_np": np.asarray(pair_state_conditions, dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
@@ -487,17 +494,30 @@ def prepare_data_b_onestep():
     val_idx = build_step_pair_indices(df_val, STEP_SIZE, "val")
     test_idx = build_step_pair_indices(df_test, STEP_SIZE, "test")
 
-    # Append slice_progress = slice_curr / max_slice_in_case as 5th condition column.
-    # This gives the model a [0,1] signal for "how far along the optimization trajectory
-    # is this pair?" — early pairs have large deltas, late pairs near-zero.
+    # Build 7D condition vector per pair:
+    #   [mach, reynolds, cl_target, alpha]  — problem spec (constant per case)
+    #   [progress]                           — slice_curr / max_slice ∈ [0, 1]
+    #   [cl_residual]                        — cl_target - cl_val at current slice
+    #   [cd_val]                             — drag at current slice
     def _progress_col(pairs: dict) -> np.ndarray:
         curr = pairs["pair_slice_curr_np"].astype(np.float32)
         mx = np.maximum(pairs["pair_max_slice_np"].astype(np.float32), 1.0)
         return np.clip(curr / mx, 0.0, 1.0).reshape(-1, 1)
 
-    c_train_raw_np = np.concatenate([train_idx["pair_conditions_np"], _progress_col(train_idx)], axis=1)
-    c_val_raw_np = np.concatenate([val_idx["pair_conditions_np"], _progress_col(val_idx)], axis=1)
-    c_test_raw_np = np.concatenate([test_idx["pair_conditions_np"], _progress_col(test_idx)], axis=1)
+    def _extra_state_cols(pairs: dict, base_cond: np.ndarray):
+        cl_target = base_cond[:, 2:3]                          # column 2 = cl_target
+        state = pairs["pair_state_conditions_np"]               # [cl_val, cd_val]
+        cl_residual = cl_target - state[:, 0:1]
+        cd_val_col  = state[:, 1:2]
+        return cl_residual, cd_val_col
+
+    cl_res_tr, cd_tr = _extra_state_cols(train_idx, train_idx["pair_conditions_np"])
+    cl_res_va, cd_va = _extra_state_cols(val_idx,   val_idx["pair_conditions_np"])
+    cl_res_te, cd_te = _extra_state_cols(test_idx,  test_idx["pair_conditions_np"])
+
+    c_train_raw_np = np.concatenate([train_idx["pair_conditions_np"], _progress_col(train_idx), cl_res_tr, cd_tr], axis=1)
+    c_val_raw_np   = np.concatenate([val_idx["pair_conditions_np"],   _progress_col(val_idx),   cl_res_va, cd_va], axis=1)
+    c_test_raw_np  = np.concatenate([test_idx["pair_conditions_np"],  _progress_col(test_idx),  cl_res_te, cd_te], axis=1)
 
     condition_norm_stats = build_condition_norm_stats(c_train_raw_np)
     c_train_np = apply_condition_norm(c_train_raw_np, condition_norm_stats)
