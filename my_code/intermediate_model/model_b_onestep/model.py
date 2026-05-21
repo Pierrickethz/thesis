@@ -182,10 +182,10 @@ DDM_DIAG_SAMPLE_BATCH = 64
 
 SAMPLER_CFG = {
     "T": 30,
-    "start_x": 1e-4,
-    "end_x": 0.02,
-    "start_alpha": 1e-5,
-    "end_alpha": 0.0015,
+    "start_x": 5e-4,
+    "end_x": 0.15,
+    "start_alpha": 5e-5,
+    "end_alpha": 0.012,
     "noise_std_x": 0.1,
     "noise_std_alpha": 0.1,
 }
