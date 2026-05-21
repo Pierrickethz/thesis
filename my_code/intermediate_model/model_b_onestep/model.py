@@ -820,8 +820,7 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
             z_true_norms.append(torch.linalg.vector_norm(z_next.flatten(1), dim=1).cpu())
 
             try:
-                xy_pred_t, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-                xy_pred_np = xy_pred_t.detach().cpu().numpy()
+                xy_pred_np = decode_latents(bae_model, z_pred_next.detach().cpu().numpy(), device=device)
             except Exception as exc:
                 print(f"  [diag] decode failed: {exc}")
                 xy_pred_np = None
