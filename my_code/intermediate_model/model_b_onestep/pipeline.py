@@ -92,21 +92,23 @@ def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_cas
     reynolds  = np.asarray([r["reynolds"]  for r in static_rows], dtype=np.float32)
     cl_target = np.asarray([r["cl_target"] for r in static_rows], dtype=np.float32)
 
-    # Progress: computed from slice position within each case
+    # Progress: rank within saved slices per case, normalized to [0, 1].
+    # Old approach used (slice_num - min) / (max - min), which collapses to ~0 for 99%
+    # of pairs because slice_num for the final converged design can be 50-400 while the
+    # dense early-trajectory slices live in [0, 25]. Rank-based progress gives a uniform
+    # [0, 1] signal that actually tells the model "where in the trajectory we are."
     progress = np.zeros(len(rows), dtype=np.float32)
     for case_num in rows["case_num"].astype(int).unique():
         case_mask = rows["case_num"].to_numpy(dtype=np.int64) == int(case_num)
         case_rows_full = df_split.loc[df_split["case_num"] == int(case_num)]
-        slice_vals = case_rows_full["slice_num"].to_numpy(dtype=np.float32)
+        slice_vals = case_rows_full["slice_num"].to_numpy(dtype=np.int64)
         if len(slice_vals) == 0:
             continue
-        slice_min = float(np.min(slice_vals))
-        slice_max = float(np.max(slice_vals))
-        denom = max(slice_max - slice_min, 1e-6)
-        progress[case_mask] = np.clip(
-            (rows.loc[case_mask, "slice_num"].to_numpy(dtype=np.float32) - slice_min) / denom,
-            0.0, 1.0,
-        )
+        sorted_unique = np.sort(np.unique(slice_vals))
+        denom = max(len(sorted_unique) - 1, 1)
+        row_slices = rows.loc[case_mask, "slice_num"].to_numpy(dtype=np.int64)
+        ranks = np.searchsorted(sorted_unique, row_slices)
+        progress[case_mask] = np.clip(ranks.astype(np.float32) / float(denom), 0.0, 1.0)
 
     # Dynamic: from the actual (current or next) slice row
     cl_con_col   = rows["cl_con"].to_numpy(dtype=np.float32)
