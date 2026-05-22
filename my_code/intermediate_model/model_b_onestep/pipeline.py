@@ -122,7 +122,16 @@ def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_cas
     ).astype(np.float32)
 
 
-def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compression: int, split_name: str):
+def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compression, split_name: str):
+    """step_compression: int OR list of ints. If a list, pairs are generated at each compression
+    (data augmentation). The rollout / inference still uses the first/canonical value.
+    """
+    if isinstance(step_compression, (list, tuple)):
+        step_compressions = [int(s) for s in step_compression]
+    else:
+        step_compressions = [int(step_compression)]
+    rollout_step_compression = step_compressions[0]
+
     df_split = df_split.reset_index(drop=True).copy()
     airfoils_np = np.asarray(airfoils_split, dtype=np.float32)
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
@@ -134,6 +143,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
     pair_case_nums = []
     pair_slice_curr = []
     pair_slice_next = []
+    pair_step_compressions = []
 
     case_start_idx = []
     case_first_next_idx = []
@@ -156,7 +166,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
 
         start_rows = case_df.loc[case_df["initial"] == 1]
         start_slice = int(start_rows["slice_num"].min()) if not start_rows.empty else int(slices[0])
-        first_next_slice = start_slice + step_compression
+        first_next_slice = start_slice + rollout_step_compression
         final_rows = case_df.loc[case_df["final"] == 1].sort_values("slice_num")
         final_slice = int(final_rows.iloc[-1]["slice_num"]) if not final_rows.empty else int(slices[-1])
 
@@ -171,6 +181,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
             pair_case_nums.append(int(case_num))
             pair_slice_curr.append(start_slice)
             pair_slice_next.append(final_slice)
+            pair_step_compressions.append(final_slice - start_slice)
         elif pair_mode == "curr_to_final":
             for slice_curr in slices:
                 if slice_curr >= final_slice:
@@ -180,15 +191,36 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
                 pair_case_nums.append(int(case_num))
                 pair_slice_curr.append(slice_curr)
                 pair_slice_next.append(final_slice)
+                pair_step_compressions.append(final_slice - slice_curr)
         else:
-            for slice_curr in slices:
-                slice_next = slice_curr + step_compression
-                if slice_next in slice_to_row:
-                    pair_curr_idx.append(slice_to_row[slice_curr])
-                    pair_next_idx.append(slice_to_row[slice_next])
+            for sc in step_compressions:
+                for slice_curr in slices:
+                    slice_next = slice_curr + sc
+                    if slice_next in slice_to_row:
+                        pair_curr_idx.append(slice_to_row[slice_curr])
+                        pair_next_idx.append(slice_to_row[slice_next])
+                        pair_case_nums.append(int(case_num))
+                        pair_slice_curr.append(slice_curr)
+                        pair_slice_next.append(slice_next)
+                        pair_step_compressions.append(sc)
+
+            # Fix 2: orphan-final pair. The final converged design typically lives at a
+            # slice_num far from its predecessor (e.g. ...90, 92, 370 — 370 is isolated).
+            # Local-step pair generation never creates a transition TO it, so the model
+            # never sees the "near-converged -> converged" jump. Add it explicitly here.
+            if len(slices) >= 2:
+                second_last = slices[-2]
+                last_slice = slices[-1]
+                already_have_pair = any(
+                    second_last + sc == last_slice for sc in step_compressions
+                ) and last_slice in slice_to_row
+                if not already_have_pair:
+                    pair_curr_idx.append(slice_to_row[second_last])
+                    pair_next_idx.append(slice_to_row[last_slice])
                     pair_case_nums.append(int(case_num))
-                    pair_slice_curr.append(slice_curr)
-                    pair_slice_next.append(slice_next)
+                    pair_slice_curr.append(second_last)
+                    pair_slice_next.append(last_slice)
+                    pair_step_compressions.append(last_slice - second_last)
 
         if first_next_slice not in slice_to_row:
             first_next_slice = final_slice
@@ -196,7 +228,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         if pair_mode in {"init_to_final", "curr_to_final"}:
             rollout_slices = [start_slice, final_slice]
         else:
-            rollout_slices = [slice_num for slice_num in range(start_slice, final_slice + 1, step_compression) if slice_num in slice_to_row]
+            rollout_slices = [slice_num for slice_num in range(start_slice, final_slice + 1, rollout_step_compression) if slice_num in slice_to_row]
             if not rollout_slices or rollout_slices[-1] != final_slice:
                 rollout_slices.append(final_slice)
         rollout_rows = [slice_to_row[slice_num] for slice_num in rollout_slices]
@@ -224,6 +256,7 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step_compress
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
         "pair_slice_curr_np": np.asarray(pair_slice_curr, dtype=np.int64),
         "pair_slice_next_np": np.asarray(pair_slice_next, dtype=np.int64),
+        "pair_step_compressions_np": np.asarray(pair_step_compressions, dtype=np.int64),
         "case_init_airfoils_np": airfoils_np[case_start_idx],
         "case_first_next_airfoils_np": airfoils_np[case_first_next_idx],
         "case_final_airfoils_np": airfoils_np[case_final_idx],
@@ -269,9 +302,9 @@ def prepare_data_b():
     _CD_P99 = float(np.percentile(df_train["cd_val"].to_numpy(dtype=np.float32), 99))
     print(f"cd_val winsorization: [{_CD_P01:.4f}, {_CD_P99:.4f}]")
 
-    train_trajectory = build_bezier_model_b_trajectory_data(df_train, airfoils_train, model.STEP_COMPRESSION, "train")
-    val_trajectory = build_bezier_model_b_trajectory_data(df_val, airfoils_val, model.STEP_COMPRESSION, "val")
-    test_trajectory = build_bezier_model_b_trajectory_data(df_test, airfoils_test, model.STEP_COMPRESSION, "test")
+    train_trajectory = build_bezier_model_b_trajectory_data(df_train, airfoils_train, getattr(model, "MULTI_STEP_COMPRESSIONS", [model.STEP_COMPRESSION]), "train")
+    val_trajectory = build_bezier_model_b_trajectory_data(df_val, airfoils_val, getattr(model, "MULTI_STEP_COMPRESSIONS", [model.STEP_COMPRESSION]), "val")
+    test_trajectory = build_bezier_model_b_trajectory_data(df_test, airfoils_test, getattr(model, "MULTI_STEP_COMPRESSIONS", [model.STEP_COMPRESSION]), "test")
 
     return {
         "airfoils_train_np": np.asarray(airfoils_train, dtype=np.float32),

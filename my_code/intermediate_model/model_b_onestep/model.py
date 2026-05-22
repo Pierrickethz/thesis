@@ -201,6 +201,19 @@ PREDICT_TARGET = "z_next"
 # Only applies when PREDICT_TARGET == "z_next" — for "delta" the start-state is always 0+noise.
 INFERENCE_START_FROM_Z_CURR = True
 
+# Deterministic sampling: drop per-step Gaussian noise injection in the reverse chain.
+# With T=30 steps, the cumulative jitter from 30 random vectors is the model's noise floor.
+# Filtering it out gives sharper outputs but loses sample diversity (one output per (z_curr, c)).
+DETERMINISTIC_SAMPLING = True
+
+# Multi-step training: generate pairs at multiple step compressions for data augmentation.
+# Per-pair step_compression is also appended to the condition vector so the model can
+# distinguish "predict 4 ahead" vs "predict 6 ahead." Canonical rollout step = MULTI_STEP_COMPRESSIONS[0].
+MULTI_STEP_COMPRESSIONS = [5, 4, 6]
+# Inference averaging: at sampling time, predict at compressions[1] and compressions[2], average.
+# Only meaningful when MULTI_STEP_COMPRESSIONS has at least 3 entries. Currently unused (flag for next iter).
+INFERENCE_AVERAGE_STEPS = False
+
 UNET_CFG = dict(bezier_a.UNET_CFG)
 UNET_CFG.update(
     {
@@ -241,6 +254,8 @@ def update_condition_dim() -> None:
     base_dim = 2 * len(ACTIVE_CONDITION_INDICES)
     if USE_PROGRESS_CONDITION:
         base_dim += 2
+    # +1 for the per-pair step_compression channel (normalized to [0, 1])
+    base_dim += 1
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -400,7 +415,7 @@ def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
     return np.clip(np.asarray(slice_np, dtype=np.float32).reshape(-1, 1) / denom, 0.0, 1.0).astype(np.float32)
 
 
-def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_curr_np, slice_next_np, max_slice: int) -> np.ndarray:
+def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_curr_np, slice_next_np, max_slice: int, step_compressions_np=None) -> np.ndarray:
     c_curr_norm = normalize_conditions(c_curr_np)
     c_next_norm = normalize_conditions(c_next_np)
     parts = [c_curr_norm]
@@ -411,6 +426,21 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
     if USE_PROGRESS_CONDITION:
         progress_next = normalize_progress(slice_next_np, max_slice)
         parts.append(progress_next)
+
+    # Per-pair step compression, normalized to [0, 1] using the max training compression as denom.
+    # When not provided (e.g. legacy callers), fall back to the canonical STEP_COMPRESSION so the
+    # network still receives a value in the expected range.
+    n_rows = c_curr_norm.shape[0]
+    if step_compressions_np is None:
+        sc_values = np.full((n_rows,), float(STEP_COMPRESSION), dtype=np.float32)
+    else:
+        sc_values = np.asarray(step_compressions_np, dtype=np.float32).reshape(-1)
+        if sc_values.shape[0] != n_rows:
+            sc_values = np.full((n_rows,), float(STEP_COMPRESSION), dtype=np.float32)
+    sc_max = float(max(MULTI_STEP_COMPRESSIONS)) if MULTI_STEP_COMPRESSIONS else float(STEP_COMPRESSION)
+    sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
+    parts.append(sc_norm)
+
     return np.concatenate(parts, axis=1).astype(np.float32)
 
 
@@ -761,6 +791,7 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         delta_norm = np.linalg.norm((z_next - z_curr).reshape(len(z_curr), -1), axis=1)
         keep = delta_norm >= float(MIN_TRAIN_STEP_NORM)
 
+    step_compressions = trajectory.get("pair_step_compressions_np", np.full(len(z_curr), STEP_COMPRESSION, dtype=np.int64))
     return {
         "z_curr": z_curr[keep],
         "z_next": z_next[keep],
@@ -770,6 +801,7 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "c_next": trajectory["pair_next_conditions_np"][keep],
         "slice_curr": np.asarray(trajectory["pair_slice_curr_np"][keep], dtype=np.int64),
         "slice_next": np.asarray(trajectory["pair_slice_next_np"][keep], dtype=np.int64),
+        "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
         "kept_pairs": int(keep.sum()),
@@ -783,7 +815,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int):
         split["z_next"],
         split["x_curr"],
         split["x_next"],
-        build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice),
+        build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice, step_compressions_np=split.get("step_compressions")),
         split["alpha_curr"],
         split["alpha_next"],
     )
@@ -835,7 +867,7 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
 
             noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
-            delta_norm, _ = sampler.sample_airfoil(_maybe_cfg(unet), noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
             z_pred_next = predicted_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
 
@@ -908,7 +940,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     print(
         f"Training Bezier Model B One-Step DDM from scratch. "
         f"PREDICT_TARGET={PREDICT_TARGET}, INFERENCE_START_FROM_Z_CURR={INFERENCE_START_FROM_Z_CURR}, "
-        f"CFG_SCALE={CFG_GUIDANCE_SCALE}, T={sampler.T}."
+        f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
+        f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
+        f"CFG_SCALE={CFG_GUIDANCE_SCALE}, T={sampler.T}, c_dim={UNET_CFG['c_dim']}."
     )
     opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -1176,7 +1210,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
-            delta_norm, alpha_pred = sampler.sample_airfoil(_maybe_cfg(unet), noise_delta, alpha_noise, c, z_active, T=sampler.T)
+            delta_norm, alpha_pred = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
             delta_norm = apply_eval_delta_scaling(delta_norm, c)
             z_next_active = predicted_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z[active_tensor_idx] = z_next_active
@@ -1355,12 +1389,15 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
     z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
     max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+    sc_array = trajectory.get("pair_step_compressions_np")
+    sc_for_pairs = None if sc_array is None else np.asarray(sc_array)[pair_indices]
     c_np = build_condition_inputs(
         trajectory["pair_conditions_np"][pair_indices],
         trajectory["pair_next_conditions_np"][pair_indices],
         trajectory["pair_slice_curr_np"][pair_indices],
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
+        step_compressions_np=sc_for_pairs,
     )
 
     with torch.no_grad():
@@ -1368,7 +1405,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         c = torch.from_numpy(c_np).to(device).float()
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
-        delta_norm, alpha_pred_norm = sampler.sample_airfoil(_maybe_cfg(unet), noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        delta_norm, alpha_pred_norm = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
         delta_norm = apply_eval_delta_scaling(delta_norm, c)
         z_gen = predicted_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
 
@@ -1917,12 +1954,15 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
     next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
     z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
     z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+    sc_array_ci = trajectory.get("pair_step_compressions_np")
+    sc_for_pairs_ci = None if sc_array_ci is None else np.asarray(sc_array_ci)[pair_indices]
     c_true_np = build_condition_inputs(
         trajectory["pair_conditions_np"][pair_indices],
         trajectory["pair_next_conditions_np"][pair_indices],
         trajectory["pair_slice_curr_np"][pair_indices],
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
+        step_compressions_np=sc_for_pairs_ci,
     )
     perm = rng.permutation(take)
     c_shuf_np = c_true_np[perm]
@@ -1938,7 +1978,7 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = sampler.sample_airfoil(_maybe_cfg(unet), noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
             z_pred_next = predicted_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -1977,12 +2017,15 @@ def run_cfg_uplift_test(bae_model, unet, sampler, trajectory, norm_stats, device
     next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
     z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
     z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+    sc_array_cfg = trajectory.get("pair_step_compressions_np")
+    sc_for_pairs_cfg = None if sc_array_cfg is None else np.asarray(sc_array_cfg)[pair_indices]
     c_np = build_condition_inputs(
         trajectory["pair_conditions_np"][pair_indices],
         trajectory["pair_next_conditions_np"][pair_indices],
         trajectory["pair_slice_curr_np"][pair_indices],
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
+        step_compressions_np=sc_for_pairs_cfg,
     )
 
     z_curr = torch.from_numpy(z_curr_np).to(device).float()
@@ -1997,7 +2040,7 @@ def run_cfg_uplift_test(bae_model, unet, sampler, trajectory, norm_stats, device
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         wrapped = unet if scale == 1.0 else _CFGWrapper(unet, float(scale))
         with torch.no_grad():
-            pred_norm, _ = sampler.sample_airfoil(wrapped, noise, alpha_noise, c, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_reverse(wrapped, sampler, noise, alpha_noise, c, z_curr, T=sampler.T)
             z_pred_next = predicted_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -2201,6 +2244,30 @@ def _maybe_cfg(unet):
     return _CFGWrapper(unet, CFG_GUIDANCE_SCALE)
 
 
+def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
+    """Wraps sampler.sample_airfoil to optionally drop the per-step noise injection.
+
+    When DETERMINISTIC_SAMPLING is True we pass t_mask=0.0 to every sample_timestep call,
+    which zeros out the `sqrt(posterior_variance) * noise_std * randn` term at every step
+    of the reverse chain. This filters out the cumulative mini-noise (30 random vectors
+    over T=30 steps) that becomes the model's noise floor at inference.
+    """
+    if not DETERMINISTIC_SAMPLING:
+        return sampler.sample_airfoil(model, noise_x, noise_alpha, c, z_curr, T=T)
+
+    if T is None:
+        T = sampler.T
+    device = noise_x.device
+    x = noise_x.detach().clone().to(device)
+    alpha = noise_alpha.detach().clone().to(device)
+    bs = x.shape[0]
+    with torch.no_grad():
+        for i in range(T - 1, -1, -1):
+            t = torch.full((bs,), i, device=device, dtype=torch.long)
+            x, alpha = sampler.sample_timestep(model, x, alpha, c, z_curr, t, t_mask=0.0)
+    return x, alpha
+
+
 def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, device, generator: torch.Generator | None = None):
     """Build the starting state for the reverse diffusion chain.
 
@@ -2235,12 +2302,13 @@ def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, s
         alpha = sampler.noise_std_alpha * torch.randn(z_curr.shape[0], 1, device=device)
     snapshots = {}
     cfg_unet = _maybe_cfg(unet)
+    sampler_t_mask = 0.0 if DETERMINISTIC_SAMPLING else None
     with torch.no_grad():
         for i in range(sampler.T - 1, -1, -1):
             if i in requested:
                 snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
             t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
-            delta, alpha = sampler.sample_timestep(cfg_unet, delta, alpha, c, z_curr, t)
+            delta, alpha = sampler.sample_timestep(cfg_unet, delta, alpha, c, z_curr, t, t_mask=sampler_t_mask)
         snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
     return delta, alpha, snapshots
 
@@ -2321,12 +2389,15 @@ def plot_step_chain(
             pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
             curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
             next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            sc_arr_cp = trajectory.get("pair_step_compressions_np")
+            sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
             c_np = build_condition_inputs(
                 trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
                 trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
                 trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
                 trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
                 max_slice=max_slice,
+                step_compressions_np=sc_cp,
             )
             c = torch.from_numpy(c_np).to(device).float()
             slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
@@ -2768,6 +2839,9 @@ def main(prepared):
             "run_variant_tag": RUN_VARIANT_TAG,
             "predict_target": PREDICT_TARGET,
             "inference_start_from_z_curr": bool(INFERENCE_START_FROM_Z_CURR),
+            "deterministic_sampling": bool(DETERMINISTIC_SAMPLING),
+            "multi_step_compressions": list(MULTI_STEP_COMPRESSIONS),
+            "inference_average_steps": bool(INFERENCE_AVERAGE_STEPS),
             "cfg_drop_prob": CFG_DROP_PROB,
             "cfg_guidance_scale": CFG_GUIDANCE_SCALE,
             "step_compression": STEP_COMPRESSION,
