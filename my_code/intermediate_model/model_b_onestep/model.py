@@ -2247,10 +2247,13 @@ def plot_step_chain(
                 fwd_xys = {}
                 fwd_noisy_targets = {}
                 for t_value in fwd_list:
-                    t = torch.tensor([t_value], device=device, dtype=torch.long)
-                    noisy_target, _ = sampler.schedule_x.forward_diffusion_sample(
-                        target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
-                    )
+                    if int(t_value) == 0:
+                        noisy_target = target_true_norm.detach().clone()
+                    else:
+                        t = torch.tensor([t_value], device=device, dtype=torch.long)
+                        noisy_target, _ = sampler.schedule_x.forward_diffusion_sample(
+                            target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
+                        )
                     fwd_noisy_targets[int(t_value)] = noisy_target.detach().clone()
                     z_noisy = predicted_delta_to_z_next(noisy_target, z_curr, delta_mean_t, delta_scale_t)
                     fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
@@ -2434,8 +2437,38 @@ def plot_step_chain_inference(
                 gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
                 delta_true_raw = z_next - z_curr
                 delta_pred_raw = z_gen - z_curr
+                true_delta_l2 = torch.linalg.vector_norm(delta_true_raw.flatten(1), dim=1)
+                pred_delta_l2 = torch.linalg.vector_norm(delta_pred_raw.flatten(1), dim=1)
+                delta_raw_l2_ratio = pred_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)
+                delta_cosine = torch.sum(
+                    delta_pred_raw.flatten(1) * delta_true_raw.flatten(1), dim=1
+                ) / torch.clamp(pred_delta_l2 * true_delta_l2, min=1e-12)
                 latent_mse = torch.mean((z_gen - z_next) ** 2).item()
                 deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
+                pred_clamp_frac = ((pred_norm < 0.0) | (pred_norm > 1.0)).float().mean().item()
+
+                gain_sweep = {}
+                for gain in (1.0, 1.25, 1.5, 1.75, 2.0):
+                    z_gain = z_curr + float(gain) * delta_pred_raw
+                    gain_delta_raw = z_gain - z_curr
+                    gain_delta_l2 = torch.linalg.vector_norm(gain_delta_raw.flatten(1), dim=1)
+                    gain_latent_mse = torch.mean((z_gain - z_next) ** 2).item()
+                    gain_deltazmse = torch.mean((gain_delta_raw - delta_true_raw) ** 2).item()
+                    gain_xy = decode_latents(bae_model, z_gain.detach().cpu().numpy(), device=device)[0]
+                    gain_xy_r = renorm_airfoil(gain_xy)
+                    next_xy_r = renorm_airfoil(next_xy_np[0])
+                    if gain_xy_r is None or next_xy_r is None:
+                        gain_xy_mse = float("nan")
+                    else:
+                        gain_xy_mse = float(np.mean((gain_xy_r - next_xy_r) ** 2))
+                    gain_sweep[f"{gain:.2f}"] = {
+                        "latent_mse": float(gain_latent_mse),
+                        "deltazmse": float(gain_deltazmse),
+                        "xy_mse": float(gain_xy_mse),
+                        "delta_raw_l2_ratio": float(
+                            (gain_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)).item()
+                        ),
+                    }
 
                 rev_xys = {}
                 for t_value in rev_list:
@@ -2456,6 +2489,12 @@ def plot_step_chain_inference(
                         "start_mode": f"{sampler.noise_std_x} * N(0,1)",
                         "latent_mse": float(latent_mse),
                         "deltazmse": float(deltazmse),
+                        "true_delta_raw_l2": float(true_delta_l2.item()),
+                        "pred_delta_raw_l2": float(pred_delta_l2.item()),
+                        "delta_raw_l2_ratio": float(delta_raw_l2_ratio.item()),
+                        "delta_cosine": float(delta_cosine.item()),
+                        "pred_norm_clamp_frac": float(pred_clamp_frac),
+                        "gain_sweep": gain_sweep,
                     }
                 )
 
@@ -2481,10 +2520,40 @@ def plot_step_chain_inference(
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
+    gain_sweep_summary = {}
+    for gain_key in ("1.00", "1.25", "1.50", "1.75", "2.00"):
+        gain_rows = [
+            row.get("gain_sweep", {}).get(gain_key, {})
+            for row in inference_index_rows
+            if gain_key in row.get("gain_sweep", {})
+        ]
+        if not gain_rows:
+            continue
+        gain_sweep_summary[gain_key] = {
+            "latent_mse_mean": float(np.nanmean([r.get("latent_mse", np.nan) for r in gain_rows])),
+            "deltazmse_mean": float(np.nanmean([r.get("deltazmse", np.nan) for r in gain_rows])),
+            "xy_mse_mean": float(np.nanmean([r.get("xy_mse", np.nan) for r in gain_rows])),
+            "delta_raw_l2_ratio_mean": float(np.nanmean([r.get("delta_raw_l2_ratio", np.nan) for r in gain_rows])),
+        }
+    best_gain_by_xy = None
+    best_gain_by_latent = None
+    if gain_sweep_summary:
+        best_gain_by_xy = min(
+            gain_sweep_summary,
+            key=lambda k: gain_sweep_summary[k].get("xy_mse_mean", float("inf")),
+        )
+        best_gain_by_latent = min(
+            gain_sweep_summary,
+            key=lambda k: gain_sweep_summary[k].get("latent_mse_mean", float("inf")),
+        )
     save_json(
         {
             "metric_definition": "Real inference chain plot: reverse starts from random delta prior, not noised true delta.",
             "plot": str(out_path.name),
+            "gain_sweep_definition": "Diagnostic only: z_gain = z_curr + gain * (z_generated - z_curr). Training and sampler outputs are unchanged.",
+            "gain_sweep_summary": gain_sweep_summary,
+            "best_gain_by_xy_mse": best_gain_by_xy,
+            "best_gain_by_latent_mse": best_gain_by_latent,
             "rows": inference_index_rows,
         },
         plot_dir / "chainplot_inference_index.json",
