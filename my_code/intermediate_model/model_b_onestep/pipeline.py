@@ -110,10 +110,18 @@ def _conditions_for_rows(df_split, row_indices, area_by_case, initial_row_by_cas
         ranks = np.searchsorted(sorted_unique, row_slices)
         progress[case_mask] = np.clip(ranks.astype(np.float32) / float(denom), 0.0, 1.0)
 
-    # Dynamic: from the actual (current or next) slice row
-    cl_con_col   = rows["cl_con"].to_numpy(dtype=np.float32)
-    area_con_col = rows["area_con"].to_numpy(dtype=np.float32)
-    cd_col       = rows["cd_val"].to_numpy(dtype=np.float32)
+    # Dynamic fields source — supervisor's instruction: condition at every step on the
+    # *initial* values, not on the slice's own values. With USE_INITIAL_CONDITIONS_ONLY,
+    # cl_con / area_con / cd_val are read from the initial row of the case (same for every slice).
+    use_initial_for_dynamic = bool(getattr(model, "USE_INITIAL_CONDITIONS_ONLY", False))
+    if use_initial_for_dynamic:
+        cl_con_col   = np.asarray([r["cl_con"]   for r in static_rows], dtype=np.float32)
+        area_con_col = np.asarray([r["area_con"] for r in static_rows], dtype=np.float32)
+        cd_col       = np.asarray([r["cd_val"]   for r in static_rows], dtype=np.float32)
+    else:
+        cl_con_col   = rows["cl_con"].to_numpy(dtype=np.float32)
+        area_con_col = rows["area_con"].to_numpy(dtype=np.float32)
+        cd_col       = rows["cd_val"].to_numpy(dtype=np.float32)
     if _CD_P01 is not None and _CD_P99 is not None:
         cd_col = np.clip(cd_col, _CD_P01, _CD_P99)
 

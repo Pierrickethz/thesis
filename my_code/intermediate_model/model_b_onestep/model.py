@@ -177,17 +177,19 @@ DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 
-DDM_DIAG_SAMPLE_EVERY = 10
-DDM_DIAG_SAMPLE_BATCH = 64
+# With T=500 reverse, each diagnostic sample = 500 forward passes. Sampling every 10 epochs
+# would make training 3-5x slower. Sample every 30 epochs instead.
+DDM_DIAG_SAMPLE_EVERY = 30
+DDM_DIAG_SAMPLE_BATCH = 32
 
 SAMPLER_CFG = {
-    "T": 30,
-    "start_x": 5e-4,
-    "end_x": 0.15,
-    "start_alpha": 5e-5,
-    "end_alpha": 0.012,
-    "noise_std_x": 0.1,
-    "noise_std_alpha": 0.1,
+    "T": 500,
+    "start_x": 1e-4,
+    "end_x": 2e-3,
+    "start_alpha": 1e-5,
+    "end_alpha": 2e-4,
+    "noise_std_x": 0.01,      # supervisor spec: very small noise N(0, 0.01)
+    "noise_std_alpha": 0.01,
 }
 
 CFG_DROP_PROB = 0.1
@@ -197,21 +199,29 @@ CFG_GUIDANCE_SCALE = 2.0
 # "z_next" mirrors Model A's setup (predict full target latent); "delta" predicts z_next - z_curr.
 PREDICT_TARGET = "z_next"
 
-# At inference, initialize the diffusion chain from z_curr instead of pure noise (Diniz trick).
-# Only applies when PREDICT_TARGET == "z_next" — for "delta" the start-state is always 0+noise.
+# Inference start: with noise_std=0.01 the forward chain is essentially identity on z_next
+# (signal stays at ~0.77, noise contribution ~0.006). The model trains to denoise "z_next +
+# imperceptible noise -> z_next". At inference we have z_curr instead of z_next; since the
+# step gap is small (5 slices), z_curr ≈ z_next + delta, and feeding z_curr + tiny noise to
+# the reverse chain lets the model refine toward z_next via the cross-attention + c_init.
+# The prediction implicitly produces z_delta = z_next - z_curr.
 INFERENCE_START_FROM_Z_CURR = True
+
+# Use c_initial only as conditioning at every optimization step (supervisor's instruction).
+# All condition fields are read from the case's initial row (mach, reynolds, cl_target,
+# cl_initial, area_initial, cd_initial). This is the actual "verrauschen target_next + c_initial
+# und reversen" pattern. Progress stays as the only slice-varying signal.
+USE_INITIAL_CONDITIONS_ONLY = True
 
 # Deterministic sampling: drop per-step Gaussian noise injection in the reverse chain.
 # With T=30 steps, the cumulative jitter from 30 random vectors is the model's noise floor.
 # Filtering it out gives sharper outputs but loses sample diversity (one output per (z_curr, c)).
 DETERMINISTIC_SAMPLING = True
 
-# Multi-step training: generate pairs at multiple step compressions for data augmentation.
-# Per-pair step_compression is also appended to the condition vector so the model can
-# distinguish "predict 4 ahead" vs "predict 6 ahead." Canonical rollout step = MULTI_STEP_COMPRESSIONS[0].
-MULTI_STEP_COMPRESSIONS = [5, 4, 6]
-# Inference averaging: at sampling time, predict at compressions[1] and compressions[2], average.
-# Only meaningful when MULTI_STEP_COMPRESSIONS has at least 3 entries. Currently unused (flag for next iter).
+# Step compression(s) used to generate (z_curr, z_next) pairs. Supervisor spec: 5-step only,
+# no multi-step augmentation. The step_compression condition is still appended (= 5 always),
+# which keeps c_dim consistent across runs.
+MULTI_STEP_COMPRESSIONS = [5]
 INFERENCE_AVERAGE_STEPS = False
 
 UNET_CFG = dict(bezier_a.UNET_CFG)
@@ -939,10 +949,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     print(
         f"Training Bezier Model B One-Step DDM from scratch. "
-        f"PREDICT_TARGET={PREDICT_TARGET}, INFERENCE_START_FROM_Z_CURR={INFERENCE_START_FROM_Z_CURR}, "
+        f"PREDICT_TARGET={PREDICT_TARGET}, "
+        f"INFERENCE_START_FROM_Z_CURR={INFERENCE_START_FROM_Z_CURR}, "
+        f"USE_INITIAL_CONDITIONS_ONLY={USE_INITIAL_CONDITIONS_ONLY}, "
         f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
-        f"CFG_SCALE={CFG_GUIDANCE_SCALE}, T={sampler.T}, c_dim={UNET_CFG['c_dim']}."
+        f"CFG_SCALE={CFG_GUIDANCE_SCALE}, T={sampler.T}, "
+        f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
+        f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}."
     )
     opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -2820,6 +2834,10 @@ def main(prepared):
             plot_dir=plot_dir,
             case_num=int(first_spec["case_num"]),
             step_indices=chain_step_indices,
+            # Supervisor-spec chain layout for T=500:
+            # initial | fwd 0 | fwd 100 | fwd 200 | fwd 499 | rev 499 | rev 200 | rev 100 | generated | target
+            forward_steps=(0, 100, 200, sampler.T - 1),
+            reverse_steps=(sampler.T - 1, 200, 100),
             filename="chainplot.png",
         )
 
@@ -2839,6 +2857,7 @@ def main(prepared):
             "run_variant_tag": RUN_VARIANT_TAG,
             "predict_target": PREDICT_TARGET,
             "inference_start_from_z_curr": bool(INFERENCE_START_FROM_Z_CURR),
+            "use_initial_conditions_only": bool(USE_INITIAL_CONDITIONS_ONLY),
             "deterministic_sampling": bool(DETERMINISTIC_SAMPLING),
             "multi_step_compressions": list(MULTI_STEP_COMPRESSIONS),
             "inference_average_steps": bool(INFERENCE_AVERAGE_STEPS),

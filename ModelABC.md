@@ -5505,3 +5505,241 @@ WeightedRandomSampler: 1:1 active/near-zero
 ```
 
 **Current best checkpoint:** `step5_sdf_crossattn_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep1200_wsampler1to1_scale0p5_hid128_cross128_progress_cfg0p1_g1_bw20_cosLR_r0`
+
+## 20. `model_b_onestep` Multi-Step + Step-Aware Run Analysis
+
+### 20.1 What This Run Changes In The Current Code
+
+This note concerns the current Bézier-latent `model_b_onestep` line, not the SDF one-step model from Section 19.
+
+The current code no longer trains only on the canonical local transition with:
+
+- `STEP_COMPRESSION = 5`
+
+Instead, the trajectory builder generates local-step pairs for:
+
+- `MULTI_STEP_COMPRESSIONS = [5, 4, 6]`
+
+This increases the local transition data and teaches the model several nearby jump sizes. The canonical rollout step is still the first entry, `5`.
+
+The run is also explicitly step-aware:
+
+- every pair stores its own `pair_step_compression`
+- `build_condition_inputs(...)` appends the normalized step compression as an additional condition channel
+- the model can therefore distinguish a `4`-step, `5`-step, or `6`-step prediction request
+
+This matters for the interpretation below. The model is not only seeing more transition pairs; it also receives a very salient direct signal about the requested jump size.
+
+The current implementation also differs from the earlier delta-only setup in several other ways:
+
+- `PREDICT_TARGET = "z_next"` predicts the next latent state in a Model-A-like target formulation
+- inference starts from the current latent state when `INFERENCE_START_FROM_Z_CURR = True`
+- sampling is deterministic in the current configuration
+- classifier-free guidance is trained with `CFG_DROP_PROB = 0.1`
+
+The averaging idea is prepared but not active yet:
+
+- `INFERENCE_AVERAGE_STEPS = False`
+
+So the results below describe the multi-step + step-aware model itself, not an averaged prediction over multiple step requests.
+
+### 20.2 SAMPLE Metrics Compared With The Previous Run
+
+| Metric | Last run | This run | Reading |
+|---|---:|---:|---|
+| SAMPLE cos | 0.482 | 0.467 | slight regression, `-0.015` |
+| SAMPLE mag | 1.31 | 0.81 | improved; the previous overshoot is gone |
+| SAMPLE closer | 0.469 | 0.656 | strong improvement, about `+40%` relative |
+| SAMPLE gen_thick | 0.066, true 0.042 | 0.048, true 0.031 | thickness bias improved |
+| SAMPLE xy_rmse | 0.008 | 0.008 | essentially unchanged |
+
+The biggest improvement is `SAMPLE closer`:
+
+- the previous run moved fewer than half of the sampled predictions toward the target latent
+- the new run moves roughly two thirds of them toward the target
+
+This is currently the most meaningful practical one-step signal, because it answers:
+
+- does the predicted transition actually improve the latent state relative to staying at `z_curr`?
+
+The magnitude metric is also important:
+
+- `SAMPLE mag` dropped from `1.31` to `0.81`
+- this removes the previous systematic overshoot
+- the model is now producing much better calibrated step sizes
+
+The small cosine regression should therefore not be over-interpreted. The new run trades a little directional precision for much better step-size calibration and a much higher probability of moving toward the target. On balance, this is clearly positive.
+
+### 20.3 Phase A: Direction Is Better Across The Whole Trajectory
+
+The Phase A breakdown is now almost flat across trajectory phase:
+
+| Trajectory phase | Cosine |
+|---|---:|
+| `0-25%` | `+0.564` |
+| `25-50%` | `+0.571` |
+| `50-75%` | `+0.574` |
+| `75-100%` | `+0.577` |
+
+This is a useful improvement over the previous run:
+
+- cosine is now around `0.57` in every phase
+- the directional quality no longer depends strongly on whether the pair is early or late in the trajectory
+
+At the same time, the true transition magnitudes still shrink along the trajectory:
+
+- mean true `|Delta|` falls from roughly `3.0` early to roughly `1.4` late
+
+So the data structure has not disappeared. The optimizer still produces larger early updates and smaller late updates. The new run handles the direction of these phases more uniformly.
+
+### 20.4 Main Concern: The Physical Conditions Are Barely Used
+
+The condition diagnostics changed in the opposite direction:
+
+| Diagnostic | Value |
+|---|---:|
+| condition importance `cos_true` | `0.385` |
+| condition importance `cos_shuf` | `0.408` |
+| condition uplift | `-0.024` |
+| best CFG uplift vs. `CFG=1` | `+0.001` |
+
+This is a clear conditioning regression.
+
+Previously:
+
+- condition uplift was about `+0.079`
+- CFG uplift was about `+0.080`
+
+Now both signals are essentially zero, or slightly negative after shuffling.
+
+The most plausible interpretation is that the current model found an easier predictive route:
+
+- use `z_curr`
+- use the explicit step-size signal
+- predict a good average local transition for that requested jump size
+
+The richer training set and the new step-compression channel improve prediction quality, but they also make the Mach, Reynolds, lift-target, and dynamic condition channels easier to ignore.
+
+This does not mean the run is useless. It means the current improvement is driven mainly by:
+
+- better local transition coverage
+- step-aware jump-size information
+- a better next-state prediction setup
+
+and not by stronger physical-condition control.
+
+### 20.5 How To Read The Conditioning Regression
+
+Whether this is a serious problem depends on the experimental goal.
+
+For pure prediction quality on the present dataset:
+
+- it is not immediately harmful
+- the main one-step metrics improved
+
+For controllability or extrapolation to unseen operating regimes:
+
+- it is a real concern
+- a model that ignores Mach, Reynolds, or target-lift information cannot be expected to adapt reliably to new conditions
+
+For the planned data-efficiency comparison:
+
+- the run is still useful
+- Model A and Model B can still be compared at matched data sizes with the same available condition information
+
+The important thesis statement should therefore be careful:
+
+- this run is the best one-step predictor so far on the current data
+- but it does not yet prove strong condition-aware generalization
+
+### 20.6 Per-Mach Breakdown
+
+The Phase A Mach buckets show an interesting asymmetry:
+
+| Mach bucket | Cosine | Closer | Thickness overshoot |
+|---|---:|---:|---:|
+| `M_0.4-0.5` | `+0.560` | `0.16` | `+0.0196` |
+| `M_0.5-0.7` | `+0.561` | `0.22` | `+0.0241` |
+| `M_0.7-0.9` | `+0.601` | `0.26` | `+0.0076` |
+
+The high-Mach bucket is better on thickness overshoot:
+
+- `+0.0076` for `M_0.7-0.9`
+- around `+0.02` for the lower-Mach buckets
+
+That is notable because the harder transonic cases benefit most from the new multi-step data line in this diagnostic.
+
+### 20.7 Current Position Of `model_b_onestep`
+
+This is the best run so far on the metric that currently matters most for local latent transition quality:
+
+- `0.656` of sampled one-step predictions move toward the target latent
+- the magnitude ratio is now much better calibrated at `0.81`
+- decoded thickness bias is smaller than before
+- geometric `xy_rmse` stays stable at `0.008`
+
+The main remaining caveat is conditioning erosion:
+
+- the run predicts better
+- but it appears to rely much less on the physical condition channels
+
+So the present state is best summarized as:
+
+> The multi-step + step-aware `model_b_onestep` run improves local transition usefulness and step-size calibration substantially, but the improvement comes with weaker evidence that the model uses the full operating-condition vector.
+
+### 20.8 Next Iteration Options
+
+There are three sensible next paths.
+
+#### Path A: Freeze This Configuration And Start The Data-Ablation Curve
+
+This is the most direct path if the immediate goal is the thesis comparison:
+
+- keep the current configuration as the Bézier `model_b_onestep` reference
+- run the data-ablation curve for Model A vs. Model B
+- compare matched numbers of optimization runs, for example:
+  - `N_runs in {50, 100, 200, 500, 935}`
+
+The current `closer = 0.656` is already strong enough to serve as a meaningful comparison point.
+
+#### Path B: One More Conditioning Pass
+
+Increase:
+
+- `CFG_DROP_PROB: 0.1 -> 0.3`
+
+This is the standard next test when the conditional path is being ignored in a classifier-free-guidance setup.
+
+The intended outcome would be:
+
+- recover a positive condition uplift
+- recover useful CFG uplift
+- keep absolute one-step quality near the current level
+
+A secondary option would be to reduce the dominance of the step-compression channel, for example by scaling it down before it is passed to the network.
+
+#### Path C: Test The Prepared Averaging Idea
+
+The code already exposes:
+
+- `INFERENCE_AVERAGE_STEPS`
+
+but it is currently disabled and the actual prediction-and-average sampling path is not yet wired into `_sample_reverse(...)`.
+
+The intended experiment would be:
+
+- request nearby predictions, for example step `4` and step `6`
+- average them around the canonical step-`5` behavior
+- test whether this improves `closer` beyond the current `0.656`
+
+This is a natural follow-up because the current run already learns neighboring step sizes.
+
+### 20.9 Practical Recommendation
+
+If maximum one-step quality and controllability should be established before the data-ablation study, the clean order is:
+
+1. run Path B and test whether stronger CFG dropout restores condition usage
+2. run Path C and test averaging on top of the multi-step setup
+3. then freeze the strongest configuration for Path A
+
+If the priority is to start producing the main thesis comparison figure now, Path A is already justified.
