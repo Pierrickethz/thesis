@@ -15,7 +15,10 @@ import pipeline
 
 def main():
     model.LOADING_AE = True
-    model.LOADING_DDM = True
+    # The DDM architecture and schedule changed (T=1000, noise_std=0.01, no null embeddings,
+    # USE_INITIAL_CONDITIONS_ONLY, etc.). Old checkpoints are incompatible — always retrain.
+    # Flip this to True only after a successful run produces a checkpoint with the new config.
+    model.LOADING_DDM = False
     pipeline.main()
 
 
