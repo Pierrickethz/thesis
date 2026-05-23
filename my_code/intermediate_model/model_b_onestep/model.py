@@ -177,17 +177,17 @@ DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 
-# With T=500 reverse, each diagnostic sample = 500 forward passes. Sampling every 10 epochs
-# would make training 3-5x slower. Sample every 30 epochs instead.
-DDM_DIAG_SAMPLE_EVERY = 30
+# With T=1000 reverse, each diagnostic sample = 1000 forward passes. Sample every 50 epochs
+# to keep training time reasonable.
+DDM_DIAG_SAMPLE_EVERY = 50
 DDM_DIAG_SAMPLE_BATCH = 32
 
 SAMPLER_CFG = {
-    "T": 500,
+    "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2e-3,
-    "start_alpha": 1e-5,
-    "end_alpha": 2e-4,
+    "end_x": 2.3e-3,          # tuned so noise_std_added at t=T-1 is ~30% larger than the
+    "start_alpha": 1e-5,      # previous T=500 setup (0.0083 vs 0.0064 = +30%).
+    "end_alpha": 2.3e-4,      # α_bar(T-1) ≈ 0.31, signal scale 0.56, noise contribution 0.008.
     "noise_std_x": 0.01,      # supervisor spec: very small noise N(0, 0.01)
     "noise_std_alpha": 0.01,
 }
@@ -2433,10 +2433,16 @@ def plot_step_chain(
                     z_noisy = predicted_to_z_next(noisy_target, z_curr, delta_mean_t, delta_scale_t)
                     fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
 
+                # Use the SAME initial state as actual inference so the chain plot's reverse
+                # column has the same noise level as the forward column at the same t.
+                # Previously this used init_noise_std=0.5 which is ~80x larger than the real
+                # forward chain's noise contribution (sqrt(1-α_bar)·noise_std = 0.006) and made
+                # the reverse columns look heavily perturbed compared to forward.
+                inference_init = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
                 pred_norm, _, snapshots = _sample_chain_snapshots(
                     unet=unet, sampler=sampler, c=c, z_curr=z_curr,
                     requested_steps=rev_list, device=device,
-                    start_from=target_true_norm, init_noise_std=0.5,
+                    start_from=inference_init, init_noise_std=0.0,
                 )
                 pred_norm = apply_eval_delta_scaling(pred_norm, c)
                 z_gen = predicted_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
@@ -2834,10 +2840,10 @@ def main(prepared):
             plot_dir=plot_dir,
             case_num=int(first_spec["case_num"]),
             step_indices=chain_step_indices,
-            # Supervisor-spec chain layout for T=500:
-            # initial | fwd 0 | fwd 100 | fwd 200 | fwd 499 | rev 499 | rev 200 | rev 100 | generated | target
-            forward_steps=(0, 100, 200, sampler.T - 1),
-            reverse_steps=(sampler.T - 1, 200, 100),
+            # Chain layout (scaled to T=1000):
+            # initial | fwd 0 | fwd 250 | fwd 500 | fwd 999 | rev 999 | rev 500 | rev 250 | generated | target
+            forward_steps=(0, sampler.T // 4, sampler.T // 2, sampler.T - 1),
+            reverse_steps=(sampler.T - 1, sampler.T // 2, sampler.T // 4),
             filename="chainplot.png",
         )
 
