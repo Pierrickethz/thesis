@@ -185,9 +185,6 @@ class UNET(nn.Module):
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
 
-        self.null_c_emb = nn.Parameter(torch.randn(c_dim))
-        self.null_x0_emb = nn.Parameter(torch.randn((latent_channels - 1, N_dim)))
-
         self.cond_net = nn.ModuleList()
         self.cond_net.append(nn.Sequential(nn.Linear(c_dim, c_net_hidden_layers[0]), cond_act))
         for idx in range(len(c_net_hidden_layers) - 1):

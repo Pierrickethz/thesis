@@ -1,5 +1,8 @@
-"""
-Sampling and diffusion utilities used by the active `model_a` pipeline.
+"""DDPM sampling utilities for model_b_onestep.
+
+Provides BaselineSampler_AoA: a joint (latent, AoA) DDPM sampler.
+Training uses `schedule_x.forward_diffusion_sample` to noise the target;
+inference uses `sample_airfoil` (full reverse chain) or `sample_timestep` (one reverse step).
 """
 
 import math
@@ -52,13 +55,6 @@ class DiffusionSchedule:
             noise.to(device),
         )
 
-    def diffusion_step_sample(self, noise_pred, x_noisy, t, device="cpu"):
-        betas_t = get_index_from_list(self.betas, t, x_noisy.shape).to(device)
-        sqrt_one_minus_alphas_cumprod_t = get_index_from_list(self.sqrt_one_minus_alphas_cumprod, t, x_noisy.shape).to(device)
-        sqrt_recip_alphas_t = get_index_from_list(self.sqrt_recip_alphas, t, x_noisy.shape).to(device)
-        model_mean = sqrt_recip_alphas_t * (x_noisy - betas_t * noise_pred / sqrt_one_minus_alphas_cumprod_t)
-        posterior_variance_t = get_index_from_list(self.posterior_variance, t, x_noisy.shape).to(device)
-        return model_mean + torch.sqrt(posterior_variance_t) * noise_pred
 
 
 class BaselineSampler_AoA:
@@ -70,55 +66,6 @@ class BaselineSampler_AoA:
         self.T = T
         self.noise_std_x = float(noise_std_x)
         self.noise_std_alpha = float(noise_std_alpha)
-
-    def lossfn_builder(
-        self,
-        weights=[1.0, 1.0],
-        apply_reg=False,
-        reg_factor=0.1,
-        reg_exp=20,
-        punish_tail_crossing=False,
-        loss_type="mse",
-        huber_delta=1.0,
-    ):
-        def base_loss(pred, target):
-            if loss_type == "huber":
-                return F.huber_loss(pred, target, delta=huber_delta)
-            return F.mse_loss(pred, target)
-
-        def lossfn(x_noisy, x_noise, x_noise_pred, alpha_noise, alpha_noise_pred, t, bae_model, return_components=False):
-            x_denoised = self.schedule_x.diffusion_step_sample(x_noise_pred, x_noisy, t, x_noisy.device)
-            mean_reg = torch.tensor(0.0, device=x_noisy.device)
-
-            if apply_reg or punish_tail_crossing:
-                x_decoded = bae_model.decode_z(
-                    x_denoised,
-                    z_ae_mode=True,
-                    denormalize_output=True,
-                    normalized_data=False,
-                )[0]
-
-                if apply_reg:
-                    mean_reg = (
-                        torch.norm((x_decoded[:, 1:, 1:] - x_decoded[:, 1:, :-1]), dim=1)
-                        * torch.exp(-reg_exp * (t.unsqueeze(-1) / self.T))
-                    ).mean()
-
-                if punish_tail_crossing:
-                    y_diff = x_decoded[:, 1, 1:int(x_decoded.shape[2] / 8)] - torch.flip(x_decoded, [2])[:, 1, 1:int(x_decoded.shape[2] / 8)]
-                    y_diff_loss = torch.where(y_diff < 0, torch.pow(y_diff, 2), torch.zeros_like(y_diff)).mean(axis=1)
-                    y_diff_loss = torch.where(t < 0.25 * self.T, y_diff_loss, torch.zeros_like(y_diff_loss)).mean()
-                    mean_reg += y_diff_loss
-
-            loss_x = base_loss(x_noise_pred, x_noise)
-            loss_alpha = base_loss(alpha_noise_pred, alpha_noise)
-            reg_term = reg_factor * mean_reg
-            total_loss = weights[0] * loss_x + weights[1] * loss_alpha + reg_term
-            if return_components:
-                return total_loss, loss_x, loss_alpha, reg_term
-            return total_loss
-
-        return lossfn
 
     def sample_timestep(self, model, x, alpha, c, x0, t, t_mask=None):
         with torch.no_grad():

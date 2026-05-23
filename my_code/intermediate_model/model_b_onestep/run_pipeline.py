@@ -1,27 +1,16 @@
+"""Entry point: train + evaluate model_b_onestep.
+
+Run from anywhere:
+    python3 path/to/model_b_onestep/run_pipeline.py
+"""
+import sys
 from pathlib import Path
 
-try:
-    if __package__:
-        from . import model
-        from . import pipeline
-    else:
-        raise ImportError
-except Exception:
-    import importlib.util
-    import sys
+# Put this folder on sys.path so plain `import model` / `import pipeline` find the siblings.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-    _THIS_DIR = Path(__file__).resolve().parent
-    _PARENT = _THIS_DIR.parent
-    if str(_PARENT) not in sys.path:
-        sys.path.insert(0, str(_PARENT))
-    model_spec = importlib.util.spec_from_file_location("model_b_onestep_model", _THIS_DIR / "model.py")
-    model = importlib.util.module_from_spec(model_spec)
-    assert model_spec.loader is not None
-    model_spec.loader.exec_module(model)
-    spec = importlib.util.spec_from_file_location("model_b_onestep_pipeline", _THIS_DIR / "pipeline.py")
-    pipeline = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(pipeline)
+import model
+import pipeline
 
 
 def main():

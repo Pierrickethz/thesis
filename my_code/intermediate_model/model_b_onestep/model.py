@@ -15,22 +15,14 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-try:
-    if __package__:
-        from .bezier_ae import BAE
-        from .ddm.samplers import BaselineSampler_AoA, get_index_from_list
-        from .ddm.unets import UNET
-        from .metrics import airfoil_statistics, renorm_airfoil, shape_distance
-    else:
-        raise ImportError
-except Exception:
-    _THIS_DIR = Path(__file__).resolve().parent
-    if str(_THIS_DIR) not in sys.path:
-        sys.path.insert(0, str(_THIS_DIR))
-    from bezier_ae import BAE
-    from ddm.samplers import BaselineSampler_AoA, get_index_from_list
-    from ddm.unets import UNET
-    from metrics import airfoil_statistics, renorm_airfoil, shape_distance
+# Put this folder on sys.path so plain imports of sibling modules work
+# whether this file is run directly, imported as a package, or loaded via spec.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bezier_ae import BAE
+from ddm.samplers import BaselineSampler_AoA, get_index_from_list
+from ddm.unets import UNET
+from metrics import airfoil_statistics, renorm_airfoil, shape_distance
 
 
 DATA_DIR = None
@@ -123,6 +115,8 @@ AE_Y_SCALER = [0.0, 5.0]
 
 STEP_COMPRESSION = 5
 TRAJECTORY_PAIR_MODE = "local_step"
+# NOTE: USE_INITIAL_CONDITIONS_ONLY (below, default True) is the active flag. This older
+# USE_INITIAL_CASE_CONDITIONS_ONLY name is kept only because wandb_sweep_pipeline.py sets it.
 USE_INITIAL_CASE_CONDITIONS_ONLY = False  # dynamic cols (cl_con, area_con, cd_val, alpha) from current slice
 CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"]
 CONDITION_PRESETS = {
@@ -136,28 +130,10 @@ USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vecto
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
-DELTA_Z_RECON_LOSS_WEIGHT = 1.0
+# Loss weights for the supervisor's pure-DDPM setup. Only loss_noise (weight=1) and loss_alpha
+# (weight=ALPHA_NEXT_LOSS_WEIGHT) contribute. All auxiliary losses (xy-recon, direction, etc.)
+# from the old Model-A-style multi-loss setup were removed because they had weight=0.
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
-ONE_STEP_XY_RECON_LOSS_WEIGHT = 0.0
-ONE_STEP_DO_NO_HARM_LOSS_WEIGHT = 0.0
-DELTA_DIRECTION_LOSS_WEIGHT = 0.0
-DELTA_NORM_LOSS_WEIGHT = 0.0
-DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT = 0.0
-DELTA_MAGNITUDE_MAX_RATIO = 1.25
-SMALL_STEP_DELTA_RECON_LOSS_WEIGHT = 2.0
-SMALL_STEP_DELTA_WEIGHT_REFERENCE = 0.4
-SMALL_STEP_DELTA_WEIGHT_MAX = 8.0
-LARGE_STEP_WEIGHT_ENABLE = True
-LARGE_STEP_WEIGHT_STRENGTH = 1.0
-LARGE_STEP_WEIGHT_POWER = 1.0
-EVAL_DELTA_SCALING_ENABLE = False
-EVAL_DELTA_SCALING_MODE = "pred_norm_bucket"
-EVAL_DELTA_SCALING_SMALL_FACTOR = 0.90
-EVAL_DELTA_SCALING_MEDIUM_FACTOR = 1.00
-EVAL_DELTA_SCALING_LARGE_FACTOR = 1.10
-EVAL_DELTA_SCALING_SMALL_REL_THRESHOLD = 0.85
-EVAL_DELTA_SCALING_LARGE_REL_THRESHOLD = 1.15
-ONE_STEP_XY_RECON_MAX_BATCH = 512
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -515,9 +491,8 @@ def compute_delta_normalization(z_curr_np, z_next_np):
     scale = np.maximum(np.abs(target - mean.reshape(1, *mean.shape)).max(axis=0), 1e-6).astype(np.float32)
     return mean, scale
 
-
+#returns the delta or the next depending on the predict_target mode
 def true_target_from_z(z_curr_t, z_next_t):
-    """Build the model's diffusion target from raw latents, respecting PREDICT_TARGET."""
     if PREDICT_TARGET == "delta":
         return z_next_t - z_curr_t
     return z_next_t
@@ -537,32 +512,6 @@ def normalize_delta(delta_raw, mean, scale):
 def denormalize_delta(delta_norm, mean, scale):
     centered = 2.0 * delta_norm - 1.0
     return centered * scale + mean
-
-
-def apply_eval_delta_scaling(delta_norm: torch.Tensor, c: torch.Tensor | None = None) -> torch.Tensor:
-    if (not EVAL_DELTA_SCALING_ENABLE) or delta_norm.numel() == 0:
-        return delta_norm
-    if EVAL_DELTA_SCALING_MODE != "pred_norm_bucket":
-        return delta_norm
-
-    flat = delta_norm.flatten(1)
-    pred_l2 = torch.linalg.vector_norm(flat, dim=1)
-    mean_l2 = torch.clamp(pred_l2.mean(), min=1e-6)
-    relative_norm = pred_l2 / mean_l2
-
-    factors = torch.full_like(pred_l2, float(EVAL_DELTA_SCALING_MEDIUM_FACTOR))
-    factors = torch.where(
-        relative_norm <= float(EVAL_DELTA_SCALING_SMALL_REL_THRESHOLD),
-        factors.new_full(factors.shape, float(EVAL_DELTA_SCALING_SMALL_FACTOR)),
-        factors,
-    )
-    factors = torch.where(
-        relative_norm >= float(EVAL_DELTA_SCALING_LARGE_REL_THRESHOLD),
-        factors.new_full(factors.shape, float(EVAL_DELTA_SCALING_LARGE_FACTOR)),
-        factors,
-    )
-    view_shape = (delta_norm.shape[0],) + (1,) * (delta_norm.ndim - 1)
-    return delta_norm * factors.view(view_shape)
 
 
 def resolve_loader_batch_size(config_value, fallback: int, n_items: int) -> int:
@@ -738,87 +687,12 @@ def renorm_airfoil_batch(xy_batch: np.ndarray):
     return np.asarray(valid_xy, dtype=np.float32), np.asarray(valid_indices, dtype=np.int64)
 
 
-def normalize_xy_tensor(xy: torch.Tensor) -> torch.Tensor:
-    xy_norm = xy.clone()
-    xy_norm[:, 0, :] = (xy_norm[:, 0, :] - float(AE_X_SCALER[0])) * float(AE_X_SCALER[1])
-    xy_norm[:, 1, :] = (xy_norm[:, 1, :] - float(AE_Y_SCALER[0])) * float(AE_Y_SCALER[1])
-    return xy_norm
-
-
-def one_step_xy_losses(
-    bae_model,
-    z_pred_next: torch.Tensor,
-    x_curr_true: torch.Tensor,
-    x_target_next_true: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if ONE_STEP_XY_RECON_LOSS_WEIGHT <= 0.0 and ONE_STEP_DO_NO_HARM_LOSS_WEIGHT <= 0.0:
-        zero = z_pred_next.new_tensor(0.0)
-        return zero, zero
-    if z_pred_next.shape[0] > ONE_STEP_XY_RECON_MAX_BATCH:
-        idx = torch.randperm(z_pred_next.shape[0], device=z_pred_next.device)[:ONE_STEP_XY_RECON_MAX_BATCH]
-        z_pred_next = z_pred_next.index_select(0, idx)
-        x_curr_true = x_curr_true.index_select(0, idx)
-        x_target_next_true = x_target_next_true.index_select(0, idx)
-
-    old_auto_batch = getattr(bae_model, "auto_batch", False)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(True)
-    try:
-        pred_xy, _, _ = bae_model.decode_z(z_pred_next, z_ae_mode=True, denormalize_output=True, normalized_data=False)
-    finally:
-        if hasattr(bae_model, "change_auto_batch"):
-            bae_model.change_auto_batch(old_auto_batch)
-
-    pred_xy_norm = normalize_xy_tensor(pred_xy)
-    target_xy_norm = normalize_xy_tensor(x_target_next_true)
-    curr_xy_norm = normalize_xy_tensor(x_curr_true)
-    pred_mse_per = torch.mean((pred_xy_norm - target_xy_norm) ** 2, dim=(1, 2))
-    baseline_mse_per = torch.mean((curr_xy_norm - target_xy_norm) ** 2, dim=(1, 2))
-    xy_recon_loss = torch.mean(pred_mse_per)
-    do_no_harm_loss = torch.mean(F.relu(pred_mse_per - baseline_mse_per))
-    return xy_recon_loss, do_no_harm_loss
-
-
-def delta_magnitude_guard_loss(delta_pred: torch.Tensor, delta_true: torch.Tensor) -> torch.Tensor:
-    if DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT <= 0.0:
-        return delta_pred.new_tensor(0.0)
-    pred_l2 = torch.linalg.vector_norm(delta_pred.flatten(1), dim=1)
-    true_l2 = torch.linalg.vector_norm(delta_true.flatten(1), dim=1)
-    allowed_l2 = float(DELTA_MAGNITUDE_MAX_RATIO) * true_l2 + 0.05
-    excess = F.relu(pred_l2 - allowed_l2)
-    return torch.mean((excess / torch.clamp(true_l2 + 0.05, min=0.05)) ** 2)
-
-
-def delta_direction_norm_losses(delta_pred: torch.Tensor, delta_true: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    pred_flat = delta_pred.flatten(1)
-    true_flat = delta_true.flatten(1)
-    pred_norm = torch.linalg.vector_norm(pred_flat, dim=1)
-    true_norm = torch.linalg.vector_norm(true_flat, dim=1)
-    pred_dir = pred_flat / torch.clamp(pred_norm.unsqueeze(1), min=1e-6)
-    true_dir = true_flat / torch.clamp(true_norm.unsqueeze(1), min=1e-6)
-    cosine = torch.sum(pred_dir * true_dir, dim=1).clamp(-1.0, 1.0)
-    direction_loss = torch.mean(1.0 - cosine)
-    norm_loss = F.huber_loss(torch.log1p(pred_norm), torch.log1p(true_norm), delta=0.25)
-    return direction_loss, norm_loss
-
-
-def weighted_delta_recon_loss(delta_pred: torch.Tensor, delta_true: torch.Tensor) -> torch.Tensor:
-    per_sample_mse = torch.mean((delta_pred - delta_true) ** 2, dim=tuple(range(1, delta_true.ndim)))
-    if not LARGE_STEP_WEIGHT_ENABLE or LARGE_STEP_WEIGHT_STRENGTH <= 0.0:
-        return torch.mean(per_sample_mse)
-    true_norm = torch.linalg.vector_norm(delta_true.flatten(1), dim=1)
-    norm_scale = torch.clamp(torch.mean(true_norm.detach()), min=1e-6)
-    relative_norm = torch.clamp(true_norm / norm_scale, min=0.0)
-    weights = 1.0 + float(LARGE_STEP_WEIGHT_STRENGTH) * torch.pow(relative_norm, float(LARGE_STEP_WEIGHT_POWER))
-    weights = weights / torch.clamp(torch.mean(weights.detach()), min=1e-6)
-    return torch.mean(per_sample_mse * weights)
-
-
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
     z_curr = encode_airfoils(bae_model, trajectory["pair_curr_airfoils_np"], device=device, batch_size=batch_size)
     z_next = encode_airfoils(bae_model, trajectory["pair_next_airfoils_np"], device=device, batch_size=batch_size)
 
     keep = np.ones(len(z_curr), dtype=bool)
+    #optinally filter out pairs with small delta
     if filter_small_steps and MIN_TRAIN_STEP_NORM > 0.0:
         delta_norm = np.linalg.norm((z_next - z_curr).reshape(len(z_curr), -1), axis=1)
         keep = delta_norm >= float(MIN_TRAIN_STEP_NORM)
@@ -963,6 +837,8 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
 
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
+
+    #Load if existing checkpoint and set to True
     if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
         print(f"Loading Bezier Model B One-Step DDM checkpoint: {DDM_STATE_PATH}")
         unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
@@ -980,35 +856,27 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}."
     )
+
+    #adam optimizer
     opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
+
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean = torch.from_numpy(norm_stats["alpha_mean"]).to(device).view(1, 1)
     alpha_scale = torch.from_numpy(norm_stats["alpha_scale"]).to(device).view(1, 1)
 
+    #history
     history = {
         "epoch": [],
         "train_total": [],
         "train_noise": [],
         "train_alpha": [],
-        "train_delta_recon": [],
-        "train_delta_direction": [],
-        "train_delta_norm": [],
-        "train_xy_recon": [],
-        "train_do_no_harm": [],
-        "train_delta_magnitude_guard": [],
         "train_mag_ratio": [],
         "train_closer_frac": [],
         "train_clamp_frac": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
-        "val_delta_recon": [],
-        "val_delta_direction": [],
-        "val_delta_norm": [],
-        "val_xy_recon": [],
-        "val_do_no_harm": [],
-        "val_delta_magnitude_guard": [],
         "val_mag_ratio": [],
         "val_closer_frac": [],
         "val_clamp_frac": [],
@@ -1021,10 +889,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "smpl_decoded_camber": [],
     }
 
+
     def run_epoch(loader, training: bool):
         unet.train(training)
         bae_model.eval()
-        totals = np.zeros(12, dtype=np.float64)
+        # totals = [total, noise, alpha, mag_ratio, closer_frac, clamp_frac]
+        totals = np.zeros(6, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1036,8 +906,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 c = c_input.to(device).float()
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
-                # Build the diffusion target — either delta (old) or z_next (new). Same normalize_delta function.
+
+                #get delta
                 target_raw = true_target_from_z(z_curr, z_next)
+                #normalize delta
                 delta = normalize_delta(target_raw, delta_mean, delta_scale)
 
                 bs = z_curr.shape[0]
@@ -1045,44 +917,34 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     drop_mask = (torch.rand(bs, device=device) < CFG_DROP_PROB).view(bs, *([1] * (c.ndim - 1)))
                     c = torch.where(drop_mask, torch.zeros_like(c), c)
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
+
+                #forward diffusion of delta
                 delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
                     delta,
                     t,
                     device=device,
                     noise_std=sampler.noise_std_x,
                 )
+
+                #forward diffusion of alpha
                 alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(
                     alpha_next_norm,
                     t,
                     device=device,
                     noise_std=sampler.noise_std_alpha,
                 )
+
+                #predict noise
                 noise_pred, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
 
+                #compute losses
                 loss_noise = base_loss(noise_pred, delta_noise)
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
+     
                 delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
-                loss_delta_recon = weighted_delta_recon_loss(delta_pred, delta)
-                loss_delta_direction, loss_delta_norm = delta_direction_norm_losses(delta_pred, delta)
-                loss_delta_magnitude_guard = delta_magnitude_guard_loss(delta_pred, delta)
-                z_pred_next = predicted_to_z_next(delta_pred, z_curr, delta_mean, delta_scale)
-                loss_xy_recon, loss_do_no_harm = one_step_xy_losses(
-                    bae_model,
-                    z_pred_next,
-                    x_curr_true,
-                    x_next_true,
-                )
-                total = (
-                    loss_noise
-                    + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
-                    + DELTA_Z_RECON_LOSS_WEIGHT * loss_delta_recon
-                    + DELTA_DIRECTION_LOSS_WEIGHT * loss_delta_direction
-                    + DELTA_NORM_LOSS_WEIGHT * loss_delta_norm
-                    + ONE_STEP_XY_RECON_LOSS_WEIGHT * loss_xy_recon
-                    + ONE_STEP_DO_NO_HARM_LOSS_WEIGHT * loss_do_no_harm
-                    + DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT * loss_delta_magnitude_guard
-                )
+                total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
 
+                #adjust weights and backprop
                 if training:
                     opt.zero_grad()
                     total.backward()
@@ -1092,7 +954,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 with torch.no_grad():
                     _dp_raw = delta_pred.detach()
                     clamp_frac_val = ((_dp_raw < 0.0) | (_dp_raw > 1.0)).float().mean().item()
-                    # Always report cos/mag/closer against the actual latent delta — interpretable across modes.
                     _z_pred = predicted_to_z_next(_dp_raw, z_curr.detach(), delta_mean, delta_scale)
                     _delta_pred_raw = (_z_pred - z_curr.detach()).flatten(1)
                     _delta_true_raw = (z_next.detach() - z_curr.detach()).flatten(1)
@@ -1108,12 +969,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         total.item(),
                         loss_noise.item(),
                         loss_alpha.item(),
-                        loss_delta_recon.item(),
-                        loss_delta_direction.item(),
-                        loss_delta_norm.item(),
-                        loss_xy_recon.item(),
-                        loss_do_no_harm.item(),
-                        loss_delta_magnitude_guard.item(),
                         mag_ratio_val,
                         closer_frac_val,
                         clamp_frac_val,
@@ -1124,43 +979,18 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
         return totals / max(1, n_items)
 
+    #validation
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
         train_vals = run_epoch(train_loader, training=True)
         val_vals = run_epoch(val_loader, training=False)
         history["epoch"].append(epoch)
         for key, value in zip(
-            (
-                "train_total",
-                "train_noise",
-                "train_alpha",
-                "train_delta_recon",
-                "train_delta_direction",
-                "train_delta_norm",
-                "train_xy_recon",
-                "train_do_no_harm",
-                "train_delta_magnitude_guard",
-                "train_mag_ratio",
-                "train_closer_frac",
-                "train_clamp_frac",
-            ),
+            ("train_total", "train_noise", "train_alpha", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
             train_vals,
         ):
             history[key].append(float(value))
         for key, value in zip(
-            (
-                "val_total",
-                "val_noise",
-                "val_alpha",
-                "val_delta_recon",
-                "val_delta_direction",
-                "val_delta_norm",
-                "val_xy_recon",
-                "val_do_no_harm",
-                "val_delta_magnitude_guard",
-                "val_mag_ratio",
-                "val_closer_frac",
-                "val_clamp_frac",
-            ),
+            ("val_total", "val_noise", "val_alpha", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
         ):
             history[key].append(float(value))
@@ -1175,9 +1005,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
-            f"delta={val_vals[3]:.2e}, dir={val_vals[4]:.2e}(cos={1.0-val_vals[4]:.3f}), "
-            f"norm={val_vals[5]:.2e}, xy={val_vals[6]:.2e}, harm={val_vals[7]:.2e}, "
-            f"mag={val_vals[9]:.2f}, closer={val_vals[10]:.3f}, clamp={val_vals[11]:.3f}"
+            f"mag={val_vals[3]:.2f}, closer={val_vals[4]:.3f}, clamp={val_vals[5]:.3f}"
         )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
@@ -1199,14 +1027,8 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
-    condition_paths = [
-        np.asarray(c_path, dtype=np.float32)
-        for c_path in trajectory["case_rollout_conditions_list"]
-    ]
-    slice_paths = [
-        np.asarray(s_path, dtype=np.int64)
-        for s_path in trajectory["case_rollout_slices_list"]
-    ]
+    condition_paths = [np.asarray(c_path, dtype=np.float32)for c_path in trajectory["case_rollout_conditions_list"]]
+    slice_paths = [np.asarray(s_path, dtype=np.int64)for s_path in trajectory["case_rollout_slices_list"]]
     max_slice = int(norm_stats.get("max_slice", 1))
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -1216,10 +1038,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
 
     z = torch.from_numpy(z_curr).to(device).float()
     alpha_pred_all = torch.zeros((len(z_curr), 1), device=device)
-    n_steps_per_case = np.asarray(
-        [min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths],
-        dtype=np.int64,
-    )
+    n_steps_per_case = np.asarray([min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths],dtype=np.int64,)
     max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
 
     unet.eval()
@@ -1247,7 +1066,6 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
             delta_norm, alpha_pred = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
-            delta_norm = apply_eval_delta_scaling(delta_norm, c)
             z_next_active = predicted_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z[active_tensor_idx] = z_next_active
             alpha_pred_all[active_tensor_idx] = alpha_pred
@@ -1442,7 +1260,6 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
         delta_norm, alpha_pred_norm = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
-        delta_norm = apply_eval_delta_scaling(delta_norm, c)
         z_gen = predicted_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
@@ -2466,7 +2283,6 @@ def plot_step_chain(
                     requested_steps=rev_list, device=device,
                     start_from=inference_init, init_noise_std=0.0,
                 )
-                pred_norm = apply_eval_delta_scaling(pred_norm, c)
                 z_gen = predicted_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
                 gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
 
@@ -2476,8 +2292,7 @@ def plot_step_chain(
                     if snap is None:
                         rev_xys[t_value] = None
                         continue
-                    snap_norm = apply_eval_delta_scaling(snap["delta"], c)
-                    z_snap = predicted_to_z_next(snap_norm, z_curr, delta_mean_t, delta_scale_t)
+                    z_snap = predicted_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
                     rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
 
             columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
@@ -2669,11 +2484,13 @@ def main(prepared):
     csv_dir = ensure_dir(output_dir / "metrics" / "csv")
     plot_dir = ensure_dir(output_dir / "plots")
 
+    #data
     train_traj = prepared["train_trajectory"]
     val_traj = prepared["val_trajectory"]
     test_traj = prepared["test_trajectory"]
     train_airfoils = np.asarray(prepared["airfoils_train_np"], dtype=np.float32)
     val_airfoils = np.asarray(prepared["airfoils_val_np"], dtype=np.float32)
+    #bae
     bae_model = build_ae(device)
     bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_airfoils, val_airfoils, device)
 
@@ -2682,18 +2499,17 @@ def main(prepared):
         if key.startswith("pair_") and hasattr(train_traj[key], "__len__") and len(train_traj[key]) == len(train_traj["pair_curr_airfoils_np"]):
             train_traj[key] = train_traj[key][:n_train]
 
+    #everything in latent space from here on out
     train_split = build_latent_split(bae_model, train_traj, device, filter_small_steps=True)
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
     test_split = build_latent_split(bae_model, test_traj, device, filter_small_steps=False)
-    max_slice = int(
-        max(
-            np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
-            np.max(val_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
-            np.max(test_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
-        )
-    )
+    max_slice = int(max(np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),np.max(val_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),np.max(test_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),))
+
+    #condition normalization
     condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
     set_condition_norm_stats(condition_mean, condition_std)
+
+    #delta normalization
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
@@ -2733,11 +2549,15 @@ def main(prepared):
     train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train, max_slice=max_slice)
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val, max_slice=max_slice)
 
+    #get unet and sampler
     unet = UNET(**UNET_CFG).to(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
+
+    #train DDM 
     unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
 
+    #evaluate ddm on test set
     test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
@@ -2749,13 +2569,12 @@ def main(prepared):
         device=device,
         pair_indices=all_test_pair_indices,
     )
+
+    #metrics summary and diagnostics
     one_step_summary = summarize_one_step_metrics(all_one_step_rows, total_requested_pairs=len(all_test_pair_indices))
     pd.DataFrame(all_one_step_rows).to_csv(csv_dir / "one_step_all_pair_metrics.csv", index=False)
     save_json(one_step_summary, output_dir / "metrics" / "one_step_metrics_summary.json")
-    save_json(
-        format_metrics_for_readability(one_step_summary),
-        output_dir / "metrics" / "one_step_metrics_summary_readable.json",
-    )
+    save_json(format_metrics_for_readability(one_step_summary),output_dir / "metrics" / "one_step_metrics_summary_readable.json",)
 
     print("\n=== Phase A diagnostics ===")
     phase_a_breakdown = compute_phase_a_breakdown(all_one_step_rows)
@@ -2847,6 +2666,7 @@ def main(prepared):
             }
         )
 
+    #chainplot from selected cases and steps
     chain_plot_path = None
     if selected_chain_specs:
         first_spec = selected_chain_specs[0]
@@ -2869,6 +2689,7 @@ def main(prepared):
             filename="chainplot.png",
         )
 
+    #summary for metrics summary readable
     summary = {
         "AE": {
             "model": MODEL_ALIAS,
@@ -2896,23 +2717,10 @@ def main(prepared):
             "condition_preset": CONDITION_PRESET,
             "active_condition_names": list(ACTIVE_CONDITION_NAMES),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
-            "use_initial_case_conditions_only": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
+            "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
-            "delta_direction_loss_weight": DELTA_DIRECTION_LOSS_WEIGHT,
-            "delta_direction_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",
-            "delta_norm_loss_weight": DELTA_NORM_LOSS_WEIGHT,
-            "delta_norm_definition": "Huber loss between log(1 + ||delta_pred||_2) and log(1 + ||delta_true||_2)",
-            "large_step_weight_enable": LARGE_STEP_WEIGHT_ENABLE,
-            "large_step_weight_strength": LARGE_STEP_WEIGHT_STRENGTH,
-            "large_step_weight_power": LARGE_STEP_WEIGHT_POWER,
-            "large_step_weight_definition": "sample-wise weighting on delta reconstruction loss using relative ||delta_true||_2",
-            "one_step_xy_recon_loss_weight": ONE_STEP_XY_RECON_LOSS_WEIGHT,
-            "one_step_do_no_harm_loss_weight": ONE_STEP_DO_NO_HARM_LOSS_WEIGHT,
-            "do_no_harm_definition": "mean relu(pred_next_xy_mse - current_to_target_next_xy_mse), using AE-normalized decoded xy",
-            "delta_magnitude_guard_loss_weight": DELTA_MAGNITUDE_GUARD_LOSS_WEIGHT,
-            "delta_magnitude_max_ratio": DELTA_MAGNITUDE_MAX_RATIO,
-            "delta_magnitude_guard_definition": "mean relu(||delta_pred||_2 - (max_ratio * ||delta_true||_2 + 0.05))^2 normalized by (||delta_true||_2 + 0.05)^2",
-            "one_step_xy_recon_max_batch": ONE_STEP_XY_RECON_MAX_BATCH,
+            "loss_definition": "Pure DDPM (supervisor spec): MSE on predicted noise for z_next + ALPHA_NEXT_LOSS_WEIGHT * MSE on AoA noise.",
+            "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "loaded_from_checkpoint": bool(loaded_ddm),
