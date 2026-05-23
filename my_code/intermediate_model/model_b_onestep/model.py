@@ -115,9 +115,9 @@ AE_Y_SCALER = [0.0, 5.0]
 
 STEP_COMPRESSION = 5
 TRAJECTORY_PAIR_MODE = "local_step"
-# NOTE: USE_INITIAL_CONDITIONS_ONLY (below, default True) is the active flag. This older
-# USE_INITIAL_CASE_CONDITIONS_ONLY name is kept only because wandb_sweep_pipeline.py sets it.
-USE_INITIAL_CASE_CONDITIONS_ONLY = False  # dynamic cols (cl_con, area_con, cd_val, alpha) from current slice
+# NOTE: USE_INITIAL_CONDITIONS_ONLY (below, default True) is the active flag.
+# This older name is kept only for backward-compatible metrics output.
+USE_INITIAL_CASE_CONDITIONS_ONLY = False
 CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"]
 CONDITION_PRESETS = {
     "full": ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"],
@@ -185,6 +185,12 @@ DETERMINISTIC_SAMPLING = True
 # which keeps c_dim consistent across runs.
 MULTI_STEP_COMPRESSIONS = [5]
 INFERENCE_AVERAGE_STEPS = False
+
+# Apaza-style input noise augmentation (BA Model B spec): during training, add Gaussian noise
+# to z_curr with expected vector magnitude NOISE_AUG_SIGMA_FACTOR * ||z_next - z_curr||.
+# The target delta is then re-computed as z_next - z_curr_aug so the model learns a correction
+# from a slightly perturbed current state. Disabled if NOISE_AUG_SIGMA_FACTOR <= 0.
+NOISE_AUG_SIGMA_FACTOR = 1.0 / 3.0
 
 # UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
 # folder is fully self-contained. The overrides below are model_b_onestep-specific.
@@ -821,10 +827,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         return unet, stats.get("history", {"train_total": [], "val_total": []}), True
 
     print(
-        f"Training Bezier Model B One-Step DDM from scratch. "
+        f"Training Bezier Model B One-Step DDM from scratch (delta-prediction). "
         f"USE_INITIAL_CONDITIONS_ONLY={USE_INITIAL_CONDITIONS_ONLY}, "
         f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
+        f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
         f"CFG_SCALE={CFG_GUIDANCE_SCALE}, T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}."
@@ -880,11 +887,26 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 alpha_next = alpha_next.to(device).float()
                 alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
 
-                #get delta
+                bs = z_curr.shape[0]
+
+                # Apaza noise augmentation (only during training, not validation):
+                # perturb z_curr with a random vector whose expected norm is
+                # NOISE_AUG_SIGMA_FACTOR * ||z_next - z_curr||.
+                if training and NOISE_AUG_SIGMA_FACTOR > 0.0:
+                    step_l2 = torch.linalg.vector_norm(
+                        (z_next - z_curr).flatten(1), dim=1
+                    )  # per-pair scalar
+                    noise = torch.randn_like(z_curr)
+                    noise_l2 = torch.clamp(torch.linalg.vector_norm(noise.flatten(1), dim=1), min=1e-6)
+                    noise = noise * ((NOISE_AUG_SIGMA_FACTOR * step_l2) / noise_l2).view(
+                        bs, *([1] * (z_curr.ndim - 1))
+                    )
+                    z_curr = z_curr + noise
+
+                #get delta (using possibly-augmented z_curr)
                 delta_raw = true_delta_from_z(z_curr, z_next)
                 delta = normalize_delta(delta_raw, delta_mean, delta_scale)
 
-                bs = z_curr.shape[0]
                 if training and CFG_DROP_PROB > 0.0:
                     drop_mask = (torch.rand(bs, device=device) < CFG_DROP_PROB).view(bs, *([1] * (c.ndim - 1)))
                     c = torch.where(drop_mask, torch.zeros_like(c), c)
@@ -2678,8 +2700,9 @@ def main(prepared):
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
-            "loss_definition": "Pure DDPM (supervisor spec): MSE on predicted noise for z_next + ALPHA_NEXT_LOSS_WEIGHT * MSE on AoA noise.",
+            "loss_definition": "Pure DDPM (BA Model B spec): MSE on predicted noise for normalized delta_z = z_next - z_curr + ALPHA_NEXT_LOSS_WEIGHT * MSE on AoA noise.",
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
+            "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "loaded_from_checkpoint": bool(loaded_ddm),
