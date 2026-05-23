@@ -168,22 +168,11 @@ SAMPLER_CFG = {
 CFG_DROP_PROB = 0.1
 CFG_GUIDANCE_SCALE = 2.0
 
-# Diffusion target: predict the next latent ("z_next") OR predict the latent delta ("delta").
-# "z_next" mirrors Model A's setup (predict full target latent); "delta" predicts z_next - z_curr.
-PREDICT_TARGET = "z_next"
-
-# Inference start: with noise_std=0.01 the forward chain is essentially identity on z_next
-# (signal stays at ~0.77, noise contribution ~0.006). The model trains to denoise "z_next +
-# imperceptible noise -> z_next". At inference we have z_curr instead of z_next; since the
-# step gap is small (5 slices), z_curr ≈ z_next + delta, and feeding z_curr + tiny noise to
-# the reverse chain lets the model refine toward z_next via the cross-attention + c_init.
-# The prediction implicitly produces z_delta = z_next - z_curr.
-INFERENCE_START_FROM_Z_CURR = True
+# Diffusion target: always predict the latent delta z_next - z_curr.
 
 # Use c_initial only as conditioning at every optimization step (supervisor's instruction).
 # All condition fields are read from the case's initial row (mach, reynolds, cl_target,
-# cl_initial, area_initial, cd_initial). This is the actual "verrauschen target_next + c_initial
-# und reversen" pattern. Progress stays as the only slice-varying signal.
+# cl_initial, area_initial, cd_initial). Progress stays as the only slice-varying signal.
 USE_INITIAL_CONDITIONS_ONLY = True
 
 # Deterministic sampling: drop per-step Gaussian noise injection in the reverse chain.
@@ -476,32 +465,18 @@ def denormalize_alpha(alpha_norm, mean, scale):
 
 
 def compute_delta_normalization(z_curr_np, z_next_np):
-    """Returns (mean, scale) for the *diffusion target*.
-
-    PREDICT_TARGET == "delta": target = z_next - z_curr.
-    PREDICT_TARGET == "z_next": target = z_next (Model-A-style; user's suggestion).
-    The normalize/denormalize functions are identical in both modes — only the values differ.
-    """
-    target = (
-        np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)
-        if PREDICT_TARGET == "delta"
-        else np.asarray(z_next_np, dtype=np.float32)
-    )
-    mean = target.mean(axis=0).astype(np.float32)
-    scale = np.maximum(np.abs(target - mean.reshape(1, *mean.shape)).max(axis=0), 1e-6).astype(np.float32)
+    delta = np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)
+    mean = delta.mean(axis=0).astype(np.float32)
+    scale = np.maximum(np.abs(delta - mean.reshape(1, *mean.shape)).max(axis=0), 1e-6).astype(np.float32)
     return mean, scale
 
-#returns the delta or the next depending on the predict_target mode
-def true_target_from_z(z_curr_t, z_next_t):
-    if PREDICT_TARGET == "delta":
-        return z_next_t - z_curr_t
-    return z_next_t
+def true_delta_from_z(z_curr_t, z_next_t):
+    return z_next_t - z_curr_t
 
 
-def predicted_to_z_next(pred_norm, z_curr_t, target_mean_t, target_scale_t):
-    """Convert the model's normalized prediction back to a latent z_next."""
-    raw = denormalize_delta(torch.clamp(pred_norm, 0.0, 1.0), target_mean_t, target_scale_t)
-    return raw if PREDICT_TARGET == "z_next" else z_curr_t + raw
+def predicted_delta_to_z_next(pred_norm, z_curr_t, delta_mean_t, delta_scale_t):
+    delta_raw = denormalize_delta(torch.clamp(pred_norm, 0.0, 1.0), delta_mean_t, delta_scale_t)
+    return z_curr_t + delta_raw
 
 
 def normalize_delta(delta_raw, mean, scale):
@@ -774,7 +749,7 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
             noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
             delta_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
-            z_pred_next = predicted_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
+            z_pred_next = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
 
             true_delta_raw = z_next - z_curr
@@ -847,8 +822,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     print(
         f"Training Bezier Model B One-Step DDM from scratch. "
-        f"PREDICT_TARGET={PREDICT_TARGET}, "
-        f"INFERENCE_START_FROM_Z_CURR={INFERENCE_START_FROM_Z_CURR}, "
         f"USE_INITIAL_CONDITIONS_ONLY={USE_INITIAL_CONDITIONS_ONLY}, "
         f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
@@ -908,9 +881,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
 
                 #get delta
-                target_raw = true_target_from_z(z_curr, z_next)
-                #normalize delta
-                delta = normalize_delta(target_raw, delta_mean, delta_scale)
+                delta_raw = true_delta_from_z(z_curr, z_next)
+                delta = normalize_delta(delta_raw, delta_mean, delta_scale)
 
                 bs = z_curr.shape[0]
                 if training and CFG_DROP_PROB > 0.0:
@@ -954,7 +926,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 with torch.no_grad():
                     _dp_raw = delta_pred.detach()
                     clamp_frac_val = ((_dp_raw < 0.0) | (_dp_raw > 1.0)).float().mean().item()
-                    _z_pred = predicted_to_z_next(_dp_raw, z_curr.detach(), delta_mean, delta_scale)
+                    _z_pred = predicted_delta_to_z_next(_dp_raw, z_curr.detach(), delta_mean, delta_scale)
                     _delta_pred_raw = (_z_pred - z_curr.detach()).flatten(1)
                     _delta_true_raw = (z_next.detach() - z_curr.detach()).flatten(1)
                     _pred_l2 = torch.linalg.vector_norm(_delta_pred_raw, dim=1)
@@ -1066,7 +1038,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
             delta_norm, alpha_pred = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
-            z_next_active = predicted_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            z_next_active = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z[active_tensor_idx] = z_next_active
             alpha_pred_all[active_tensor_idx] = alpha_pred
 
@@ -1260,7 +1232,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
         delta_norm, alpha_pred_norm = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
-        z_gen = predicted_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
+        z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
@@ -1832,7 +1804,7 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
             pred_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
-            z_pred_next = predicted_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
+            z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
         true_flat = true_delta_raw.flatten(1)
@@ -1894,7 +1866,7 @@ def run_cfg_uplift_test(bae_model, unet, sampler, trajectory, norm_stats, device
         wrapped = unet if scale == 1.0 else _CFGWrapper(unet, float(scale))
         with torch.no_grad():
             pred_norm, _ = _sample_reverse(wrapped, sampler, noise, alpha_noise, c, z_curr, T=sampler.T)
-            z_pred_next = predicted_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
+            z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
         true_flat = true_delta_raw.flatten(1)
@@ -2122,26 +2094,12 @@ def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
 
 
 def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, device, generator: torch.Generator | None = None):
-    """Build the starting state for the reverse diffusion chain.
-
-    Default = noise_std_x * randn (pure noise).
-    If INFERENCE_START_FROM_Z_CURR and PREDICT_TARGET == "z_next": initialize from the forward-diffused
-    normalized z_curr at t=T-1 — Diniz's trick. The model then refines from a near-current-state
-    starting point instead of from pure noise, which matches the actual data distribution.
-    """
+    """Build the starting state for the reverse diffusion chain over normalized deltas."""
     shape = z_curr_t.shape
     if generator is None:
         eps = torch.randn(shape, device=device)
     else:
         eps = torch.randn(shape, generator=generator, device=device)
-
-    if INFERENCE_START_FROM_Z_CURR and PREDICT_TARGET == "z_next":
-        z_curr_norm = normalize_delta(z_curr_t, target_mean_t, target_scale_t)
-        t = torch.full((shape[0],), sampler.T - 1, device=device, dtype=torch.long)
-        noisy_init, _ = sampler.schedule_x.forward_diffusion_sample(
-            z_curr_norm, t, device=device, noise_std=sampler.noise_std_x,
-        )
-        return noisy_init
     return sampler.noise_std_x * eps
 
 
@@ -2261,7 +2219,7 @@ def plot_step_chain(
                 next_xy = torch.from_numpy(next_xy_np).to(device)
                 z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
                 z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
-                target_true_norm = normalize_delta(true_target_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
+                target_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
 
                 fwd_xys = {}
                 for t_value in fwd_list:
@@ -2269,7 +2227,7 @@ def plot_step_chain(
                     noisy_target, _ = sampler.schedule_x.forward_diffusion_sample(
                         target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
                     )
-                    z_noisy = predicted_to_z_next(noisy_target, z_curr, delta_mean_t, delta_scale_t)
+                    z_noisy = predicted_delta_to_z_next(noisy_target, z_curr, delta_mean_t, delta_scale_t)
                     fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
 
                 # Use the SAME initial state as actual inference so the chain plot's reverse
@@ -2283,7 +2241,7 @@ def plot_step_chain(
                     requested_steps=rev_list, device=device,
                     start_from=inference_init, init_noise_std=0.0,
                 )
-                z_gen = predicted_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
+                z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
                 gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
 
                 rev_xys = {}
@@ -2292,7 +2250,7 @@ def plot_step_chain(
                     if snap is None:
                         rev_xys[t_value] = None
                         continue
-                    z_snap = predicted_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
+                    z_snap = predicted_delta_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
                     rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
 
             columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
@@ -2490,6 +2448,7 @@ def main(prepared):
     test_traj = prepared["test_trajectory"]
     train_airfoils = np.asarray(prepared["airfoils_train_np"], dtype=np.float32)
     val_airfoils = np.asarray(prepared["airfoils_val_np"], dtype=np.float32)
+
     #bae
     bae_model = build_ae(device)
     bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_airfoils, val_airfoils, device)
@@ -2544,6 +2503,8 @@ def main(prepared):
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+    #loader    
     batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, BATCH_SIZE, len(train_split["z_curr"]))
     batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(val_split["z_curr"]))
     train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train, max_slice=max_slice)
@@ -2704,8 +2665,6 @@ def main(prepared):
         "DDM_Model_B_Onestep": {
             "model": MODEL_ALIAS,
             "run_variant_tag": RUN_VARIANT_TAG,
-            "predict_target": PREDICT_TARGET,
-            "inference_start_from_z_curr": bool(INFERENCE_START_FROM_Z_CURR),
             "use_initial_conditions_only": bool(USE_INITIAL_CONDITIONS_ONLY),
             "deterministic_sampling": bool(DETERMINISTIC_SAMPLING),
             "multi_step_compressions": list(MULTI_STEP_COMPRESSIONS),
