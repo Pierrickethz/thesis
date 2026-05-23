@@ -6072,3 +6072,146 @@ Success criterion for this experiment:
 delta_raw_l2_ratio should move clearly upward from ~0.05-0.08
 without destroying xy_rmse or making pred_norm_clamp_frac large.
 ```
+
+### 21.10 Clean-Delta Loss Rejected For Now
+
+The `DELTA_CLEAN_LOSS_WEIGHT = 0.2` run did not fix the real-sampling understep. It made the final sampled step more conservative:
+
+```text
+before clean-delta loss:
+SAMPLE[300] cos=0.432
+SAMPLE[300] mag=0.61
+SAMPLE[300] closer=0.719
+
+with DELTA_CLEAN_LOSS_WEIGHT=0.2:
+SAMPLE[300] cos=0.292
+SAMPLE[300] mag=0.15
+SAMPLE[300] closer=0.688
+```
+
+The real inference chain still showed very small sampled deltas:
+
+```text
+delta_raw_l2_ratio roughly 0.07-0.09
+pred_norm_clamp_frac roughly 0.01-0.03
+```
+
+This means clamping is not the main explanation. The cleaner interpretation is that the model is still not using the conditioning strongly enough in real sampling and is instead generating a small average step.
+
+Therefore the active setting was reverted to:
+
+```python
+DELTA_CLEAN_LOSS_WEIGHT = 0.0
+CFG_DROP_PROB = 0.0
+CFG_GUIDANCE_SCALE = 1.0
+```
+
+The purpose of disabling CFG is to test a fully conditional model without classifier-free dropout or guidance artifacts.
+
+### 21.11 Current-Only Condition Input
+
+The next simplification is to remove the duplicated next-condition input. Previously, the UNet received:
+
+```text
+current conditions 7D + next conditions 7D + step_compression 1D = 15D
+```
+
+But with `USE_INITIAL_CONDITIONS_ONLY = True`, most current and next fields are identical:
+
+```text
+mach
+reynolds
+cl_target
+cl_con
+area_con
+cd_val
+```
+
+Only progress changes across slices. So the 15D input contained substantial redundant information and may have made it easier for the network to ignore conditioning.
+
+The active condition input is now:
+
+```text
+current conditions 7D + step_compression 1D = 8D
+```
+
+with:
+
+```text
+mach
+reynolds
+cl_target
+progress
+cl_con
+area_con
+cd_val
+step_compression
+```
+
+Implementation setting:
+
+```python
+CONDITION_PRESET = "full"
+CONDITION_INPUT_MODE = "current"
+USE_PROGRESS_CONDITION = False
+```
+
+`USE_PROGRESS_CONDITION` remains `False` because progress is already embedded as index 3 in the 7D condition vector. Enabling the older separate progress append would double-count it.
+
+The checkpoint variant tag now includes the input mode:
+
+```text
+full_current_noprog_...
+```
+
+so the new 8D run cannot accidentally reuse an old 15D checkpoint.
+
+### 21.12 New Per-Condition Importance Diagnostic
+
+A new diagnostic was added after training/evaluation to measure which individual conditions are used during real sampling.
+
+The existing global condition test shuffles the whole condition vector:
+
+```text
+condition importance: cos_true vs cos_shuf
+```
+
+The new test shuffles one normalized condition channel at a time while keeping all others fixed. It prints:
+
+```text
+per-condition importance (shuffle one condition; positive drop means used):
+            mach  drop=...
+        reynolds  drop=...
+       cl_target  drop=...
+        progress  drop=...
+          cl_con  drop=...
+        area_con  drop=...
+          cd_val  drop=...
+step_compression  drop=...
+```
+
+The metric is:
+
+```text
+drop = cos_true_mean - cos_shuffled_condition_mean
+```
+
+Interpretation:
+
+```text
+large positive drop -> condition helps real sampling
+near zero drop      -> little measured condition use
+negative drop       -> shuffled value did not hurt, possibly noise/unused/misused
+```
+
+The diagnostic is saved as:
+
+```text
+outputs/frac100/metrics/phase_a_per_condition_importance.json
+```
+
+and included in:
+
+```text
+metrics_summary.json -> DDM_Model_B_Onestep.phase_a_per_condition_importance
+```

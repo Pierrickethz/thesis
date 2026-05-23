@@ -1936,6 +1936,119 @@ def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm
     }
 
 
+def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: int):
+    """Measure whether conditions contain predictive signal beyond z_curr for delta_z."""
+
+    def _target_delta_norm(split):
+        delta_raw = np.asarray(split["z_next"], dtype=np.float32) - np.asarray(split["z_curr"], dtype=np.float32)
+        mean = np.asarray(norm_stats["delta_mean"], dtype=np.float32)
+        scale = np.asarray(norm_stats["delta_scale"], dtype=np.float32)
+        centered = (delta_raw - mean.reshape(1, *mean.shape)) / scale.reshape(1, *scale.shape)
+        return np.clip(0.5 * (centered + 1.0), 0.0, 1.0).reshape(len(delta_raw), -1).astype(np.float32)
+
+    def _condition_input(split):
+        return build_condition_inputs(
+            split["c_curr"],
+            split["c_next"],
+            split["slice_curr"],
+            split["slice_next"],
+            max_slice=max_slice,
+            step_compressions_np=split.get("step_compressions"),
+        )
+
+    def _standardize(train_x, test_x):
+        mean = train_x.mean(axis=0, keepdims=True)
+        std = np.maximum(train_x.std(axis=0, keepdims=True), 1e-6)
+        return (train_x - mean) / std, (test_x - mean) / std
+
+    def _ridge_predict(train_x, train_y, test_x, ridge: float = 1e-3):
+        x_train = np.concatenate([np.ones((train_x.shape[0], 1), dtype=np.float32), train_x.astype(np.float32)], axis=1)
+        x_test = np.concatenate([np.ones((test_x.shape[0], 1), dtype=np.float32), test_x.astype(np.float32)], axis=1)
+        xtx = x_train.T @ x_train
+        reg = np.eye(xtx.shape[0], dtype=np.float32) * float(ridge)
+        reg[0, 0] = 0.0
+        w = np.linalg.solve((xtx + reg).astype(np.float64), (x_train.T @ train_y).astype(np.float64))
+        return (x_test.astype(np.float64) @ w).astype(np.float32)
+
+    def _mse(pred, target):
+        return float(np.mean((pred - target) ** 2))
+
+    def _corr(a, b):
+        a = np.asarray(a, dtype=np.float64).reshape(-1)
+        b = np.asarray(b, dtype=np.float64).reshape(-1)
+        if a.size < 2 or float(np.std(a)) < 1e-12 or float(np.std(b)) < 1e-12:
+            return float("nan")
+        return float(np.corrcoef(a, b)[0, 1])
+
+    y_train = _target_delta_norm(train_split)
+    y_test = _target_delta_norm(test_split)
+    c_train = _condition_input(train_split)
+    c_test = _condition_input(test_split)
+    z_train = np.asarray(train_split["z_curr"], dtype=np.float32).reshape(len(train_split["z_curr"]), -1)
+    z_test = np.asarray(test_split["z_curr"], dtype=np.float32).reshape(len(test_split["z_curr"]), -1)
+
+    c_train_z, c_test_z = _standardize(c_train, c_test)
+    z_train_z, z_test_z = _standardize(z_train, z_test)
+
+    baseline = np.mean(y_train, axis=0, keepdims=True)
+    baseline_pred = np.repeat(baseline, len(y_test), axis=0)
+    baseline_mse = _mse(baseline_pred, y_test)
+
+    models = {
+        "condition_only": (c_train_z, c_test_z),
+        "z_curr_only": (z_train_z, z_test_z),
+        "z_curr_plus_condition": (
+            np.concatenate([z_train_z, c_train_z], axis=1),
+            np.concatenate([z_test_z, c_test_z], axis=1),
+        ),
+    }
+    model_metrics = {"mean_delta_baseline": {"mse": baseline_mse, "r2_vs_mean": 0.0}}
+    for name, (x_train, x_test) in models.items():
+        pred = _ridge_predict(x_train, y_train, x_test)
+        mse = _mse(pred, y_test)
+        model_metrics[name] = {
+            "mse": mse,
+            "r2_vs_mean": float(1.0 - mse / max(baseline_mse, 1e-12)),
+            "n_features": int(x_train.shape[1]),
+        }
+    model_metrics["condition_extra_r2_over_z_curr"] = float(
+        model_metrics["z_curr_plus_condition"]["r2_vs_mean"] - model_metrics["z_curr_only"]["r2_vs_mean"]
+    )
+
+    raw_delta_train = np.asarray(train_split["z_next"], dtype=np.float32) - np.asarray(train_split["z_curr"], dtype=np.float32)
+    raw_delta_l2_train = np.linalg.norm(raw_delta_train.reshape(len(raw_delta_train), -1), axis=1)
+    condition_names = list(ACTIVE_CONDITION_NAMES) + ["step_compression"]
+    condition_stats = []
+    for idx, name in enumerate(condition_names):
+        if idx >= c_train.shape[1]:
+            continue
+        raw_values = c_train[:, idx]
+        norm_values = c_train_z[:, idx]
+        condition_stats.append(
+            {
+                "condition": str(name),
+                "raw_mean": float(np.mean(raw_values)),
+                "raw_std": float(np.std(raw_values)),
+                "raw_min": float(np.min(raw_values)),
+                "raw_max": float(np.max(raw_values)),
+                "normalized_mean": float(np.mean(norm_values)),
+                "normalized_std": float(np.std(norm_values)),
+                "corr_with_true_delta_l2": _corr(norm_values, raw_delta_l2_train),
+            }
+        )
+
+    return {
+        "definition": "Ridge audit on normalized delta_z target. If condition_only and extra_r2_over_z_curr are small, conditions contain little additional linear signal beyond z_curr.",
+        "condition_input_mode": CONDITION_INPUT_MODE,
+        "condition_names": condition_names,
+        "target": "normalized delta_z flattened",
+        "n_train": int(len(y_train)),
+        "n_test": int(len(y_test)),
+        "models": model_metrics,
+        "condition_stats": condition_stats,
+    }
+
+
 def run_cfg_uplift_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 64, scales=(1.0, 1.5, 2.0, 3.0), seed: int = 42):
     """Sample at multiple CFG scales, report cos / mag / gen_thick at each. Tells us if CFG helps and at what scale."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
@@ -2817,6 +2930,22 @@ def main(prepared):
         },
         output_dir / "metrics" / "bezier_model_b_normalization.json",
     )
+    condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
+    save_json(condition_signal_audit, output_dir / "metrics" / "condition_signal_audit.json")
+    audit_models = condition_signal_audit.get("models", {})
+    if audit_models:
+        print("condition signal audit (ridge -> normalized delta_z):")
+        for name in ("condition_only", "z_curr_only", "z_curr_plus_condition"):
+            metrics = audit_models.get(name)
+            if metrics:
+                print(
+                    f"  {name:>22}  r2={metrics['r2_vs_mean']:+.3f}  "
+                    f"mse={metrics['mse']:.3e}  features={metrics['n_features']}"
+                )
+        print(
+            f"  {'extra condition r2':>22}  "
+            f"{audit_models.get('condition_extra_r2_over_z_curr', float('nan')):+.3f}"
+        )
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -3042,6 +3171,7 @@ def main(prepared):
             "selected_case_debug_plots": selected_case_debug_plots,
             "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+            "condition_signal_audit": condition_signal_audit,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
             "phase_a_per_condition_importance": per_cond_test,
