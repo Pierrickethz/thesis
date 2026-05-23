@@ -1956,6 +1956,17 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
             step_compressions_np=split.get("step_compressions"),
         )
 
+    def _raw_condition_input(split):
+        raw_curr = np.asarray(split["c_curr"], dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+        n_rows = raw_curr.shape[0]
+        if split.get("step_compressions") is None:
+            sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
+        else:
+            sc_values = np.asarray(split["step_compressions"], dtype=np.float32).reshape(-1, 1)
+            if sc_values.shape[0] != n_rows:
+                sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
+        return np.concatenate([raw_curr, sc_values], axis=1).astype(np.float32)
+
     def _standardize(train_x, test_x):
         mean = train_x.mean(axis=0, keepdims=True)
         std = np.maximum(train_x.std(axis=0, keepdims=True), 1e-6)
@@ -1982,12 +1993,13 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     y_train = _target_delta_norm(train_split)
     y_test = _target_delta_norm(test_split)
-    c_train = _condition_input(train_split)
-    c_test = _condition_input(test_split)
+    c_model_train = _condition_input(train_split)
+    c_model_test = _condition_input(test_split)
+    c_raw_train = _raw_condition_input(train_split)
     z_train = np.asarray(train_split["z_curr"], dtype=np.float32).reshape(len(train_split["z_curr"]), -1)
     z_test = np.asarray(test_split["z_curr"], dtype=np.float32).reshape(len(test_split["z_curr"]), -1)
 
-    c_train_z, c_test_z = _standardize(c_train, c_test)
+    c_train_z, c_test_z = _standardize(c_model_train, c_model_test)
     z_train_z, z_test_z = _standardize(z_train, z_test)
 
     baseline = np.mean(y_train, axis=0, keepdims=True)
@@ -2020,10 +2032,11 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
     condition_names = list(ACTIVE_CONDITION_NAMES) + ["step_compression"]
     condition_stats = []
     for idx, name in enumerate(condition_names):
-        if idx >= c_train.shape[1]:
+        if idx >= c_model_train.shape[1]:
             continue
-        raw_values = c_train[:, idx]
-        norm_values = c_train_z[:, idx]
+        raw_values = c_raw_train[:, idx]
+        model_values = c_model_train[:, idx]
+        audit_values = c_train_z[:, idx]
         condition_stats.append(
             {
                 "condition": str(name),
@@ -2031,9 +2044,14 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
                 "raw_std": float(np.std(raw_values)),
                 "raw_min": float(np.min(raw_values)),
                 "raw_max": float(np.max(raw_values)),
-                "normalized_mean": float(np.mean(norm_values)),
-                "normalized_std": float(np.std(norm_values)),
-                "corr_with_true_delta_l2": _corr(norm_values, raw_delta_l2_train),
+                "model_input_mean": float(np.mean(model_values)),
+                "model_input_std": float(np.std(model_values)),
+                "model_input_min": float(np.min(model_values)),
+                "model_input_max": float(np.max(model_values)),
+                "audit_standardized_mean": float(np.mean(audit_values)),
+                "audit_standardized_std": float(np.std(audit_values)),
+                "corr_raw_with_true_delta_l2": _corr(raw_values, raw_delta_l2_train),
+                "corr_model_input_with_true_delta_l2": _corr(model_values, raw_delta_l2_train),
             }
         )
 
