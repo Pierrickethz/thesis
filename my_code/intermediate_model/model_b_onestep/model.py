@@ -2244,20 +2244,26 @@ def plot_step_chain(
                 target_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
 
                 fwd_xys = {}
+                fwd_noisy_targets = {}
                 for t_value in fwd_list:
                     t = torch.tensor([t_value], device=device, dtype=torch.long)
                     noisy_target, _ = sampler.schedule_x.forward_diffusion_sample(
                         target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
                     )
+                    fwd_noisy_targets[int(t_value)] = noisy_target.detach().clone()
                     z_noisy = predicted_delta_to_z_next(noisy_target, z_curr, delta_mean_t, delta_scale_t)
                     fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
 
-                # Use the SAME initial state as actual inference so the chain plot's reverse
-                # column has the same noise level as the forward column at the same t.
-                # Previously this used init_noise_std=0.5 which is ~80x larger than the real
-                # forward chain's noise contribution (sqrt(1-α_bar)·noise_std = 0.006) and made
-                # the reverse columns look heavily perturbed compared to forward.
-                inference_init = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
+                # Chain-plot debug mode: start reverse from q(delta_T | true_delta_0), so
+                # fwd t=T-1 and rev t=T-1 show the same noise level and the plot visualizes
+                # denoising of delta_z. Real inference cannot use this true-delta start.
+                start_t = T - 1
+                if start_t not in fwd_noisy_targets:
+                    t = torch.tensor([start_t], device=device, dtype=torch.long)
+                    fwd_noisy_targets[start_t], _ = sampler.schedule_x.forward_diffusion_sample(
+                        target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
+                    )
+                inference_init = fwd_noisy_targets[start_t]
                 pred_norm, _, snapshots = _sample_chain_snapshots(
                     unet=unet, sampler=sampler, c=c, z_curr=z_curr,
                     requested_steps=rev_list, device=device,
