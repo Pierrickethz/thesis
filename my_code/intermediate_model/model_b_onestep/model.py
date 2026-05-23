@@ -130,10 +130,10 @@ USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vecto
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
-# Loss weights for the supervisor's pure-DDPM setup. Only loss_noise (weight=1) and loss_alpha
-# (weight=ALPHA_NEXT_LOSS_WEIGHT) contribute. All auxiliary losses (xy-recon, direction, etc.)
-# from the old Model-A-style multi-loss setup were removed because they had weight=0.
+# Loss weights for the supervisor's DDPM setup. The model still predicts diffusion noise,
+# with a small clean-delta term to keep the sampled delta_z magnitude calibrated.
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
+DELTA_CLEAN_LOSS_WEIGHT = 0.2
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -851,12 +851,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_total": [],
         "train_noise": [],
         "train_alpha": [],
+        "train_delta_clean": [],
         "train_mag_ratio": [],
         "train_closer_frac": [],
         "train_clamp_frac": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
+        "val_delta_clean": [],
         "val_mag_ratio": [],
         "val_closer_frac": [],
         "val_clamp_frac": [],
@@ -873,8 +875,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     def run_epoch(loader, training: bool):
         unet.train(training)
         bae_model.eval()
-        # totals = [total, noise, alpha, mag_ratio, closer_frac, clamp_frac]
-        totals = np.zeros(6, dtype=np.float64)
+        # totals = [total, noise, alpha, delta_clean, mag_ratio, closer_frac, clamp_frac]
+        totals = np.zeros(7, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -936,7 +938,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
      
                 delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
-                total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
+                loss_delta_clean = base_loss(delta_pred, delta)
+                total = (
+                    loss_noise
+                    + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
+                    + DELTA_CLEAN_LOSS_WEIGHT * loss_delta_clean
+                )
 
                 #adjust weights and backprop
                 if training:
@@ -963,6 +970,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         total.item(),
                         loss_noise.item(),
                         loss_alpha.item(),
+                        loss_delta_clean.item(),
                         mag_ratio_val,
                         closer_frac_val,
                         clamp_frac_val,
@@ -979,12 +987,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         val_vals = run_epoch(val_loader, training=False)
         history["epoch"].append(epoch)
         for key, value in zip(
-            ("train_total", "train_noise", "train_alpha", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
+            ("train_total", "train_noise", "train_alpha", "train_delta_clean", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
             train_vals,
         ):
             history[key].append(float(value))
         for key, value in zip(
-            ("val_total", "val_noise", "val_alpha", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
+            ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
         ):
             history[key].append(float(value))
@@ -999,7 +1007,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
-            f"mag={val_vals[3]:.2f}, closer={val_vals[4]:.3f}, clamp={val_vals[5]:.3f}"
+            f"delta={val_vals[3]:.2e}, mag={val_vals[4]:.2f}, "
+            f"closer={val_vals[5]:.3f}, clamp={val_vals[6]:.3f}"
         )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
@@ -2447,29 +2456,6 @@ def plot_step_chain_inference(
                 deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
                 pred_clamp_frac = ((pred_norm < 0.0) | (pred_norm > 1.0)).float().mean().item()
 
-                gain_sweep = {}
-                for gain in (1.0, 1.25, 1.5, 1.75, 2.0):
-                    z_gain = z_curr + float(gain) * delta_pred_raw
-                    gain_delta_raw = z_gain - z_curr
-                    gain_delta_l2 = torch.linalg.vector_norm(gain_delta_raw.flatten(1), dim=1)
-                    gain_latent_mse = torch.mean((z_gain - z_next) ** 2).item()
-                    gain_deltazmse = torch.mean((gain_delta_raw - delta_true_raw) ** 2).item()
-                    gain_xy = decode_latents(bae_model, z_gain.detach().cpu().numpy(), device=device)[0]
-                    gain_xy_r = renorm_airfoil(gain_xy)
-                    next_xy_r = renorm_airfoil(next_xy_np[0])
-                    if gain_xy_r is None or next_xy_r is None:
-                        gain_xy_mse = float("nan")
-                    else:
-                        gain_xy_mse = float(np.mean((gain_xy_r - next_xy_r) ** 2))
-                    gain_sweep[f"{gain:.2f}"] = {
-                        "latent_mse": float(gain_latent_mse),
-                        "deltazmse": float(gain_deltazmse),
-                        "xy_mse": float(gain_xy_mse),
-                        "delta_raw_l2_ratio": float(
-                            (gain_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)).item()
-                        ),
-                    }
-
                 rev_xys = {}
                 for t_value in rev_list:
                     snap = snapshots.get(int(t_value))
@@ -2494,7 +2480,6 @@ def plot_step_chain_inference(
                         "delta_raw_l2_ratio": float(delta_raw_l2_ratio.item()),
                         "delta_cosine": float(delta_cosine.item()),
                         "pred_norm_clamp_frac": float(pred_clamp_frac),
-                        "gain_sweep": gain_sweep,
                     }
                 )
 
@@ -2520,40 +2505,10 @@ def plot_step_chain_inference(
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
-    gain_sweep_summary = {}
-    for gain_key in ("1.00", "1.25", "1.50", "1.75", "2.00"):
-        gain_rows = [
-            row.get("gain_sweep", {}).get(gain_key, {})
-            for row in inference_index_rows
-            if gain_key in row.get("gain_sweep", {})
-        ]
-        if not gain_rows:
-            continue
-        gain_sweep_summary[gain_key] = {
-            "latent_mse_mean": float(np.nanmean([r.get("latent_mse", np.nan) for r in gain_rows])),
-            "deltazmse_mean": float(np.nanmean([r.get("deltazmse", np.nan) for r in gain_rows])),
-            "xy_mse_mean": float(np.nanmean([r.get("xy_mse", np.nan) for r in gain_rows])),
-            "delta_raw_l2_ratio_mean": float(np.nanmean([r.get("delta_raw_l2_ratio", np.nan) for r in gain_rows])),
-        }
-    best_gain_by_xy = None
-    best_gain_by_latent = None
-    if gain_sweep_summary:
-        best_gain_by_xy = min(
-            gain_sweep_summary,
-            key=lambda k: gain_sweep_summary[k].get("xy_mse_mean", float("inf")),
-        )
-        best_gain_by_latent = min(
-            gain_sweep_summary,
-            key=lambda k: gain_sweep_summary[k].get("latent_mse_mean", float("inf")),
-        )
     save_json(
         {
             "metric_definition": "Real inference chain plot: reverse starts from random delta prior, not noised true delta.",
             "plot": str(out_path.name),
-            "gain_sweep_definition": "Diagnostic only: z_gain = z_curr + gain * (z_generated - z_curr). Training and sampler outputs are unchanged.",
-            "gain_sweep_summary": gain_sweep_summary,
-            "best_gain_by_xy_mse": best_gain_by_xy,
-            "best_gain_by_latent_mse": best_gain_by_latent,
             "rows": inference_index_rows,
         },
         plot_dir / "chainplot_inference_index.json",
@@ -2974,8 +2929,9 @@ def main(prepared):
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
-            "loss_definition": "Pure DDPM (BA Model B spec): MSE on predicted noise for normalized delta_z = z_next - z_curr + ALPHA_NEXT_LOSS_WEIGHT * MSE on AoA noise.",
+            "loss_definition": "DDPM noise loss for normalized delta_z = z_next - z_curr, plus clean-delta reconstruction loss on x0(delta_z) to calibrate sampled step magnitude.",
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
+            "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
             "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
