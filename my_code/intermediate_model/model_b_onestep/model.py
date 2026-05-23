@@ -158,10 +158,10 @@ DDM_DIAG_SAMPLE_BATCH = 32
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.3e-3,          # tuned so noise_std_added at t=T-1 is ~30% larger than the
-    "start_alpha": 1e-5,      # previous T=500 setup (0.0083 vs 0.0064 = +30%).
-    "end_alpha": 2.3e-4,      # α_bar(T-1) ≈ 0.31, signal scale 0.56, noise contribution 0.008.
-    "noise_std_x": 0.01,      # supervisor spec: very small noise N(0, 0.01)
+    "end_x": 2.0e-2,          # standard DDPM-strength terminal noise: alpha_bar(T-1) near 0.
+    "start_alpha": 1e-5,
+    "end_alpha": 2.3e-4,
+    "noise_std_x": 1.0,       # inference prior is N(0, 1), matching q(delta_T) after training.
     "noise_std_alpha": 0.01,
 }
 
@@ -2214,6 +2214,7 @@ def plot_step_chain(
 
     unet.eval()
     bae_model.eval()
+    chain_index_rows = []
     old_auto_batch = getattr(bae_model, "auto_batch", False)
     if hasattr(bae_model, "change_auto_batch"):
         bae_model.change_auto_batch(True)
@@ -2271,6 +2272,36 @@ def plot_step_chain(
                 )
                 z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
                 gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
+                delta_true_raw = z_next - z_curr
+                delta_pred_raw = z_gen - z_curr
+                latent_mse = torch.mean((z_gen - z_next) ** 2).item()
+                deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
+                real_start = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
+                real_alpha_start = sampler.noise_std_alpha * torch.randn((1, 1), device=device)
+                real_pred_norm, _ = _sample_reverse(
+                    _maybe_cfg(unet), sampler, real_start, real_alpha_start, c, z_curr, T=sampler.T
+                )
+                real_z_gen = predicted_delta_to_z_next(real_pred_norm, z_curr, delta_mean_t, delta_scale_t)
+                real_delta_pred_raw = real_z_gen - z_curr
+                real_latent_mse = torch.mean((real_z_gen - z_next) ** 2).item()
+                real_deltazmse = torch.mean((real_delta_pred_raw - delta_true_raw) ** 2).item()
+                chain_index_rows.append(
+                    {
+                        "row_index": int(row_idx),
+                        "case_num": None if case_num is None else int(case_num),
+                        "pair_index": int(pair_idx),
+                        "step_curr": int(slice_curr_actual),
+                        "step_next": int(slice_next_actual),
+                        "generated_label": f"generated x_{slice_next_actual}",
+                        "target_label": f"target x_{slice_next_actual}",
+                        "visible_chain_start_mode": "debug_forward_noised_true_delta",
+                        "latent_mse": float(latent_mse),
+                        "deltazmse": float(deltazmse),
+                        "real_inference_start_mode": "random_delta_noise",
+                        "real_inference_latent_mse": float(real_latent_mse),
+                        "real_inference_deltazmse": float(real_deltazmse),
+                    }
+                )
 
                 rev_xys = {}
                 for t_value in rev_list:
@@ -2305,6 +2336,19 @@ def plot_step_chain(
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
+    chain_index_path = plot_dir / "chainplot_index.json"
+    save_json(
+        {
+            "metric_definition": (
+                "Per visible chain-plot row. latent_mse and deltazmse measure the plotted debug "
+                "denoising chain, which starts from q(true_delta_z, T-1). real_inference_* uses "
+                "the actual random-delta-noise start used by normal one-step evaluation."
+            ),
+            "plot": str(out_path.name),
+            "rows": chain_index_rows,
+        },
+        chain_index_path,
+    )
     return out_path
 
 

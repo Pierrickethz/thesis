@@ -5743,3 +5743,223 @@ If maximum one-step quality and controllability should be established before the
 3. then freeze the strongest configuration for Path A
 
 If the priority is to start producing the main thesis comparison figure now, Path A is already justified.
+
+## 21. `model_b_onestep` Delta-Diffusion Start Distribution Mismatch
+
+After switching `model_b_onestep` back to the intended BA Model B setup, the model is now conceptually a delta-step predictor:
+
+- input state: current latent `z_curr`
+- learned target: `delta_z = z_next - z_curr`
+- generated next state: `z_pred_next = z_curr + delta_z_pred`
+
+This matches the BA project definition of Model B as optimizer-step prediction, analogous to Apaza-style gradient/step diffusion.
+
+### 21.1 What Looked Suspicious
+
+The chain plot looked visually very good after the debug-chain correction:
+
+- `fwd t=999` and `rev t=999` now start from the same forward-noised true delta
+- the reverse chain visibly denoises toward a plausible `generated x_next`
+
+However, the real one-step metrics were still poor:
+
+- `xy_mse ≈ 0.0726`
+- `latent_mse ≈ 1.03`
+- `aoa_mae ≈ 7.93`
+- training diagnostic `mag` was extremely large, around `600-900`
+
+This seemed contradictory at first: the plot looked good, but the actual metrics said the model was not sampling well.
+
+### 21.2 What We Found
+
+The contradiction comes from a distribution mismatch.
+
+The pretty chain plot is a **debug denoising plot**:
+
+```text
+true delta_z -> forward-noised true delta_z at t=999 -> reverse denoising -> delta_z_pred
+```
+
+Real inference is different:
+
+```text
+random delta noise -> reverse denoising -> delta_z_pred
+```
+
+So the chain plot starts close to the correct answer, while real inference starts from the model's prior.
+
+We measured the actual distributions using encoded train deltas. With the current schedule:
+
+```text
+T = 1000
+alpha_bar_Tminus1 = 0.3009
+sqrt_alpha_bar = 0.5486
+sqrt_one_minus_alpha_bar = 0.8361
+noise_std_x = 0.01
+effective noise std at t=999 = 0.00836
+```
+
+That means training at `t=999` does **not** see pure noise. It sees:
+
+```text
+delta_t999 = 0.5486 * delta_norm + 0.00836 * noise
+```
+
+So more than half of the clean delta signal remains.
+
+Measured distribution on 2048 train pairs:
+
+```text
+clean delta_norm
+flat mean/std: 0.5000 / 0.0994
+norm mean:     7.735
+
+training noisy delta at t=999 = q(delta_t | true delta_0)
+flat mean/std: 0.2743 / 0.0552
+norm mean:     4.245
+
+inference start = 0.01 * N(0,1)
+flat mean/std: 0.0000 / 0.0100
+norm mean:     0.152
+```
+
+The mismatch is very large:
+
+```text
+training t999 norm / inference start norm ≈ 27.94x
+training t999 std / inference start std ≈ 5.51x
+```
+
+Therefore the model is trained to denoise states that still contain a strong true-delta signal, but at inference it is asked to start from a much smaller, zero-centered random-noise distribution. That is hard for the model because the first reverse step sees a kind of input it barely saw during training.
+
+### 21.3 Why `mag` Became Huge
+
+The printed `mag` diagnostic is:
+
+```text
+||delta_pred|| / ||delta_true||
+```
+
+If some true 5-step deltas are very small, even a moderate absolute predicted delta can produce a huge ratio. For example:
+
+```text
+||delta_true|| = 0.0001
+||delta_pred|| = 0.06
+mag = 600
+```
+
+So `mag=600-900` means the model is badly miscalibrated in real delta magnitude. It is not contradicted by the debug chain plot, because that plot starts from a noised version of the correct delta.
+
+### 21.4 Immediate Fix Direction
+
+The current code now separates the two modes explicitly:
+
+- `chainplot_index.json` reports metrics for the visible debug-denoising chain
+- it also reports `real_inference_latent_mse` and `real_inference_deltazmse` for the same rows using the actual random-noise inference start
+
+This prevents the debug plot from being mistaken for real inference quality.
+
+The modeling fix is to align the inference start distribution with the training end distribution. There are two clean options:
+
+#### Option A: Make The Forward Schedule Reach The Inference Prior
+
+Increase the effective terminal noise so that:
+
+```text
+q(delta_t999 | delta_0)
+```
+
+is close to the intended inference prior. In practice this means increasing `end_x`, increasing `noise_std_x`, or both, until `sqrt_alpha_bar_T` is near zero and the terminal distribution no longer carries strong clean-delta signal.
+
+This is the classic DDPM interpretation:
+
+```text
+training terminal distribution ≈ inference start distribution
+```
+
+#### Option B: Start Inference From The Empirical Training Terminal Distribution
+
+Instead of starting inference from:
+
+```text
+0.01 * N(0, 1)
+```
+
+sample an initial delta state from an empirical approximation of the training `delta_t999` distribution. For example:
+
+```text
+delta_start ≈ mean(delta_t999_train) + std(delta_t999_train) * N(0, 1)
+```
+
+This matches the model's learned denoising domain more closely, but it is less theoretically clean because the start distribution is learned/estimated rather than a standard prior.
+
+### 21.5 Current Recommendation
+
+For the thesis comparison, the next clean experiment should be:
+
+1. keep the BA-consistent target as `delta_z = z_next - z_curr`
+2. keep the Apaza-style noise augmentation on `z_curr`
+3. fix the diffusion schedule/start mismatch
+4. compare:
+   - debug denoising metrics from `chainplot_index.json`
+   - real inference metrics from `one_step_metrics_summary.json`
+   - real-inference row metrics from `chainplot_index.json`
+
+The central lesson is:
+
+> The model currently appears good at denoising a noised true delta, but poor at generating the correct delta from the current random-noise start. The next Model B fix is not the AE or the trajectory pairing; it is the mismatch between training terminal distribution and inference start distribution.
+
+### 21.6 Applied Fix: Strong Terminal Delta Diffusion
+
+We applied Option A first because it is the clean DDPM-consistent fix.
+
+Changed `model_b_onestep` delta schedule:
+
+```python
+SAMPLER_CFG["end_x"] = 2.0e-2
+SAMPLER_CFG["noise_std_x"] = 1.0
+```
+
+This changes the terminal schedule from:
+
+```text
+old sqrt_alpha_bar_T ≈ 0.5486
+old effective terminal noise std ≈ 0.00836
+```
+
+to:
+
+```text
+new alpha_bar_Tminus1 = 4.04e-05
+new sqrt_alpha_bar = 0.00635
+new sqrt_one_minus_alpha_bar = 0.99998
+new effective terminal noise std = 0.99998
+```
+
+So at `t=999`, almost all clean delta signal is destroyed and the terminal state is essentially `N(0, 1)`.
+
+Empirical re-check on 2048 train pairs:
+
+```text
+clean delta_norm
+flat mean/std: 0.5000 / 0.0994
+norm mean:     7.735
+
+training noisy delta at t=999 = q(delta_t | true delta_0)
+flat mean/std: 0.0037 / 0.9991
+norm mean:     15.169
+
+inference start = N(0,1)
+flat mean/std: 0.0004 / 1.0008
+norm mean:     15.195
+```
+
+Distribution gap after the fix:
+
+```text
+mean abs flat difference: 0.00325
+std ratio train/infer:    0.998
+norm ratio train/infer:   0.998
+```
+
+This confirms the training terminal distribution and inference start distribution now match closely. The next run should therefore test whether real one-step inference improves and whether `mag` becomes meaningfully calibrated.
