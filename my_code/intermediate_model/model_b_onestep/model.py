@@ -126,14 +126,15 @@ CONDITION_PRESETS = {
     "mach_re_cltarget_progress": ["mach", "reynolds", "cl_target", "progress"],
 }
 CONDITION_PRESET = "full"
+CONDITION_INPUT_MODE = "current"
 USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
-# Loss weights for the supervisor's DDPM setup. The model still predicts diffusion noise,
-# with a small clean-delta term to keep the sampled delta_z magnitude calibrated.
+# Loss weights for the supervisor's DDPM setup. `DELTA_CLEAN_LOSS_WEIGHT` is kept
+# configurable, but the active next run disables it after lambda=0.2 understepped.
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
-DELTA_CLEAN_LOSS_WEIGHT = 0.2
+DELTA_CLEAN_LOSS_WEIGHT = 0.0
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -165,8 +166,8 @@ SAMPLER_CFG = {
     "noise_std_alpha": 0.01,
 }
 
-CFG_DROP_PROB = 0.1
-CFG_GUIDANCE_SCALE = 2.0
+CFG_DROP_PROB = 0.0
+CFG_GUIDANCE_SCALE = 1.0
 
 # Diffusion target: always predict the latent delta z_next - z_curr.
 
@@ -254,9 +255,11 @@ ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in 
 
 
 def update_condition_dim() -> None:
-    base_dim = 2 * len(ACTIVE_CONDITION_INDICES)
+    if CONDITION_INPUT_MODE != "current":
+        raise ValueError(f"Unsupported CONDITION_INPUT_MODE '{CONDITION_INPUT_MODE}'")
+    base_dim = len(ACTIVE_CONDITION_INDICES)
     if USE_PROGRESS_CONDITION:
-        base_dim += 2
+        base_dim += 1
     # +1 for the per-pair step_compression channel (normalized to [0, 1])
     base_dim += 1
     UNET_CFG["c_dim"] = int(base_dim)
@@ -264,7 +267,7 @@ def update_condition_dim() -> None:
 
 def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
-    return f"{CONDITION_PRESET}_{progress_tag}_{RUN_VARIANT_TAG}"
+    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{RUN_VARIANT_TAG}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -400,8 +403,7 @@ def normalize_conditions(c_np: np.ndarray) -> np.ndarray:
 
 def compute_condition_normalization(c_curr_np, c_next_np):
     curr_sel = np.asarray(c_curr_np, dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
-    next_sel = np.asarray(c_next_np, dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
-    all_c = np.concatenate([curr_sel, next_sel], axis=0).astype(np.float32)
+    all_c = curr_sel.astype(np.float32)
     mean = all_c.mean(axis=0).astype(np.float32)
     std = np.maximum(all_c.std(axis=0).astype(np.float32), 1e-6)
     return mean, std
@@ -420,15 +422,10 @@ def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
 
 def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_curr_np, slice_next_np, max_slice: int, step_compressions_np=None) -> np.ndarray:
     c_curr_norm = normalize_conditions(c_curr_np)
-    c_next_norm = normalize_conditions(c_next_np)
     parts = [c_curr_norm]
     if USE_PROGRESS_CONDITION:
         progress_curr = normalize_progress(slice_curr_np, max_slice)
         parts.append(progress_curr)
-    parts.append(c_next_norm)
-    if USE_PROGRESS_CONDITION:
-        progress_next = normalize_progress(slice_next_np, max_slice)
-        parts.append(progress_next)
 
     # Per-pair step compression, normalized to [0, 1] using the max training compression as denom.
     # When not provided (e.g. legacy callers), fall back to the canonical STEP_COMPRESSION so the
@@ -1856,6 +1853,89 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
     }
 
 
+def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 32, seed: int = 42):
+    """Shuffle one normalized condition channel at a time and measure cosine drop."""
+    n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
+    if n_pairs == 0:
+        return {"available": False}
+    rng = np.random.default_rng(seed)
+    take = min(n_samples, n_pairs)
+    pair_indices = rng.choice(n_pairs, size=take, replace=False).astype(np.int64)
+
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+
+    curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
+    next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
+    z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+    z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+    sc_array = trajectory.get("pair_step_compressions_np")
+    sc_for_pairs = None if sc_array is None else np.asarray(sc_array)[pair_indices]
+    c_true_np = build_condition_inputs(
+        trajectory["pair_conditions_np"][pair_indices],
+        trajectory["pair_next_conditions_np"][pair_indices],
+        trajectory["pair_slice_curr_np"][pair_indices],
+        trajectory["pair_slice_next_np"][pair_indices],
+        max_slice=max_slice,
+        step_compressions_np=sc_for_pairs,
+    )
+
+    z_curr = torch.from_numpy(z_curr_np).to(device).float()
+    z_next = torch.from_numpy(z_next_np).to(device).float()
+    true_delta_raw = z_next - z_curr
+
+    def _sample_and_cosine(c_np):
+        torch.manual_seed(seed)
+        c_tensor = torch.from_numpy(np.asarray(c_np, dtype=np.float32)).to(device).float()
+        noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
+        alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
+        with torch.no_grad():
+            pred_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
+        delta_raw = z_pred_next - z_curr
+        pred_flat = delta_raw.flatten(1)
+        true_flat = true_delta_raw.flatten(1)
+        cos = torch.sum(pred_flat * true_flat, dim=1) / torch.clamp(
+            torch.linalg.vector_norm(pred_flat, dim=1) * torch.linalg.vector_norm(true_flat, dim=1), min=1e-6
+        )
+        return cos.cpu().numpy()
+
+    base_cos = _sample_and_cosine(c_true_np)
+    base_mean = float(np.mean(base_cos))
+    condition_names = list(ACTIVE_CONDITION_NAMES) + ["step_compression"]
+    rows = []
+    for col_idx, name in enumerate(condition_names):
+        if col_idx >= c_true_np.shape[1]:
+            continue
+        c_shuf_np = c_true_np.copy()
+        perm = rng.permutation(take)
+        c_shuf_np[:, col_idx] = c_shuf_np[perm, col_idx]
+        shuf_cos = _sample_and_cosine(c_shuf_np)
+        shuf_mean = float(np.mean(shuf_cos))
+        rows.append(
+            {
+                "condition": str(name),
+                "column_index": int(col_idx),
+                "cos_true_mean": base_mean,
+                "cos_shuffled_mean": shuf_mean,
+                "cos_drop_true_minus_shuffled": float(base_mean - shuf_mean),
+                "normalized_std": float(np.std(c_true_np[:, col_idx])),
+                "interpretation": "larger positive drop means this condition helps; near zero means little measured use",
+            }
+        )
+
+    rows_sorted = sorted(rows, key=lambda row: row["cos_drop_true_minus_shuffled"], reverse=True)
+    return {
+        "available": True,
+        "n_samples": int(take),
+        "condition_input_mode": CONDITION_INPUT_MODE,
+        "condition_names": condition_names,
+        "cos_true_mean": base_mean,
+        "by_condition": rows_sorted,
+    }
+
+
 def run_cfg_uplift_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 64, scales=(1.0, 1.5, 2.0, 3.0), seed: int = 42):
     """Sample at multiple CFG scales, report cos / mag / gen_thick at each. Tells us if CFG helps and at what scale."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
@@ -2723,6 +2803,7 @@ def main(prepared):
             "kept_pairs": train_split["kept_pairs"],
             "dropped_pairs": train_split["dropped_pairs"],
             "condition_preset": CONDITION_PRESET,
+            "condition_input_mode": CONDITION_INPUT_MODE,
             "active_condition_names": list(ACTIVE_CONDITION_NAMES),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "condition_mean": condition_mean.tolist(),
@@ -2805,6 +2886,17 @@ def main(prepared):
             f"cos_shuf={cond_test['cos_shuf_mean']:.3f}  uplift={cond_test['cos_uplift_true_minus_shuf']:+.3f}  "
             f"(>0.05 means conditions used, <0.05 means ignored)"
         )
+
+    set_seed(SEED)
+    per_cond_test = run_per_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=32)
+    save_json(per_cond_test, output_dir / "metrics" / "phase_a_per_condition_importance.json")
+    if per_cond_test.get("available"):
+        print("per-condition importance (shuffle one condition; positive drop means used):")
+        for row in per_cond_test["by_condition"]:
+            print(
+                f"  {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}  "
+                f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
+            )
 
     set_seed(SEED)
     cfg_test = run_cfg_uplift_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -2925,11 +3017,12 @@ def main(prepared):
             "step_compression": STEP_COMPRESSION,
             "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
             "condition_preset": CONDITION_PRESET,
+            "condition_input_mode": CONDITION_INPUT_MODE,
             "active_condition_names": list(ACTIVE_CONDITION_NAMES),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
-            "loss_definition": "DDPM noise loss for normalized delta_z = z_next - z_curr, plus clean-delta reconstruction loss on x0(delta_z) to calibrate sampled step magnitude.",
+            "loss_definition": "DDPM noise loss for normalized delta_z = z_next - z_curr. Optional clean-delta reconstruction loss is controlled by DELTA_CLEAN_LOSS_WEIGHT.",
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
             "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
@@ -2951,6 +3044,7 @@ def main(prepared):
             "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
+            "phase_a_per_condition_importance": per_cond_test,
             "phase_a_cfg_uplift": cfg_test,
         },
     }

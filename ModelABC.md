@@ -5963,3 +5963,112 @@ norm ratio train/infer:   0.999
 ```
 
 This confirms the training terminal distribution and inference start distribution now match closely. The next run should therefore test whether real one-step inference improves and whether `mag` becomes meaningfully calibrated.
+
+### 21.7 Follow-Up: Distribution Match Fixed, But Real Inference Understeps
+
+After retraining with the matched `N(0, 0.1)` terminal/start distribution, the real inference diagnostics improved compared with the earlier `N(0, 1)` run, but the sampled optimizer step was still too small.
+
+Representative final diagnostics:
+
+```text
+SAMPLE[300] cos=0.432
+SAMPLE[300] mag=0.61
+SAMPLE[300] closer=0.719
+SAMPLE[300] xy_rmse=0.008
+```
+
+This means the sampled delta direction became more useful, but the generated latent step still had too little magnitude.
+
+The real inference chain plot confirmed this more strongly. For the selected case 84 rows:
+
+```text
+step 0 -> 5:   true_delta_raw_l2=2.60, pred_delta_raw_l2=0.20, ratio=0.076
+step 5 -> 10:  true_delta_raw_l2=3.13, pred_delta_raw_l2=0.20, ratio=0.062
+step 10 -> 15: true_delta_raw_l2=4.51, pred_delta_raw_l2=0.20, ratio=0.045
+```
+
+So the real reverse chain is not merely slightly under-calibrated. It is collapsing toward a very small delta step, which explains why the generated airfoil visually remains close to the current/initial airfoil.
+
+### 21.8 Gain Sweep Was Rejected
+
+A diagnostic-only gain sweep was tested:
+
+```text
+z_gain = z_curr + gain * (z_generated - z_curr)
+gain in {1.00, 1.25, 1.50, 1.75, 2.00}
+```
+
+The result showed that this is not a clean fix:
+
+```text
+gain=1.00 delta_raw_l2_ratio_mean=0.061
+gain=2.00 delta_raw_l2_ratio_mean=0.123
+```
+
+Even doubling the sampled delta only reaches about 12 percent of the true latent step. A gain large enough to reach the correct magnitude would need to be roughly 10-20x, which would no longer be a meaningful calibration and would likely damage the generated geometry.
+
+Therefore the gain sweep was removed again. The inference index keeps only the useful diagnostics:
+
+```text
+true_delta_raw_l2
+pred_delta_raw_l2
+delta_raw_l2_ratio
+delta_cosine
+pred_norm_clamp_frac
+```
+
+### 21.9 Current Fix: Clean-Delta Reconstruction Loss
+
+The next controlled fix is to keep the DDPM noise objective, but add a direct clean-delta reconstruction term. This keeps the model as a diffusion model while explicitly telling it that the reconstructed clean `delta_z` must land on the true optimizer step.
+
+Current loss:
+
+```python
+loss_noise = base_loss(noise_pred, delta_noise)
+loss_alpha = base_loss(alpha_noise_pred, alpha_noise)
+delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
+loss_delta_clean = base_loss(delta_pred, delta)
+
+total = (
+    loss_noise
+    + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
+    + DELTA_CLEAN_LOSS_WEIGHT * loss_delta_clean
+)
+```
+
+Current weights:
+
+```python
+ALPHA_NEXT_LOSS_WEIGHT = 0.1
+DELTA_CLEAN_LOSS_WEIGHT = 0.2
+```
+
+The training history now records:
+
+```text
+train_delta_clean
+val_delta_clean
+```
+
+and the epoch print reports:
+
+```text
+delta=<val_delta_clean>
+```
+
+The next run should be judged primarily by:
+
+```text
+SAMPLE mag
+SAMPLE closer
+chainplot_inference_index.json delta_raw_l2_ratio
+chainplot_inference_index.json delta_cosine
+one_step_metrics_summary latent_mse / deltazmse
+```
+
+Success criterion for this experiment:
+
+```text
+delta_raw_l2_ratio should move clearly upward from ~0.05-0.08
+without destroying xy_rmse or making pred_norm_clamp_frac large.
+```
