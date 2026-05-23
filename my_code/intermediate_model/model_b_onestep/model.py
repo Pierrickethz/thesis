@@ -17,23 +17,20 @@ from torch.utils.data import DataLoader, Dataset
 
 try:
     if __package__:
-        from ..model_a_newAE.bezier_ae import BAE
-        from ..model_a import model as bezier_a
-        from ..model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-        from ..model_a.ddm.unets import UNET
-        from ..model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
+        from .bezier_ae import BAE
+        from .ddm.samplers import BaselineSampler_AoA, get_index_from_list
+        from .ddm.unets import UNET
+        from .metrics import airfoil_statistics, renorm_airfoil, shape_distance
     else:
         raise ImportError
 except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
-    _PARENT = _THIS_DIR.parent
-    if str(_PARENT) not in sys.path:
-        sys.path.insert(0, str(_PARENT))
-    from model_a_newAE.bezier_ae import BAE
-    from model_a import model as bezier_a
-    from model_a.ddm.samplers import BaselineSampler_AoA, get_index_from_list
-    from model_a.ddm.unets import UNET
-    from model_a.metrics import airfoil_statistics, renorm_airfoil, shape_distance
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from bezier_ae import BAE
+    from ddm.samplers import BaselineSampler_AoA, get_index_from_list
+    from ddm.unets import UNET
+    from metrics import airfoil_statistics, renorm_airfoil, shape_distance
 
 
 DATA_DIR = None
@@ -224,7 +221,29 @@ DETERMINISTIC_SAMPLING = True
 MULTI_STEP_COMPRESSIONS = [5]
 INFERENCE_AVERAGE_STEPS = False
 
-UNET_CFG = dict(bezier_a.UNET_CFG)
+# UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
+# folder is fully self-contained. The overrides below are model_b_onestep-specific.
+UNET_CFG = {
+    "N_dim": AE_N_CONTROL_POINTS - 2,
+    "latent_channels": 4,
+    "down_channels": [32, 64, 128],
+    "middle_channel": 128,
+    "up_channels": [128, 64, 32],
+    "time_emb_dim": 64,
+    "upsampling_factor": 2,
+    "kernel_size": 3,
+    "c_dim": 4,
+    "c_dim_latent": 16,
+    "c_net_hidden_layers": [16, 16],
+    "c_net_activation": "GELU",
+    "c_net_last_activation": "GELU",
+    "time_net_activation": "GELU",
+    "time_net_last_activation": "GELU",
+    "block_activation": "GELU",
+    "padding_mode": "circular",
+    "block_norms": [True, True, True],
+    "embed_c": True,
+}
 UNET_CFG.update(
     {
         "c_dim": 0,
@@ -237,14 +256,17 @@ UNET_CFG.update(
 )
 
 LOCAL_ROOT = Path(__file__).resolve().parent
-MODEL_A_ROOT = LOCAL_ROOT.parent / "model_a_newAE"
 MODEL_ALIAS = "model_b_onestep"
-SHARED_AE_SOURCE_ALIAS = "model_a_newAE"
+SHARED_AE_SOURCE_ALIAS = "model_b_onestep"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
-MODEL_A_AE_STATE_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
-MODEL_A_AE_STATS_PATH = MODEL_A_ROOT / "checkpoint_ae" / "ae_stats.pt"
+# Legacy fallback: if the local AE checkpoint is missing, optionally seed from a sibling
+# model_a_newAE folder (this is the only remaining model_a reference, and only used the
+# first time the local checkpoint is empty).
+_LEGACY_AE_FALLBACK_DIR = LOCAL_ROOT.parent / "model_a_newAE" / "checkpoint_ae"
+MODEL_A_AE_STATE_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_state_dict.pt"
+MODEL_A_AE_STATS_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
@@ -597,14 +619,14 @@ def build_ae(device: str):
     ).to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
-        print(f"Copying shared Bezier AE checkpoint from {SHARED_AE_SOURCE_ALIAS}: {MODEL_A_AE_STATE_PATH}")
+        print(f"Seeding local Bezier AE checkpoint from legacy location: {MODEL_A_AE_STATE_PATH}")
         shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
         if MODEL_A_AE_STATS_PATH.exists():
             shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
     if LOADING_AE and not AE_STATE_PATH.exists():
         raise FileNotFoundError(
             f"Bezier AE checkpoint missing: {AE_STATE_PATH}. "
-            f"Expected local {MODEL_ALIAS} checkpoint or source {MODEL_A_AE_STATE_PATH}."
+            f"Train the AE locally first or copy a pretrained checkpoint into {AE_CHECKPOINT_DIR}."
         )
     if LOADING_AE:
         print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")

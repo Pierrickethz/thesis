@@ -1,3 +1,11 @@
+"""Standalone AE-comparison analysis script.
+
+NOT part of the training pipeline. This script reads model_a / model_a_newAE checkpoints
+and compares them to the local AE. Run separately if you need the cross-folder AE comparison.
+
+The main training pipeline (model.py, pipeline.py, run_pipeline.py) is fully self-contained
+and does NOT depend on model_a.
+"""
 from __future__ import annotations
 
 import importlib.util
