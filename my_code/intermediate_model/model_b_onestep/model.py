@@ -161,7 +161,7 @@ SAMPLER_CFG = {
     "end_x": 2.0e-2,          # standard DDPM-strength terminal noise: alpha_bar(T-1) near 0.
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
-    "noise_std_x": 1.0,       # inference prior is N(0, 1), matching q(delta_T) after training.
+    "noise_std_x": 0.1,       # inference prior is N(0, 0.1), matching q(delta_T) after training.
     "noise_std_alpha": 0.01,
 }
 
@@ -2179,7 +2179,7 @@ def plot_step_chain(
     step_indices=(0, 5, 10),
     forward_steps=None,
     reverse_steps=None,
-    filename: str = "chainplot.png",
+    filename: str = "chainplot_training.png",
 ):
     """SDF-style chain plot: initial | forward t=... | reverse t=... | generated | target.
 
@@ -2336,7 +2336,7 @@ def plot_step_chain(
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
-    chain_index_path = plot_dir / "chainplot_index.json"
+    chain_index_path = plot_dir / "chainplot_index_training.json"
     save_json(
         {
             "metric_definition": (
@@ -2348,6 +2348,146 @@ def plot_step_chain(
             "rows": chain_index_rows,
         },
         chain_index_path,
+    )
+    return out_path
+
+
+def plot_step_chain_inference(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    case_num: int | None = None,
+    step_indices=(0, 5, 10),
+    reverse_steps=None,
+    filename: str = "chainplot_inference.png",
+):
+    """Chain plot for real inference: random delta prior -> reverse denoising -> generated next."""
+    ensure_dir(plot_dir)
+    if len(trajectory["pair_curr_airfoils_np"]) == 0:
+        return None
+
+    step_indices = tuple(step_indices)[:3]
+    if not step_indices:
+        return None
+
+    T = int(sampler.T)
+    if reverse_steps is None:
+        reverse_steps = (T - 1, 2 * T // 3, T // 3)
+    rev_list = _resolve_chain_step_list(reverse_steps, T)
+
+    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+
+    n_cols = 1 + len(rev_list) + 2
+    n_rows = len(step_indices)
+    fig, ax = plt.subplots(n_rows, n_cols, figsize=(2.4 * n_cols, 2.6 * n_rows))
+    if n_rows == 1:
+        ax = np.asarray(ax).reshape(1, n_cols)
+
+    inference_index_rows = []
+    unet.eval()
+    bae_model.eval()
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    try:
+        for row_idx, step_idx in enumerate(step_indices):
+            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
+            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            sc_arr_cp = trajectory.get("pair_step_compressions_np")
+            sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
+            c_np = build_condition_inputs(
+                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
+                max_slice=max_slice,
+                step_compressions_np=sc_cp,
+            )
+            c = torch.from_numpy(c_np).to(device).float()
+            slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
+            slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
+
+            with torch.no_grad():
+                curr_xy = torch.from_numpy(curr_xy_np).to(device)
+                next_xy = torch.from_numpy(next_xy_np).to(device)
+                z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
+                z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+                start_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
+                pred_norm, _, snapshots = _sample_chain_snapshots(
+                    unet=unet,
+                    sampler=sampler,
+                    c=c,
+                    z_curr=z_curr,
+                    requested_steps=rev_list,
+                    device=device,
+                    start_from=start_delta,
+                    init_noise_std=0.0,
+                )
+                z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
+                gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
+                delta_true_raw = z_next - z_curr
+                delta_pred_raw = z_gen - z_curr
+                latent_mse = torch.mean((z_gen - z_next) ** 2).item()
+                deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
+
+                rev_xys = {}
+                for t_value in rev_list:
+                    snap = snapshots.get(int(t_value))
+                    if snap is None:
+                        rev_xys[t_value] = None
+                        continue
+                    z_snap = predicted_delta_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
+                    rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
+
+                inference_index_rows.append(
+                    {
+                        "row_index": int(row_idx),
+                        "case_num": None if case_num is None else int(case_num),
+                        "pair_index": int(pair_idx),
+                        "step_curr": int(slice_curr_actual),
+                        "step_next": int(slice_next_actual),
+                        "start_mode": f"{sampler.noise_std_x} * N(0,1)",
+                        "latent_mse": float(latent_mse),
+                        "deltazmse": float(deltazmse),
+                    }
+                )
+
+            columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
+            for t_value in rev_list:
+                xy = rev_xys[t_value]
+                columns.append((f"rev t={t_value}", renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
+            columns.append((f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
+            columns.append((f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"))
+
+            for col_idx, (title, xy, color) in enumerate(columns):
+                axis = ax[row_idx, col_idx]
+                if xy is not None:
+                    axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
+                axis.set_title(title, fontsize=9)
+                axis.set_aspect("equal", adjustable="box")
+                axis.axis("off")
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+
+    plt.tight_layout()
+    out_path = plot_dir / filename
+    plt.savefig(out_path, dpi=200)
+    plt.close(fig)
+    save_json(
+        {
+            "metric_definition": "Real inference chain plot: reverse starts from random delta prior, not noised true delta.",
+            "plot": str(out_path.name),
+            "rows": inference_index_rows,
+        },
+        plot_dir / "chainplot_inference_index.json",
     )
     return out_path
 
@@ -2701,6 +2841,7 @@ def main(prepared):
 
     #chainplot from selected cases and steps
     chain_plot_path = None
+    chain_plot_inference_path = None
     if selected_chain_specs:
         first_spec = selected_chain_specs[0]
         chain_step_indices = tuple(first_spec["step_indices"])[:3]
@@ -2719,7 +2860,21 @@ def main(prepared):
             # initial | fwd 0 | fwd 250 | fwd 500 | fwd 999 | rev 999 | rev 500 | rev 250 | generated | target
             forward_steps=(0, sampler.T // 4, sampler.T // 2, sampler.T - 1),
             reverse_steps=(sampler.T - 1, sampler.T // 2, sampler.T // 4),
-            filename="chainplot.png",
+            filename="chainplot_training.png",
+        )
+        set_seed(SEED)
+        chain_plot_inference_path = plot_step_chain_inference(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            plot_dir=plot_dir,
+            case_num=int(first_spec["case_num"]),
+            step_indices=chain_step_indices,
+            reverse_steps=(sampler.T - 1, sampler.T // 2, sampler.T // 4),
+            filename="chainplot_inference.png",
         )
 
     #summary for metrics summary readable
@@ -2767,7 +2922,8 @@ def main(prepared):
                 "selected_cases": selected_case_step_metrics["selected_cases"],
             },
             "selected_case_debug_plots": selected_case_debug_plots,
-            "chain_plot": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
+            "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
+            "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
             "phase_a_cfg_uplift": cfg_test,

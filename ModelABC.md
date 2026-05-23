@@ -5909,15 +5909,15 @@ The central lesson is:
 
 > The model currently appears good at denoising a noised true delta, but poor at generating the correct delta from the current random-noise start. The next Model B fix is not the AE or the trajectory pairing; it is the mismatch between training terminal distribution and inference start distribution.
 
-### 21.6 Applied Fix: Strong Terminal Delta Diffusion
+### 21.6 Applied Fix: Matched `N(0, 0.1)` Terminal Delta Diffusion
 
-We applied Option A first because it is the clean DDPM-consistent fix.
+We applied Option A first because it is the clean DDPM-consistent fix. After supervisor feedback, the chosen inference prior was set to `N(0, 0.1)` rather than `N(0, 1)`, because Model B predicts small optimizer mini-steps and a unit-variance prior may be unnecessarily aggressive.
 
 Changed `model_b_onestep` delta schedule:
 
 ```python
 SAMPLER_CFG["end_x"] = 2.0e-2
-SAMPLER_CFG["noise_std_x"] = 1.0
+SAMPLER_CFG["noise_std_x"] = 0.1
 ```
 
 This changes the terminal schedule from:
@@ -5933,10 +5933,10 @@ to:
 new alpha_bar_Tminus1 = 4.04e-05
 new sqrt_alpha_bar = 0.00635
 new sqrt_one_minus_alpha_bar = 0.99998
-new effective terminal noise std = 0.99998
+new effective terminal noise std = 0.099998
 ```
 
-So at `t=999`, almost all clean delta signal is destroyed and the terminal state is essentially `N(0, 1)`.
+So at `t=999`, almost all clean delta signal is destroyed and the terminal state is essentially `N(0, 0.1)`.
 
 Empirical re-check on 2048 train pairs:
 
@@ -5946,20 +5946,20 @@ flat mean/std: 0.5000 / 0.0994
 norm mean:     7.735
 
 training noisy delta at t=999 = q(delta_t | true delta_0)
-flat mean/std: 0.0037 / 0.9991
-norm mean:     15.169
+flat mean/std: 0.0032 / 0.0999
+norm mean:     1.518
 
-inference start = N(0,1)
-flat mean/std: 0.0004 / 1.0008
-norm mean:     15.195
+inference start = 0.1 * N(0,1)
+flat mean/std: 0.00004 / 0.1001
+norm mean:     1.519
 ```
 
 Distribution gap after the fix:
 
 ```text
-mean abs flat difference: 0.00325
+mean abs flat difference: 0.00318
 std ratio train/infer:    0.998
-norm ratio train/infer:   0.998
+norm ratio train/infer:   0.999
 ```
 
 This confirms the training terminal distribution and inference start distribution now match closely. The next run should therefore test whether real one-step inference improves and whether `mag` becomes meaningfully calibrated.
