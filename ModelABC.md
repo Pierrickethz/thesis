@@ -6707,10 +6707,118 @@ Therefore the next likely fix is not another target switch or Huber loss.
 The next likely fix is the conditioning path / UNet normalization.
 ```
 
-The current strongest hypothesis is:
+The old BatchNorm-collapse hypothesis was useful as a warning, but the current `model_b_onestep` UNet has already moved to GroupNorm. Therefore the sharper hypothesis is:
 
 ```text
-BatchNorm in the UNet may suppress per-sample conditioning effects, especially when conditioning is injected as additive bias before another normalization layer.
+GroupNorm prevents batch-level condition collapse, but the current additive condition injection may still be too weak.
+The model sees conditions as an input map and as an additive time/condition bias, but not as explicit feature-wise scale+shift.
 ```
 
-The next architectural test should compare the current BatchNorm UNet with a GroupNorm/FiLM-style conditioning path. This is a cleaner next experiment than returning to epsilon prediction, adding Huber, or tuning random-noise scale again.
+The next architectural test should therefore compare the current additive GroupNorm UNet with a GroupNorm+FiLM conditioning path. This is a cleaner next experiment than returning to epsilon prediction, adding Huber, or tuning random-noise scale again.
+
+### 21.16 Next Architectural Test: GroupNorm + FiLM Conditioning
+
+After checking the actual `model_b_onestep/ddm/unets.py`, the current UNet is not BatchNorm-based anymore:
+
+```python
+def _make_norm(channels: int) -> nn.Module:
+    num_groups = max(1, channels // 8)
+    return nn.GroupNorm(num_groups, channels)
+```
+
+So the latest `debugging.py --real` line about a "BatchNorm Conditioning Collapse" was too generic and misleading for the current Model B code. The diagnostic was updated to report the actual norm architecture and the configured conditioning mode.
+
+The remaining issue is not:
+
+```text
+BatchNorm removes condition signal across the batch.
+```
+
+The remaining issue is more likely:
+
+```text
+The condition signal exists, but the UNet does not inject it strongly enough into the denoising path.
+```
+
+Current evidence:
+
+```text
+Condition overfit test:
+loss_with_c = 0.00260
+loss_no_c   = 0.00400
+uplift      = 34.98%
+
+Real sampling condition importance:
+cos_true = 0.254
+cos_shuf = 0.252
+uplift   = +0.002
+```
+
+Interpretation:
+
+```text
+A small MLP can use the conditions.
+The full diffusion sampler almost cannot.
+Therefore the next experiment should strengthen the conditioning path, not remove conditions.
+```
+
+The UNet now supports:
+
+```python
+conditioning_mode = "add"   # old behavior
+conditioning_mode = "film"  # new test
+```
+
+The new FiLM path applies the time+condition embedding as feature-wise scale and shift:
+
+```python
+scale, shift = proj(time_condition_embedding).chunk(2, dim=1)
+x = x * (1 + tanh(scale)) + shift
+```
+
+This differs from the old additive path:
+
+```python
+x = x + proj(time_condition_embedding)
+```
+
+Why this is the right next test:
+
+```text
+Additive conditioning can be washed out by later convolutions/norms.
+FiLM gives each condition channel direct control over feature scale and offset.
+This specifically targets the observed failure: conditions exist but are weakly used.
+```
+
+The active next-run setting is:
+
+```python
+UNET_CFG["conditioning_mode"] = "film"
+```
+
+The checkpoint tag now includes the conditioning mode:
+
+```text
+ddm_model_b_onestep_full_current_noprog_snrmin1.00_snrmax1.00_condfilm_base_unet_state_dict.pt
+```
+
+This keeps the FiLM experiment separate from earlier additive-conditioning checkpoints.
+
+Expected success signal:
+
+```text
+condition importance uplift should rise clearly above +0.002
+per-condition drops should become more stable, especially mach / area_min / cl_target / progress
+SAMPLE cos should improve beyond ~0.36
+SAMPLE closer should improve beyond ~0.53
+generated thickness should move closer to true thickness, currently ~0.059 vs 0.031
+```
+
+If FiLM does not improve condition usage, the next fallback is not epsilon prediction. The next fallback is a direct supervised clean-delta model, because the direct real-data regressor already showed:
+
+```text
+mag_med  = 0.792
+mag_filt = 0.848
+cos_sim  = 0.4433
+closer   = 60.7%
+```

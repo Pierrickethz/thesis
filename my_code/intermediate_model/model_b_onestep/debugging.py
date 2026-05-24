@@ -16,7 +16,7 @@ Checks
 3b Loss punishment audit     — MSE/Huber/L1/SNR-weighted penalty scale auf echten Δz
 4  Conditioning overfit test — gleiche z_curr, verschiedene c → Output muss sich ändern
 5  Forward→reverse round-trip — erholt der chain das delta überhaupt?
-6  DDPM formula + BN probe   — Formel-Korrektheit; BN löscht additive Conditioning
+6  DDPM formula + norm probe — Formel-Korrektheit; aktuelle Norm/Conditioning-Architektur
 
 Quellen
 -------
@@ -733,7 +733,7 @@ def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CHECK 6 — DDPM formula + BatchNorm collapse probe
+# CHECK 6 — DDPM formula + norm/conditioning probe
 # ─────────────────────────────────────────────────────────────────────────────
 
 def check_ddpm_formula_and_bn(sampler, unet, device) -> dict:
@@ -742,17 +742,15 @@ def check_ddpm_formula_and_bn(sampler, unet, device) -> dict:
          μ_θ = (1/√αt) * (xt − βt/√(1−ᾱt) * ε_θ(xt,t))
          Mit noise_std_x Skalierung: Formel-Fehler soll < 1e-5 sein.
 
-    6b — Zeigt dass BatchNorm1d additiven Conditioning-Bias löscht.
-         DownBlock Pattern: conv → BN → +time_proj(t,c) → conv → BN
-         BN2 berechnet per-channel mean über den BATCH → löscht conditioning.
-         Fix: affine-free GroupNorm + FiLM (scale+shift von c).
+    6b — Prüft die aktuelle Norm-Architektur und zeigt als Vergleich, warum
+         BatchNorm1d für additive Conditioning-Biases ungünstig wäre.
 
     Quellen:
       Ho et al. 2020 Eq. 11  (reverse process mean)
       Dhariwal & Nichol 2021 §3  (GroupNorm in Diffusion UNets)
       Perez et al. 2018  (FiLM conditioning)
     """
-    _hdr("6 · DDPM Formula Verification + BatchNorm Conditioning Collapse")
+    _hdr("6 · DDPM Formula Verification + Norm/Conditioning Probe")
 
     sched = sampler.schedule_x
     T, nstd = sampler.T, sampler.noise_std_x
@@ -800,12 +798,9 @@ def check_ddpm_formula_and_bn(sampler, unet, device) -> dict:
 
     # ── 6b ───────────────────────────────────────────────────────────────────
     print()
-    _info("6b: BatchNorm Conditioning Collapse Probe")
-    _info("    model_b_onestep DownBlock Pattern:")
-    _info("      conv1 → BN1 → +time_proj(t,c) → conv2 → BN2")
-    _info("    BN2 berechnet per-channel mean über den BATCH.")
-    _info("    Verschiedene c → verschiedene additive Biases → Batch-Mean ist ihr Durchschnitt.")
-    _info("    BN2 subtrahiert diesen → per-sample Conditioning-Effekt wird gelöscht.")
+    _info("6b: Norm/Conditioning Probe")
+    _info("    Erst prüfen wir die aktuelle UNet-Norm. Danach folgt ein generischer BN-vs-GN+FiLM Vergleich.")
+    _info("    Wichtig: der aktuelle model_b_onestep UNet verwendet GroupNorm; die BN-Warnung ist nur eine Kontrollprobe.")
     print()
 
     class _BNBlock(nn.Module):
@@ -858,17 +853,29 @@ def check_ddpm_formula_and_bn(sampler, unet, device) -> dict:
     print()
 
     if cv_gn > cv_bn * 1.5:
-        _ok(f"GN+FiLM hat {cv_gn/max(cv_bn,1e-8):.1f}× mehr Conditioning-Sensitivität als BN.")
-        _bad("UNET verwendet BN → wechsle zu GroupNorm + FiLM für korrekte Conditioning.")
+        _ok(f"GN+FiLM hat {cv_gn/max(cv_bn,1e-8):.1f}× mehr Conditioning-Sensitivität als BN in dieser Kontrollprobe.")
     else:
         _info("  BN vs GN+FiLM Unterschied bei random init nicht dramatisch — "
-              "die Lücke wächst während Training wenn FiLM-Weights sich spezialisieren.")
+              "die Lücke kann während Training wachsen, wenn FiLM-Weights sich spezialisieren.")
 
     has_bn = has_gn = False
+    conditioning_mode = getattr(M, "UNET_CFG", {}).get("conditioning_mode", "unknown")
+    probe_unet = unet
+    if probe_unet is None:
+        try:
+            from ddm.unets import UNET
+            probe_unet = UNET(**M.UNET_CFG).to(device)
+        except Exception as exc:
+            _info(f"\n  Aktuelle UNET-Architektur konnte nicht instanziiert werden: {exc}")
     if unet is not None:
-        has_bn = any(isinstance(m, nn.BatchNorm1d) for m in unet.modules())
-        has_gn = any(isinstance(m, nn.GroupNorm)   for m in unet.modules())
-        _info(f"\n  Aktuelles UNET: has_BatchNorm1d={has_bn}, has_GroupNorm={has_gn}")
+        probe_unet = unet
+    if probe_unet is not None:
+        has_bn = any(isinstance(m, nn.BatchNorm1d) for m in probe_unet.modules())
+        has_gn = any(isinstance(m, nn.GroupNorm) for m in probe_unet.modules())
+        _info(
+            f"\n  Aktuelles UNET: has_BatchNorm1d={has_bn}, has_GroupNorm={has_gn}, "
+            f"conditioning_mode={conditioning_mode}"
+        )
         if has_bn and not has_gn:
             _bad(
                 "UNET verwendet BatchNorm1d ohne GroupNorm. "
@@ -879,10 +886,14 @@ def check_ddpm_formula_and_bn(sampler, unet, device) -> dict:
                 "Quelle: Dhariwal & Nichol 2021 (ADM) §3."
             )
         elif has_gn:
-            _ok("UNET verwendet bereits GroupNorm — BN-Collapse ist hier nicht das Problem.")
+            _ok("UNET verwendet GroupNorm — BN-Collapse ist hier nicht das aktuelle Model-B Problem.")
+            if conditioning_mode != "film":
+                _info("  Wenn Conditions weiter ignoriert werden, ist der nächste Test stärkeres FiLM-Conditioning.")
+            else:
+                _ok("UNET ist auf FiLM-Conditioning konfiguriert — dieser Run testet direkt den stärkeren Conditioning-Pfad.")
 
     return {"formula_err": formula_err, "cv_bn": cv_bn, "cv_gn": cv_gn,
-            "has_bn": has_bn, "has_gn": has_gn}
+            "has_bn": has_bn, "has_gn": has_gn, "conditioning_mode": conditioning_mode}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

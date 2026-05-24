@@ -221,6 +221,7 @@ UNET_CFG = {
     "padding_mode": "circular",
     "block_norms": [True, True, True],
     "embed_c": True,
+    "conditioning_mode": "film",
 }
 UNET_CFG.update(
     {
@@ -274,7 +275,8 @@ def update_condition_dim() -> None:
 def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
-    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{snr_tag}_{RUN_VARIANT_TAG}"
+    cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
+    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{snr_tag}_{cond_mode_tag}_{RUN_VARIANT_TAG}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -838,7 +840,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
-        f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}."
+        f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
+        f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}."
     )
 
     #adam optimizer

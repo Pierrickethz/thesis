@@ -23,6 +23,14 @@ def _make_norm(channels: int) -> nn.Module:
     return nn.GroupNorm(num_groups, channels)
 
 
+def _apply_conditioning(x: torch.Tensor, emb: torch.Tensor, proj: nn.Module, mode: str) -> torch.Tensor:
+    h = proj(emb)
+    if mode == "film":
+        scale, shift = h.chunk(2, dim=1)
+        return x * (1.0 + torch.tanh(scale).unsqueeze(-1)) + shift.unsqueeze(-1)
+    return x + h.unsqueeze(-1)
+
+
 class DownBlock(nn.Module):
 
     def __init__(
@@ -35,8 +43,12 @@ class DownBlock(nn.Module):
         padding_mode: str = "circular",
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
+        conditioning_mode: str = "add",
     ):
         super().__init__()
+        if conditioning_mode not in {"add", "film"}:
+            raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
+        self.conditioning_mode = conditioning_mode
         self.conv1 = nn.Sequential(
             nn.Conv1d(in_channels, out_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
@@ -45,7 +57,10 @@ class DownBlock(nn.Module):
             nn.Conv1d(out_channels, out_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        self.time_proj = nn.Sequential(nn.Linear(time_dim, out_channels), activation)
+        if conditioning_mode == "film":
+            self.time_proj = nn.Linear(time_dim, 2 * out_channels)
+        else:
+            self.time_proj = nn.Sequential(nn.Linear(time_dim, out_channels), activation)
         self.pool = nn.MaxPool1d(kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.norm1 = _make_norm(out_channels)
@@ -56,7 +71,7 @@ class DownBlock(nn.Module):
         if self.use_norm:
             x = self.norm1(x)
 
-        x = x + self.time_proj(t_emb).unsqueeze(-1)
+        x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
 
         x = self.conv2(x)
         if self.use_norm:
@@ -78,8 +93,12 @@ class MidBlock(nn.Module):
         padding_mode: str = "circular",
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
+        conditioning_mode: str = "add",
     ):
         super().__init__()
+        if conditioning_mode not in {"add", "film"}:
+            raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
+        self.conditioning_mode = conditioning_mode
         self.conv1 = nn.Sequential(
             nn.Conv1d(in_channels, hidden_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
@@ -88,7 +107,10 @@ class MidBlock(nn.Module):
             nn.Conv1d(hidden_channels, hidden_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        self.time_proj = nn.Sequential(nn.Linear(time_dim, hidden_channels), activation)
+        if conditioning_mode == "film":
+            self.time_proj = nn.Linear(time_dim, 2 * hidden_channels)
+        else:
+            self.time_proj = nn.Sequential(nn.Linear(time_dim, hidden_channels), activation)
         self.up = nn.ConvTranspose1d(hidden_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.norm1 = _make_norm(hidden_channels)
@@ -103,7 +125,7 @@ class MidBlock(nn.Module):
         if self.use_norm:
             x = self.norm2(x)
 
-        x = x + self.time_proj(t_emb).unsqueeze(-1)
+        x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
         return self.up(x)
 
 
@@ -120,8 +142,12 @@ class UpBlock(nn.Module):
         activation: nn.Module = nn.GELU(),
         use_norm: bool = True,
         is_last: bool = False,
+        conditioning_mode: str = "add",
     ):
         super().__init__()
+        if conditioning_mode not in {"add", "film"}:
+            raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
+        self.conditioning_mode = conditioning_mode
         self.fuse = nn.Sequential(
             nn.Conv1d(2 * in_channels, in_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
@@ -130,7 +156,10 @@ class UpBlock(nn.Module):
             nn.Conv1d(in_channels, in_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        self.time_proj = nn.Sequential(nn.Linear(time_dim, in_channels), activation)
+        if conditioning_mode == "film":
+            self.time_proj = nn.Linear(time_dim, 2 * in_channels)
+        else:
+            self.time_proj = nn.Sequential(nn.Linear(time_dim, in_channels), activation)
         self.up = nn.ConvTranspose1d(in_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.is_last = is_last
@@ -142,7 +171,7 @@ class UpBlock(nn.Module):
         if self.use_norm:
             x = self.norm1(x)
 
-        x = x + self.time_proj(t_emb).unsqueeze(-1)
+        x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
 
         x = self.refine(x)
         if self.use_norm:
@@ -176,8 +205,11 @@ class UNET(nn.Module):
         padding_mode="circular",
         block_norms=[False, False, False],
         embed_c=True,
+        conditioning_mode="add",
     ):
         super().__init__()
+        if conditioning_mode not in {"add", "film"}:
+            raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
 
         cond_act = convert_str_to_activ(c_net_activation)
         cond_last_act = nn.Identity() if c_net_last_activation is None else convert_str_to_activ(c_net_last_activation)
@@ -187,6 +219,7 @@ class UNET(nn.Module):
 
         self.upsampling = upsampling_factor > 1
         self.embed_c = embed_c
+        self.conditioning_mode = conditioning_mode
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
 
@@ -222,6 +255,7 @@ class UNET(nn.Module):
                     padding_mode=pad_mode,
                     activation=block_act,
                     use_norm=block_norms[0],
+                    conditioning_mode=conditioning_mode,
                 )
             )
 
@@ -234,6 +268,7 @@ class UNET(nn.Module):
             padding_mode=pad_mode,
             activation=block_act,
             use_norm=block_norms[1],
+            conditioning_mode=conditioning_mode,
         )
 
         self.up_blocks = nn.ModuleList()
@@ -250,6 +285,7 @@ class UNET(nn.Module):
                     activation=block_act,
                     use_norm=block_norms[2],
                     is_last=is_last,
+                    conditioning_mode=conditioning_mode,
                 )
             )
 
