@@ -2449,7 +2449,8 @@ def plot_step_chain(
                 columns.append((f"fwd t={t_value}", renorm_airfoil(fwd_xys[t_value]), "#9467bd"))
             for t_value in rev_list:
                 xy = rev_xys[t_value]
-                columns.append((f"rev t={t_value}", renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
+                rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
+                columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
             columns.append((f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
             columns.append((f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"))
 
@@ -2606,7 +2607,8 @@ def plot_step_chain_inference(
             columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
             for t_value in rev_list:
                 xy = rev_xys[t_value]
-                columns.append((f"rev t={t_value}", renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
+                rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
+                columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
             columns.append((f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
             columns.append((f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"))
 

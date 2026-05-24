@@ -1,7 +1,7 @@
 """
 debugging.py — model_b_onestep diagnostic suite
 ================================================
-Sechs gezielte Checks die amplitude-collapse / conditioning-ignore
+Sieben gezielte Checks die amplitude-collapse / conditioning-ignore
 Probleme diagnostizieren, ohne einen vollen Cluster-Run.
 
 Standalone (synthetische Daten):  python debugging.py
@@ -13,6 +13,7 @@ Checks
 1  Noise-schedule sanity     — terminal SNR, noise_std_x Skala, train/sample Mismatch
 2  Direct Δz-regressor       — MLP ohne DDPM; erkennt amplitude collapse upstream
 3  ε vs x0 prediction sprint — 50-Epoch Vergleich: welche Parametrisierung lernt schneller
+3b Loss punishment audit     — MSE/Huber/L1/SNR-weighted penalty scale auf echten Δz
 4  Conditioning overfit test — gleiche z_curr, verschiedene c → Output muss sich ändern
 5  Forward→reverse round-trip — erholt der chain das delta überhaupt?
 6  DDPM formula + BN probe   — Formel-Korrektheit; BN löscht additive Conditioning
@@ -344,6 +345,187 @@ def check_eps_vs_x0(z_curr, z_next, c, delta_mean, delta_scale,
         )
 
     return {"eps": r_eps, "x0": r_x0, "eps_x0": r_eps_x0}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 3b — Loss punishment scale audit
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _huber_scalar(abs_err: float, delta: float) -> float:
+    abs_err = float(abs_err)
+    delta = float(delta)
+    if abs_err <= delta:
+        return 0.5 * abs_err * abs_err
+    return delta * (abs_err - 0.5 * delta)
+
+
+def _loss_summary(pred_norm, target_norm, snr_weight=None) -> dict:
+    err = pred_norm - target_norm
+    flat_abs = err.detach().abs().flatten()
+    mse = torch.mean(err ** 2).item()
+    out = {
+        "mse": float(mse),
+        "mae": float(torch.mean(torch.abs(err)).item()),
+        "rmse": float(np.sqrt(mse)),
+        "huber_0.50": float(F.huber_loss(pred_norm, target_norm, delta=0.50).item()),
+        "huber_0.10": float(F.huber_loss(pred_norm, target_norm, delta=0.10).item()),
+        "huber_0.05": float(F.huber_loss(pred_norm, target_norm, delta=0.05).item()),
+        "abs_err_p50": float(torch.quantile(flat_abs, 0.50).item()),
+        "abs_err_p90": float(torch.quantile(flat_abs, 0.90).item()),
+        "abs_err_p99": float(torch.quantile(flat_abs, 0.99).item()),
+    }
+    if snr_weight is not None:
+        out["snr_weighted_mse"] = float(torch.mean(snr_weight * (err ** 2)).item())
+    return out
+
+
+def check_loss_punishment(z_curr, z_next, delta_mean, delta_scale, sampler, device,
+                          n_samples=2048) -> dict:
+    """
+    Quantifiziert wie stark verschiedene Losses typische Fehler bestrafen.
+
+    Wichtig fuer model_b_onestep:
+      - Bei PRED_MODE="x0" verwendet model.py aktuell SNR-weighted MSE auf delta_norm.
+      - DDM_LOSS_TYPE="huber" greift nur im eps-Zweig.
+
+    Dieser Check beantwortet:
+      1) Wie gross sind typische delta_norm-Werte/Fehler?
+      2) Wie gross ist die Strafe von MSE, Huber(delta), L1 und SNR-weighted MSE?
+      3) Wie stark wird Underprediction pred_delta = gain * true_delta bestraft?
+    """
+    _hdr("3b · Loss Punishment Scale Audit")
+
+    n = min(int(n_samples), int(z_curr.shape[0]))
+    zc = z_curr[:n].to(device).float()
+    zn = z_next[:n].to(device).float()
+    delta_raw = zn - zc
+    target_norm = M.normalize_delta(delta_raw, delta_mean, delta_scale)
+
+    flat_target = target_norm.detach().flatten()
+    centered = flat_target - torch.mean(flat_target)
+    raw_l2 = delta_raw.flatten(1).norm(dim=1)
+
+    sched = sampler.schedule_x
+    T = sampler.T
+    snr = sched.alphas_cumprod.to(device) / (1.0 - sched.alphas_cumprod.to(device) + 1e-8)
+    snr_weight_1d = torch.clamp(snr, min=float(M.SNR_MIN_WEIGHT), max=float(M.SNR_GAMMA))
+    mean_snr_weight = float(torch.mean(snr_weight_1d).item())
+    rep_steps = [0, T // 4, T // 2, 3 * T // 4, T - 1]
+
+    _info(f"n={n}, target=normalized delta_z, PRED_MODE={getattr(M, 'PRED_MODE', 'unknown')}")
+    _info(
+        "delta_norm stats: "
+        f"mean={float(torch.mean(flat_target)):.4f}, std={float(torch.std(flat_target)):.4f}, "
+        f"min={float(torch.min(flat_target)):.4f}, max={float(torch.max(flat_target)):.4f}"
+    )
+    _info(
+        "|delta_norm - mean|: "
+        f"p50={float(torch.quantile(centered.abs(), 0.50)):.4f}, "
+        f"p90={float(torch.quantile(centered.abs(), 0.90)):.4f}, "
+        f"p99={float(torch.quantile(centered.abs(), 0.99)):.4f}"
+    )
+    _info(
+        "delta_raw L2/sample: "
+        f"mean={float(torch.mean(raw_l2)):.4f}, p50={float(torch.quantile(raw_l2, 0.50)):.4f}, "
+        f"p90={float(torch.quantile(raw_l2, 0.90)):.4f}"
+    )
+    _info(
+        f"SNR-weight clamp: min={M.SNR_MIN_WEIGHT}, max={M.SNR_GAMMA}, "
+        f"mean_weight_over_uniform_t={mean_snr_weight:.4f}"
+    )
+    print()
+
+    print(f"  {'t':>6}  {'alpha_bar':>12}  {'snr_weight':>12}")
+    print(f"  {SEP2}")
+    snr_weight_by_step = {}
+    for step in rep_steps:
+        ab = float(sched.alphas_cumprod[int(step)].item())
+        w = float(snr_weight_1d[int(step)].item())
+        snr_weight_by_step[str(int(step))] = w
+        print(f"  {int(step):>6}  {ab:>12.4e}  {w:>12.4e}")
+
+    print()
+    print("  Element-wise penalty for a single normalized residual e")
+    print(f"  {'|e|':>8}  {'MSE':>10}  {'L1':>10}  {'Huber .50':>10}  {'Huber .10':>10}  {'Huber .05':>10}  {'SNR-MSE(avg)':>13}")
+    print(f"  {SEP2}")
+    residual_table = []
+    for e in [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.50, 1.00]:
+        row = {
+            "abs_error": float(e),
+            "mse": float(e * e),
+            "l1": float(e),
+            "huber_0.50": _huber_scalar(e, 0.50),
+            "huber_0.10": _huber_scalar(e, 0.10),
+            "huber_0.05": _huber_scalar(e, 0.05),
+            "snr_weighted_mse_avg_t": float(mean_snr_weight * e * e),
+        }
+        residual_table.append(row)
+        print(
+            f"  {e:>8.3f}  {row['mse']:>10.3e}  {row['l1']:>10.3e}  "
+            f"{row['huber_0.50']:>10.3e}  {row['huber_0.10']:>10.3e}  "
+            f"{row['huber_0.05']:>10.3e}  {row['snr_weighted_mse_avg_t']:>13.3e}"
+        )
+
+    print()
+    print("  Under/over-prediction audit: pred_delta_raw = gain * true_delta_raw")
+    print(f"  {'gain':>6}  {'raw_l2_ratio':>12}  {'MSE':>10}  {'Huber .10':>10}  {'L1':>10}  {'SNR-MSE(avg)':>13}  {'err_p90':>10}")
+    print(f"  {SEP2}")
+    gain_rows = []
+    snr_weight_avg_tensor = torch.full_like(target_norm, mean_snr_weight)
+    for gain in [0.0, 0.05, 0.10, 0.25, 0.50, 0.75, 1.00, 1.25, 1.50]:
+        pred_raw = float(gain) * delta_raw
+        pred_norm = 0.5 * (((pred_raw - delta_mean) / delta_scale) + 1.0)
+        stats = _loss_summary(pred_norm, target_norm, snr_weight=snr_weight_avg_tensor)
+        row = {"gain": float(gain), "raw_l2_ratio": float(gain), **stats}
+        gain_rows.append(row)
+        print(
+            f"  {gain:>6.2f}  {gain:>12.2f}  {stats['mse']:>10.3e}  "
+            f"{stats['huber_0.10']:>10.3e}  {stats['mae']:>10.3e}  "
+            f"{stats['snr_weighted_mse']:>13.3e}  {stats['abs_err_p90']:>10.3e}"
+        )
+
+    print()
+    typical_p90 = residual_table[3]["abs_error"]  # 0.05 row, a useful anchor
+    huber05_vs_mse_at_005 = residual_table[3]["huber_0.05"] / max(residual_table[3]["mse"], 1e-12)
+    huber50_vs_mse_at_010 = residual_table[4]["huber_0.50"] / max(residual_table[4]["mse"], 1e-12)
+    _info(
+        f"Interpretation: Huber(delta=0.50) ist fuer |e|<=0.50 nur 0.5*e^2; "
+        f"bei |e|=0.10 ist es {huber50_vs_mse_at_010:.2f}x MSE."
+    )
+    _info(
+        f"Huber(delta=0.05) wird ab |e|>{typical_p90:.2f} linear; "
+        f"bei |e|=0.05 ist es {huber05_vs_mse_at_005:.2f}x MSE."
+    )
+    if getattr(M, "PRED_MODE", "eps") == "x0":
+        _info("Aktuell benutzt der x0-Zweig diese Huber-Werte nicht; relevant ist SNR-weighted MSE.")
+        if mean_snr_weight < 1.0:
+            _bad(
+                f"mean SNR weight={mean_snr_weight:.3f} < 1.0: x0-Fehler werden im Mittel weicher "
+                "bestraft als plain MSE. Falls Amplitude/Richtung zu schwach bleibt, SNR_MIN_WEIGHT "
+                "oder Gewichtung testen."
+            )
+        else:
+            _ok(f"mean SNR weight={mean_snr_weight:.3f}: x0-Fehler werden mindestens MSE-stark bestraft.")
+    else:
+        _info("Im eps-Zweig wirkt DDM_LOSS_TYPE direkt auf noise_pred; Huber(delta=0.50) ist eher sanft.")
+
+    return {
+        "target_stats": {
+            "delta_norm_mean": float(torch.mean(flat_target).item()),
+            "delta_norm_std": float(torch.std(flat_target).item()),
+            "delta_norm_min": float(torch.min(flat_target).item()),
+            "delta_norm_max": float(torch.max(flat_target).item()),
+            "raw_l2_mean": float(torch.mean(raw_l2).item()),
+            "raw_l2_p50": float(torch.quantile(raw_l2, 0.50).item()),
+            "raw_l2_p90": float(torch.quantile(raw_l2, 0.90).item()),
+        },
+        "snr_weight": {
+            "mean_uniform_t": mean_snr_weight,
+            "by_step": snr_weight_by_step,
+        },
+        "residual_penalty_table": residual_table,
+        "gain_underprediction_table": gain_rows,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -695,7 +877,7 @@ def _make_synthetic(device, n=1024):
 
 def run_all_checks(prepared=None, unet=None) -> dict:
     """
-    Führt alle 6 Diagnostic-Checks aus.
+    Führt alle Diagnostic-Checks aus.
 
     Args
     ----
@@ -744,6 +926,9 @@ def run_all_checks(prepared=None, unet=None) -> dict:
     results["eps_vs_x0"]   = check_eps_vs_x0(
         z_curr[:N3], z_next[:N3], c[:N3], delta_mean, delta_scale,
         sampler, device, n_epochs=50)
+    results["loss_punishment"] = check_loss_punishment(
+        z_curr[:N2], z_next[:N2], delta_mean, delta_scale,
+        sampler, device, n_samples=N2)
     results["conditioning"]= check_conditioning(
         z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
     results["round_trip"]  = check_round_trip(
