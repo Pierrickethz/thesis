@@ -1208,8 +1208,12 @@ class WarmStartMLP(torch.nn.Module):
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
 
-    # Create warm_mlp (needed for both loading and training paths)
-    _z_flat_dim = int(UNET_CFG["N_dim"] * UNET_CFG["latent_channels"])
+    # Create warm_mlp (needed for both loading and training paths).
+    # Derive z_flat_dim from norm_stats["delta_mean"] which has the actual AE latent shape
+    # (delta = z_next - z_curr, so delta_mean.size == z_curr.reshape(bs,-1).shape[-1]).
+    # This is more reliable than UNET_CFG["N_dim"] * UNET_CFG["latent_channels"] which may
+    # differ from the actual AE output shape stored in the checkpoint.
+    _z_flat_dim = int(np.asarray(norm_stats["delta_mean"]).size)
     _c_dim = int(UNET_CFG["c_dim"])
     warm_mlp = WarmStartMLP(_z_flat_dim, _c_dim, WARM_START_HIDDEN).to(device) if USE_WARM_START else None
 
