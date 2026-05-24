@@ -118,14 +118,16 @@ TRAJECTORY_PAIR_MODE = "local_step"
 # NOTE: USE_INITIAL_CONDITIONS_ONLY (below, default True) is the active flag.
 # This older name is kept only for backward-compatible metrics output.
 USE_INITIAL_CASE_CONDITIONS_ONLY = False
-CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"]
+CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "area_min", "cl_con", "area_con", "cd_val"]
 CONDITION_PRESETS = {
-    "full": ["mach", "reynolds", "cl_target", "progress", "cl_con", "area_con", "cd_val"],
+    "cashen": ["mach", "reynolds", "cl_target", "area_min"],
+    "cashen_progress": ["mach", "reynolds", "cl_target", "area_min", "progress"],
+    "full": ["mach", "reynolds", "cl_target", "progress", "area_min", "cl_con", "area_con", "cd_val"],
     "mach_cl_progress": ["mach", "cl_target", "progress"],
     "mach_cl_progress_clcon": ["mach", "cl_target", "progress", "cl_con"],
     "mach_re_cltarget_progress": ["mach", "reynolds", "cl_target", "progress"],
 }
-CONDITION_PRESET = "full"
+CONDITION_PRESET = "cashen_progress"
 CONDITION_INPUT_MODE = "current"
 USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
 CONDITION_NORM_MEAN = None
@@ -1340,7 +1342,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", np.zeros(len(trajectory["pair_curr_airfoils_np"]))), dtype=np.int64)
     pair_slice_next = np.asarray(trajectory.get("pair_slice_next_np", pair_slice_curr + STEP_COMPRESSION), dtype=np.int64)
     pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(pair_slice_curr))), dtype=np.int64)
-    raw_conditions = np.asarray(trajectory.get("pair_conditions_np", np.zeros((len(pair_slice_curr), 7))), dtype=np.float32)
+    raw_conditions = np.asarray(trajectory.get("pair_conditions_np", np.zeros((len(pair_slice_curr), 8))), dtype=np.float32)
 
     rows = []
     for local_i, pair_idx in enumerate(pair_indices):
@@ -1401,6 +1403,10 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "reynolds_raw": float(raw_conditions[pair_idx, 1]) if raw_conditions.shape[1] > 1 else float("nan"),
                 "cl_target_raw": float(raw_conditions[pair_idx, 2]) if raw_conditions.shape[1] > 2 else float("nan"),
                 "progress_raw": float(raw_conditions[pair_idx, 3]) if raw_conditions.shape[1] > 3 else float("nan"),
+                "area_min_raw": float(raw_conditions[pair_idx, 4]) if raw_conditions.shape[1] > 4 else float("nan"),
+                "cl_con_raw": float(raw_conditions[pair_idx, 5]) if raw_conditions.shape[1] > 5 else float("nan"),
+                "area_con_raw": float(raw_conditions[pair_idx, 6]) if raw_conditions.shape[1] > 6 else float("nan"),
+                "cd_val_raw": float(raw_conditions[pair_idx, 7]) if raw_conditions.shape[1] > 7 else float("nan"),
                 "delta_thick_overshoot": float(stats_gen["max_thickness"] - stats_true["max_thickness"]) if (stats_gen and stats_true) else float("nan"),
                 "delta_x_thick_err": float(stats_gen["x_max_thickness"] - stats_true["x_max_thickness"]) if (stats_gen and stats_true) else float("nan"),
                 "delta_camber_err": float(stats_gen["max_camber_abs"] - stats_true["max_camber_abs"]) if (stats_gen and stats_true) else float("nan"),
@@ -1786,6 +1792,16 @@ def compute_phase_a_breakdown(rows) -> dict:
         out["by_cl_target_bucket"] = {
             label: _summarize(df[(cl >= lo) & (cl < hi)]) for label, lo, hi in buckets
         }
+
+    if "area_min_raw" in df:
+        area_min = df["area_min_raw"].to_numpy(dtype=np.float64)
+        valid = area_min[np.isfinite(area_min)]
+        if valid.size:
+            q1, q2 = np.percentile(valid, [33.333, 66.667])
+            buckets = [("Amin_low", -np.inf, q1), ("Amin_mid", q1, q2), ("Amin_high", q2, np.inf)]
+            out["by_area_min_bucket"] = {
+                label: _summarize(df[(area_min >= lo) & (area_min < hi)]) for label, lo, hi in buckets
+            }
 
     return out
 
@@ -3045,17 +3061,13 @@ def main(prepared):
                 f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
             )
 
-    set_seed(SEED)
-    cfg_test = run_cfg_uplift_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
+    cfg_test = {
+        "available": False,
+        "skipped": True,
+        "reason": "CFG disabled: CFG_DROP_PROB=0.0 and CFG_GUIDANCE_SCALE=1.0. No unconditional branch is trained for meaningful CFG uplift.",
+    }
     save_json(cfg_test, output_dir / "metrics" / "phase_a_cfg_uplift.json")
-    if cfg_test.get("available"):
-        print("CFG uplift:")
-        for scale, m in cfg_test["by_scale"].items():
-            print(
-                f"  CFG={scale}  cos={m['cos_mean']:+.3f}  mag={m['mag_ratio_mean']:.2f}  "
-                f"closer={m['closer_frac']:.2f}  gen_thick={m['gen_thick_mean']:.4f}"
-            )
-        print(f"  best uplift vs CFG=1: {cfg_test.get('cos_uplift_best_vs_cfg1', float('nan')):+.3f}")
+    print("CFG uplift: skipped (CFG disabled; no unconditional branch trained)")
     print("=== end Phase A ===\n")
     one_step_metrics = evaluate_one_step_transitions(
         bae_model=bae_model,

@@ -42,6 +42,9 @@ def _conditions_for_rows(df_split, row_indices, initial_row_by_case):
     mach = np.asarray([row["mach"] for row in initial_rows], dtype=np.float32)
     reynolds = np.asarray([row["reynolds"] for row in initial_rows], dtype=np.float32)
     cl_target = np.asarray([row["cl_target"] for row in initial_rows], dtype=np.float32)
+    area_target = np.asarray([row["area_target"] for row in initial_rows], dtype=np.float32)
+    area_initial = np.asarray([row["area_initial"] for row in initial_rows], dtype=np.float32)
+    area_min = (area_target * area_initial).astype(np.float32)
     cl_con = np.asarray([row["cl_con"] for row in initial_rows], dtype=np.float32)
     area_con = np.asarray([row["area_con"] for row in initial_rows], dtype=np.float32)
     cd_val = np.asarray([row["cd_val"] for row in initial_rows], dtype=np.float32)
@@ -61,7 +64,7 @@ def _conditions_for_rows(df_split, row_indices, initial_row_by_case):
         ranks = np.searchsorted(sorted_unique, row_slices)
         progress[case_mask] = np.clip(ranks.astype(np.float32) / float(denom), 0.0, 1.0)
 
-    return np.column_stack([mach, reynolds, cl_target, progress, cl_con, area_con, cd_val]).astype(np.float32)
+    return np.column_stack([mach, reynolds, cl_target, progress, area_min, cl_con, area_con, cd_val]).astype(np.float32)
 
 
 def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, split_name: str):

@@ -6215,3 +6215,83 @@ and included in:
 ```text
 metrics_summary.json -> DDM_Model_B_Onestep.phase_a_per_condition_importance
 ```
+
+### 21.13 Cashen/Diniz `Amin` Condition Added
+
+After checking the AIAA paper and Cashen Diniz MS thesis, the important area condition is not the trajectory variable `area_con`. The paper/thesis describe conditioning on the minimum area constraint:
+
+```text
+Amin = area fraction * initial airfoil area
+```
+
+In the provided data this corresponds to:
+
+```python
+area_min = area_target * area_initial
+```
+
+This matches the original AIAA code fragments, where `area_min_train = area_target_train_init * area_initial_train`.
+
+The previous `model_b_onestep` condition set used:
+
+```text
+mach
+reynolds
+cl_target
+progress
+cl_con
+area_con
+cd_val
+```
+
+This included `area_con`, which is a current area constraint/ratio signal from the optimizer trajectory, not Cashen's explicit `Amin` input. Worse, under `USE_INITIAL_CONDITIONS_ONLY=True`, initial `area_con` is often just `1.0` or a sentinel-like failed value, so it is not a clean minimum-area condition.
+
+The pipeline now computes and stores:
+
+```text
+area_min = area_target * area_initial
+```
+
+and the full raw condition vector is:
+
+```text
+mach
+reynolds
+cl_target
+progress
+area_min
+cl_con
+area_con
+cd_val
+```
+
+The active preset for the next run is now:
+
+```python
+CONDITION_PRESET = "cashen_progress"
+CONDITION_INPUT_MODE = "current"
+```
+
+which gives the UNet:
+
+```text
+mach
+reynolds
+cl_target
+area_min
+progress
+step_compression
+```
+
+So the model now receives Cashen's four important problem conditions:
+
+```text
+M
+Re
+Cl_target
+Amin
+```
+
+plus `progress`, which remains useful for step-size/trajectory-phase awareness. Since only 5-step pairs are trained right now, `step_compression` is still constant and should not be interpreted as a meaningful active condition.
+
+Other thesis observation relevant here: Cashen notes that area satisfaction may be learned either through explicit `Amin` or implicitly through the initial design `x0`. In our one-step model, `z_curr` already gives the current/initial geometry signal, but explicit `Amin` was missing until now. This run therefore tests whether adding explicit `Amin` improves area/condition usage beyond what `z_curr` already provides.
