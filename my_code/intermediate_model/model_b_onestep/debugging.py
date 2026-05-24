@@ -20,6 +20,7 @@ Checks
 7  Terminal x0 one-shot      — realer Prior ohne iterative Reverse-Kette
 8  Paired terminal audit     — q(true,t=999) vs reiner Prior bei gleichem Noise
 9  Terminal x0 ensemble      — stabilisiert Mehrfach-Prior-Mittelung die Ausgabe?
+10 Held-out direct delta     — deterministische Transition train-only gegen denselben Testsplit
 
 Quellen
 -------
@@ -247,6 +248,80 @@ def check_delta_regressor(
         "cos_sim": cos_sim,
         "closer": closer,
     }
+
+
+def check_holdout_direct_regressor(prepared, device, n_epochs=60, batch_size=256) -> dict:
+    """Train a deterministic delta predictor on train only and score decoded test pairs."""
+    _hdr("10 · Held-Out Direct Delta Baseline")
+    _info("Trainiere f(z_curr, c) -> delta_norm nur auf Train; Auswertung auf vollem Testsplit.")
+
+    train_split = prepared["train"]
+    norm_stats = prepared["norm_stats"]
+    z_shape = tuple(np.asarray(train_split["z_curr"]).shape[1:])
+    z_flat = int(np.prod(z_shape))
+    c_dim = int(M.UNET_CFG["c_dim"])
+    M.set_seed(M.SEED)
+    model = _Regressor(z_flat + c_dim, z_flat).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=3e-4)
+    delta_mean = torch.from_numpy(np.asarray(norm_stats["delta_mean"], dtype=np.float32)).to(device)
+    delta_scale = torch.from_numpy(np.asarray(norm_stats["delta_scale"], dtype=np.float32)).to(device)
+    train_loader = M.make_loader(
+        train_split,
+        shuffle=True,
+        batch_size=min(int(batch_size), len(train_split["z_curr"])),
+        max_slice=int(norm_stats["max_slice"]),
+    )
+
+    print(f"\n  {'ep':>4}  {'train_mse':>12}")
+    print(f"  {SEP2}")
+    for ep in range(1, int(n_epochs) + 1):
+        model.train()
+        running_loss, n_items = 0.0, 0
+        for z_curr, z_next, _, _, c_input, _, _ in train_loader:
+            z_curr = z_curr.to(device).float()
+            z_next = z_next.to(device).float()
+            c_input = c_input.to(device).float()
+            target = M.normalize_delta(z_next - z_curr, delta_mean, delta_scale).flatten(1)
+            pred = model(torch.cat([z_curr.flatten(1), c_input], dim=1))
+            loss = F.mse_loss(pred, target)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            running_loss += float(loss.item()) * int(z_curr.shape[0])
+            n_items += int(z_curr.shape[0])
+        if ep == 1 or ep % 20 == 0 or ep == int(n_epochs):
+            print(f"  {ep:>4}  {running_loss / max(n_items, 1):>12.5e}")
+
+    pair_indices = np.arange(len(prepared["test_trajectory"]["pair_curr_airfoils_np"]), dtype=np.int64)
+    rows, _ = M.evaluate_pair_indices(
+        bae_model=prepared["bae_model"],
+        unet=None,
+        sampler=None,
+        trajectory=prepared["test_trajectory"],
+        norm_stats=norm_stats,
+        device=device,
+        pair_indices=pair_indices,
+        sampling_mode="direct_delta",
+        direct_predictor=model,
+    )
+    summary = M.summarize_one_step_metrics(rows, total_requested_pairs=len(pair_indices))
+    breakdown = M.compute_phase_a_breakdown(rows)
+    print("\n     phase     n      cos   mag_med  mag_filt  close_raw  close_ae   close_z   xy_rmse  thick_over")
+    print(f"  {'-' * 105}")
+    for bucket, metrics in breakdown.get("by_slice_bucket", {}).items():
+        if metrics.get("n", 0):
+            print(
+                f"  {bucket:>8}  {metrics['n']:>4}  {metrics['cos_mean']:>+7.3f}  "
+                f"{metrics['mag_ratio_raw_median']:>8.2f}  {metrics['mag_ratio_raw_filtered_mean']:>8.2f}  "
+                f"{metrics['closer_raw_xy_frac']:>9.2f}  {metrics['closer_ae_xy_frac']:>8.2f}  "
+                f"{metrics['closer_latent_frac']:>8.2f}  {metrics['xy_rmse']:>8.4f}  "
+                f"{metrics['thick_overshoot_mean']:>+10.4f}"
+            )
+    _info(
+        "Dieser Hold-out-Vergleich entscheidet, ob ein deterministischer Transition-Head "
+        "sinnvoller ist als weitere Diffusion-/Closer-Loss-Tuning-Runden."
+    )
+    return {"summary": summary, "phase_breakdown": breakdown}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1123,6 +1198,7 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             seeds=tuple(M.SEED + i for i in range(5)),
             max_samples=len(test_split["z_curr"]),
         )
+        _hdr("8 · Paired Terminal Prior Robustness")
         M.print_terminal_prior_robustness(results["terminal_prior_robustness"])
         if M.PRED_MODE == "x0" and "bae_model" in prepared and "test_trajectory" in prepared:
             M.set_seed(M.SEED)
@@ -1178,7 +1254,7 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 "summary": M.summarize_one_step_metrics(ensemble_rows, total_requested_pairs=len(pair_indices)),
                 "phase_breakdown": M.compute_phase_a_breakdown(ensemble_rows),
             }
-            _hdr("8 · Terminal x0 Ensemble From 5 Random Priors")
+            _hdr("9 · Terminal x0 Ensemble From 5 Random Priors")
             _info("Mittelwert von fünf terminalen UNet-x0-Calls; keine iterative Reverse-Kette.")
             phases = results["terminal_x0_ensemble"]["phase_breakdown"].get("by_slice_bucket", {})
             print(
@@ -1200,6 +1276,7 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 "Nur eine deutliche Verbesserung von close_z und close_ae/raw wuerde "
                 "Ensemble-Inferenz als naechsten Hebel rechtfertigen."
             )
+            results["holdout_direct_delta"] = check_holdout_direct_regressor(prepared, device)
 
     _hdr("FERTIG — alle Checks abgeschlossen")
     return results

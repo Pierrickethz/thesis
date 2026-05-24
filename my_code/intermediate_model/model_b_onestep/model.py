@@ -1610,6 +1610,7 @@ def evaluate_pair_indices(
     pair_indices,
     sampling_mode: str = "reverse_chain",
     terminal_ensemble_seeds=None,
+    direct_predictor=None,
 ):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
@@ -1678,6 +1679,13 @@ def evaluate_pair_indices(
                 pred_draw, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
                 pred_draws.append(pred_draw)
             delta_norm = torch.stack(pred_draws, dim=0).mean(dim=0)
+            alpha_pred_norm = torch.full((len(pair_indices), 1), float("nan"), device=device)
+        elif sampling_mode == "direct_delta":
+            if direct_predictor is None:
+                raise ValueError("direct_delta sampling requires a trained direct_predictor.")
+            direct_predictor.eval()
+            flat_pred = direct_predictor(torch.cat([z_curr.flatten(1), c], dim=1))
+            delta_norm = flat_pred.view_as(z_curr)
             alpha_pred_norm = torch.full((len(pair_indices), 1), float("nan"), device=device)
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")

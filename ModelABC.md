@@ -7583,3 +7583,52 @@ Decision rule for the next change:
   the previous closer-loss run improved closer by collapsing magnitude toward
   a near-no-op (`mag` about `0.11`), not by learning the correct transition.
 ```
+
+### 21.25 Paired Terminal Result Rejects Ensemble Inference
+
+The paired terminal audit was run on the real `cashen_progress` checkpoint
+over five random priors. Its result is effectively seed-independent:
+
+| input | cosine mean +/- std | closer_z mean +/- std |
+| --- | ---: | ---: |
+| deployable `pure_prior` | `0.250 +/- 0.000` | `0.330 +/- 0.001` |
+| teacher-forced `q(true_delta,999)` | `0.499 +/- 0.000` | `0.755 +/- 0.001` |
+| five-draw pure-prior ensemble | `0.250` | `0.331` |
+
+For each paired draw, adding the terminal target residual raises cosine by
+`+0.249` and `closer_z` by about `+0.425`, with an output RMSE change of about
+`1.677e-01`. The decoded ensemble confirms that averaging prior samples does
+not improve the airfoil prediction:
+
+| phase | single close_raw / close_ae / close_z | ensemble close_raw / close_ae / close_z |
+| --- | ---: | ---: |
+| `0-25%` | `0.05 / 0.06 / 0.42` | `0.05 / 0.06 / 0.42` |
+| `25-50%` | `0.03 / 0.04 / 0.36` | `0.03 / 0.04 / 0.36` |
+| `50-75%` | `0.01 / 0.02 / 0.23` | `0.01 / 0.01 / 0.22` |
+| `75-100%` | `0.01 / 0.02 / 0.20` | `0.00 / 0.01 / 0.20` |
+
+Therefore:
+
+```text
+- Random-seed instability is rejected as the main explanation.
+- Ensemble inference is not a useful lever for this checkpoint.
+- Fixed-t q(true_delta,t) success is not deployable evidence: the trained
+  network is highly dependent on residual information from the true target.
+- A smaller closer-loss weight is not the next fix; it cannot supply the
+  missing target information and risks repeating the near-zero-step collapse.
+```
+
+The next honest comparison is a held-out deterministic transition predictor:
+
+```text
+train only:  direct_delta = MLP(z_curr, c) -> normalized delta_z
+test only:   evaluate the same complete held-out pairs using
+             cosine, mag_filt, closer_raw, closer_ae, and closer_z
+```
+
+`debugging.py --real --load-ddm` now appends this `Held-Out Direct Delta
+Baseline`. If it exceeds the deployable pure-prior DDM output, the next model
+direction is a deterministic conditional transition head, possibly followed
+by a carefully bounded geometry objective. If it also fails, the conditioning
+variables do not identify the observed next transition well enough and the
+dataset/target definition must be revisited before more UNet tuning.
