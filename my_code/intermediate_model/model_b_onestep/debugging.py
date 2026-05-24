@@ -149,8 +149,8 @@ def check_delta_regressor(
     """
     Trainiert MLP: concat(z_curr, c) → delta_norm direkt (kein DDPM).
 
-    mag_ratio = ||pred_delta_raw|| / ||true_delta_raw|| pro Sample.
-    Ziel: mag_ratio ∈ [0.5, 2.0] innerhalb n_epochs.
+    mag_ratio is reported robustly because tiny true deltas can make the raw
+    mean ratio explode. Use mag_med / mag_filt instead of mag_all_mean.
 
     Wenn FAIL → z latent enthält nicht genug Info für den Step,
                unabhängig von DDPM. Erst AE/Trajectory fixen.
@@ -181,10 +181,19 @@ def check_delta_regressor(
     loader = DataLoader(TensorDataset(zc, cc, dn, dr, zn),
                         batch_size=batch_size, shuffle=True, drop_last=False)
 
-    print(f"  {'ep':>4}  {'loss':>10}  {'mag_ratio':>10}  {'cos_sim':>10}  {'closer':>8}")
+    true_l2_all = delta_raw.flatten(1).norm(dim=1)
+    tiny_floor = torch.quantile(true_l2_all, 0.10).item()
+    _info(
+        f"true_delta_l2 quantiles: p10={tiny_floor:.5f}, "
+        f"p50={torch.quantile(true_l2_all, 0.50).item():.5f}, "
+        f"p90={torch.quantile(true_l2_all, 0.90).item():.5f}"
+    )
+    print()
+
+    print(f"  {'ep':>4}  {'loss':>10}  {'mag_med':>9}  {'mag_filt':>9}  {'mag_all':>9}  {'cos_sim':>10}  {'closer':>8}")
     print(f"  {SEP2}")
 
-    mag_ratio = cos_sim = closer = 0.0
+    mag_ratio = mag_mean_all = mag_median = cos_sim = closer = 0.0
     for ep in range(1, n_epochs + 1):
         model.train()
         ep_loss, n_items = 0.0, 0
@@ -202,26 +211,39 @@ def check_delta_regressor(
                     torch.clamp(pred_n, 0.0, 1.0).view_as(dr), delta_mean, delta_scale)
                 pf, tf   = pred_raw.flatten(1), dr.flatten(1)
                 p_l2     = pf.norm(dim=1)
-                t_l2     = tf.norm(dim=1).clamp(min=1e-8)
-                mag_ratio = (p_l2 / t_l2).mean().item()
+                t_l2     = tf.norm(dim=1)
+                ratio = p_l2 / t_l2.clamp(min=1e-8)
+                non_tiny = t_l2 >= float(tiny_floor)
+                mag_mean_all = ratio.mean().item()
+                mag_median = torch.median(ratio).item()
+                mag_ratio = ratio[non_tiny].mean().item() if bool(non_tiny.any()) else float("nan")
                 cos_sim   = F.cosine_similarity(pf, tf, dim=1).mean().item()
                 z_pn      = zc + pred_raw.view_as(zc)
                 d_pred    = (z_pn - zn).flatten(1).norm(dim=1) ** 2
                 d_curr_v  = (zc   - zn).flatten(1).norm(dim=1) ** 2
                 closer    = (d_pred < d_curr_v).float().mean().item()
-            print(f"  {ep:>4}  {ep_loss/n_items:>10.5f}  {mag_ratio:>10.4f}"
-                  f"  {cos_sim:>10.4f}  {closer:>7.1%}")
+            print(f"  {ep:>4}  {ep_loss/n_items:>10.5f}  {mag_median:>9.3f}  {mag_ratio:>9.3f}"
+                  f"  {mag_mean_all:>9.1f}  {cos_sim:>10.4f}  {closer:>7.1%}")
 
     print()
     (0.5 <= mag_ratio <= 2.0 and _ok or _bad)(
-        f"mag_ratio={mag_ratio:.4f}" +
-        (" ∈ [0.5,2.0] → delta amplitude lernbar" if 0.5 <= mag_ratio <= 2.0
-         else " — amplitude collapse; AE/trajectory fixen vor DDPM-Tuning"))
+        f"filtered mag_ratio={mag_ratio:.4f}, median={mag_median:.4f}, all_mean={mag_mean_all:.1f}" +
+        (" ∈ [0.5,2.0] → delta amplitude roughly calibrated on non-tiny steps"
+         if 0.5 <= mag_ratio <= 2.0
+         else " — amplitude not calibrated on non-tiny steps; inspect direct-regressor baseline before DDPM tuning"))
     (cos_sim > 0.3 and _ok or _bad)(
         f"cos_sim={cos_sim:.4f}" +
         (" → Richtung lernbar" if cos_sim > 0.3 else " → Richtung nicht lernbar (zufälliges δ?)"))
 
-    return {"mag_ratio": mag_ratio, "cos_sim": cos_sim, "closer": closer}
+    return {
+        "mag_ratio": mag_ratio,
+        "mag_filtered_mean": mag_ratio,
+        "mag_median": mag_median,
+        "mag_mean_all": mag_mean_all,
+        "true_delta_l2_p10": float(tiny_floor),
+        "cos_sim": cos_sim,
+        "closer": closer,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -294,9 +316,21 @@ def _one_sprint(mode, z_curr, z_next, c, delta_mean, delta_scale,
             pc = pred_e.view_as(all_dn)
         pred_raw = M.denormalize_delta(torch.clamp(pc, 0, 1), delta_mean, delta_scale)
         pf, tf   = pred_raw.flatten(1), all_dr.flatten(1)
-        mag  = (pf.norm(dim=1) / tf.norm(dim=1).clamp(min=1e-8)).mean().item()
+        p_l2 = pf.norm(dim=1)
+        t_l2 = tf.norm(dim=1)
+        ratio = p_l2 / t_l2.clamp(min=1e-8)
+        non_tiny = t_l2 >= torch.quantile(t_l2, 0.10)
+        mag_mean = ratio.mean().item()
+        mag_median = torch.median(ratio).item()
+        mag_filtered_mean = ratio[non_tiny].mean().item() if bool(non_tiny.any()) else float("nan")
         cosm = F.cosine_similarity(pf, tf, dim=1).mean().item()
-    return {"mag_ratio": mag, "cos_sim": cosm}
+    return {
+        "mag_ratio": mag_filtered_mean,
+        "mag_mean_all": mag_mean,
+        "mag_median": mag_median,
+        "mag_filtered_mean": mag_filtered_mean,
+        "cos_sim": cosm,
+    }
 
 
 def check_eps_vs_x0(z_curr, z_next, c, delta_mean, delta_scale,
@@ -312,24 +346,24 @@ def check_eps_vs_x0(z_curr, z_next, c, delta_mean, delta_scale,
     """
     _hdr("3 · ε-Prediction vs x0-Prediction Sprint")
     _info(f"Trainiere {n_epochs} Epochs je, gleicher Mini-Datensatz.")
-    _info(f"Eval: reconstruct clean delta bei t=T//2, messe mag_ratio.")
+    _info(f"Eval: reconstruct clean delta bei t=T//2, messe robuste mag_ratio.")
     print()
 
     r_eps    = _one_sprint("eps", z_curr, z_next, c, delta_mean, delta_scale, sampler, device, n_epochs, 0.0)
     r_x0     = _one_sprint("x0",  z_curr, z_next, c, delta_mean, delta_scale, sampler, device, n_epochs)
     r_eps_x0 = _one_sprint("eps", z_curr, z_next, c, delta_mean, delta_scale, sampler, device, n_epochs, 1.0)
 
-    print(f"  {'Modus':<28}  {'mag_ratio':>10}  {'cos_sim':>10}")
+    print(f"  {'Modus':<28}  {'mag_med':>10}  {'mag_filt':>10}  {'mag_all':>10}  {'cos_sim':>10}")
     print(f"  {SEP2}")
-    print(f"  {'ε-prediction (aktuell)':<28}  {r_eps['mag_ratio']:>10.4f}  {r_eps['cos_sim']:>10.4f}")
-    print(f"  {'x0-prediction':<28}  {r_x0['mag_ratio']:>10.4f}  {r_x0['cos_sim']:>10.4f}")
-    print(f"  {'ε + x0-aux (λ=1.0)':<28}  {r_eps_x0['mag_ratio']:>10.4f}  {r_eps_x0['cos_sim']:>10.4f}")
+    print(f"  {'ε-prediction (aktuell)':<28}  {r_eps['mag_median']:>10.4f}  {r_eps['mag_filtered_mean']:>10.4f}  {r_eps['mag_mean_all']:>10.1f}  {r_eps['cos_sim']:>10.4f}")
+    print(f"  {'x0-prediction':<28}  {r_x0['mag_median']:>10.4f}  {r_x0['mag_filtered_mean']:>10.4f}  {r_x0['mag_mean_all']:>10.1f}  {r_x0['cos_sim']:>10.4f}")
+    print(f"  {'ε + x0-aux (λ=1.0)':<28}  {r_eps_x0['mag_median']:>10.4f}  {r_eps_x0['mag_filtered_mean']:>10.4f}  {r_eps_x0['mag_mean_all']:>10.1f}  {r_eps_x0['cos_sim']:>10.4f}")
     print()
 
     best_name, best = max(
         [("ε-prediction", r_eps), ("x0-prediction", r_x0), ("ε+x0-aux", r_eps_x0)],
         key=lambda kv: kv[1]["mag_ratio"])
-    _info(f"Bestes mag_ratio: {best_name} ({best['mag_ratio']:.4f})")
+    _info(f"Bestes robustes mag_ratio: {best_name} ({best['mag_ratio']:.4f})")
 
     if best_name != "ε-prediction":
         _bad(f"Aktuelles ε-only Setup ist NICHT das beste. Wechsle zu {best_name} "
