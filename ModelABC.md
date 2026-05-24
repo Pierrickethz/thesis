@@ -6987,3 +6987,83 @@ closer_weight = 0.05
 out = (2, 3, 77)
 alpha_out = (2, 1)
 ```
+
+### 21.18 Closer-Loss Finding: It Encouraged Tiny Safe Steps
+
+The first Double-FiLM + no-step + raw-closer run was very informative:
+
+```text
+SAMPLE[300] cos=0.179
+SAMPLE[300] mag=0.11
+SAMPLE[300] closer=0.844
+SAMPLE[300] xy_rmse=0.008
+
+Phase A:
+0-25%    cos=+0.174  mag_med=0.05  mag_filt=0.06  closer=0.36
+25-50%   cos=+0.154  mag_med=0.07  mag_filt=0.09  closer=0.31
+50-75%   cos=+0.126  mag_med=0.09  mag_filt=0.11  closer=0.28
+75-100%  cos=+0.093  mag_med=0.10  mag_filt=0.24  closer=0.21
+```
+
+Interpretation:
+
+```text
+The closer auxiliary did increase the closer metric.
+But it did so by learning a tiny conservative delta, only around 5-11% of the true 5-step move.
+This is not the desired optimizer-step behavior.
+```
+
+Why this happens:
+
+```text
+closer = true whenever ||z_curr + delta_pred - z_next|| < ||z_curr - z_next||
+```
+
+If the model predicts a small step in roughly the correct half-space, for example:
+
+```text
+delta_pred ≈ 0.1 * delta_true
+```
+
+then:
+
+```text
+||z_curr + delta_pred - z_next||^2 ≈ 0.9^2 * ||delta_true||^2
+```
+
+So the sample is "closer", but it is not the full desired +5-step transition.
+
+This means the raw closer hinge is useful as a diagnostic, but dangerous as a training objective. It rewards "safe small movement" rather than matching the true optimization step.
+
+Action taken:
+
+```python
+RAW_CLOSER_LOSS_WEIGHT = 0.0
+```
+
+The next isolated run keeps:
+
+```python
+conditioning_mode = "film"
+Double-FiLM in each block
+APPEND_STEP_COMPRESSION = False
+PRED_MODE = "x0"
+```
+
+but removes the closer auxiliary. New checkpoint tag:
+
+```text
+full_current_noprog_nostepcond_snrmin1.00_snrmax1.00_condfilm_nocloser_film2_nocloser
+```
+
+This isolates whether Double-FiLM + cleaner conditions help without the closer-loss collapse.
+
+Expected interpretation:
+
+```text
+If mag returns near 0.8-1.3 but condition importance remains near zero,
+then the next intervention should be condition-specific:
+
+1. shuffled-condition contrastive loss, or
+2. separated time-FiLM and condition-FiLM projections.
+```
