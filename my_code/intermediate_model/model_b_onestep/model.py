@@ -935,6 +935,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 if PRED_MODE == "x0":
                     delta_pred = model_out                         # direct x0 prediction
                     loss_noise = base_loss(delta_pred, delta)      # MSE(x0_pred, clean_delta)
+                    loss_delta_clean = loss_noise                  # same loss; kept for logging consistency
                     total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                 else:
                     noise_pred = model_out
