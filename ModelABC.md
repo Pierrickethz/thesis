@@ -6098,15 +6098,13 @@ pred_norm_clamp_frac roughly 0.01-0.03
 
 This means clamping is not the main explanation. The cleaner interpretation is that the model is still not using the conditioning strongly enough in real sampling and is instead generating a small average step.
 
-Therefore the active setting was reverted to:
+Therefore the active loss setting was reverted to:
 
 ```python
 DELTA_CLEAN_LOSS_WEIGHT = 0.0
-CFG_DROP_PROB = 0.0
-CFG_GUIDANCE_SCALE = 1.0
 ```
 
-The purpose of disabling CFG is to test a fully conditional model without classifier-free dropout or guidance artifacts.
+The classifier-free guidance path was later removed entirely from `model_b_onestep`: no condition dropout, no guidance wrapper, no CFG uplift diagnostic, and no CFG fields in the run summary. The model is now always trained and sampled as a plain conditional model.
 
 ### 21.11 Current-Only Condition Input
 

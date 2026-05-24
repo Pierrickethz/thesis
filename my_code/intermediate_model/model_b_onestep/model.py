@@ -168,9 +168,6 @@ SAMPLER_CFG = {
     "noise_std_alpha": 0.01,
 }
 
-CFG_DROP_PROB = 0.0
-CFG_GUIDANCE_SCALE = 1.0
-
 # Diffusion target: always predict the latent delta z_next - z_curr.
 
 # Use c_initial only as conditioning at every optimization step (supervisor's instruction).
@@ -753,7 +750,7 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
 
             noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
-            delta_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
             z_pred_next = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
 
@@ -831,7 +828,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
-        f"CFG_SCALE={CFG_GUIDANCE_SCALE}, T={sampler.T}, "
+        f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}."
     )
@@ -908,9 +905,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 delta_raw = true_delta_from_z(z_curr, z_next)
                 delta = normalize_delta(delta_raw, delta_mean, delta_scale)
 
-                if training and CFG_DROP_PROB > 0.0:
-                    drop_mask = (torch.rand(bs, device=device) < CFG_DROP_PROB).view(bs, *([1] * (c.ndim - 1)))
-                    c = torch.where(drop_mask, torch.zeros_like(c), c)
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
 
                 #forward diffusion of delta
@@ -1067,7 +1061,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
-            delta_norm, alpha_pred = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
+            delta_norm, alpha_pred = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
             z_next_active = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z[active_tensor_idx] = z_next_active
             alpha_pred_all[active_tensor_idx] = alpha_pred
@@ -1261,7 +1255,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         c = torch.from_numpy(c_np).to(device).float()
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
-        delta_norm, alpha_pred_norm = _sample_reverse(_maybe_cfg(unet), sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
         z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
@@ -1847,7 +1841,7 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
             z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -1907,7 +1901,7 @@ def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = _sample_reverse(_maybe_cfg(unet), sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
             z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -2083,85 +2077,6 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
     }
 
 
-def run_cfg_uplift_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 64, scales=(1.0, 1.5, 2.0, 3.0), seed: int = 42):
-    """Sample at multiple CFG scales, report cos / mag / gen_thick at each. Tells us if CFG helps and at what scale."""
-    n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
-    if n_pairs == 0:
-        return {"available": False}
-    rng = np.random.default_rng(seed)
-    take = min(n_samples, n_pairs)
-    pair_indices = rng.choice(n_pairs, size=take, replace=False).astype(np.int64)
-
-    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
-
-    curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
-    next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
-    z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
-    z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-    sc_array_cfg = trajectory.get("pair_step_compressions_np")
-    sc_for_pairs_cfg = None if sc_array_cfg is None else np.asarray(sc_array_cfg)[pair_indices]
-    c_np = build_condition_inputs(
-        trajectory["pair_conditions_np"][pair_indices],
-        trajectory["pair_next_conditions_np"][pair_indices],
-        trajectory["pair_slice_curr_np"][pair_indices],
-        trajectory["pair_slice_next_np"][pair_indices],
-        max_slice=max_slice,
-        step_compressions_np=sc_for_pairs_cfg,
-    )
-
-    z_curr = torch.from_numpy(z_curr_np).to(device).float()
-    z_next = torch.from_numpy(z_next_np).to(device).float()
-    c = torch.from_numpy(c_np).to(device).float()
-    true_delta_raw = z_next - z_curr
-
-    results = {"available": True, "n_samples": int(take), "by_scale": {}}
-    for scale in scales:
-        torch.manual_seed(seed)
-        noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
-        alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
-        wrapped = unet if scale == 1.0 else _CFGWrapper(unet, float(scale))
-        with torch.no_grad():
-            pred_norm, _ = _sample_reverse(wrapped, sampler, noise, alpha_noise, c, z_curr, T=sampler.T)
-            z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
-            delta_raw = z_pred_next - z_curr
-        pred_flat = delta_raw.flatten(1)
-        true_flat = true_delta_raw.flatten(1)
-        cos = torch.sum(pred_flat * true_flat, dim=1) / torch.clamp(
-            torch.linalg.vector_norm(pred_flat, dim=1) * torch.linalg.vector_norm(true_flat, dim=1), min=1e-6
-        )
-        mag = torch.linalg.vector_norm(pred_flat, dim=1) / torch.clamp(torch.linalg.vector_norm(true_flat, dim=1), min=1e-6)
-        d_pred = torch.sum((z_pred_next - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
-        d_curr = torch.sum((z_curr - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
-        closer = (d_pred < d_curr).float()
-
-        try:
-            xy_pred = decode_latents(bae_model, z_pred_next.detach().cpu().numpy(), device=device)
-            gen_thick = []
-            for i in range(take):
-                xy_r = renorm_airfoil(xy_pred[i])
-                if xy_r is None:
-                    continue
-                s = airfoil_statistics(xy_r)
-                if s is not None and np.isfinite(s.get("max_thickness", float("nan"))):
-                    gen_thick.append(float(s["max_thickness"]))
-            gen_thick_mean = float(np.mean(gen_thick)) if gen_thick else float("nan")
-        except Exception:
-            gen_thick_mean = float("nan")
-
-        results["by_scale"][f"{scale:.1f}"] = {
-            "cos_mean": float(cos.mean().item()),
-            "mag_ratio_mean": float(mag.mean().item()),
-            "closer_frac": float(closer.mean().item()),
-            "gen_thick_mean": gen_thick_mean,
-        }
-    base = results["by_scale"].get(f"{scales[0]:.1f}", {})
-    best = max(results["by_scale"].values(), key=lambda d: d.get("cos_mean", -1.0))
-    results["cos_uplift_best_vs_cfg1"] = float(best.get("cos_mean", float("nan")) - base.get("cos_mean", float("nan")))
-    return results
-
-
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
@@ -2283,50 +2198,6 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
     return resolved
 
 
-class _CFGWrapper:
-    """Wraps the UNET so the diffusion sampler calls cond + uncond + interpolates.
-
-    pred_guided = uncond + scale * (cond - uncond).  scale=1.0 reduces to plain cond.
-    Null condition is zeros (conditions are z-score normalized so zero ≈ mean).
-    Exposes both __call__ (for the training-style noise prediction path) and infer
-    (which the sampler calls during reverse diffusion).
-    """
-    def __init__(self, unet, guidance_scale: float):
-        self.unet = unet
-        self.guidance_scale = float(guidance_scale)
-
-    def _guide(self, fn, x, alpha, c, x0, t):
-        if self.guidance_scale == 1.0:
-            return fn(x, alpha, c, x0, t)
-        noise_cond, alpha_cond = fn(x, alpha, c, x0, t)
-        noise_uncond, alpha_uncond = fn(x, alpha, torch.zeros_like(c), x0, t)
-        s = self.guidance_scale
-        return (
-            noise_uncond + s * (noise_cond - noise_uncond),
-            alpha_uncond + s * (alpha_cond - alpha_uncond),
-        )
-
-    def __call__(self, x, alpha, c, x0, t):
-        return self._guide(self.unet.__call__, x, alpha, c, x0, t)
-
-    def infer(self, x, alpha, c, x0, t):
-        return self._guide(self.unet.infer, x, alpha, c, x0, t)
-
-    def eval(self):
-        self.unet.eval()
-        return self
-
-    def train(self, mode: bool = True):
-        self.unet.train(mode)
-        return self
-
-
-def _maybe_cfg(unet):
-    if CFG_GUIDANCE_SCALE == 1.0:
-        return unet
-    return _CFGWrapper(unet, CFG_GUIDANCE_SCALE)
-
-
 def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
     """Wraps sampler.sample_airfoil to optionally drop the per-step noise injection.
 
@@ -2370,14 +2241,13 @@ def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, s
         delta = sampler.noise_std_x * torch.randn_like(z_curr)
         alpha = sampler.noise_std_alpha * torch.randn(z_curr.shape[0], 1, device=device)
     snapshots = {}
-    cfg_unet = _maybe_cfg(unet)
     sampler_t_mask = 0.0 if DETERMINISTIC_SAMPLING else None
     with torch.no_grad():
         for i in range(sampler.T - 1, -1, -1):
             if i in requested:
                 snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
             t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
-            delta, alpha = sampler.sample_timestep(cfg_unet, delta, alpha, c, z_curr, t, t_mask=sampler_t_mask)
+            delta, alpha = sampler.sample_timestep(unet, delta, alpha, c, z_curr, t, t_mask=sampler_t_mask)
         snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
     return delta, alpha, snapshots
 
@@ -2518,7 +2388,7 @@ def plot_step_chain(
                 real_start = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
                 real_alpha_start = sampler.noise_std_alpha * torch.randn((1, 1), device=device)
                 real_pred_norm, _ = _sample_reverse(
-                    _maybe_cfg(unet), sampler, real_start, real_alpha_start, c, z_curr, T=sampler.T
+                    unet, sampler, real_start, real_alpha_start, c, z_curr, T=sampler.T
                 )
                 real_z_gen = predicted_delta_to_z_next(real_pred_norm, z_curr, delta_mean_t, delta_scale_t)
                 real_delta_pred_raw = real_z_gen - z_curr
@@ -3061,13 +2931,6 @@ def main(prepared):
                 f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
             )
 
-    cfg_test = {
-        "available": False,
-        "skipped": True,
-        "reason": "CFG disabled: CFG_DROP_PROB=0.0 and CFG_GUIDANCE_SCALE=1.0. No unconditional branch is trained for meaningful CFG uplift.",
-    }
-    save_json(cfg_test, output_dir / "metrics" / "phase_a_cfg_uplift.json")
-    print("CFG uplift: skipped (CFG disabled; no unconditional branch trained)")
     print("=== end Phase A ===\n")
     one_step_metrics = evaluate_one_step_transitions(
         bae_model=bae_model,
@@ -3171,8 +3034,6 @@ def main(prepared):
             "deterministic_sampling": bool(DETERMINISTIC_SAMPLING),
             "multi_step_compressions": list(MULTI_STEP_COMPRESSIONS),
             "inference_average_steps": bool(INFERENCE_AVERAGE_STEPS),
-            "cfg_drop_prob": CFG_DROP_PROB,
-            "cfg_guidance_scale": CFG_GUIDANCE_SCALE,
             "step_compression": STEP_COMPRESSION,
             "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
             "condition_preset": CONDITION_PRESET,
@@ -3205,7 +3066,6 @@ def main(prepared):
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
             "phase_a_per_condition_importance": per_cond_test,
-            "phase_a_cfg_uplift": cfg_test,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
