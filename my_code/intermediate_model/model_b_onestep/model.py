@@ -973,8 +973,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     _pred_l2 = torch.linalg.vector_norm(_delta_pred_raw, dim=1)
                     _true_l2 = torch.linalg.vector_norm(_delta_true_raw, dim=1)
                     _ratio = _pred_l2 / torch.clamp(_true_l2, min=1e-6)
-                    _non_tiny = _true_l2 >= torch.quantile(_true_l2, 0.10)
-                    mag_ratio_val = _ratio[_non_tiny].mean().item() if bool(_non_tiny.any()) else _ratio.mean().item()
+                    mag_ratio_val = torch.median(_ratio).item()
                     _d_pred = torch.sum((_z_pred - z_next.detach()) ** 2, dim=tuple(range(1, z_next.ndim)))
                     _d_curr = torch.sum((z_curr.detach() - z_next.detach()) ** 2, dim=tuple(range(1, z_next.ndim)))
                     closer_frac_val = (_d_pred < _d_curr).float().mean().item()
@@ -1778,12 +1777,24 @@ def compute_phase_a_breakdown(rows) -> dict:
             arr = arr[np.isfinite(arr)]
             return float(np.percentile(arr, q)) if arr.size else float("nan")
 
+        def _filtered_mag_mean(mag_arr, true_l2_arr):
+            mag_arr = np.asarray(mag_arr, dtype=np.float64)
+            true_l2_arr = np.asarray(true_l2_arr, dtype=np.float64)
+            valid = np.isfinite(mag_arr) & np.isfinite(true_l2_arr)
+            if not np.any(valid):
+                return float("nan")
+            threshold = np.percentile(true_l2_arr[valid], 10)
+            filtered = mag_arr[valid & (true_l2_arr >= threshold)]
+            return float(np.mean(filtered)) if filtered.size else float("nan")
+
         return {
             "n": int(len(sub)),
             "cos_mean": _nm(cos),
             "cos_p50": _np_(cos, 50),
             "mag_ratio_norm_mean": _nm(mag_norm),
             "mag_ratio_raw_mean": _nm(mag_raw),
+            "mag_ratio_raw_median": _np_(mag_raw, 50),
+            "mag_ratio_raw_filtered_mean": _filtered_mag_mean(mag_raw, true_delta_l2),
             "xy_rmse": float(np.sqrt(np.nanmean(xy_mse))) if xy_mse.size else float("nan"),
             "closer_to_target_frac": float(np.mean(improvement > 0.0)) if improvement.size else float("nan"),
             "thick_overshoot_mean": _nm(thick_over),
@@ -2928,7 +2939,8 @@ def main(prepared):
             if m.get("n", 0):
                 print(
                     f"  {bucket:>8}  n={m['n']:>4}  cos={m['cos_mean']:+.3f}  "
-                    f"mag(raw)={m['mag_ratio_raw_mean']:.2f}  closer={m['closer_to_target_frac']:.2f}  "
+                    f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
+                    f"closer={m['closer_to_target_frac']:.2f}  "
                     f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}  "
                     f"true|Δ|={m['true_delta_raw_l2_mean']:.3f}"
                 )

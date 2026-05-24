@@ -6263,7 +6263,7 @@ area_con
 cd_val
 ```
 
-The active preset for the next run is now:
+The BA/Cashen-consistent reduced preset is:
 
 ```python
 CONDITION_PRESET = "cashen_progress"
@@ -6293,3 +6293,424 @@ Amin
 plus `progress`, which remains useful for step-size/trajectory-phase awareness. Since only 5-step pairs are trained right now, `step_compression` is still constant and should not be interpreted as a meaningful active condition.
 
 Other thesis observation relevant here: Cashen notes that area satisfaction may be learned either through explicit `Amin` or implicitly through the initial design `x0`. In our one-step model, `z_curr` already gives the current/initial geometry signal, but explicit `Amin` was missing until now. This run therefore tests whether adding explicit `Amin` improves area/condition usage beyond what `z_curr` already provides.
+
+### 21.14 Real-Data Debugging: `x0` Prediction Is The Correct Path
+
+After several misleading synthetic or partially outdated diagnostics, the debugging suite was rerun on the actual `model_b_onestep` train split using:
+
+```bash
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep/debugging.py --real
+```
+
+This matters because running `debugging.py` without `--real` uses a synthetic dataset. The synthetic checks are useful for formula sanity, but they cannot decide whether the real Model B latent deltas are learnable.
+
+The real-data debug setup was:
+
+```text
+Pairs: 14346
+latent shape: z = (3, 77)
+condition dimension: c_dim = 9
+condition_preset = full
+noise_std_x = 1.0
+T = 1000
+```
+
+Important note: this diagnostic was run with the current `full` condition preset, not the reduced `cashen_progress` preset. The `full` input is:
+
+```text
+mach
+reynolds
+cl_target
+progress
+area_min
+cl_con
+area_con
+cd_val
+step_compression
+```
+
+`step_compression` is constant for the current 5-step-only setup, so it should not be interpreted as a meaningful active condition.
+
+#### Metric Definitions Used In This Debugging
+
+The latent target is:
+
+```python
+delta_raw = z_next - z_curr
+delta_norm = normalize_delta(delta_raw, delta_mean, delta_scale)
+```
+
+Here `delta_norm` is the normalized clean latent optimizer step. It is not an XY airfoil coordinate and not a Bezier control point.
+
+In diffusion notation, the `x0` target is:
+
+```text
+x0 = clean delta_norm
+```
+
+Therefore `x0-MSE` means:
+
+```python
+model_out = UNet(delta_noisy, alpha_noisy, condition, z_curr, t)
+loss = mean((model_out - delta_norm)^2)
+```
+
+With SNR weighting enabled, the implemented loss is:
+
+```python
+loss = mean(snr_weight(t) * (model_out - delta_norm)^2)
+```
+
+With the new controlled setting:
+
+```python
+SNR_MIN_WEIGHT = 1.0
+SNR_GAMMA = 1.0
+```
+
+the weight is exactly `1.0` for all timesteps, so the loss becomes plain `x0-MSE`.
+
+The debugging metrics are:
+
+```text
+mag_all  = mean(||delta_pred_raw|| / ||delta_true_raw||) over all samples
+mag_med  = median(||delta_pred_raw|| / ||delta_true_raw||)
+mag_filt = mean(||delta_pred_raw|| / ||delta_true_raw||) after removing the smallest 10% true_delta_l2 samples
+cos_sim  = cosine(delta_pred_raw, delta_true_raw)
+closer   = fraction where z_curr + delta_pred is closer to z_next than z_curr was
+```
+
+`mag_all` is not reliable for this dataset because some true 5-step deltas are almost zero. Then even a moderate predicted delta gives a huge ratio:
+
+```text
+||true_delta|| very small -> ||pred_delta|| / ||true_delta|| enormous
+```
+
+For this reason the useful magnitude diagnostics are now `mag_med` and `mag_filt`, not `mag_all`.
+
+The debugging output also reported true-delta size quantiles:
+
+```text
+true_delta_l2 p10 = 0.10089
+true_delta_l2 p50 = 2.16602
+true_delta_l2 p90 = 4.63226
+```
+
+This confirms that the real 5-step dataset contains a mixture of nontrivial steps and very tiny steps.
+
+#### Direct Delta Regressor Result
+
+A simple non-diffusion MLP was trained on the same real latent pairs:
+
+```text
+input  = concat(z_curr, condition)
+target = delta_norm
+```
+
+After 60 epochs it reached:
+
+```text
+loss      = 0.00475
+mag_med   = 0.792
+mag_filt  = 0.848
+mag_all   = 53233.9
+cos_sim   = 0.4433
+closer    = 60.7%
+```
+
+Interpretation:
+
+```text
+The latent 5-step delta is learnable.
+The AE/trajectory pairing is not fundamentally broken.
+The huge mag_all value is an artifact of tiny true deltas.
+```
+
+This is an important result because it separates the problem from the data construction. A simple supervised regressor can learn a useful correction; therefore the remaining difficulty is in the diffusion parameterization / UNet training, not in the existence of a target signal.
+
+#### Epsilon vs `x0` Sprint On Real Data
+
+The diagnostic then trained small sprint networks for three target parameterizations:
+
+```text
+eps-prediction       -> predict the added diffusion noise
+x0-prediction        -> predict the clean delta_norm directly
+eps + x0 auxiliary   -> predict eps plus a clean-delta auxiliary term
+```
+
+Real-data results:
+
+```text
+                         mag_med   mag_filt    mag_all     cos_sim
+eps-prediction            6.6287    11.8316   121523.1     0.0257
+x0-prediction             0.5467     0.8194     6442.1     0.2265
+eps + x0 auxiliary        6.7904    12.0220   123178.1     0.0175
+```
+
+Interpretation:
+
+```text
+eps-prediction massively overshoots and learns almost no direction.
+eps + x0 auxiliary is similarly bad.
+x0-prediction is the only parameterization with useful magnitude and direction.
+```
+
+Earlier versions of the diagnostic incorrectly called `eps+x0` best because they treated larger magnitude ratio as better. This was wrong. The corrected sprint objective now rewards:
+
+```text
+high cosine
+mag_filt close to 1
+```
+
+using a score based on:
+
+```text
+cosine - |log(mag_filt)|
+```
+
+With that corrected interpretation, `x0-prediction` is clearly the correct path.
+
+#### Loss Punishment Audit
+
+The real-data normalized delta distribution was:
+
+```text
+delta_norm mean = 0.5005
+delta_norm std  = 0.0851
+delta_norm min  = 0.0000
+delta_norm max  = 1.0000
+
+|delta_norm - mean| p50 = 0.0275
+|delta_norm - mean| p90 = 0.1482
+|delta_norm - mean| p99 = 0.2775
+```
+
+This shows that most normalized clean deltas live close to `0.5`, because the min-max style normalization maps zero-ish delta components near the center of the interval.
+
+The loss audit tested how much different losses punish a scalar normalized residual:
+
+```text
+|e|=0.10:
+MSE         = 1.000e-02
+Huber 0.50 = 5.000e-03
+Huber 0.10 = 5.000e-03
+Huber 0.05 = 3.750e-03
+```
+
+So Huber is not a stronger correction here. For typical errors it is softer than MSE. Moreover, in the active `PRED_MODE="x0"` branch, `DDM_LOSS_TYPE="huber"` is not used. The active loss is the explicit x0 loss.
+
+The audit also showed that the previous SNR weighting gave:
+
+```text
+t=0    snr_weight = 5.0000
+t=250  snr_weight = 1.0895
+t=500  snr_weight = 0.2000
+t=750  snr_weight = 0.2000
+t=999  snr_weight = 0.2000
+```
+
+This is suspicious because real sampling starts at `t=999`. The model was therefore being asked to begin inference from a region whose x0 error was downweighted during training.
+
+#### Conditioning Signal Is Present
+
+The conditioning overfit test on 32 real samples gave:
+
+```text
+loss_with_c = 0.00260
+loss_no_c   = 0.00400
+uplift      = 34.98%
+```
+
+Definition:
+
+```text
+uplift = (loss_no_c - loss_with_c) / loss_no_c
+```
+
+Interpretation:
+
+```text
+The condition vector does contain useful predictive information.
+The model should not be described as having intrinsically useless conditions.
+The problem is that the full UNet/DDM does not exploit them strongly enough in real sampling.
+```
+
+This also means the next fixes should not delete conditioning. Instead they should make the diffusion model use the available signal more effectively.
+
+#### Phase-A Cosine Metric Correction
+
+Another important diagnostic bug was found in the Phase-A breakdown.
+
+Previously, `delta_cosine` was computed on:
+
+```text
+delta_norm in [0, 1]
+```
+
+This artificially inflated cosine values because all normalized deltas contain a large common offset around `0.5`. That is why Phase A could show:
+
+```text
+cos ≈ 0.93
+closer ≈ 0.04
+```
+
+These two numbers looked contradictory because the cosine was not measuring the true raw latent delta direction.
+
+The metric was corrected so that:
+
+```text
+delta_cosine     = cosine(delta_pred_raw, delta_true_raw)
+delta_cosine_raw = same explicit raw version
+delta_cosine_norm = old normalized version kept only for reference
+```
+
+Future Phase-A interpretation should use raw `delta_cosine`, not the old normalized-offset cosine.
+
+#### Current Conclusion
+
+The current evidence says:
+
+```text
+1. The 5-step latent delta is learnable.
+2. x0-prediction is much better than eps-prediction.
+3. Huber is not the relevant fix.
+4. The previous min-SNR x0 weighting may have undertrained high-noise timesteps.
+5. Conditions contain signal, but the full DDM uses them weakly.
+6. mag_all and old normalized delta_cosine were misleading diagnostics.
+```
+
+The next controlled run should therefore use:
+
+```python
+PRED_MODE = "x0"
+DELTA_CLEAN_LOSS_WEIGHT = 0.0
+SNR_MIN_WEIGHT = 1.0
+SNR_GAMMA = 1.0
+```
+
+This makes the active delta objective plain x0-MSE:
+
+```python
+loss = mean((predicted_clean_delta_norm - true_clean_delta_norm)^2)
+```
+
+The new checkpoint tag includes both SNR bounds:
+
+```text
+ddm_model_b_onestep_full_current_noprog_snrmin1.00_snrmax1.00_base_unet_state_dict.pt
+```
+
+The next run should be judged primarily by:
+
+```text
+SAMPLE cos
+SAMPLE closer
+xy_rmse
+generated thickness vs true thickness
+Phase-A raw delta_cosine
+condition importance / per-condition drops
+```
+
+It should not be judged by:
+
+```text
+mag_all
+old normalized delta_cosine
+synthetic debugging.py results without --real
+```
+
+### 21.15 First Plain `x0`-MSE Run: Better Magnitude, Still Weak Direction
+
+The next controlled run used the intended plain clean-delta objective:
+
+```python
+PRED_MODE = "x0"
+DELTA_CLEAN_LOSS_WEIGHT = 0.0
+SNR_MIN_WEIGHT = 1.0
+SNR_GAMMA = 1.0
+SAMPLER_CFG["noise_std_x"] = 1.0
+CONDITION_PRESET = "full"
+```
+
+Because `SNR_MIN_WEIGHT == SNR_GAMMA == 1.0`, the active diffusion target is exactly:
+
+```text
+loss = mean((predicted clean delta_norm - true clean delta_norm)^2)
+```
+
+So the model is no longer trained to predict epsilon/noise. It is trained to predict the clean normalized latent step directly.
+
+Late training logs were approximately:
+
+```text
+DDM[300] train=5.15e-03, val=9.37e-03, noise=9.37e-03, alpha=4.86e-05, delta=9.37e-03, mag=151.51, closer=0.646, clamp=0.001
+SAMPLE[300] cos=0.359, mag=0.84, closer=0.531, z_ratio=1.01, xy_rmse=0.014, gen_thick=0.059(true=0.031), gen_camber=0.080(true=0.065)
+```
+
+Important interpretation:
+
+```text
+The SAMPLE magnitude is now reasonable: mag ≈ 0.84.
+The previous strong underprediction problem is not the dominant issue in this run.
+The direction is still weak: SAMPLE cos ≈ 0.36.
+The generated airfoils are still too thick: 0.059 vs 0.031.
+```
+
+The printed training/validation `mag=151.51` should not be interpreted as real one-step quality. It was still affected by tiny true deltas in the batch ratio. The code was therefore updated so future DDM log lines use the median magnitude ratio instead of the mean ratio:
+
+```text
+mag = median(||delta_pred_raw|| / ||delta_true_raw||)
+```
+
+This makes the printed `mag` robust to samples where `||delta_true_raw||` is almost zero.
+
+The Phase-A test after the raw-cosine fix gave:
+
+```text
+0-25%    cos=+0.308  mag(raw)=0.70      closer=0.09  xy_rmse=0.0145  thick_over=+0.0226
+25-50%   cos=+0.303  mag(raw)=1.17      closer=0.06  xy_rmse=0.0143  thick_over=+0.0261
+50-75%   cos=+0.230  mag(raw)=1014.82   closer=0.03  xy_rmse=0.0141  thick_over=+0.0244
+75-100%  cos=+0.218  mag(raw)=18598.67  closer=0.01  xy_rmse=0.0131  thick_over=+0.0255
+```
+
+The huge late `mag(raw)` values are again the mean-ratio artifact caused by very small true deltas. The code was updated to report robust Phase-A magnitude summaries:
+
+```text
+mag_med  = median raw latent magnitude ratio
+mag_filt = mean raw latent magnitude ratio after removing the smallest 10% true_delta_l2 samples inside that bucket
+```
+
+Future Phase-A logs should therefore be read through `mag_med` and `mag_filt`, not the old raw mean.
+
+The condition usage in the plain `x0` run was still almost absent:
+
+```text
+condition importance: cos_true=0.254, cos_shuf=0.252, uplift=+0.002
+
+area_con         drop=+0.010
+cl_con           drop=+0.007
+mach             drop=+0.006
+reynolds         drop=+0.003
+progress         drop=+0.002
+cl_target        drop=+0.002
+area_min         drop=+0.001
+step_compression drop=+0.000
+cd_val           drop=-0.003
+```
+
+This is now the main bottleneck:
+
+```text
+The condition vector contains useful signal in the small overfit test.
+But the full UNet/DDM barely changes when the conditions are shuffled.
+Therefore the next likely fix is not another target switch or Huber loss.
+The next likely fix is the conditioning path / UNet normalization.
+```
+
+The current strongest hypothesis is:
+
+```text
+BatchNorm in the UNet may suppress per-sample conditioning effects, especially when conditioning is injected as additive bias before another normalization layer.
+```
+
+The next architectural test should compare the current BatchNorm UNet with a GroupNorm/FiLM-style conditioning path. This is a cleaner next experiment than returning to epsilon prediction, adding Huber, or tuning random-noise scale again.
