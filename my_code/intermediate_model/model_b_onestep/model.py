@@ -129,18 +129,21 @@ CONDITION_PRESETS = {
 }
 CONDITION_PRESET = "full"
 CONDITION_INPUT_MODE = "current"
+# step_compression is always 5 (MULTI_STEP_COMPRESSIONS=[5] only), std=0 → zero information.
+# Set to False to drop it from the condition vector and reduce c_dim by 1.
+APPEND_STEP_COMPRESSION = True
 USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
-# Loss weights for the supervisor's DDPM setup. `DELTA_CLEAN_LOSS_WEIGHT` is kept
-# configurable, but the active next run disables it after lambda=0.2 understepped.
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.3
 # Prediction mode: "eps" = predict noise (original), "x0" = predict clean delta directly.
-# x0-prediction avoids amplitude collapse: the model always targets delta_norm in [0,1].
-# Ref: Ramesh et al. 2022 (DALL-E 2), Song et al. 2021 (DDIM x0 interpretation).
 PRED_MODE = "x0"
+# min-SNR-γ weighting for x0 loss (Hang et al. 2023). Clamps SNR per timestep to γ so
+# high-noise steps don't dominate and push the model toward predicting the mean of x0.
+# γ=5 is the recommended value from the paper.
+SNR_GAMMA = 5.0
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -149,7 +152,7 @@ CHAIN_CASE_SPECS = [
     {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
 
-DDM_TRAIN_EPOCHS = 800
+DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
@@ -263,8 +266,8 @@ def update_condition_dim() -> None:
     base_dim = len(ACTIVE_CONDITION_INDICES)
     if USE_PROGRESS_CONDITION:
         base_dim += 1
-    # +1 for the per-pair step_compression channel (normalized to [0, 1])
-    base_dim += 1
+    if APPEND_STEP_COMPRESSION:
+        base_dim += 1
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -933,9 +936,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 #compute losses
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
                 if PRED_MODE == "x0":
-                    delta_pred = model_out                         # direct x0 prediction
-                    loss_noise = base_loss(delta_pred, delta)      # MSE(x0_pred, clean_delta)
-                    loss_delta_clean = loss_noise                  # same loss; kept for logging consistency
+                    delta_pred = model_out
+                    # min-SNR-γ weighted MSE (Hang et al. 2023): clamp SNR(t) to γ so
+                    # high-noise timesteps don't push the model toward predicting the mean.
+                    alphas_cumprod_t = get_index_from_list(sampler.schedule_x.alphas_cumprod, t, delta.shape)
+                    snr_t = alphas_cumprod_t / (1.0 - alphas_cumprod_t + 1e-8)
+                    snr_weight = torch.clamp(snr_t, max=SNR_GAMMA)
+                    loss_noise = (snr_weight * (delta_pred - delta) ** 2).mean()
+                    loss_delta_clean = loss_noise
                     total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                 else:
                     noise_pred = model_out
