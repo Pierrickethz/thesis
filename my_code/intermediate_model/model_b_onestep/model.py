@@ -190,6 +190,14 @@ USE_INITIAL_CONDITIONS_ONLY = True
 # Filtering it out gives sharper outputs but loses sample diversity (one output per (z_curr, c)).
 DETERMINISTIC_SAMPLING = True
 
+# Informed prior (SDEdit warm-start): train a small MLP jointly with the UNet to produce
+# a rough delta estimate, then start the reverse chain from q(delta_rough, t=WARM_START_T-1)
+# instead of pure N(0,1). Directly addresses the uninformed prior problem (Check 8).
+USE_WARM_START = True
+WARM_START_T = 250       # reverse chain runs t=WARM_START_T-1 → t=0 (250 denoising steps)
+WARM_START_WEIGHT = 1.0  # weight of warm-start MLP MSE loss term (jointly trained with UNet)
+WARM_START_HIDDEN = 256
+
 # Step compression(s) used to generate (z_curr, z_next) pairs. Supervisor spec: 5-step only,
 # no multi-step augmentation. The constant step_compression condition is disabled because it
 # carries no information when every pair is exactly +5.
@@ -252,6 +260,7 @@ MODEL_A_AE_STATS_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
+WARM_START_STATE_PATH = None
 
 
 def _condition_names_for_preset(preset: str):
@@ -281,14 +290,16 @@ def build_variant_tag() -> str:
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
     closer_tag = f"closer{RAW_CLOSER_LOSS_WEIGHT:.2f}" if RAW_CLOSER_LOSS_WEIGHT > 0 else "nocloser"
-    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}"
+    ws_tag = f"_ws{WARM_START_T}" if USE_WARM_START else ""
+    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}{ws_tag}_{RUN_VARIANT_TAG}"
 
 
 def refresh_checkpoint_paths() -> None:
-    global DDM_STATE_PATH, DDM_STATS_PATH
+    global DDM_STATE_PATH, DDM_STATS_PATH, WARM_START_STATE_PATH
     variant = build_variant_tag()
     DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_unet_state_dict.pt"
     DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_stats.pt"
+    WARM_START_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_warmmlp_state_dict.pt"
 
 
 def set_condition_preset(preset: str) -> None:
@@ -757,7 +768,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int):
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=False)
 
 
-def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device, max_samples: int = 64, every_epoch: bool = True):
+def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device, max_samples: int = 64, every_epoch: bool = True, warm_mlp=None):
     """Run the actual diffusion sampling chain on a small val batch — mirrors inference, not one-step recon.
 
     Returns a dict of diagnostics. Returns NaNs (skipping work) when every_epoch=False.
@@ -802,7 +813,7 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
 
             noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
-            delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T, warm_mlp=warm_mlp)
             z_pred_next = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
 
@@ -1168,15 +1179,49 @@ def print_terminal_prior_robustness(audit):
     print("=== end terminal prior robustness ===\n")
 
 
+class WarmStartMLP(torch.nn.Module):
+    """Small MLP trained jointly with the UNet to produce a rough delta estimate.
+
+    At inference, its output is forward-diffused to t=WARM_START_T-1 and used as the
+    starting point for the reverse chain instead of pure N(0,1). This directly addresses
+    the uninformed prior problem identified in Check 8: the model CAN predict direction
+    when given a delta hint, but N(0,1) provides none.
+
+    Input:  [z_curr_flat (z_flat_dim), c (c_dim)]  →  delta_rough (z_flat_dim)
+    Target: normalized delta = (z_next - z_curr - delta_mean) / delta_scale (flattened)
+    """
+
+    def __init__(self, z_flat_dim: int, c_dim: int, hidden: int = 256):
+        super().__init__()
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(z_flat_dim + c_dim, hidden),
+            torch.nn.GELU(),
+            torch.nn.Linear(hidden, hidden),
+            torch.nn.GELU(),
+            torch.nn.Linear(hidden, z_flat_dim),
+        )
+
+    def forward(self, z_flat: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([z_flat, c], dim=-1))
+
+
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
+
+    # Create warm_mlp (needed for both loading and training paths)
+    _z_flat_dim = int(UNET_CFG["N_dim"] * UNET_CFG["latent_channels"])
+    _c_dim = int(UNET_CFG["c_dim"])
+    warm_mlp = WarmStartMLP(_z_flat_dim, _c_dim, WARM_START_HIDDEN).to(device) if USE_WARM_START else None
 
     #Load if existing checkpoint and set to True
     if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
         print(f"Loading Bezier Model B One-Step DDM checkpoint: {DDM_STATE_PATH}")
         unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
+        if warm_mlp is not None and WARM_START_STATE_PATH is not None and WARM_START_STATE_PATH.exists():
+            print(f"  Loading WarmStartMLP checkpoint: {WARM_START_STATE_PATH}")
+            warm_mlp.load_state_dict(torch.load(WARM_START_STATE_PATH, map_location=device))
         stats = torch.load(DDM_STATS_PATH, map_location=device)
-        return unet, stats.get("history", {"train_total": [], "val_total": []}), True
+        return unet, warm_mlp, stats.get("history", {"train_total": [], "val_total": []}), True
 
     print(
         f"Training Bezier Model B One-Step DDM from scratch (delta-prediction). "
@@ -1192,8 +1237,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}."
     )
 
-    #adam optimizer
-    opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
+    #adam optimizer — includes warm_mlp parameters when USE_WARM_START
+    _opt_params = list(unet.parameters()) + (list(warm_mlp.parameters()) if warm_mlp is not None else [])
+    opt = torch.optim.Adam(_opt_params, lr=DDM_LR)
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -1211,6 +1257,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_mag_ratio": [],
         "train_closer_frac": [],
         "train_clamp_frac": [],
+        "train_warmstart_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1219,6 +1266,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_mag_ratio": [],
         "val_closer_frac": [],
         "val_clamp_frac": [],
+        "val_warmstart_loss": [],
         "smpl_cos": [],
         "smpl_mag": [],
         "smpl_closer": [],
@@ -1231,9 +1279,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     def run_epoch(loader, training: bool):
         unet.train(training)
+        if warm_mlp is not None:
+            warm_mlp.train(training)
         bae_model.eval()
-        # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio, closer_frac, clamp_frac]
-        totals = np.zeros(8, dtype=np.float64)
+        # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio, closer_frac, clamp_frac, warmstart_loss]
+        totals = np.zeros(9, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1312,11 +1362,22 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
 
+                # Warm-start MLP loss: supervised MSE on rough delta prediction.
+                # Trains warm_mlp jointly with UNet; at inference, warm_mlp output is
+                # forward-diffused to t=WARM_START_T-1 as the informed chain starting point.
+                if USE_WARM_START and warm_mlp is not None:
+                    delta_rough = warm_mlp(z_curr.reshape(bs, -1), c).reshape_as(delta)
+                    loss_warmstart = F.mse_loss(delta_rough, delta)
+                    total = total + WARM_START_WEIGHT * loss_warmstart
+                else:
+                    loss_warmstart = torch.zeros(1, device=device)
+
                 #adjust weights and backprop
                 if training:
                     opt.zero_grad()
                     total.backward()
-                    torch.nn.utils.clip_grad_norm_(unet.parameters(), DDM_GRAD_CLIP)
+                    _clip_params = list(unet.parameters()) + (list(warm_mlp.parameters()) if warm_mlp is not None else [])
+                    torch.nn.utils.clip_grad_norm_(_clip_params, DDM_GRAD_CLIP)
                     opt.step()
 
                 with torch.no_grad():
@@ -1343,6 +1404,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         mag_ratio_val,
                         closer_frac_val,
                         clamp_frac_val,
+                        loss_warmstart.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -1356,12 +1418,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         val_vals = run_epoch(val_loader, training=False)
         history["epoch"].append(epoch)
         for key, value in zip(
-            ("train_total", "train_noise", "train_alpha", "train_delta_clean", "train_closer_loss", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
+            ("train_total", "train_noise", "train_alpha", "train_delta_clean", "train_closer_loss", "train_mag_ratio", "train_closer_frac", "train_clamp_frac", "train_warmstart_loss"),
             train_vals,
         ):
             history[key].append(float(value))
         for key, value in zip(
-            ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
+            ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac", "val_warmstart_loss"),
             val_vals,
         ):
             history[key].append(float(value))
@@ -1370,6 +1432,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device,
             max_samples=DDM_DIAG_SAMPLE_BATCH,
             every_epoch=epoch % DDM_DIAG_SAMPLE_EVERY == 0 or epoch == 1 or epoch == DDM_TRAIN_EPOCHS,
+            warm_mlp=warm_mlp,
         )
         for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
             history[key].append(float(smpl.get(key, float("nan"))))
@@ -1377,7 +1440,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
-            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}"
+            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, ws={val_vals[8]:.2e}"
         )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
@@ -1391,11 +1454,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b_onestep.csv", index=False)
     torch.save(unet.state_dict(), DDM_STATE_PATH)
+    if warm_mlp is not None and WARM_START_STATE_PATH is not None:
+        torch.save(warm_mlp.state_dict(), WARM_START_STATE_PATH)
+        print(f"  WarmStartMLP saved: {WARM_START_STATE_PATH}")
     torch.save({"history": history}, DDM_STATS_PATH)
-    return unet, history, False
+    return unet, warm_mlp, history, False
 
 
-def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str, seed: int = 42):
+def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str, seed: int = 42, warm_mlp=None):
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
@@ -1437,7 +1503,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
-            delta_norm, alpha_pred = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
+            delta_norm, alpha_pred = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T, warm_mlp=warm_mlp)
             z_next_active = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z[active_tensor_idx] = z_next_active
             alpha_pred_all[active_tensor_idx] = alpha_pred
@@ -1506,8 +1572,8 @@ def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> 
     }
 
 
-def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
-    gen_xy, gen_latents, gen_alpha = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED)
+def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device: str, plot_dir: Path, warm_mlp=None):
+    gen_xy, gen_latents, gen_alpha = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED, warm_mlp=warm_mlp)
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
     init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
     target_latents = encode_airfoils(bae_model, target_xy, device=device)
@@ -1611,6 +1677,7 @@ def evaluate_pair_indices(
     sampling_mode: str = "reverse_chain",
     terminal_ensemble_seeds=None,
     direct_predictor=None,
+    warm_mlp=None,
 ):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
@@ -1643,7 +1710,7 @@ def evaluate_pair_indices(
         if sampling_mode == "reverse_chain":
             noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
-            delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T, warm_mlp=warm_mlp)
         elif sampling_mode == "terminal_x0":
             if PRED_MODE != "x0":
                 raise ValueError("terminal_x0 sampling is only defined for PRED_MODE='x0'.")
@@ -1929,6 +1996,7 @@ def plot_case_step_debug(
     case_num: int,
     step_indices=(0, 5, 10, 15),
     filename: str | None = None,
+    warm_mlp=None,
 ):
     ensure_dir(plot_dir)
     filename = filename or f"case{int(case_num)}_step_debug.png"
@@ -1941,7 +2009,7 @@ def plot_case_step_debug(
             continue
         pair_idx = int(pair_indices[0])
         set_seed(SEED + int(case_num) + int(step_idx))
-        rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
+        rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx], warm_mlp=warm_mlp)
 
         curr_xy = renorm_airfoil(trajectory["pair_curr_airfoils_np"][pair_idx])
         target_xy = arrays["target_xy"][0]
@@ -2005,6 +2073,7 @@ def evaluate_one_step_transitions(
     device: str,
     csv_dir: Path,
     step_indices=(0, 5, 10, 15),
+    warm_mlp=None,
 ):
     ensure_dir(csv_dir)
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
@@ -2030,7 +2099,7 @@ def evaluate_one_step_transitions(
             continue
 
         set_seed(SEED + int(step_idx))
-        step_rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, pair_indices)
+        step_rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, pair_indices, warm_mlp=warm_mlp)
         rows.extend(step_rows)
         xy_mse_per = arrays["xy_mse_per"]
         xy_mae_per = arrays["xy_mae_per"]
@@ -2297,7 +2366,7 @@ def compute_phase_a_breakdown(rows) -> dict:
     return out
 
 
-def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 64, seed: int = 42):
+def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 64, seed: int = 42, warm_mlp=None):
     """Compare cosine sim of generated delta when conditions are TRUE vs SHUFFLED. <0.05 gap = conditions barely used."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
     if n_pairs == 0:
@@ -2338,7 +2407,7 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T, warm_mlp=warm_mlp)
             z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -2360,7 +2429,7 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
     }
 
 
-def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 32, seed: int = 42):
+def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 32, seed: int = 42, warm_mlp=None):
     """Shuffle one normalized condition channel at a time and measure cosine drop."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
     if n_pairs == 0:
@@ -2398,7 +2467,7 @@ def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T, warm_mlp=warm_mlp)
             z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -2665,6 +2734,7 @@ def export_case_step_metrics(
     csv_dir: Path,
     case_num: int,
     step_indices=(0, 5, 10, 15),
+    warm_mlp=None,
 ):
     ensure_dir(csv_dir)
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
@@ -2675,7 +2745,7 @@ def export_case_step_metrics(
         if len(pair_indices) == 0:
             continue
         set_seed(SEED + int(case_num) + int(step_idx))
-        step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, pair_indices[:1])
+        step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, pair_indices[:1], warm_mlp=warm_mlp)
         rows.extend(step_rows)
     csv_path = csv_dir / f"case{int(case_num)}_step_metrics.csv"
     pd.DataFrame(rows).to_csv(csv_path, index=False)
@@ -2723,23 +2793,41 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
     return resolved
 
 
-def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
+def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None, warm_mlp=None):
     """Wraps sampler.sample_airfoil to optionally drop the per-step noise injection.
 
     When DETERMINISTIC_SAMPLING is True we pass t_mask=0.0 to every sample_timestep call,
     which zeros out the `sqrt(posterior_variance) * noise_std * randn` term at every step
-    of the reverse chain. This filters out the cumulative mini-noise (30 random vectors
-    over T=30 steps) that becomes the model's noise floor at inference.
+    of the reverse chain. This filters out the cumulative mini-noise that becomes the
+    model's noise floor at inference.
+
+    When USE_WARM_START is True and warm_mlp is provided, the chain starts from a
+    forward-diffused rough estimate (SDEdit-style) instead of pure N(0,1). This addresses
+    the uninformed prior problem: the model can predict the correct delta direction when
+    given a hint (Check 8), but N(0,1) provides none.
     """
+    device = noise_x.device
+    bs = noise_x.shape[0]
+
+    # --- Informed prior (SDEdit warm-start) ---
+    if USE_WARM_START and warm_mlp is not None:
+        warm_mlp.eval()
+        with torch.no_grad():
+            z_flat = z_curr.reshape(bs, -1)
+            delta_rough = warm_mlp(z_flat, c).reshape(*z_curr.shape)
+        t_vec = torch.full((bs,), WARM_START_T - 1, device=device, dtype=torch.long)
+        noise_x, _ = sampler.schedule_x.forward_diffusion_sample(
+            delta_rough, t_vec, device=device, noise_std=sampler.noise_std_x
+        )
+        T = WARM_START_T
+
     if not DETERMINISTIC_SAMPLING:
         return sampler.sample_airfoil(model, noise_x, noise_alpha, c, z_curr, T=T, pred_mode=PRED_MODE)
 
     if T is None:
         T = sampler.T
-    device = noise_x.device
     x = noise_x.detach().clone().to(device)
     alpha = noise_alpha.detach().clone().to(device)
-    bs = x.shape[0]
     with torch.no_grad():
         for i in range(T - 1, -1, -1):
             t = torch.full((bs,), i, device=device, dtype=torch.long)
@@ -2812,6 +2900,7 @@ def plot_step_chain(
     forward_steps=None,
     reverse_steps=None,
     filename: str = "chainplot_training.png",
+    warm_mlp=None,
 ):
     """Latent debug chain: AE current | forward t=... | reverse t=... | AE generated | AE target.
 
@@ -2920,7 +3009,7 @@ def plot_step_chain(
                 real_start = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
                 real_alpha_start = sampler.noise_std_alpha * torch.randn((1, 1), device=device)
                 real_pred_norm, _ = _sample_reverse(
-                    unet, sampler, real_start, real_alpha_start, c, z_curr, T=sampler.T
+                    unet, sampler, real_start, real_alpha_start, c, z_curr, T=sampler.T, warm_mlp=warm_mlp
                 )
                 real_z_gen = predicted_delta_to_z_next(real_pred_norm, z_curr, delta_mean_t, delta_scale_t)
                 real_delta_pred_raw = real_z_gen - z_curr
@@ -3194,6 +3283,7 @@ def collect_selected_case_step_metrics(
     device: str,
     csv_dir: Path,
     selected_specs,
+    warm_mlp=None,
 ):
     ensure_dir(csv_dir)
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
@@ -3214,7 +3304,7 @@ def collect_selected_case_step_metrics(
                 continue
             pair_idx = int(pair_indices[0])
             set_seed(SEED + case_num + int(step_idx))
-            step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
+            step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx], warm_mlp=warm_mlp)
             if not step_rows:
                 continue
             row = dict(step_rows[0])
@@ -3440,8 +3530,8 @@ def main(prepared):
     unet = UNET(**UNET_CFG).to(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
 
-    #train DDM 
-    unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
+    #train DDM
+    unet, warm_mlp, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
     set_seed(SEED)
     fixed_t_audit = evaluate_fixed_t_denoising(
@@ -3469,7 +3559,7 @@ def main(prepared):
     set_seed(SEED)
 
     #evaluate ddm on test set
-    test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir, warm_mlp=warm_mlp)
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
@@ -3479,6 +3569,7 @@ def main(prepared):
         norm_stats=norm_stats,
         device=device,
         pair_indices=all_test_pair_indices,
+        warm_mlp=warm_mlp,
     )
 
     #metrics summary and diagnostics
@@ -3584,7 +3675,7 @@ def main(prepared):
         print("=== end terminal x0 ensemble ===\n")
 
     set_seed(SEED)
-    cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
+    cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64, warm_mlp=warm_mlp)
     save_json(cond_test, output_dir / "metrics" / "phase_a_condition_importance.json")
     if cond_test.get("available"):
         print(
@@ -3594,7 +3685,7 @@ def main(prepared):
         )
 
     set_seed(SEED)
-    per_cond_test = run_per_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=32)
+    per_cond_test = run_per_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=32, warm_mlp=warm_mlp)
     save_json(per_cond_test, output_dir / "metrics" / "phase_a_per_condition_importance.json")
     if per_cond_test.get("available"):
         print("per-condition importance (shuffle one condition; positive drop means used):")
@@ -3614,6 +3705,7 @@ def main(prepared):
         device=device,
         csv_dir=csv_dir,
         step_indices=(0, 5, 10, 15),
+        warm_mlp=warm_mlp,
     )
     set_seed(SEED)
     selected_chain_specs = resolve_chain_case_specs(test_traj)
@@ -3626,6 +3718,7 @@ def main(prepared):
         device=device,
         csv_dir=csv_dir,
         selected_specs=selected_chain_specs,
+        warm_mlp=warm_mlp,
     )
     selected_case_debug_plots = []
     for spec in selected_chain_specs:
@@ -3641,6 +3734,7 @@ def main(prepared):
             case_num=case_num,
             step_indices=spec["step_indices"],
             filename=f"case{case_num}_step_debug.png",
+            warm_mlp=warm_mlp,
         )
         selected_case_debug_plots.append(
             {
@@ -3674,6 +3768,7 @@ def main(prepared):
             forward_steps=(0, sampler.T // 4, sampler.T // 2, sampler.T - 1),
             reverse_steps=(sampler.T - 1, sampler.T // 2, sampler.T // 4),
             filename="chainplot_training.png",
+            warm_mlp=warm_mlp,
         )
         set_seed(SEED)
         chain_plot_inference_path = plot_step_chain_inference(
