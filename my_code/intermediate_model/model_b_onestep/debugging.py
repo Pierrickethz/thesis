@@ -29,6 +29,7 @@ Dhariwal & Nichol 2021 (ADM)     — GroupNorm + FiLM statt BN in Diffusion UNet
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -871,6 +872,72 @@ def _make_synthetic(device, n=1024):
     return z_curr, z_next, c, delta_mean, delta_scale
 
 
+def build_real_debug_prepared(device):
+    """
+    Build the real latent train split used by model_b_onestep, without training the DDM.
+
+    Returns the small dict shape expected by run_all_checks(prepared=...):
+      prepared["train"]["z_curr"], ["z_next"], ["c_input"]
+    """
+    import pipeline
+
+    M.LOADING_AE = True
+    prepared_raw = pipeline.prepare_data_b(step=M.STEP_COMPRESSION)
+
+    train_traj = prepared_raw["train_trajectory"]
+    val_traj = prepared_raw["val_trajectory"]
+    test_traj = prepared_raw["test_trajectory"]
+
+    n_train = max(1, int(len(train_traj["pair_curr_airfoils_np"]) * float(M.TRAIN_FRACTION) / 100.0))
+    for key in list(train_traj.keys()):
+        if (
+            key.startswith("pair_")
+            and hasattr(train_traj[key], "__len__")
+            and len(train_traj[key]) == len(train_traj["pair_curr_airfoils_np"])
+        ):
+            train_traj[key] = train_traj[key][:n_train]
+
+    bae_model = M.build_ae(device)
+    bae_model, _, _ = M.train_or_load_ae(
+        bae_model,
+        np.asarray(prepared_raw["airfoils_train_np"], dtype=np.float32),
+        np.asarray(prepared_raw["airfoils_val_np"], dtype=np.float32),
+        device=device,
+    )
+
+    train_split = M.build_latent_split(bae_model, train_traj, device, filter_small_steps=True)
+    max_slice = int(
+        max(
+            np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
+            np.max(val_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
+            np.max(test_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
+        )
+    )
+
+    condition_mean, condition_std = M.compute_condition_normalization(
+        train_split["c_curr"],
+        train_split["c_next"],
+    )
+    M.set_condition_norm_stats(condition_mean, condition_std)
+    c_input = M.build_condition_inputs(
+        train_split["c_curr"],
+        train_split["c_next"],
+        train_split["slice_curr"],
+        train_split["slice_next"],
+        max_slice,
+        step_compressions_np=train_split.get("step_compressions"),
+    )
+    train_split = dict(train_split)
+    train_split["c_input"] = c_input
+
+    print(
+        "\n  Echte Model-B Daten vorbereitet: "
+        f"pairs={len(train_split['z_curr'])}, z={train_split['z_curr'].shape[1:]}, "
+        f"c_dim={train_split['c_input'].shape[1]}, condition_preset={M.CONDITION_PRESET}"
+    )
+    return {"train": train_split}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Hauptfunktion
 # ─────────────────────────────────────────────────────────────────────────────
@@ -941,4 +1008,12 @@ def run_all_checks(prepared=None, unet=None) -> dict:
 
 
 if __name__ == "__main__":
-    run_all_checks()
+    parser = argparse.ArgumentParser(description="Run model_b_onestep diagnostics.")
+    parser.add_argument(
+        "--real",
+        action="store_true",
+        help="Build the real Model-B latent train split instead of using synthetic data.",
+    )
+    args = parser.parse_args()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    run_all_checks(prepared=build_real_debug_prepared(dev) if args.real else None)
