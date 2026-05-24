@@ -17,7 +17,9 @@ Checks
 4  Conditioning overfit test — gleiche z_curr, verschiedene c → Output muss sich ändern
 5  Forward→reverse round-trip — erholt der chain das delta überhaupt?
 6  DDPM formula + norm probe — Formel-Korrektheit; aktuelle Norm/Conditioning-Architektur
-7  Fixed-t trained audit      — kann ein geladener DDM am terminalen Noise-Start Richtung finden?
+7  Terminal x0 one-shot      — realer Prior ohne iterative Reverse-Kette
+8  Paired terminal audit     — q(true,t=999) vs reiner Prior bei gleichem Noise
+9  Terminal x0 ensemble      — stabilisiert Mehrfach-Prior-Mittelung die Ausgabe?
 
 Quellen
 -------
@@ -1112,6 +1114,16 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             max_samples=len(test_split["z_curr"]),
         )
         M.print_fixed_t_denoising_audit(results["fixed_t_trained_ddm"])
+        results["terminal_prior_robustness"] = M.evaluate_terminal_prior_robustness(
+            unet=unet,
+            sampler=sampler,
+            loader=test_loader,
+            norm_stats=prepared["norm_stats"],
+            device=device,
+            seeds=tuple(M.SEED + i for i in range(5)),
+            max_samples=len(test_split["z_curr"]),
+        )
+        M.print_terminal_prior_robustness(results["terminal_prior_robustness"])
         if M.PRED_MODE == "x0" and "bae_model" in prepared and "test_trajectory" in prepared:
             M.set_seed(M.SEED)
             pair_indices = np.arange(len(prepared["test_trajectory"]["pair_curr_airfoils_np"]), dtype=np.int64)
@@ -1150,6 +1162,43 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             _info(
                 "close_raw nutzt das echte Daten-Airfoil; close_ae entfernt den AE-Rekonstruktionsboden; "
                 "close_z misst den Latentraum wie der Fixed-t-Audit."
+            )
+            ensemble_rows, _ = M.evaluate_pair_indices(
+                bae_model=prepared["bae_model"],
+                unet=unet,
+                sampler=sampler,
+                trajectory=prepared["test_trajectory"],
+                norm_stats=prepared["norm_stats"],
+                device=device,
+                pair_indices=pair_indices,
+                sampling_mode="terminal_x0_ensemble",
+                terminal_ensemble_seeds=tuple(M.SEED + i for i in range(5)),
+            )
+            results["terminal_x0_ensemble"] = {
+                "summary": M.summarize_one_step_metrics(ensemble_rows, total_requested_pairs=len(pair_indices)),
+                "phase_breakdown": M.compute_phase_a_breakdown(ensemble_rows),
+            }
+            _hdr("8 · Terminal x0 Ensemble From 5 Random Priors")
+            _info("Mittelwert von fünf terminalen UNet-x0-Calls; keine iterative Reverse-Kette.")
+            phases = results["terminal_x0_ensemble"]["phase_breakdown"].get("by_slice_bucket", {})
+            print(
+                f"\n  {'phase':>8}  {'n':>4}  {'cos':>7}  {'mag_med':>8}  "
+                f"{'mag_filt':>8}  {'close_raw':>9}  {'close_ae':>8}  {'close_z':>8}  "
+                f"{'xy_rmse':>8}  {'thick_over':>10}"
+            )
+            print(f"  {'-' * 105}")
+            for bucket, metrics in phases.items():
+                if metrics.get("n", 0):
+                    print(
+                        f"  {bucket:>8}  {metrics['n']:>4}  {metrics['cos_mean']:>+7.3f}  "
+                        f"{metrics['mag_ratio_raw_median']:>8.2f}  {metrics['mag_ratio_raw_filtered_mean']:>8.2f}  "
+                        f"{metrics['closer_raw_xy_frac']:>9.2f}  {metrics['closer_ae_xy_frac']:>8.2f}  "
+                        f"{metrics['closer_latent_frac']:>8.2f}  {metrics['xy_rmse']:>8.4f}  "
+                        f"{metrics['thick_overshoot_mean']:>+10.4f}"
+                    )
+            _info(
+                "Nur eine deutliche Verbesserung von close_z und close_ae/raw wuerde "
+                "Ensemble-Inferenz als naechsten Hebel rechtfertigen."
             )
 
     _hdr("FERTIG — alle Checks abgeschlossen")

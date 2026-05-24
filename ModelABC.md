@@ -7510,3 +7510,76 @@ Decision pending this corrected table:
 - Only if terminal_x0 improves all three measures should it replace the
   reverse-chain inference path.
 ```
+
+### 21.24 Three-Space Result: The Failure Is Already in Latent Space
+
+The corrected complete-test output resolves the AE question. For the trained
+`cashen_progress` / FiLM / `x0` checkpoint, teacher-forced terminal denoising
+still looks usable:
+
+| audit input | t | cosine | condition uplift | mag_filt | closer_z |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `q(true_delta, t)` | `999` | `0.499` | `+0.092` | `0.39` | `0.756` |
+
+However, the deployable terminal one-shot call from a random prior gives:
+
+| phase | cosine | mag_filt | closer_raw | closer_ae | closer_z |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `0-25%` | `0.272` | `0.72` | `0.05` | `0.06` | `0.42` |
+| `25-50%` | `0.268` | `1.06` | `0.03` | `0.04` | `0.36` |
+| `50-75%` | `0.215` | `1.51` | `0.01` | `0.02` | `0.23` |
+| `75-100%` | `0.200` | `3.68` | `0.01` | `0.02` | `0.20` |
+
+`closer_ae` is nearly identical to `closer_raw`, while `closer_z` is already
+low and worsens along the trajectory. Thus the AE reconstruction floor is not
+the primary blocker for this checkpoint: the predicted transition is already
+unreliable before decoding. The full reverse chain is also not the only
+problem; terminal one-shot inference does not retain the teacher-forced
+terminal advantage.
+
+There is now one sharply defined discrepancy to test. At `t=999`,
+`alpha_bar = 4.0358e-05`, so `q(true_delta, 999)` differs from a pure random
+prior by only a tiny residual target component. Yet its latent closer score is
+far higher. This can mean either:
+
+```text
+1. terminal leakage:
+   the UNet exploits the tiny residual target signal present only in
+   q(true_delta, t=999); fixed-t metrics are optimistic for inference.
+
+2. terminal seed instability:
+   pure-prior x0 predictions vary strongly with random noise; averaging
+   several terminal predictions may recover a stable conditional estimate.
+```
+
+The pipeline and `debugging.py --real --load-ddm` now run a paired terminal
+robustness audit. For the same five terminal noise draws it compares:
+
+```text
+pure_prior        = deployable random-prior x0 prediction
+q_true_delta      = same noise plus forward-diffused true-delta residual
+q_minus_pure      = advantage supplied by that otherwise unavailable residual
+pure_ensemble     = mean x0 prediction over five pure-prior draws
+```
+
+The paired table reports `cos`, `closer_z`, and output RMSE for both inputs.
+The ensemble is additionally decoded and reported using `closer_raw`,
+`closer_ae`, and `closer_z`.
+
+Decision rule for the next change:
+
+```text
+- Large q_minus_pure improvement with a tiny paired input perturbation:
+  stop trusting fixed-t success; train for a true terminal prior or replace
+  the diffusion chain with a conditional direct-delta predictor.
+
+- Large pure-prior seed spread, and ensemble improvement in closer_z:
+  evaluate terminal ensemble inference as a stabilization strategy.
+
+- Ensemble improves latent closer but not AE/raw closer:
+  then address decoded geometry or an AE-space geometric objective.
+
+- Do not add a closer loss yet:
+  the previous closer-loss run improved closer by collapsing magnitude toward
+  a near-no-op (`mag` about `0.11`), not by learning the correct transition.
+```

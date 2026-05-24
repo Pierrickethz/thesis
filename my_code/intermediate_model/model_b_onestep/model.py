@@ -1001,6 +1001,173 @@ def print_fixed_t_denoising_audit(audit):
     print("=== end fixed-t audit ===\n")
 
 
+def _score_terminal_latent_prediction(pred_norm, z_curr, z_next, delta_mean, delta_scale):
+    true_delta_raw = z_next - z_curr
+    true_delta_norm = normalize_delta(true_delta_raw, delta_mean, delta_scale)
+    z_pred = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
+    pred_raw = (z_pred - z_curr).flatten(1)
+    true_raw = true_delta_raw.flatten(1)
+    pred_l2 = torch.linalg.vector_norm(pred_raw, dim=1)
+    true_l2 = torch.linalg.vector_norm(true_raw, dim=1)
+    ratio = pred_l2 / torch.clamp(true_l2, min=1e-8)
+    non_tiny = true_l2 >= torch.quantile(true_l2, 0.10)
+    d_pred = torch.sum((z_pred - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
+    d_curr = torch.sum((z_curr - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
+    return {
+        "mse_normalized_delta": float(torch.mean((pred_norm - true_delta_norm) ** 2).item()),
+        "cos_mean": float(F.cosine_similarity(pred_raw, true_raw, dim=1, eps=1e-8).mean().item()),
+        "mag_ratio_median": float(torch.median(ratio).item()),
+        "mag_ratio_filtered_mean": float(ratio[non_tiny].mean().item()),
+        "closer_latent_frac": float((d_pred < d_curr).float().mean().item()),
+        "clamp_frac": float(((pred_norm < 0.0) | (pred_norm > 1.0)).float().mean().item()),
+    }
+
+
+def evaluate_terminal_prior_robustness(unet, sampler, loader, norm_stats, device: str, seeds=None, max_samples: int | None = None):
+    """Compare terminal q(true delta) to a deployable pure prior with paired noise.
+
+    At a near-zero terminal SNR these inputs should be nearly exchangeable.
+    A large paired result gap indicates that teacher-forced terminal metrics
+    are exploiting residual target signal; large seed spread indicates noisy
+    terminal predictions that may benefit from ensemble averaging.
+    """
+    if PRED_MODE != "x0":
+        return {"available": False, "reason": "terminal prior audit requires PRED_MODE='x0'."}
+    seeds = tuple(int(s) for s in (seeds if seeds is not None else (SEED, SEED + 1, SEED + 2, SEED + 3, SEED + 4)))
+    delta_mean = torch.from_numpy(np.asarray(norm_stats["delta_mean"], dtype=np.float32)).to(device)
+    delta_scale = torch.from_numpy(np.asarray(norm_stats["delta_scale"], dtype=np.float32)).to(device)
+    alpha_mean = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+    terminal_t = sampler.T - 1
+    alpha_bar_x = float(sampler.schedule_x.alphas_cumprod[terminal_t].item())
+    alpha_bar_a = float(sampler.schedule_AoA.alphas_cumprod[terminal_t].item())
+    sqrt_ab_x = float(np.sqrt(alpha_bar_x))
+    sqrt_om_x = float(np.sqrt(max(1.0 - alpha_bar_x, 0.0)))
+    sqrt_ab_a = float(np.sqrt(alpha_bar_a))
+    sqrt_om_a = float(np.sqrt(max(1.0 - alpha_bar_a, 0.0)))
+    was_training = bool(unet.training)
+    unet.eval()
+    draw_rows = []
+    pure_predictions = []
+    reference_z_curr = reference_z_next = None
+
+    with torch.no_grad():
+        for seed in seeds:
+            set_seed(seed)
+            pure_chunks, q_chunks, z_curr_chunks, z_next_chunks = [], [], [], []
+            input_rmse_chunks, output_rmse_chunks = [], []
+            n_done = 0
+            for z_curr, z_next, _, _, c_input, _, alpha_next in loader:
+                if max_samples is not None and n_done >= max_samples:
+                    break
+                take = int(z_curr.shape[0])
+                if max_samples is not None:
+                    take = min(take, max_samples - n_done)
+                z_curr = z_curr[:take].to(device).float()
+                z_next = z_next[:take].to(device).float()
+                c = c_input[:take].to(device).float()
+                alpha_next = alpha_next[:take].to(device).float()
+                delta_norm = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
+                alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
+                terminal = torch.full((take,), terminal_t, device=device, dtype=torch.long)
+                pure_delta = sampler.noise_std_x * torch.randn_like(delta_norm)
+                pure_alpha = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
+                q_delta = sqrt_ab_x * delta_norm + sqrt_om_x * pure_delta
+                q_alpha = sqrt_ab_a * alpha_next_norm + sqrt_om_a * pure_alpha
+                pure_pred, _ = unet.infer(pure_delta, pure_alpha, c, z_curr, terminal)
+                q_pred, _ = unet.infer(q_delta, q_alpha, c, z_curr, terminal)
+                pure_chunks.append(pure_pred.cpu())
+                q_chunks.append(q_pred.cpu())
+                z_curr_chunks.append(z_curr.cpu())
+                z_next_chunks.append(z_next.cpu())
+                input_rmse_chunks.append(torch.mean((q_delta - pure_delta) ** 2).sqrt().cpu())
+                output_rmse_chunks.append(torch.mean((q_pred - pure_pred) ** 2).sqrt().cpu())
+                n_done += take
+
+            z_curr_all = torch.cat(z_curr_chunks).to(device)
+            z_next_all = torch.cat(z_next_chunks).to(device)
+            pure_all = torch.cat(pure_chunks).to(device)
+            q_all = torch.cat(q_chunks).to(device)
+            pure_score = _score_terminal_latent_prediction(pure_all, z_curr_all, z_next_all, delta_mean, delta_scale)
+            q_score = _score_terminal_latent_prediction(q_all, z_curr_all, z_next_all, delta_mean, delta_scale)
+            draw_rows.append(
+                {
+                    "seed": int(seed),
+                    "n": int(n_done),
+                    "input_rmse_q_minus_pure": float(torch.stack(input_rmse_chunks).mean().item()),
+                    "output_rmse_q_minus_pure": float(torch.stack(output_rmse_chunks).mean().item()),
+                    "pure_prior": pure_score,
+                    "q_true_delta": q_score,
+                    "q_minus_pure_cos": q_score["cos_mean"] - pure_score["cos_mean"],
+                    "q_minus_pure_closer_latent": q_score["closer_latent_frac"] - pure_score["closer_latent_frac"],
+                }
+            )
+            pure_predictions.append(torch.cat(pure_chunks))
+            if reference_z_curr is None:
+                reference_z_curr = torch.cat(z_curr_chunks)
+                reference_z_next = torch.cat(z_next_chunks)
+
+    ensemble_pred = torch.stack(pure_predictions).mean(dim=0).to(device)
+    ensemble_score = _score_terminal_latent_prediction(
+        ensemble_pred, reference_z_curr.to(device), reference_z_next.to(device), delta_mean, delta_scale
+    )
+
+    def summarize(source):
+        out = {}
+        for key in ("cos_mean", "mag_ratio_filtered_mean", "closer_latent_frac", "mse_normalized_delta"):
+            values = np.asarray([row[source][key] for row in draw_rows], dtype=np.float64)
+            out[f"{key}_mean"] = float(values.mean())
+            out[f"{key}_std"] = float(values.std())
+        return out
+
+    unet.train(was_training)
+    return {
+        "available": True,
+        "definition": (
+            "Paired terminal one-call x0 audit in latent space. pure_prior is deployable inference; "
+            "q_true_delta uses the same noise plus the residual forward-diffused target signal."
+        ),
+        "terminal_t": int(terminal_t),
+        "terminal_snr": float(alpha_bar_x / max(1.0 - alpha_bar_x, 1e-12)),
+        "seeds": list(seeds),
+        "n_draws": int(len(seeds)),
+        "rows": draw_rows,
+        "pure_prior_summary": summarize("pure_prior"),
+        "q_true_delta_summary": summarize("q_true_delta"),
+        "pure_prior_ensemble": ensemble_score,
+    }
+
+
+def print_terminal_prior_robustness(audit):
+    if not audit.get("available"):
+        return
+    print("\n=== Terminal prior robustness audit (paired noise, latent z space) ===")
+    print("   seed   pure_cos  pure_close_z      q_cos  q_close_z   d_cos  d_close_z  output_rmse")
+    for row in audit["rows"]:
+        pure = row["pure_prior"]
+        q_true = row["q_true_delta"]
+        print(
+            f"  {row['seed']:>5}  {pure['cos_mean']:>9.3f}  {pure['closer_latent_frac']:>12.3f}  "
+            f"{q_true['cos_mean']:>9.3f}  {q_true['closer_latent_frac']:>9.3f}  "
+            f"{row['q_minus_pure_cos']:>+7.3f}  {row['q_minus_pure_closer_latent']:>+9.3f}  "
+            f"{row['output_rmse_q_minus_pure']:>11.3e}"
+        )
+    pure = audit["pure_prior_summary"]
+    q_true = audit["q_true_delta_summary"]
+    ensemble = audit["pure_prior_ensemble"]
+    print(
+        f"  mean   {pure['cos_mean_mean']:.3f}+/-{pure['cos_mean_std']:.3f}  "
+        f"{pure['closer_latent_frac_mean']:.3f}+/-{pure['closer_latent_frac_std']:.3f}  "
+        f"{q_true['cos_mean_mean']:.3f}+/-{q_true['cos_mean_std']:.3f}  "
+        f"{q_true['closer_latent_frac_mean']:.3f}+/-{q_true['closer_latent_frac_std']:.3f}"
+    )
+    print(
+        f"  ensemble pure prior ({audit['n_draws']} draws): cos={ensemble['cos_mean']:.3f}  "
+        f"mag_filt={ensemble['mag_ratio_filtered_mean']:.2f}  closer_z={ensemble['closer_latent_frac']:.3f}"
+    )
+    print("=== end terminal prior robustness ===\n")
+
+
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
 
@@ -1433,7 +1600,17 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     return metrics
 
 
-def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices, sampling_mode: str = "reverse_chain"):
+def evaluate_pair_indices(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_indices,
+    sampling_mode: str = "reverse_chain",
+    terminal_ensemble_seeds=None,
+):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
         return [], {}
@@ -1462,18 +1639,46 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     with torch.no_grad():
         z_curr = torch.from_numpy(z_curr_np).to(device).float()
         c = torch.from_numpy(c_np).to(device).float()
-        noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
-        alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
         if sampling_mode == "reverse_chain":
+            noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
+            alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
             delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
         elif sampling_mode == "terminal_x0":
             if PRED_MODE != "x0":
                 raise ValueError("terminal_x0 sampling is only defined for PRED_MODE='x0'.")
+            noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
+            alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
             delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
             # AoA remains epsilon-parameterized and requires a reverse chain;
             # this diagnostic intentionally evaluates the one-shot geometry only.
             alpha_pred_norm = torch.full_like(alpha_noise, float("nan"))
+        elif sampling_mode == "terminal_x0_ensemble":
+            if PRED_MODE != "x0":
+                raise ValueError("terminal_x0_ensemble sampling is only defined for PRED_MODE='x0'.")
+            seeds = tuple(
+                int(seed)
+                for seed in (
+                    terminal_ensemble_seeds
+                    if terminal_ensemble_seeds is not None
+                    else (SEED, SEED + 1, SEED + 2, SEED + 3, SEED + 4)
+                )
+            )
+            terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
+            pred_draws = []
+            for seed in seeds:
+                draw_generator = torch.Generator(device=device)
+                draw_generator.manual_seed(seed)
+                noise_delta = _build_initial_noise(
+                    sampler, z_curr, delta_mean, delta_scale, device, generator=draw_generator
+                )
+                alpha_noise = sampler.noise_std_alpha * torch.randn(
+                    (len(pair_indices), 1), device=device, generator=draw_generator
+                )
+                pred_draw, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
+                pred_draws.append(pred_draw)
+            delta_norm = torch.stack(pred_draws, dim=0).mean(dim=0)
+            alpha_pred_norm = torch.full((len(pair_indices), 1), float("nan"), device=device)
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
         z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
@@ -3242,6 +3447,18 @@ def main(prepared):
     save_json(fixed_t_audit, output_dir / "metrics" / "fixed_t_denoising_audit.json")
     print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
+    terminal_prior_audit = evaluate_terminal_prior_robustness(
+        unet=unet,
+        sampler=sampler,
+        loader=test_loader,
+        norm_stats=norm_stats,
+        device=device,
+        seeds=tuple(SEED + i for i in range(5)),
+        max_samples=len(test_split["z_curr"]),
+    )
+    save_json(terminal_prior_audit, output_dir / "metrics" / "terminal_prior_robustness_audit.json")
+    print_terminal_prior_robustness(terminal_prior_audit)
+    set_seed(SEED)
 
     #evaluate ddm on test set
     test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
@@ -3289,6 +3506,8 @@ def main(prepared):
 
     terminal_x0_summary = {"available": False, "reason": "PRED_MODE is not x0"}
     terminal_x0_breakdown = {}
+    terminal_x0_ensemble_summary = {"available": False, "reason": "PRED_MODE is not x0"}
+    terminal_x0_ensemble_breakdown = {}
     if PRED_MODE == "x0":
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
@@ -3322,6 +3541,39 @@ def main(prepared):
                         f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}"
                     )
         print("=== end terminal x0 one-shot ===\n")
+
+        terminal_x0_ensemble_rows, _ = evaluate_pair_indices(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            sampling_mode="terminal_x0_ensemble",
+            terminal_ensemble_seeds=tuple(SEED + i for i in range(5)),
+        )
+        terminal_x0_ensemble_summary = summarize_one_step_metrics(
+            terminal_x0_ensemble_rows, total_requested_pairs=len(all_test_pair_indices)
+        )
+        terminal_x0_ensemble_summary["available"] = True
+        terminal_x0_ensemble_breakdown = compute_phase_a_breakdown(terminal_x0_ensemble_rows)
+        pd.DataFrame(terminal_x0_ensemble_rows).to_csv(csv_dir / "terminal_x0_ensemble_all_pair_metrics.csv", index=False)
+        save_json(terminal_x0_ensemble_summary, output_dir / "metrics" / "terminal_x0_ensemble_metrics_summary.json")
+        save_json(terminal_x0_ensemble_breakdown, output_dir / "metrics" / "terminal_x0_ensemble_phase_breakdown.json")
+        print("\n=== Terminal x0 ensemble diagnostic (mean of 5 random priors; no reverse chain) ===")
+        if "by_slice_bucket" in terminal_x0_ensemble_breakdown:
+            print("by trajectory phase:")
+            for bucket, m in terminal_x0_ensemble_breakdown["by_slice_bucket"].items():
+                if m.get("n", 0):
+                    print(
+                        f"  {bucket:>8}  n={m['n']:>4}  cos={m['cos_mean']:+.3f}  "
+                        f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
+                        f"closer_raw={m['closer_raw_xy_frac']:.2f}  closer_ae={m['closer_ae_xy_frac']:.2f}  "
+                        f"closer_z={m['closer_latent_frac']:.2f}  "
+                        f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}"
+                    )
+        print("=== end terminal x0 ensemble ===\n")
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -3498,6 +3750,9 @@ def main(prepared):
             "terminal_x0_metrics_summary": terminal_x0_summary,
             "terminal_x0_phase_breakdown": terminal_x0_breakdown,
             "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
+            "terminal_x0_ensemble_metrics_summary": terminal_x0_ensemble_summary,
+            "terminal_x0_ensemble_phase_breakdown": terminal_x0_ensemble_breakdown,
+            "terminal_x0_ensemble_all_pair_metrics_csv": "csv/terminal_x0_ensemble_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],
@@ -3516,6 +3771,7 @@ def main(prepared):
             ),
             "condition_signal_audit": condition_signal_audit,
             "fixed_t_denoising_audit": fixed_t_audit,
+            "terminal_prior_robustness_audit": terminal_prior_audit,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
             "phase_a_per_condition_importance": per_cond_test,
