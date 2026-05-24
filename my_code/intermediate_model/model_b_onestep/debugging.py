@@ -360,23 +360,34 @@ def check_eps_vs_x0(z_curr, z_next, c, delta_mean, delta_scale,
     print(f"  {'ε + x0-aux (λ=1.0)':<28}  {r_eps_x0['mag_median']:>10.4f}  {r_eps_x0['mag_filtered_mean']:>10.4f}  {r_eps_x0['mag_mean_all']:>10.1f}  {r_eps_x0['cos_sim']:>10.4f}")
     print()
 
-    best_name, best = max(
-        [("ε-prediction", r_eps), ("x0-prediction", r_x0), ("ε+x0-aux", r_eps_x0)],
-        key=lambda kv: kv[1]["mag_ratio"])
-    _info(f"Bestes robustes mag_ratio: {best_name} ({best['mag_ratio']:.4f})")
+    candidates = [("ε-prediction", r_eps), ("x0-prediction", r_x0), ("ε+x0-aux", r_eps_x0)]
+
+    def _objective_score(metrics):
+        mag = max(float(metrics["mag_ratio"]), 1e-8)
+        mag_error = abs(np.log(mag))  # symmetric: 0.5x and 2x are equally bad.
+        cos_bonus = float(metrics["cos_sim"])
+        return cos_bonus - mag_error
+
+    best_name, best = max(candidates, key=lambda kv: _objective_score(kv[1]))
+    _info(
+        f"Bestes Sprint-Setup nach cosine + |log(mag)|: {best_name} "
+        f"(mag_filt={best['mag_ratio']:.4f}, cos={best['cos_sim']:.4f})"
+    )
 
     if best_name != "ε-prediction":
-        _bad(f"Aktuelles ε-only Setup ist NICHT das beste. Wechsle zu {best_name} "
-             f"(DELTA_CLEAN_LOSS_WEIGHT=1.0 für ε+x0-aux).")
+        _bad(
+            f"Aktuelles ε-only Setup ist NICHT das beste. Teste {best_name}; "
+            f"overshootende mag_filt-Werte >> 1 sind schlecht, nicht gut."
+        )
     else:
         _ok("ε-only ist konkurrenzfähig auf dieser Datengröße.")
 
-    if r_x0["mag_ratio"] > r_eps["mag_ratio"] + 0.05:
+    if _objective_score(r_x0) > _objective_score(r_eps) + 0.05:
         _bad(
             f"x0-prediction ist klar besser. Ursache: bei noise_std_x={sampler.noise_std_x:.2f} "
             f"dominiert der ε-loss durch Noise-Varianz statt Signal "
             f"(Karras et al. 2022 §B, Lin et al. 2023 §3.1). "
-            f"Fix: DELTA_CLEAN_LOSS_WEIGHT=1.0 in model.py setzen."
+            f"Fix: PRED_MODE='x0' beibehalten; nicht zu ε oder ε+x0-aux zurück."
         )
 
     return {"eps": r_eps, "x0": r_x0, "eps_x0": r_eps_x0}
