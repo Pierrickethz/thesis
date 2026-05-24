@@ -1349,10 +1349,15 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     true_delta_raw_l2_per = np.sqrt(np.sum(true_delta_raw**2, axis=tuple(range(1, true_delta_raw.ndim))))
     pred_delta_raw_l2_per = np.sqrt(np.sum(pred_delta_raw**2, axis=tuple(range(1, pred_delta_raw.ndim))))
     delta_raw_l2_ratio_per = pred_delta_raw_l2_per / np.maximum(true_delta_raw_l2_per, 1e-12)
-    true_flat = true_delta_norm.reshape(len(pair_indices), -1)
-    pred_flat = pred_delta_norm.reshape(len(pair_indices), -1)
-    delta_cosine_per = np.sum(true_flat * pred_flat, axis=1) / (
-        np.maximum(np.linalg.norm(true_flat, axis=1) * np.linalg.norm(pred_flat, axis=1), 1e-12)
+    true_flat_norm = true_delta_norm.reshape(len(pair_indices), -1)
+    pred_flat_norm = pred_delta_norm.reshape(len(pair_indices), -1)
+    delta_cosine_norm_per = np.sum(true_flat_norm * pred_flat_norm, axis=1) / (
+        np.maximum(np.linalg.norm(true_flat_norm, axis=1) * np.linalg.norm(pred_flat_norm, axis=1), 1e-12)
+    )
+    true_flat_raw = true_delta_raw.reshape(len(pair_indices), -1)
+    pred_flat_raw = pred_delta_raw.reshape(len(pair_indices), -1)
+    delta_cosine_raw_per = np.sum(true_flat_raw * pred_flat_raw, axis=1) / (
+        np.maximum(np.linalg.norm(true_flat_raw, axis=1) * np.linalg.norm(pred_flat_raw, axis=1), 1e-12)
     )
     aoa_err_per = (alpha_pred - alpha_true).reshape(-1)
 
@@ -1391,7 +1396,9 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "true_delta_raw_l2": float(true_delta_raw_l2_per[local_i]),
                 "pred_delta_raw_l2": float(pred_delta_raw_l2_per[local_i]),
                 "delta_raw_l2_ratio": float(delta_raw_l2_ratio_per[local_i]),
-                "delta_cosine": float(delta_cosine_per[local_i]),
+                "delta_cosine": float(delta_cosine_raw_per[local_i]),
+                "delta_cosine_raw": float(delta_cosine_raw_per[local_i]),
+                "delta_cosine_norm": float(delta_cosine_norm_per[local_i]),
                 "aoa_error": float(aoa_err_per[local_i]),
                 "aoa_abs_error": float(abs(aoa_err_per[local_i])),
                 "aoa_true": float(alpha_true[local_i, 0]),
@@ -1463,7 +1470,9 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         "delta_norm_mse_per": delta_norm_mse_per,
         "delta_norm_l2_ratio_per": delta_norm_l2_ratio_per,
         "delta_raw_l2_ratio_per": delta_raw_l2_ratio_per,
-        "delta_cosine_per": delta_cosine_per,
+        "delta_cosine_per": delta_cosine_raw_per,
+        "delta_cosine_raw_per": delta_cosine_raw_per,
+        "delta_cosine_norm_per": delta_cosine_norm_per,
         "aoa_err_per": aoa_err_per,
         "geometry_summary": geometry_pair_metrics,
     }
