@@ -137,17 +137,13 @@ CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
-DELTA_CLEAN_LOSS_WEIGHT = 0.3
+DELTA_CLEAN_LOSS_WEIGHT = 0.0  # unused in x0 mode; kept at 0 to avoid misleading summaries
 # Prediction mode: "eps" = predict noise (original), "x0" = predict clean delta directly.
 PRED_MODE = "x0"
-# min-SNR-γ weighting for x0 loss (Hang et al. 2023). Clamps SNR per timestep to γ so
-# high-noise steps don't dominate and push the model toward predicting the mean of x0.
-# γ=5 is the recommended value from the paper.
-SNR_GAMMA = 5.0
-# Minimum floor for SNR weight at high-t timesteps. Prevents high-t from getting zero
-# gradient (which breaks chain quality). Sweep values: 5.0, 1.10, 0.2, 0.1
-# 5.0 = uniform (same as no SNR); 0.1 = small floor, chain may still work.
-SNR_MIN_WEIGHT = 0.2
+# Plain x0-MSE for the next controlled run. Earlier min-SNR weighting set high-noise
+# timesteps (where real sampling starts) to 0.2, while the x0 sprint favored x0 directly.
+SNR_GAMMA = 1.0
+SNR_MIN_WEIGHT = 1.0
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -277,7 +273,7 @@ def update_condition_dim() -> None:
 
 def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
-    snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}"
+    snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{snr_tag}_{RUN_VARIANT_TAG}"
 
 
