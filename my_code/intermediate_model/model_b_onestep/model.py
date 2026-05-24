@@ -34,7 +34,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = "base"
+RUN_VARIANT_TAG = "film2"
 
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
@@ -131,7 +131,7 @@ CONDITION_PRESET = "full"
 CONDITION_INPUT_MODE = "current"
 # step_compression is always 5 (MULTI_STEP_COMPRESSIONS=[5] only), std=0 → zero information.
 # Set to False to drop it from the condition vector and reduce c_dim by 1.
-APPEND_STEP_COMPRESSION = True
+APPEND_STEP_COMPRESSION = False
 USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
@@ -145,6 +145,9 @@ PRED_MODE = "x0"
 SNR_GAMMA = 1.0
 SNR_MIN_WEIGHT = 1.0
 MIN_TRAIN_STEP_NORM = 0.0
+RAW_CLOSER_LOSS_WEIGHT = 0.05
+RAW_CLOSER_MARGIN = 0.05
+RAW_CLOSER_MIN_TRUE_L2 = 0.1
 
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
@@ -188,8 +191,8 @@ USE_INITIAL_CONDITIONS_ONLY = True
 DETERMINISTIC_SAMPLING = True
 
 # Step compression(s) used to generate (z_curr, z_next) pairs. Supervisor spec: 5-step only,
-# no multi-step augmentation. The step_compression condition is still appended (= 5 always),
-# which keeps c_dim consistent across runs.
+# no multi-step augmentation. The constant step_compression condition is disabled because it
+# carries no information when every pair is exactly +5.
 MULTI_STEP_COMPRESSIONS = [5]
 INFERENCE_AVERAGE_STEPS = False
 
@@ -274,9 +277,11 @@ def update_condition_dim() -> None:
 
 def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
+    step_tag = "stepcond" if APPEND_STEP_COMPRESSION else "nostepcond"
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
-    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{snr_tag}_{cond_mode_tag}_{RUN_VARIANT_TAG}"
+    closer_tag = f"closer{RAW_CLOSER_LOSS_WEIGHT:.2f}" if RAW_CLOSER_LOSS_WEIGHT > 0 else "nocloser"
+    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -436,19 +441,20 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         progress_curr = normalize_progress(slice_curr_np, max_slice)
         parts.append(progress_curr)
 
-    # Per-pair step compression, normalized to [0, 1] using the max training compression as denom.
-    # When not provided (e.g. legacy callers), fall back to the canonical STEP_COMPRESSION so the
-    # network still receives a value in the expected range.
-    n_rows = c_curr_norm.shape[0]
-    if step_compressions_np is None:
-        sc_values = np.full((n_rows,), float(STEP_COMPRESSION), dtype=np.float32)
-    else:
-        sc_values = np.asarray(step_compressions_np, dtype=np.float32).reshape(-1)
-        if sc_values.shape[0] != n_rows:
+    if APPEND_STEP_COMPRESSION:
+        # Per-pair step compression, normalized to [0, 1] using the max training compression as denom.
+        # When not provided (e.g. legacy callers), fall back to the canonical STEP_COMPRESSION so the
+        # network still receives a value in the expected range.
+        n_rows = c_curr_norm.shape[0]
+        if step_compressions_np is None:
             sc_values = np.full((n_rows,), float(STEP_COMPRESSION), dtype=np.float32)
-    sc_max = float(max(MULTI_STEP_COMPRESSIONS)) if MULTI_STEP_COMPRESSIONS else float(STEP_COMPRESSION)
-    sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
-    parts.append(sc_norm)
+        else:
+            sc_values = np.asarray(step_compressions_np, dtype=np.float32).reshape(-1)
+            if sc_values.shape[0] != n_rows:
+                sc_values = np.full((n_rows,), float(STEP_COMPRESSION), dtype=np.float32)
+        sc_max = float(max(MULTI_STEP_COMPRESSIONS)) if MULTI_STEP_COMPRESSIONS else float(STEP_COMPRESSION)
+        sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
+        parts.append(sc_norm)
 
     return np.concatenate(parts, axis=1).astype(np.float32)
 
@@ -499,6 +505,21 @@ def normalize_delta(delta_raw, mean, scale):
 def denormalize_delta(delta_norm, mean, scale):
     centered = 2.0 * delta_norm - 1.0
     return centered * scale + mean
+
+
+def raw_closer_hinge_loss(delta_pred_norm, z_curr_t, z_next_t, delta_mean_t, delta_scale_t):
+    if RAW_CLOSER_LOSS_WEIGHT <= 0.0:
+        return delta_pred_norm.new_tensor(0.0)
+    delta_pred_raw = denormalize_delta(delta_pred_norm, delta_mean_t, delta_scale_t)
+    z_pred_t = z_curr_t + delta_pred_raw
+    d_pred = torch.sum((z_pred_t - z_next_t) ** 2, dim=tuple(range(1, z_next_t.ndim)))
+    d_curr = torch.sum((z_curr_t - z_next_t) ** 2, dim=tuple(range(1, z_next_t.ndim))).detach()
+    true_l2 = torch.sqrt(torch.clamp(d_curr, min=1e-12))
+    valid = true_l2 >= RAW_CLOSER_MIN_TRUE_L2
+    if not bool(valid.any()):
+        return delta_pred_norm.new_tensor(0.0)
+    relative_distance = d_pred[valid] / torch.clamp(d_curr[valid], min=1e-12)
+    return F.relu(relative_distance - (1.0 - RAW_CLOSER_MARGIN)).mean()
 
 
 def resolve_loader_batch_size(config_value, fallback: int, n_items: int) -> int:
@@ -838,6 +859,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
+        f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
+        f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
@@ -859,6 +882,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_noise": [],
         "train_alpha": [],
         "train_delta_clean": [],
+        "train_closer_loss": [],
         "train_mag_ratio": [],
         "train_closer_frac": [],
         "train_clamp_frac": [],
@@ -866,6 +890,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_noise": [],
         "val_alpha": [],
         "val_delta_clean": [],
+        "val_closer_loss": [],
         "val_mag_ratio": [],
         "val_closer_frac": [],
         "val_clamp_frac": [],
@@ -882,8 +907,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     def run_epoch(loader, training: bool):
         unet.train(training)
         bae_model.eval()
-        # totals = [total, noise, alpha, delta_clean, mag_ratio, closer_frac, clamp_frac]
-        totals = np.zeros(7, dtype=np.float64)
+        # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio, closer_frac, clamp_frac]
+        totals = np.zeros(8, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -959,6 +984,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                         + DELTA_CLEAN_LOSS_WEIGHT * loss_delta_clean
                     )
+                loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
+                total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
 
                 #adjust weights and backprop
                 if training:
@@ -987,6 +1014,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         loss_noise.item(),
                         loss_alpha.item(),
                         loss_delta_clean.item(),
+                        loss_closer.item(),
                         mag_ratio_val,
                         closer_frac_val,
                         clamp_frac_val,
@@ -1003,12 +1031,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         val_vals = run_epoch(val_loader, training=False)
         history["epoch"].append(epoch)
         for key, value in zip(
-            ("train_total", "train_noise", "train_alpha", "train_delta_clean", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
+            ("train_total", "train_noise", "train_alpha", "train_delta_clean", "train_closer_loss", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
             train_vals,
         ):
             history[key].append(float(value))
         for key, value in zip(
-            ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
+            ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
         ):
             history[key].append(float(value))
@@ -1023,8 +1051,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
-            f"delta={val_vals[3]:.2e}, mag={val_vals[4]:.2f}, "
-            f"closer={val_vals[5]:.3f}, clamp={val_vals[6]:.3f}"
+            f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
+            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}"
         )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
@@ -1957,7 +1985,9 @@ def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm
 
     base_cos = _sample_and_cosine(c_true_np)
     base_mean = float(np.mean(base_cos))
-    condition_names = list(ACTIVE_CONDITION_NAMES) + ["step_compression"]
+    condition_names = list(ACTIVE_CONDITION_NAMES)
+    if APPEND_STEP_COMPRESSION:
+        condition_names.append("step_compression")
     rows = []
     for col_idx, name in enumerate(condition_names):
         if col_idx >= c_true_np.shape[1]:
@@ -2012,6 +2042,8 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     def _raw_condition_input(split):
         raw_curr = np.asarray(split["c_curr"], dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
+        if not APPEND_STEP_COMPRESSION:
+            return raw_curr.astype(np.float32)
         n_rows = raw_curr.shape[0]
         if split.get("step_compressions") is None:
             sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
@@ -2083,7 +2115,9 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     raw_delta_train = np.asarray(train_split["z_next"], dtype=np.float32) - np.asarray(train_split["z_curr"], dtype=np.float32)
     raw_delta_l2_train = np.linalg.norm(raw_delta_train.reshape(len(raw_delta_train), -1), axis=1)
-    condition_names = list(ACTIVE_CONDITION_NAMES) + ["step_compression"]
+    condition_names = list(ACTIVE_CONDITION_NAMES)
+    if APPEND_STEP_COMPRESSION:
+        condition_names.append("step_compression")
     condition_stats = []
     for idx, name in enumerate(condition_names):
         if idx >= c_model_train.shape[1]:
@@ -3086,12 +3120,16 @@ def main(prepared):
             "condition_preset": CONDITION_PRESET,
             "condition_input_mode": CONDITION_INPUT_MODE,
             "active_condition_names": list(ACTIVE_CONDITION_NAMES),
+            "append_step_compression": bool(APPEND_STEP_COMPRESSION),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
-            "loss_definition": "DDPM noise loss for normalized delta_z = z_next - z_curr. Optional clean-delta reconstruction loss is controlled by DELTA_CLEAN_LOSS_WEIGHT.",
+            "loss_definition": "x0-mode predicts clean normalized delta_z. Optional raw latent closer hinge is controlled by RAW_CLOSER_LOSS_WEIGHT.",
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
+            "raw_closer_loss_weight": RAW_CLOSER_LOSS_WEIGHT,
+            "raw_closer_margin": RAW_CLOSER_MARGIN,
+            "raw_closer_min_true_l2": RAW_CLOSER_MIN_TRUE_L2,
             "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,

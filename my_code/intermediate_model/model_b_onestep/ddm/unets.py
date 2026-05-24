@@ -31,6 +31,12 @@ def _apply_conditioning(x: torch.Tensor, emb: torch.Tensor, proj: nn.Module, mod
     return x + h.unsqueeze(-1)
 
 
+def _make_conditioning_proj(time_dim: int, channels: int, activation: nn.Module, mode: str) -> nn.Module:
+    if mode == "film":
+        return nn.Linear(time_dim, 2 * channels)
+    return nn.Sequential(nn.Linear(time_dim, channels), activation)
+
+
 class DownBlock(nn.Module):
 
     def __init__(
@@ -57,10 +63,8 @@ class DownBlock(nn.Module):
             nn.Conv1d(out_channels, out_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        if conditioning_mode == "film":
-            self.time_proj = nn.Linear(time_dim, 2 * out_channels)
-        else:
-            self.time_proj = nn.Sequential(nn.Linear(time_dim, out_channels), activation)
+        self.time_proj1 = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
+        self.time_proj2 = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
         self.pool = nn.MaxPool1d(kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.norm1 = _make_norm(out_channels)
@@ -71,11 +75,12 @@ class DownBlock(nn.Module):
         if self.use_norm:
             x = self.norm1(x)
 
-        x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
+        x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
 
         x = self.conv2(x)
         if self.use_norm:
             x = self.norm2(x)
+        x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
 
         return self.pool(x), x
 
@@ -107,10 +112,8 @@ class MidBlock(nn.Module):
             nn.Conv1d(hidden_channels, hidden_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        if conditioning_mode == "film":
-            self.time_proj = nn.Linear(time_dim, 2 * hidden_channels)
-        else:
-            self.time_proj = nn.Sequential(nn.Linear(time_dim, hidden_channels), activation)
+        self.time_proj1 = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
+        self.time_proj2 = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
         self.up = nn.ConvTranspose1d(hidden_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.norm1 = _make_norm(hidden_channels)
@@ -120,12 +123,12 @@ class MidBlock(nn.Module):
         x = self.conv1(x)
         if self.use_norm:
             x = self.norm1(x)
+        x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
 
         x = self.conv2(x)
         if self.use_norm:
             x = self.norm2(x)
-
-        x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
+        x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
         return self.up(x)
 
 
@@ -156,10 +159,8 @@ class UpBlock(nn.Module):
             nn.Conv1d(in_channels, in_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        if conditioning_mode == "film":
-            self.time_proj = nn.Linear(time_dim, 2 * in_channels)
-        else:
-            self.time_proj = nn.Sequential(nn.Linear(time_dim, in_channels), activation)
+        self.time_proj1 = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
+        self.time_proj2 = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
         self.up = nn.ConvTranspose1d(in_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.is_last = is_last
@@ -171,11 +172,12 @@ class UpBlock(nn.Module):
         if self.use_norm:
             x = self.norm1(x)
 
-        x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
+        x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
 
         x = self.refine(x)
         if self.use_norm:
             x = self.norm2(x)
+        x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
 
         if not self.is_last:
             x = self.up(x)

@@ -6822,3 +6822,168 @@ mag_filt = 0.848
 cos_sim  = 0.4433
 closer   = 60.7%
 ```
+
+### 21.17 Controlled Follow-Up: Double-FiLM, No Constant Step Channel, Raw Closer Aux
+
+The single-FiLM run improved logging/magnitude interpretability but did not solve the real issue:
+
+```text
+SAMPLE[300] cos=0.360, mag=1.22, closer=0.469
+
+Phase A:
+0-25%    cos=+0.318  mag_med=0.68  mag_filt=0.71  closer=0.08
+25-50%   cos=+0.306  mag_med=0.85  mag_filt=1.03  closer=0.05
+50-75%   cos=+0.232  mag_med=1.13  mag_filt=1.47  closer=0.02
+75-100%  cos=+0.222  mag_med=1.36  mag_filt=3.64  closer=0.01
+
+condition importance:
+cos_true=0.269
+cos_shuf=0.274
+uplift=-0.005
+```
+
+Interpretation:
+
+```text
+The model no longer primarily underpredicts delta magnitude.
+It predicts a delta of roughly plausible size, but often in the wrong direction.
+The real sampler still does not use the numeric conditions in a meaningful way.
+```
+
+The next controlled experiment therefore applies the agreed sequence:
+
+```text
+1. stronger post-norm / double-FiLM conditioning
+2. remove the constant step_compression condition
+3. add a small raw latent closer auxiliary loss
+```
+
+#### 1. Double-FiLM
+
+The previous FiLM placement was:
+
+```text
+conv1 -> norm1 -> FiLM -> conv2 -> norm2
+```
+
+The second normalization could partially neutralize the FiLM shift/scale. The UNet now applies FiLM after both normalization points:
+
+```text
+conv1 -> norm1 -> FiLM1 -> conv2 -> norm2 -> FiLM2
+```
+
+This was implemented for:
+
+```text
+DownBlock
+MidBlock
+UpBlock
+```
+
+The goal is not to change the diffusion target. The target remains clean normalized delta:
+
+```text
+PRED_MODE = "x0"
+```
+
+The goal is to make conditions survive deeper into the UNet feature transformations.
+
+#### 2. Remove Constant `step_compression`
+
+Because the current experiment only trains +5 transitions:
+
+```python
+MULTI_STEP_COMPRESSIONS = [5]
+```
+
+the appended step compression condition was always constant:
+
+```text
+step_compression = 5 / 5 = 1.0
+```
+
+This carries no information and only adds a dead condition channel. It is now disabled:
+
+```python
+APPEND_STEP_COMPRESSION = False
+```
+
+So the active condition dimension becomes:
+
+```text
+c_dim = 8
+```
+
+with:
+
+```text
+mach
+reynolds
+cl_target
+progress
+area_min
+cl_con
+area_con
+cd_val
+```
+
+#### 3. Raw Latent Closer Auxiliary Loss
+
+The model is still trained primarily with x0-MSE:
+
+```text
+loss_x0 = mean((pred_delta_norm - true_delta_norm)^2)
+```
+
+A small auxiliary loss now directly rewards moving closer to the target in raw latent space:
+
+```python
+d_pred = ||z_curr + denormalize(pred_delta_norm) - z_next||^2
+d_curr = ||z_curr - z_next||^2
+
+relative_distance = d_pred / d_curr
+loss_closer = relu(relative_distance - (1 - margin))
+```
+
+Active settings:
+
+```python
+RAW_CLOSER_LOSS_WEIGHT = 0.05
+RAW_CLOSER_MARGIN = 0.05
+RAW_CLOSER_MIN_TRUE_L2 = 0.1
+```
+
+The `RAW_CLOSER_MIN_TRUE_L2` mask avoids over-weighting nearly converged/tiny-delta transitions, where the ratio can become numerically unstable.
+
+The total loss is now:
+
+```text
+loss = x0_mse + alpha_loss_weight * alpha_loss + 0.05 * raw_closer_hinge
+```
+
+Expected signal:
+
+```text
+Phase-A closer should improve first.
+SAMPLE closer should improve beyond ~0.47-0.53.
+SAMPLE cos should improve beyond ~0.36.
+If conditions are helped by Double-FiLM, condition importance uplift should move above 0.
+```
+
+If closer improves but condition importance remains near zero, the closer loss helped direction but not conditioning. In that case the next step should be a condition-specific intervention such as shuffled-condition contrastive loss or separated condition/time FiLM projections.
+
+New checkpoint tag:
+
+```text
+full_current_noprog_nostepcond_snrmin1.00_snrmax1.00_condfilm_closer0.05_film2
+```
+
+Smoke test:
+
+```text
+c_dim = 8
+append_step = False
+closer_weight = 0.05
+out = (2, 3, 77)
+alpha_out = (2, 1)
+```
