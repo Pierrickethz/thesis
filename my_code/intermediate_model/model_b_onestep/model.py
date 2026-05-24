@@ -34,7 +34,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = "film2_nocloser"
+RUN_VARIANT_TAG = "cashenprogress_singlefilm"
 
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
@@ -127,12 +127,12 @@ CONDITION_PRESETS = {
     "mach_cl_progress_clcon": ["mach", "cl_target", "progress", "cl_con"],
     "mach_re_cltarget_progress": ["mach", "reynolds", "cl_target", "progress"],
 }
-CONDITION_PRESET = "full"
+CONDITION_PRESET = "cashen_progress"
 CONDITION_INPUT_MODE = "current"
 # step_compression is always 5 (MULTI_STEP_COMPRESSIONS=[5] only), std=0 → zero information.
 # Set to False to drop it from the condition vector and reduce c_dim by 1.
 APPEND_STEP_COMPRESSION = False
-USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
+USE_PROGRESS_CONDITION = False  # progress is selected through the preset, not appended a second time
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
@@ -307,12 +307,12 @@ def set_run_variant_tag(tag: str) -> None:
 
 
 def set_use_progress_condition(enabled: bool) -> None:
-    # Progress is now embedded in the 7D condition vector (index 3).
-    # Enabling the separate append would double-count it and corrupt c_dim.
+    # Progress is selected through CONDITION_PRESET. A separate append would
+    # double-count it for presets such as cashen_progress and corrupt c_dim.
     if bool(enabled):
         raise ValueError(
-            "USE_PROGRESS_CONDITION cannot be enabled: progress is already at index 3 "
-            "of CONDITION_COLUMN_NAMES_FULL and handled inside _conditions_for_rows."
+            "USE_PROGRESS_CONDITION cannot be enabled: select a preset containing progress "
+            "instead; it is handled inside _conditions_for_rows."
         )
     global USE_PROGRESS_CONDITION
     USE_PROGRESS_CONDITION = False

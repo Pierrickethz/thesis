@@ -7067,3 +7067,120 @@ then the next intervention should be condition-specific:
 1. shuffled-condition contrastive loss, or
 2. separated time-FiLM and condition-FiLM projections.
 ```
+
+### 21.19 Double-FiLM Without Closer: Magnitude Returns, Direction Worsens
+
+The follow-up run disabled the raw closer auxiliary while keeping Double-FiLM
+and the removal of the constant `step_compression` channel:
+
+```text
+RAW_CLOSER_LOSS_WEIGHT = 0.0
+APPEND_STEP_COMPRESSION = False
+Double-FiLM enabled
+CONDITION_PRESET = "full"
+```
+
+This run is the control required to separate the two earlier changes:
+
+```text
+SAMPLE[300] cos=0.283
+SAMPLE[300] mag=1.55
+SAMPLE[300] closer=0.312
+SAMPLE[300] xy_rmse=0.019
+
+Phase A:
+0-25%    cos=+0.249  mag_med=0.86  mag_filt=0.92  closer=0.04
+25-50%   cos=+0.232  mag_med=1.09  mag_filt=1.35  closer=0.01
+50-75%   cos=+0.195  mag_med=1.50  mag_filt=1.92  closer=0.01
+75-100%  cos=+0.171  mag_med=1.76  mag_filt=4.71  closer=0.00
+
+condition importance:
+cos_true=0.233
+cos_shuf=0.231
+uplift=+0.002
+```
+
+Interpretation:
+
+```text
+Turning off raw closer restores non-tiny predicted deltas.
+Therefore the previous mag ~= 0.1 collapse was caused by the closer auxiliary.
+
+Double-FiLM itself does not improve this task: direction is weaker, late-phase
+magnitude overshoots, xy error is larger, and the numeric conditions remain
+essentially unused.
+```
+
+Comparison against the earlier Single-FiLM/no-closer result:
+
+```text
+                           Single-FiLM          Double-FiLM
+SAMPLE[300] cos               0.360                0.283
+SAMPLE[300] closer            0.469                0.312
+SAMPLE[300] xy_rmse           0.015                0.019
+condition uplift             -0.005               +0.002
+```
+
+The `+0.002` condition uplift is too small to justify the architecture change.
+Double-FiLM should remain available as an ablation, but it is not the active
+training path.
+
+The full condition vector also remains suspect. In this run the shuffle drops
+for several additional fields were negative:
+
+```text
+area_min  drop=-0.007
+area_con  drop=-0.008
+cd_val    drop=-0.021
+```
+
+It is not sensible to force the network to use the complete vector with a
+condition-contrastive loss while some fields may make predictions worse.
+
+Next controlled run:
+
+```python
+PRED_MODE = "x0"
+RAW_CLOSER_LOSS_WEIGHT = 0.0
+APPEND_STEP_COMPRESSION = False
+UNET_CFG["conditioning_mode"] = "film"  # single FiLM, restored
+CONDITION_PRESET = "cashen_progress"
+```
+
+The active five conditions are:
+
+```text
+mach
+reynolds
+cl_target
+area_min
+progress
+```
+
+This retains the conditions motivated by the optimization setup and trajectory
+phase, while removing `cl_con`, `area_con`, and `cd_val` from this experiment.
+The architecture code now distinguishes:
+
+```text
+conditioning_mode = "film"   -> original Single-FiLM path
+conditioning_mode = "film2"  -> Double-FiLM ablation only
+```
+
+New checkpoint tag:
+
+```text
+cashen_progress_current_noprog_nostepcond_snrmin1.00_snrmax1.00_condfilm_nocloser_cashenprogress_singlefilm
+```
+
+Note on the subsequent diagnostic command:
+
+```text
+python3 debugging.py
+```
+
+without `--real` uses synthetic data. Its conditioning-overfit output must not
+be used to judge the real Model-B transition problem; the real-data audit is:
+
+```text
+python3 debugging.py --real
+```

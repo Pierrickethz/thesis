@@ -23,16 +23,19 @@ def _make_norm(channels: int) -> nn.Module:
     return nn.GroupNorm(num_groups, channels)
 
 
+_SUPPORTED_CONDITIONING_MODES = {"add", "film", "film2"}
+
+
 def _apply_conditioning(x: torch.Tensor, emb: torch.Tensor, proj: nn.Module, mode: str) -> torch.Tensor:
     h = proj(emb)
-    if mode == "film":
+    if mode in {"film", "film2"}:
         scale, shift = h.chunk(2, dim=1)
         return x * (1.0 + torch.tanh(scale).unsqueeze(-1)) + shift.unsqueeze(-1)
     return x + h.unsqueeze(-1)
 
 
 def _make_conditioning_proj(time_dim: int, channels: int, activation: nn.Module, mode: str) -> nn.Module:
-    if mode == "film":
+    if mode in {"film", "film2"}:
         return nn.Linear(time_dim, 2 * channels)
     return nn.Sequential(nn.Linear(time_dim, channels), activation)
 
@@ -52,7 +55,7 @@ class DownBlock(nn.Module):
         conditioning_mode: str = "add",
     ):
         super().__init__()
-        if conditioning_mode not in {"add", "film"}:
+        if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
             raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
         self.conditioning_mode = conditioning_mode
         self.conv1 = nn.Sequential(
@@ -63,8 +66,11 @@ class DownBlock(nn.Module):
             nn.Conv1d(out_channels, out_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        self.time_proj1 = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
-        self.time_proj2 = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
+        if conditioning_mode == "film2":
+            self.time_proj1 = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
+            self.time_proj2 = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
+        else:
+            self.time_proj = _make_conditioning_proj(time_dim, out_channels, activation, conditioning_mode)
         self.pool = nn.MaxPool1d(kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.norm1 = _make_norm(out_channels)
@@ -75,12 +81,16 @@ class DownBlock(nn.Module):
         if self.use_norm:
             x = self.norm1(x)
 
-        x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
+        if self.conditioning_mode == "film2":
+            x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
+        else:
+            x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
 
         x = self.conv2(x)
         if self.use_norm:
             x = self.norm2(x)
-        x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
+        if self.conditioning_mode == "film2":
+            x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
 
         return self.pool(x), x
 
@@ -101,7 +111,7 @@ class MidBlock(nn.Module):
         conditioning_mode: str = "add",
     ):
         super().__init__()
-        if conditioning_mode not in {"add", "film"}:
+        if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
             raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
         self.conditioning_mode = conditioning_mode
         self.conv1 = nn.Sequential(
@@ -112,8 +122,11 @@ class MidBlock(nn.Module):
             nn.Conv1d(hidden_channels, hidden_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        self.time_proj1 = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
-        self.time_proj2 = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
+        if conditioning_mode == "film2":
+            self.time_proj1 = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
+            self.time_proj2 = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
+        else:
+            self.time_proj = _make_conditioning_proj(time_dim, hidden_channels, activation, conditioning_mode)
         self.up = nn.ConvTranspose1d(hidden_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.norm1 = _make_norm(hidden_channels)
@@ -123,12 +136,16 @@ class MidBlock(nn.Module):
         x = self.conv1(x)
         if self.use_norm:
             x = self.norm1(x)
-        x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
+        if self.conditioning_mode == "film2":
+            x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
 
         x = self.conv2(x)
         if self.use_norm:
             x = self.norm2(x)
-        x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
+        if self.conditioning_mode == "film2":
+            x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
+        else:
+            x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
         return self.up(x)
 
 
@@ -148,7 +165,7 @@ class UpBlock(nn.Module):
         conditioning_mode: str = "add",
     ):
         super().__init__()
-        if conditioning_mode not in {"add", "film"}:
+        if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
             raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
         self.conditioning_mode = conditioning_mode
         self.fuse = nn.Sequential(
@@ -159,8 +176,11 @@ class UpBlock(nn.Module):
             nn.Conv1d(in_channels, in_channels, kernel_size=kernel_size, padding=padding, padding_mode=padding_mode),
             activation,
         )
-        self.time_proj1 = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
-        self.time_proj2 = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
+        if conditioning_mode == "film2":
+            self.time_proj1 = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
+            self.time_proj2 = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
+        else:
+            self.time_proj = _make_conditioning_proj(time_dim, in_channels, activation, conditioning_mode)
         self.up = nn.ConvTranspose1d(in_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.is_last = is_last
@@ -172,12 +192,16 @@ class UpBlock(nn.Module):
         if self.use_norm:
             x = self.norm1(x)
 
-        x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
+        if self.conditioning_mode == "film2":
+            x = _apply_conditioning(x, t_emb, self.time_proj1, self.conditioning_mode)
+        else:
+            x = _apply_conditioning(x, t_emb, self.time_proj, self.conditioning_mode)
 
         x = self.refine(x)
         if self.use_norm:
             x = self.norm2(x)
-        x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
+        if self.conditioning_mode == "film2":
+            x = _apply_conditioning(x, t_emb, self.time_proj2, self.conditioning_mode)
 
         if not self.is_last:
             x = self.up(x)
@@ -210,7 +234,7 @@ class UNET(nn.Module):
         conditioning_mode="add",
     ):
         super().__init__()
-        if conditioning_mode not in {"add", "film"}:
+        if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
             raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
 
         cond_act = convert_str_to_activ(c_net_activation)
