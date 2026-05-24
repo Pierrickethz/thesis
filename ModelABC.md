@@ -7374,3 +7374,78 @@ Decision after this result:
   next-step direction from z_curr and c directly, or explicitly upweights
   terminal-noise training, before tuning geometry losses.
 ```
+
+### 21.22 Fixed-`t` Result: The Reverse Chain Destroys a Usable Terminal Prediction
+
+The new trained-checkpoint audit was executed on the real
+`cashen_progress_singlefilm` checkpoint:
+
+```bash
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+The terminal test changes the diagnosis. A single `x0` prediction at
+near-pure terminal noise is not condition-blind:
+
+| `t` | noise amp | cosine | shuffled cosine | condition uplift | mag_filt | closer |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | `0.0100` | `0.805` | `0.747` | `+0.058` | `0.47` | `0.932` |
+| `250` | `0.6918` | `0.515` | `0.431` | `+0.084` | `0.34` | `0.787` |
+| `500` | `0.9603` | `0.510` | `0.421` | `+0.089` | `0.34` | `0.781` |
+| `750` | `0.9983` | `0.509` | `0.419` | `+0.090` | `0.33` | `0.787` |
+| `999` | `1.0000` | `0.508` | `0.424` | `+0.084` | `0.34` | `0.787` |
+
+At `t=999`, the forward input is effectively a random prior because terminal
+SNR is only `4.036e-05`. Thus the model can extract a useful conservative
+next-step direction from `z_curr` and the reduced condition vector even at
+sampling start.
+
+This is inconsistent with the completed reverse-chain outcome from the same
+run:
+
+```text
+terminal single x0 call: cosine=0.508, mag_filt=0.34, closer=0.787
+full reverse sample:      cosine=0.316, mag=1.73, closer=0.281
+```
+
+The earlier hypothesis, "the model cannot use conditions at terminal noise",
+is therefore rejected for this checkpoint. The new leading failure mode is:
+
+```text
+the iterative reverse chain moves a usable terminal x0 estimate off its
+well-behaved region and amplifies it into a wrong, too-large geometry update.
+```
+
+During this audit, the old round-trip diagnostic also exposed a diagnostic
+bug. It printed:
+
+```text
+mag_ratio=329.3837, cos_sim=-0.0148, closer=0.000
+```
+
+That number must not be used as evidence: `debugging.py` had called
+`sample_timestep()` without `pred_mode=PRED_MODE`, so an `x0` output was
+accidentally interpreted as epsilon; it also evaluated a partial noisy chain
+as if it were clean delta. This does not affect `SAMPLE[...]` or Phase A in
+`model.py`, whose `_sample_reverse()` path already passes `pred_mode=PRED_MODE`.
+The diagnostic is now changed to execute the full same inference chain through
+`M._sample_reverse()` before scoring it, and its magnitude pass criterion now
+rejects overshoot outside the broad interval `[0.3, 3.0]`.
+
+Action taken for the next measurement:
+
+```text
+terminal_x0 mode:
+    start from the same random terminal delta prior as inference
+    call the trained x0 UNet once at t=999
+    apply predicted clean delta directly to z_curr
+    do not run the 1000-step reverse chain
+```
+
+The pipeline and `debugging.py --real --load-ddm` now report the real decoded
+airfoil metrics for this `terminal_x0` candidate next to the existing
+`reverse_chain` results. If its phase table preserves the fixed-`t` advantage,
+the practical next experiment is to treat terminal `x0` prediction as the
+one-step Model-B generator, then optionally improve its conservative magnitude
+with a light directional/magnitude objective. A closer loss remains deferred:
+its previous apparent gain came from near-zero update magnitude.

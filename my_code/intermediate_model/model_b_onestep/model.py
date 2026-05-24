@@ -1432,7 +1432,7 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     return metrics
 
 
-def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices):
+def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices, sampling_mode: str = "reverse_chain"):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
         return [], {}
@@ -1463,7 +1463,18 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         c = torch.from_numpy(c_np).to(device).float()
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
-        delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        if sampling_mode == "reverse_chain":
+            delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+        elif sampling_mode == "terminal_x0":
+            if PRED_MODE != "x0":
+                raise ValueError("terminal_x0 sampling is only defined for PRED_MODE='x0'.")
+            terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
+            delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
+            # AoA remains epsilon-parameterized and requires a reverse chain;
+            # this diagnostic intentionally evaluates the one-shot geometry only.
+            alpha_pred_norm = torch.full_like(alpha_noise, float("nan"))
+        else:
+            raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
         z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
@@ -1558,6 +1569,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         shape_dist = shape_distance(gen_xy_r[local_i], target_xy_r[local_i])
         rows.append(
             {
+                "sampling_mode": sampling_mode,
                 "step_curr": int(pair_slice_curr[pair_idx]),
                 "step_next": int(pair_slice_next[pair_idx]),
                 "case_num": int(pair_case_nums[pair_idx]),
@@ -1630,6 +1642,7 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         )
 
     arrays = {
+        "sampling_mode": sampling_mode,
         "gen_latents": gen_latents,
         "gen_xy": gen_xy_r,
         "curr_xy": curr_xy_r,
@@ -1833,6 +1846,8 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
     shape_mae_per = df["shape_mae"].to_numpy(dtype=np.float64)
     aoa_err_per = df["aoa_error"].to_numpy(dtype=np.float64)
     worst_idx = int(np.nanargmax(xy_mse_per)) if len(xy_mse_per) else 0
+    sampling_modes = sorted(set(df["sampling_mode"].astype(str))) if "sampling_mode" in df else ["reverse_chain"]
+    sampling_mode = sampling_modes[0] if len(sampling_modes) == 1 else ",".join(sampling_modes)
 
     def _mean(col):
         vals = df[col].to_numpy(dtype=np.float64)
@@ -1850,7 +1865,8 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
         return float(np.max(vals)) if vals.size else float("nan")
 
     metrics = {
-        "metric_definition": "single-step generated next vs target next, renorm_airfoil same point order",
+        "metric_definition": f"{sampling_mode} single-step generated next vs target next, renorm_airfoil same point order",
+        "sampling_mode": sampling_mode,
         "generated_pairs": int(len(df)),
         "dropped_invalid_pairs": int(max(0, total_requested_pairs - len(df))),
         "xy_mse": float(np.mean(xy_mse_per)),
@@ -3231,6 +3247,41 @@ def main(prepared):
                     f"thick_over={m['thick_overshoot_mean']:+.4f}"
                 )
 
+    terminal_x0_summary = {"available": False, "reason": "PRED_MODE is not x0"}
+    terminal_x0_breakdown = {}
+    if PRED_MODE == "x0":
+        set_seed(SEED)
+        terminal_x0_rows, _ = evaluate_pair_indices(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            sampling_mode="terminal_x0",
+        )
+        terminal_x0_summary = summarize_one_step_metrics(
+            terminal_x0_rows, total_requested_pairs=len(all_test_pair_indices)
+        )
+        terminal_x0_summary["available"] = True
+        terminal_x0_breakdown = compute_phase_a_breakdown(terminal_x0_rows)
+        pd.DataFrame(terminal_x0_rows).to_csv(csv_dir / "terminal_x0_all_pair_metrics.csv", index=False)
+        save_json(terminal_x0_summary, output_dir / "metrics" / "terminal_x0_metrics_summary.json")
+        save_json(terminal_x0_breakdown, output_dir / "metrics" / "terminal_x0_phase_breakdown.json")
+        print("\n=== Terminal x0 one-shot diagnostic (random prior; no reverse chain) ===")
+        if "by_slice_bucket" in terminal_x0_breakdown:
+            print("by trajectory phase:")
+            for bucket, m in terminal_x0_breakdown["by_slice_bucket"].items():
+                if m.get("n", 0):
+                    print(
+                        f"  {bucket:>8}  n={m['n']:>4}  cos={m['cos_mean']:+.3f}  "
+                        f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
+                        f"closer={m['closer_to_target_frac']:.2f}  "
+                        f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}"
+                    )
+        print("=== end terminal x0 one-shot ===\n")
+
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
     save_json(cond_test, output_dir / "metrics" / "phase_a_condition_importance.json")
@@ -3403,6 +3454,9 @@ def main(prepared):
             "generation_metrics": test_metrics,
             "one_step_metrics_summary": one_step_summary,
             "one_step_all_pair_metrics_csv": "csv/one_step_all_pair_metrics.csv",
+            "terminal_x0_metrics_summary": terminal_x0_summary,
+            "terminal_x0_phase_breakdown": terminal_x0_breakdown,
+            "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],

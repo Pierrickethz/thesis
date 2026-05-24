@@ -680,12 +680,11 @@ def check_conditioning(z_curr, z_next, c, delta_mean, delta_scale,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
-                     sampler, unet, device, n_samples=32, T_diag=None) -> dict:
+                     sampler, unet, device, n_samples=32) -> dict:
     """
-    Startet von _build_initial_noise (wie Inference), führt T_diag reverse steps aus,
-    misst ob recovered delta sich z_next annähert.
-
-    T_diag << T für CPU-Kompatibilität. Default: min(50, T).
+    Startet von _build_initial_noise und führt die volle Reverse-Kette exakt
+    wie die Modell-Inferenz aus. Ein partieller Lauf darf nicht als clean
+    delta bewertet werden, weil sein Zustand weiterhin x_t ist.
 
     Quelle: Ho et al. 2020 Algorithm 2 (sampling).
     """
@@ -694,9 +693,8 @@ def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
     if unet is None:
         _info("Kein UNet vorhanden — überspringe."); return {}
 
-    T_diag = T_diag if T_diag is not None else min(50, sampler.T)
     n  = min(n_samples, z_curr.shape[0])
-    _info(f"Führe {T_diag} reverse steps (deterministisch) auf {n} Samples aus.")
+    _info(f"Führe volle Reverse-Kette mit T={sampler.T} auf {n} Samples aus.")
 
     unet.eval()
     zc = z_curr[:n].to(device).float()
@@ -709,28 +707,33 @@ def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
     a = sampler.noise_std_alpha  * torch.randn(bs, 1, device=device)
 
     with torch.no_grad():
-        for i in range(sampler.T - T_diag, sampler.T)[::-1]:
-            t = torch.full((bs,), i, device=device, dtype=torch.long)
-            x, a = sampler.sample_timestep(unet, x, a, cc, zc, t, t_mask=0.0)
+        x, a = M._sample_reverse(unet, sampler, x, a, cc, zc, T=sampler.T)
 
     pred_raw = M.denormalize_delta(torch.clamp(x, 0.0, 1.0), delta_mean, delta_scale)
     true_dr  = (zn - zc)
     pf, tf   = pred_raw.flatten(1), true_dr.flatten(1)
     p_l2, t_l2 = pf.norm(dim=1), tf.norm(dim=1).clamp(min=1e-8)
-    mag  = (p_l2 / t_l2).mean().item()
+    ratio = p_l2 / t_l2
+    non_tiny = t_l2 >= torch.quantile(t_l2, 0.10)
+    mag = ratio[non_tiny].mean().item() if bool(non_tiny.any()) else float("nan")
+    mag_median = torch.median(ratio).item()
     cosm = F.cosine_similarity(pf, tf, dim=1).mean().item()
     z_pn    = zc + pred_raw.view_as(zc)
     d_pred  = (z_pn - zn).flatten(1).norm(dim=1) ** 2
     d_curr  = (zc   - zn).flatten(1).norm(dim=1) ** 2
     closer  = (d_pred < d_curr).float().mean().item()
 
-    _info(f"mag_ratio={mag:.4f}  cos_sim={cosm:.4f}  closer={closer:.3f}")
+    _info(f"mag_filt={mag:.4f}  mag_median={mag_median:.4f}  cos_sim={cosm:.4f}  closer={closer:.3f}")
     print()
-    (mag > 0.3  and _ok or _bad)(f"mag_ratio={mag:.4f}" + (" > 0.3" if mag > 0.3 else " ≤ 0.3 → amplitude collapse in Chain"))
+    mag_ok = 0.3 <= mag <= 3.0
+    (mag_ok and _ok or _bad)(
+        f"mag_filt={mag:.4f}" +
+        (" ∈ [0.3,3.0] → brauchbare Groessenordnung" if mag_ok else " ausserhalb [0.3,3.0] → amplitude collapse/overshoot in Chain")
+    )
     (cosm > 0.2 and _ok or _bad)(f"cos_sim={cosm:.4f}"  + (" > 0.2" if cosm > 0.2 else " ≤ 0.2 → falsche Richtung"))
     (closer > 0.55 and _ok or _bad)(f"closer={closer:.3f}" + (" → z_pred näher am Ziel" if closer > 0.55 else " → kein Fortschritt Richtung Ziel"))
 
-    return {"mag_ratio": mag, "cos_sim": cosm, "closer": closer}
+    return {"mag_ratio": mag, "mag_filtered_mean": mag, "mag_median": mag_median, "cos_sim": cosm, "closer": closer}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1004,7 +1007,13 @@ def build_real_debug_prepared(device):
         f"pairs={len(train_split['z_curr'])}, z={train_split['z_curr'].shape[1:]}, "
         f"c_dim={train_split['c_input'].shape[1]}, condition_preset={M.CONDITION_PRESET}"
     )
-    return {"train": train_split, "test": test_split, "norm_stats": norm_stats}
+    return {
+        "train": train_split,
+        "test": test_split,
+        "norm_stats": norm_stats,
+        "bae_model": bae_model,
+        "test_trajectory": test_traj,
+    }
 
 
 def load_real_ddm_checkpoint(device):
@@ -1084,8 +1093,7 @@ def run_all_checks(prepared=None, unet=None) -> dict:
     results["conditioning"]= check_conditioning(
         z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
     results["round_trip"]  = check_round_trip(
-        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device,
-        T_diag=min(50, sampler.T))
+        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
     results["ddpm"]        = check_ddpm_formula_and_bn(sampler, unet, device)
     if unet is not None and prepared is not None and "test" in prepared and "norm_stats" in prepared:
         test_split = prepared["test"]
@@ -1104,6 +1112,43 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             max_samples=min(512, len(test_split["z_curr"])),
         )
         M.print_fixed_t_denoising_audit(results["fixed_t_trained_ddm"])
+        if M.PRED_MODE == "x0" and "bae_model" in prepared and "test_trajectory" in prepared:
+            M.set_seed(M.SEED)
+            pair_indices = np.arange(len(prepared["test_trajectory"]["pair_curr_airfoils_np"]), dtype=np.int64)
+            terminal_rows, _ = M.evaluate_pair_indices(
+                bae_model=prepared["bae_model"],
+                unet=unet,
+                sampler=sampler,
+                trajectory=prepared["test_trajectory"],
+                norm_stats=prepared["norm_stats"],
+                device=device,
+                pair_indices=pair_indices,
+                sampling_mode="terminal_x0",
+            )
+            results["terminal_x0_one_shot"] = {
+                "summary": M.summarize_one_step_metrics(terminal_rows, total_requested_pairs=len(pair_indices)),
+                "phase_breakdown": M.compute_phase_a_breakdown(terminal_rows),
+            }
+            _hdr("7 · Terminal x0 One-Shot From Random Prior")
+            _info("Ein terminaler UNet-x0-Call; keine iterative Reverse-Kette.")
+            phases = results["terminal_x0_one_shot"]["phase_breakdown"].get("by_slice_bucket", {})
+            print(
+                f"\n  {'phase':>8}  {'n':>4}  {'cos':>7}  {'mag_med':>8}  "
+                f"{'mag_filt':>8}  {'closer':>7}  {'xy_rmse':>8}  {'thick_over':>10}"
+            )
+            print(f"  {'-' * 75}")
+            for bucket, metrics in phases.items():
+                if metrics.get("n", 0):
+                    print(
+                        f"  {bucket:>8}  {metrics['n']:>4}  {metrics['cos_mean']:>+7.3f}  "
+                        f"{metrics['mag_ratio_raw_median']:>8.2f}  {metrics['mag_ratio_raw_filtered_mean']:>8.2f}  "
+                        f"{metrics['closer_to_target_frac']:>7.2f}  {metrics['xy_rmse']:>8.4f}  "
+                        f"{metrics['thick_overshoot_mean']:>+10.4f}"
+                    )
+            _info(
+                "Vergleiche diese Tabelle direkt mit Phase A der Reverse-Kette: "
+                "besseres One-shot bedeutet Drift waehrend des Samplings."
+            )
 
     _hdr("FERTIG — alle Checks abgeschlossen")
     return results
