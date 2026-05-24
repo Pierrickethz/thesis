@@ -127,7 +127,7 @@ CONDITION_PRESETS = {
     "mach_cl_progress_clcon": ["mach", "cl_target", "progress", "cl_con"],
     "mach_re_cltarget_progress": ["mach", "reynolds", "cl_target", "progress"],
 }
-CONDITION_PRESET = "cashen_progress"
+CONDITION_PRESET = "full"
 CONDITION_INPUT_MODE = "current"
 USE_PROGRESS_CONDITION = False  # progress is now part of the 7D condition vector, not a separate append
 CONDITION_NORM_MEAN = None
@@ -137,6 +137,10 @@ MAX_INFERENCE_STEPS = 80
 # configurable, but the active next run disables it after lambda=0.2 understepped.
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.3
+# Prediction mode: "eps" = predict noise (original), "x0" = predict clean delta directly.
+# x0-prediction avoids amplitude collapse: the model always targets delta_norm in [0,1].
+# Ref: Ramesh et al. 2022 (DALL-E 2), Song et al. 2021 (DDIM x0 interpretation).
+PRED_MODE = "x0"
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -923,20 +927,25 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     noise_std=sampler.noise_std_alpha,
                 )
 
-                #predict noise
-                noise_pred, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
+                #predict: x0-mode outputs clean delta directly; eps-mode outputs noise
+                model_out, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
 
                 #compute losses
-                loss_noise = base_loss(noise_pred, delta_noise)
                 loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
-     
-                delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
-                loss_delta_clean = base_loss(delta_pred, delta)
-                total = (
-                    loss_noise
-                    + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
-                    + DELTA_CLEAN_LOSS_WEIGHT * loss_delta_clean
-                )
+                if PRED_MODE == "x0":
+                    delta_pred = model_out                         # direct x0 prediction
+                    loss_noise = base_loss(delta_pred, delta)      # MSE(x0_pred, clean_delta)
+                    total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
+                else:
+                    noise_pred = model_out
+                    loss_noise = base_loss(noise_pred, delta_noise)
+                    delta_pred = reconstruct_clean_delta(delta_noisy, noise_pred, t, sampler.schedule_x)
+                    loss_delta_clean = base_loss(delta_pred, delta)
+                    total = (
+                        loss_noise
+                        + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
+                        + DELTA_CLEAN_LOSS_WEIGHT * loss_delta_clean
+                    )
 
                 #adjust weights and backprop
                 if training:
@@ -2207,7 +2216,7 @@ def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
     over T=30 steps) that becomes the model's noise floor at inference.
     """
     if not DETERMINISTIC_SAMPLING:
-        return sampler.sample_airfoil(model, noise_x, noise_alpha, c, z_curr, T=T)
+        return sampler.sample_airfoil(model, noise_x, noise_alpha, c, z_curr, T=T, pred_mode=PRED_MODE)
 
     if T is None:
         T = sampler.T
@@ -2218,7 +2227,7 @@ def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
     with torch.no_grad():
         for i in range(T - 1, -1, -1):
             t = torch.full((bs,), i, device=device, dtype=torch.long)
-            x, alpha = sampler.sample_timestep(model, x, alpha, c, z_curr, t, t_mask=0.0)
+            x, alpha = sampler.sample_timestep(model, x, alpha, c, z_curr, t, t_mask=0.0, pred_mode=PRED_MODE)
     return x, alpha
 
 
@@ -2247,7 +2256,7 @@ def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, s
             if i in requested:
                 snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
             t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
-            delta, alpha = sampler.sample_timestep(unet, delta, alpha, c, z_curr, t, t_mask=sampler_t_mask)
+            delta, alpha = sampler.sample_timestep(unet, delta, alpha, c, z_curr, t, t_mask=sampler_t_mask, pred_mode=PRED_MODE)
         snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
     return delta, alpha, snapshots
 
