@@ -957,6 +957,7 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
                     "mag_ratio_median": float(torch.median(mag_all).item()),
                     "mag_ratio_filtered_mean": float(mag_all[non_tiny].mean().item()),
                     "closer_frac": float(torch.cat(closer_chunks).mean().item()),
+                    "closer_latent_frac": float(torch.cat(closer_chunks).mean().item()),
                     "clamp_frac": float(torch.cat(clamp_chunks).mean().item()),
                 }
             )
@@ -978,13 +979,13 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
 def print_fixed_t_denoising_audit(audit):
     rows = audit.get("rows", [])
     print("\n=== Fixed-t denoising audit (q(true delta, t); one UNet call, not inference) ===")
-    print("      t   noise_amp     mse_dn      cos   cos_shuf   uplift   mag_med  mag_filt  closer")
+    print("      t   noise_amp     mse_dn      cos   cos_shuf   uplift   mag_med  mag_filt  closer_z")
     for row in rows:
         print(
             f"  {row['t']:>5}  {row['noise_amplitude']:>10.4f}  {row['mse_normalized_delta']:>9.3e}  "
             f"{row['cos_true_mean']:>7.3f}  {row['cos_shuffled_mean']:>9.3f}  "
             f"{row['condition_cos_uplift']:>+7.3f}  {row['mag_ratio_median']:>8.2f}  "
-            f"{row['mag_ratio_filtered_mean']:>8.2f}  {row['closer_frac']:>6.3f}"
+            f"{row['mag_ratio_filtered_mean']:>8.2f}  {row['closer_latent_frac']:>8.3f}"
         )
     if rows:
         terminal = rows[-1]
@@ -1479,15 +1480,21 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
+    curr_ae_xy = decode_latents(bae_model, z_curr_np, device=device)
+    target_ae_xy = decode_latents(bae_model, z_next_np, device=device)
     curr_valid, curr_idx = renorm_airfoil_batch(curr_xy_np)
     gen_valid, gen_idx = renorm_airfoil_batch(gen_xy)
     target_valid, target_idx = renorm_airfoil_batch(next_xy_np)
-    common_idx = np.intersect1d(np.intersect1d(curr_idx, gen_idx), target_idx)
+    curr_ae_valid, curr_ae_idx = renorm_airfoil_batch(curr_ae_xy)
+    target_ae_valid, target_ae_idx = renorm_airfoil_batch(target_ae_xy)
+    common_idx = np.intersect1d(np.intersect1d(np.intersect1d(curr_idx, gen_idx), target_idx), np.intersect1d(curr_ae_idx, target_ae_idx))
     if len(common_idx) == 0:
         return [], {}
     curr_xy_r = np.asarray([renorm_airfoil(curr_xy_np[int(i)]) for i in common_idx], dtype=np.float32)
     gen_xy_r = np.asarray([renorm_airfoil(gen_xy[int(i)]) for i in common_idx], dtype=np.float32)
     target_xy_r = np.asarray([renorm_airfoil(next_xy_np[int(i)]) for i in common_idx], dtype=np.float32)
+    curr_ae_xy_r = np.asarray([renorm_airfoil(curr_ae_xy[int(i)]) for i in common_idx], dtype=np.float32)
+    target_ae_xy_r = np.asarray([renorm_airfoil(target_ae_xy[int(i)]) for i in common_idx], dtype=np.float32)
     z_curr_np = np.asarray(z_curr_np[common_idx], dtype=np.float32)
     z_next_np = np.asarray(z_next_np[common_idx], dtype=np.float32)
     gen_latents = np.asarray(gen_latents[common_idx], dtype=np.float32)
@@ -1497,6 +1504,8 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
 
     xy_diff = gen_xy_r - target_xy_r
     xy_baseline_diff = curr_xy_r - target_xy_r
+    xy_ae_diff = gen_xy_r - target_ae_xy_r
+    xy_ae_baseline_diff = curr_ae_xy_r - target_ae_xy_r
     latent_diff = gen_latents - z_next_np
     geometry_pair_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
     point_l2_per_point = np.linalg.norm(xy_diff, axis=1)
@@ -1537,7 +1546,13 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     xy_baseline_mse_per = np.mean(xy_baseline_diff**2, axis=(1, 2))
     xy_improvement_per = xy_baseline_mse_per - xy_mse_per
     xy_improvement_ratio_per = xy_improvement_per / np.maximum(xy_baseline_mse_per, 1e-12)
+    xy_ae_mse_per = np.mean(xy_ae_diff**2, axis=(1, 2))
+    xy_ae_baseline_mse_per = np.mean(xy_ae_baseline_diff**2, axis=(1, 2))
+    xy_ae_improvement_per = xy_ae_baseline_mse_per - xy_ae_mse_per
+    xy_ae_improvement_ratio_per = xy_ae_improvement_per / np.maximum(xy_ae_baseline_mse_per, 1e-12)
     latent_mse_per = np.mean(latent_diff**2, axis=tuple(range(1, latent_diff.ndim)))
+    latent_baseline_mse_per = np.mean((z_curr_np - z_next_np) ** 2, axis=tuple(range(1, latent_diff.ndim)))
+    latent_improvement_per = latent_baseline_mse_per - latent_mse_per
     delta_norm_mse_per = np.mean(delta_error_norm**2, axis=tuple(range(1, delta_error_norm.ndim)))
     true_delta_norm_l2_per = np.sqrt(np.sum(true_delta_norm**2, axis=tuple(range(1, true_delta_norm.ndim))))
     pred_delta_norm_l2_per = np.sqrt(np.sum(pred_delta_norm**2, axis=tuple(range(1, pred_delta_norm.ndim))))
@@ -1579,6 +1594,10 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "xy_baseline_mse": float(xy_baseline_mse_per[local_i]),
                 "xy_improvement": float(xy_improvement_per[local_i]),
                 "xy_improvement_ratio": float(xy_improvement_ratio_per[local_i]),
+                "xy_ae_mse": float(xy_ae_mse_per[local_i]),
+                "xy_ae_baseline_mse": float(xy_ae_baseline_mse_per[local_i]),
+                "xy_ae_improvement": float(xy_ae_improvement_per[local_i]),
+                "xy_ae_improvement_ratio": float(xy_ae_improvement_ratio_per[local_i]),
                 "point_error_mean_l2": float(point_error_mean_l2_per[local_i]),
                 "point_error_max_l2": float(point_error_max_l2_per[local_i]),
                 "middle_band_point_error_mean_l2": float(middle_band_point_error_mean_l2_per[local_i]),
@@ -1586,6 +1605,8 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "tip_upper_1_error_l2": float(tip_upper_1_error_l2_per[local_i]),
                 "tip_lower_1_error_l2": float(tip_lower_1_error_l2_per[local_i]),
                 "latent_mse": float(latent_mse_per[local_i]),
+                "latent_baseline_mse": float(latent_baseline_mse_per[local_i]),
+                "latent_improvement": float(latent_improvement_per[local_i]),
                 "delta_norm_mse": float(delta_norm_mse_per[local_i]),
                 "true_delta_norm_l2": float(true_delta_norm_l2_per[local_i]),
                 "pred_delta_norm_l2": float(pred_delta_norm_l2_per[local_i]),
@@ -1647,6 +1668,8 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         "gen_xy": gen_xy_r,
         "curr_xy": curr_xy_r,
         "target_xy": target_xy_r,
+        "curr_ae_xy": curr_ae_xy_r,
+        "target_ae_xy": target_ae_xy_r,
         "z_curr": z_curr_np,
         "z_next": z_next_np,
         "delta_true_norm": true_delta_norm,
@@ -1658,6 +1681,9 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         "xy_mae_per": xy_mae_per,
         "xy_baseline_mse_per": xy_baseline_mse_per,
         "xy_improvement_ratio_per": xy_improvement_ratio_per,
+        "xy_ae_mse_per": xy_ae_mse_per,
+        "xy_ae_baseline_mse_per": xy_ae_baseline_mse_per,
+        "xy_ae_improvement_ratio_per": xy_ae_improvement_ratio_per,
         "point_error_mean_l2_per": point_error_mean_l2_per,
         "point_error_max_l2_per": point_error_max_l2_per,
         "middle_band_point_error_mean_l2_per": middle_band_point_error_mean_l2_per,
@@ -1665,6 +1691,8 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
         "tip_upper_1_error_l2_per": tip_upper_1_error_l2_per,
         "tip_lower_1_error_l2_per": tip_lower_1_error_l2_per,
         "latent_mse_per": latent_mse_per,
+        "latent_baseline_mse_per": latent_baseline_mse_per,
+        "latent_improvement_per": latent_improvement_per,
         "delta_norm_mse_per": delta_norm_mse_per,
         "delta_norm_l2_ratio_per": delta_norm_l2_ratio_per,
         "delta_raw_l2_ratio_per": delta_raw_l2_ratio_per,
@@ -1872,6 +1900,10 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
         "xy_mse": float(np.mean(xy_mse_per)),
         "xy_mae": float(np.mean(xy_mae_per)),
         "xy_rmse": float(np.sqrt(np.mean(xy_mse_per))),
+        "xy_closer_frac_raw_data": float(np.mean(df["xy_improvement"].to_numpy(dtype=np.float64) > 0.0)),
+        "xy_rmse_ae_space": float(np.sqrt(np.mean(df["xy_ae_mse"].to_numpy(dtype=np.float64)))) if "xy_ae_mse" in df else float("nan"),
+        "xy_closer_frac_ae_space": float(np.mean(df["xy_ae_improvement"].to_numpy(dtype=np.float64) > 0.0)) if "xy_ae_improvement" in df else float("nan"),
+        "latent_closer_frac": float(np.mean(df["latent_improvement"].to_numpy(dtype=np.float64) > 0.0)) if "latent_improvement" in df else float("nan"),
         "xy_mse_sample_mean": float(np.mean(xy_mse_per)),
         "xy_mse_sample_median": float(np.median(xy_mse_per)),
         "xy_mse_sample_p90": float(np.percentile(xy_mse_per, 90)),
@@ -1968,6 +2000,9 @@ def compute_phase_a_breakdown(rows) -> dict:
         mag_raw = sub["delta_raw_l2_ratio"].to_numpy(dtype=np.float64) if "delta_raw_l2_ratio" in sub else np.array([np.nan])
         xy_mse = sub["xy_mse"].to_numpy(dtype=np.float64) if "xy_mse" in sub else np.array([np.nan])
         improvement = sub["xy_improvement"].to_numpy(dtype=np.float64) if "xy_improvement" in sub else np.array([np.nan])
+        xy_ae_mse = sub["xy_ae_mse"].to_numpy(dtype=np.float64) if "xy_ae_mse" in sub else np.array([np.nan])
+        ae_improvement = sub["xy_ae_improvement"].to_numpy(dtype=np.float64) if "xy_ae_improvement" in sub else np.array([np.nan])
+        latent_improvement = sub["latent_improvement"].to_numpy(dtype=np.float64) if "latent_improvement" in sub else np.array([np.nan])
         thick_over = sub["delta_thick_overshoot"].to_numpy(dtype=np.float64) if "delta_thick_overshoot" in sub else np.array([np.nan])
         x_thick_err = sub["delta_x_thick_err"].to_numpy(dtype=np.float64) if "delta_x_thick_err" in sub else np.array([np.nan])
         camber_err = sub["delta_camber_err"].to_numpy(dtype=np.float64) if "delta_camber_err" in sub else np.array([np.nan])
@@ -2001,6 +2036,10 @@ def compute_phase_a_breakdown(rows) -> dict:
             "mag_ratio_raw_filtered_mean": _filtered_mag_mean(mag_raw, true_delta_l2),
             "xy_rmse": float(np.sqrt(np.nanmean(xy_mse))) if xy_mse.size else float("nan"),
             "closer_to_target_frac": float(np.mean(improvement > 0.0)) if improvement.size else float("nan"),
+            "closer_raw_xy_frac": float(np.mean(improvement > 0.0)) if improvement.size else float("nan"),
+            "ae_xy_rmse": float(np.sqrt(np.nanmean(xy_ae_mse))) if xy_ae_mse.size else float("nan"),
+            "closer_ae_xy_frac": float(np.mean(ae_improvement > 0.0)) if ae_improvement.size else float("nan"),
+            "closer_latent_frac": float(np.mean(latent_improvement > 0.0)) if latent_improvement.size else float("nan"),
             "thick_overshoot_mean": _nm(thick_over),
             "x_thick_displacement_mean": _nm(x_thick_err),
             "camber_err_mean": _nm(camber_err),
@@ -3198,7 +3237,7 @@ def main(prepared):
         loader=test_loader,
         norm_stats=norm_stats,
         device=device,
-        max_samples=min(512, len(test_split["z_curr"])),
+        max_samples=len(test_split["z_curr"]),
     )
     save_json(fixed_t_audit, output_dir / "metrics" / "fixed_t_denoising_audit.json")
     print_fixed_t_denoising_audit(fixed_t_audit)
@@ -3233,7 +3272,8 @@ def main(prepared):
                 print(
                     f"  {bucket:>8}  n={m['n']:>4}  cos={m['cos_mean']:+.3f}  "
                     f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
-                    f"closer={m['closer_to_target_frac']:.2f}  "
+                    f"closer_raw={m['closer_raw_xy_frac']:.2f}  closer_ae={m['closer_ae_xy_frac']:.2f}  "
+                    f"closer_z={m['closer_latent_frac']:.2f}  "
                     f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}  "
                     f"true|Δ|={m['true_delta_raw_l2_mean']:.3f}"
                 )
@@ -3277,7 +3317,8 @@ def main(prepared):
                     print(
                         f"  {bucket:>8}  n={m['n']:>4}  cos={m['cos_mean']:+.3f}  "
                         f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
-                        f"closer={m['closer_to_target_frac']:.2f}  "
+                        f"closer_raw={m['closer_raw_xy_frac']:.2f}  closer_ae={m['closer_ae_xy_frac']:.2f}  "
+                        f"closer_z={m['closer_latent_frac']:.2f}  "
                         f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}"
                     )
         print("=== end terminal x0 one-shot ===\n")

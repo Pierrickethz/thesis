@@ -1109,7 +1109,7 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             loader=test_loader,
             norm_stats=prepared["norm_stats"],
             device=device,
-            max_samples=min(512, len(test_split["z_curr"])),
+            max_samples=len(test_split["z_curr"]),
         )
         M.print_fixed_t_denoising_audit(results["fixed_t_trained_ddm"])
         if M.PRED_MODE == "x0" and "bae_model" in prepared and "test_trajectory" in prepared:
@@ -1134,20 +1134,22 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             phases = results["terminal_x0_one_shot"]["phase_breakdown"].get("by_slice_bucket", {})
             print(
                 f"\n  {'phase':>8}  {'n':>4}  {'cos':>7}  {'mag_med':>8}  "
-                f"{'mag_filt':>8}  {'closer':>7}  {'xy_rmse':>8}  {'thick_over':>10}"
+                f"{'mag_filt':>8}  {'close_raw':>9}  {'close_ae':>8}  {'close_z':>8}  "
+                f"{'xy_rmse':>8}  {'thick_over':>10}"
             )
-            print(f"  {'-' * 75}")
+            print(f"  {'-' * 105}")
             for bucket, metrics in phases.items():
                 if metrics.get("n", 0):
                     print(
                         f"  {bucket:>8}  {metrics['n']:>4}  {metrics['cos_mean']:>+7.3f}  "
                         f"{metrics['mag_ratio_raw_median']:>8.2f}  {metrics['mag_ratio_raw_filtered_mean']:>8.2f}  "
-                        f"{metrics['closer_to_target_frac']:>7.2f}  {metrics['xy_rmse']:>8.4f}  "
+                        f"{metrics['closer_raw_xy_frac']:>9.2f}  {metrics['closer_ae_xy_frac']:>8.2f}  "
+                        f"{metrics['closer_latent_frac']:>8.2f}  {metrics['xy_rmse']:>8.4f}  "
                         f"{metrics['thick_overshoot_mean']:>+10.4f}"
                     )
             _info(
-                "Vergleiche diese Tabelle direkt mit Phase A der Reverse-Kette: "
-                "besseres One-shot bedeutet Drift waehrend des Samplings."
+                "close_raw nutzt das echte Daten-Airfoil; close_ae entfernt den AE-Rekonstruktionsboden; "
+                "close_z misst den Latentraum wie der Fixed-t-Audit."
             )
 
     _hdr("FERTIG — alle Checks abgeschlossen")

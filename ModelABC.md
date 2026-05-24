@@ -7449,3 +7449,64 @@ the practical next experiment is to treat terminal `x0` prediction as the
 one-step Model-B generator, then optionally improve its conservative magnitude
 with a light directional/magnitude objective. A closer loss remains deferred:
 its previous apparent gain came from near-zero update magnitude.
+
+### 21.23 Terminal One-Shot Output Exposes a Metric-Space Mismatch
+
+The first decoded-airfoil `terminal_x0` run did not preserve the strong
+`closer=0.787` number from the Fixed-`t` audit:
+
+| phase | terminal-x0 cosine | mag_filt | closer shown | xy_rmse |
+| --- | ---: | ---: | ---: | ---: |
+| `0-25%` | `0.272` | `0.72` | `0.05` | `0.0173` |
+| `25-50%` | `0.268` | `1.06` | `0.03` | `0.0172` |
+| `50-75%` | `0.215` | `1.51` | `0.01` | `0.0172` |
+| `75-100%` | `0.200` | `3.68` | `0.01` | `0.0163` |
+
+This table is only mildly better than the reverse-chain Phase A output, for
+example `xy_rmse` improves from about `0.0196` to `0.0173` in the first
+quarter, while raw-airfoil closer remains almost zero. Therefore it is too
+early to replace the reverse chain with terminal one-shot inference.
+
+The apparent contradiction has two concrete causes:
+
+```text
+Fixed-t closer=0.787:
+    distance in latent z space
+    first 512 test pairs
+    q(true_delta, t=999) input
+
+Terminal-x0 phase closer=0.01...0.05:
+    distance in decoded XY space against raw dataset airfoils
+    all 2286 test pairs
+    random terminal prior input
+```
+
+The target-space distinction matters because generated curves are AE decoded,
+whereas the old raw-XY closer baseline compares against the raw current and
+raw target airfoil. An update may be closer in latent space but unable to beat
+the raw-current baseline once AE reconstruction error is included.
+
+The diagnostics now report three explicitly named measures:
+
+```text
+closer_raw = generated AE-decoded curve improves on raw current vs raw target
+closer_ae  = generated AE-decoded curve improves on AE current vs AE target
+closer_z   = generated latent improves on z_curr vs z_next
+```
+
+`closer_raw` remains the deployment-facing metric; `closer_ae` and `closer_z`
+locate whether failure is caused by the learned transition or by the
+autoencoder/data-space comparison. Fixed-`t` is also expanded from 512 samples
+to the complete test-pair set so its terminal latent score can be compared to
+`terminal_x0` without the previous sample-selection ambiguity.
+
+Decision pending this corrected table:
+
+```text
+- If closer_z and closer_ae are high but closer_raw is low, the AE
+  reconstruction floor is the main blocker for visible one-step improvement.
+- If closer_z also becomes low on all pairs, the previous 512-pair terminal
+  result was overly optimistic and the transition predictor still needs work.
+- Only if terminal_x0 improves all three measures should it replace the
+  reverse-chain inference path.
+```
