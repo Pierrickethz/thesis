@@ -7184,3 +7184,193 @@ be used to judge the real Model-B transition problem; the real-data audit is:
 ```text
 python3 debugging.py --real
 ```
+
+### 21.20 Chainplot Source Audit: Do Not Mix Raw Targets With AE Latent States
+
+The chainplot was audited because its panels must answer a precise question:
+does the reverse diffusion chain generate the correct next airfoil for a
+selected `(case_num, step_curr -> step_next)` pair?
+
+Pair selection is correct for the configured visible case in the test split:
+
+```text
+case 84:
+x_0  -> x_5
+x_5  -> x_10
+x_10 -> x_15
+```
+
+However, the plot previously mixed two geometric spaces:
+
+```text
+initial / target columns    = raw dataset airfoils
+forward / reverse / generated columns = AE-decoded latent airfoils
+```
+
+For the three visible rows, `fwd t=0` had no delta clamp, but still differed
+from the raw target because of AE reconstruction error:
+
+```text
+step 0  -> 5:   clamp_frac=0.00000, decoded_t0_vs_raw_target_rmse=0.028772
+step 5  -> 10:  clamp_frac=0.00000, decoded_t0_vs_raw_target_rmse=0.029965
+step 10 -> 15:  clamp_frac=0.00000, decoded_t0_vs_raw_target_rmse=0.030016
+```
+
+That mismatch was not a diffusion result. It was caused by comparing a decoded
+latent state against a raw data curve in the same visual row.
+
+Action taken:
+
+```text
+chainplot_inference.png is the primary plot:
+    random delta prior -> reverse chain -> AE generated next
+
+chainplot_training.png is explicitly a debug plot:
+    q(true delta, T-1) -> reverse chain -> AE generated next
+    It is not real inference.
+```
+
+Both chainplots now display all visible airfoil panels in the same space:
+
+```text
+AE current   = decode(encode(pair_curr_airfoils_np[pair_index]))
+AE target    = decode(encode(pair_next_airfoils_np[pair_index]))
+AE generated = decode(z_curr + predicted_delta)
+```
+
+The real-data final evaluation plot deliberately keeps a different comparison:
+
+```text
+generated final (AE) vs target data final
+```
+
+because deployment quality must still be judged against the true data airfoil,
+including any AE reconstruction floor.
+
+Additional safeguards:
+
+```text
+- Case/step lookup now fails loudly if the requested pair is absent instead of
+  silently showing a different airfoil.
+- If none of the configured display cases exist in a future test split, the
+  plot selects available test cases so a completed run cannot leave stale
+  chainplots unnoticed.
+- At run start, old chainplot PNG/index artifacts are deleted and
+  `chainplot_status.json` is written as `pending`; only completed rendering
+  changes it to `updated`.
+- chainplot index JSON now stores run_variant_tag, panel sources, and per-row
+  raw-to-AE reconstruction RMSE.
+- metrics_summary.json labels chainplot_inference as chain_plot_primary.
+```
+
+### 21.21 `cashen_progress` Does Not Repair Random-Prior Sampling
+
+The next run tested the reduced five-condition input with the restored
+Single-FiLM architecture and no closer loss:
+
+```text
+CONDITION_PRESET = "cashen_progress"
+conditions       = mach, reynolds, cl_target, area_min, progress
+conditioning     = Single-FiLM
+PRED_MODE        = x0
+RAW_CLOSER_LOSS_WEIGHT = 0.0
+```
+
+At epoch 300 the ordinary validation line looked reasonably calibrated:
+
+```text
+val delta loss = 1.27e-02
+val mag        = 1.06
+val closer     = 0.658
+```
+
+But the actual random-prior sampling diagnostic remained poor:
+
+```text
+SAMPLE[300]:
+cos=0.316, mag=1.73, closer=0.281, xy_rmse=0.019
+gen_thick=0.078 (true=0.031)
+gen_camber=0.092 (true=0.065)
+```
+
+The full test-pair evaluation also degrades as the real trajectory approaches
+its final small updates:
+
+| phase | cosine | mag_filt | closer | xy_rmse |
+| --- | ---: | ---: | ---: | ---: |
+| `0-25%` | `0.259` | `0.95` | `0.03` | `0.0196` |
+| `25-50%` | `0.250` | `1.42` | `0.02` | `0.0199` |
+| `50-75%` | `0.197` | `2.07` | `0.01` | `0.0202` |
+| `75-100%` | `0.184` | `5.17` | `0.00` | `0.0195` |
+
+Condition shuffling still changes almost nothing:
+
+```text
+condition importance:
+cos_true=0.219, cos_shuf=0.212, uplift=+0.008
+```
+
+Thus removing weak/noisy condition columns did not make the UNet use its
+remaining conditions. It is also worse than the earlier Full + Single-FiLM,
+no-closer run, whose final sample was:
+
+```text
+SAMPLE[300]: cos=0.360, mag=1.22, closer=0.469, xy_rmse=0.015
+```
+
+The important interpretation is that the per-epoch `val` line and the
+`SAMPLE` line do not measure the same task:
+
+```text
+val:
+    one UNet prediction from q(delta_t | true_delta), with random t
+    The input can still contain part of the true next-step delta.
+
+SAMPLE / Phase A:
+    full reverse chain starting from a random terminal prior
+    At the start there is effectively no true-delta signal to copy.
+```
+
+Therefore a good random-`t` validation result does not yet show that the model
+can generate the next direction from `z_curr` and conditions. In this run the
+network calibrates a partially observed delta but fails when it must initiate
+the transition from noise; the excessive thickness and late-phase amplitude
+growth are downstream symptoms.
+
+New audit added:
+
+```text
+fixed_t_denoising_audit.json
+```
+
+It evaluates one teacher-forced UNet call separately at:
+
+```text
+t = 0, 250, 500, 750, 999
+```
+
+For each fixed noise level it records normalized delta MSE, cosine, robust
+magnitude, closer fraction, and cosine after shuffling the condition vector.
+The crucial row is `t=999`: it is near pure noise and is therefore the closest
+single-call proxy for whether the sampling start has enough conditional
+directional signal.
+
+The same check can be run on an already trained active checkpoint without
+retraining:
+
+```bash
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Decision after this result:
+
+```text
+- Do not re-enable a strong closer loss: it already improved closeness by
+  collapsing the predicted update magnitude to about 0.1.
+- Do not continue pruning conditions based only on this run: the five-input
+  variant is worse and still ignores c.
+- First measure fixed-t terminal performance. If t=999 also has weak cosine
+  and near-zero condition uplift, prioritize a model/objective that learns
+  next-step direction from z_curr and c directly, or explicitly upweights
+  terminal-noise training, before tuning geometry losses.
+```

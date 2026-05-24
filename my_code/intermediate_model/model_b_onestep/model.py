@@ -378,6 +378,27 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2, default=_json_default)
 
 
+def begin_chainplot_run(plot_dir: Path) -> None:
+    """Remove previous chain artifacts so an interrupted run cannot look current."""
+    for name in (
+        "chainplot_training.png",
+        "chainplot_inference.png",
+        "chainplot_index_training.json",
+        "chainplot_inference_index.json",
+    ):
+        stale_path = plot_dir / name
+        if stale_path.exists():
+            stale_path.unlink()
+    save_json(
+        {
+            "status": "pending",
+            "run_variant_tag": RUN_VARIANT_TAG,
+            "message": "Chainplots are cleared and will be written after current model evaluation completes.",
+        },
+        plot_dir / "chainplot_status.json",
+    )
+
+
 def _format_metric_float(value):
     if not np.isfinite(value):
         return value
@@ -841,6 +862,142 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
         "smpl_true_thick": float(np.mean(true_thick)) if true_thick else float("nan"),
         "smpl_true_camber": float(np.mean(true_camber)) if true_camber else float("nan"),
     }
+
+
+def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, timesteps=None, max_samples: int = 512):
+    """Measure one network call on q(delta_t | true_delta) at fixed timesteps.
+
+    This is intentionally distinct from reverse-chain inference: the noisy
+    input still contains target signal except at near-terminal timesteps.
+    Comparing t=999 to the random-t validation metric exposes models that only
+    denoise leaked target information and cannot start a generated step.
+    """
+    if timesteps is None:
+        timesteps = (0, sampler.T // 4, sampler.T // 2, 3 * sampler.T // 4, sampler.T - 1)
+    timesteps = tuple(sorted({max(0, min(int(t), sampler.T - 1)) for t in timesteps}))
+    delta_mean = torch.from_numpy(np.asarray(norm_stats["delta_mean"], dtype=np.float32)).to(device)
+    delta_scale = torch.from_numpy(np.asarray(norm_stats["delta_scale"], dtype=np.float32)).to(device)
+    alpha_mean = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+    rows = []
+    was_training = bool(unet.training)
+    unet.eval()
+
+    with torch.no_grad():
+        for t_value in timesteps:
+            set_seed(SEED + int(t_value))
+            true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
+            mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
+            n_done = 0
+            for z_curr, z_next, _, _, c_input, _, alpha_next in loader:
+                if n_done >= max_samples:
+                    break
+                take = min(int(z_curr.shape[0]), max_samples - n_done)
+                z_curr = z_curr[:take].to(device).float()
+                z_next = z_next[:take].to(device).float()
+                c = c_input[:take].to(device).float()
+                alpha_next = alpha_next[:take].to(device).float()
+                delta_raw = z_next - z_curr
+                delta_norm = normalize_delta(delta_raw, delta_mean, delta_scale)
+                t = torch.full((take,), t_value, device=device, dtype=torch.long)
+                alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
+                delta_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
+                    delta_norm, t, device=device, noise_std=sampler.noise_std_x
+                )
+                alpha_noisy, _ = sampler.schedule_AoA.forward_diffusion_sample(
+                    alpha_next_norm, t, device=device, noise_std=sampler.noise_std_alpha
+                )
+                model_out, _ = unet(delta_noisy, alpha_noisy.view(take, 1), c, z_curr, t)
+                pred_norm = model_out if PRED_MODE == "x0" else reconstruct_clean_delta(delta_noisy, model_out, t, sampler.schedule_x)
+                shuffled_c = c[torch.randperm(take, device=device)] if take > 1 else c
+                shuffled_out, _ = unet(delta_noisy, alpha_noisy.view(take, 1), shuffled_c, z_curr, t)
+                shuffled_norm = (
+                    shuffled_out
+                    if PRED_MODE == "x0"
+                    else reconstruct_clean_delta(delta_noisy, shuffled_out, t, sampler.schedule_x)
+                )
+
+                z_pred = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
+                z_shuf = predicted_delta_to_z_next(shuffled_norm, z_curr, delta_mean, delta_scale)
+                pred_raw = (z_pred - z_curr).flatten(1)
+                shuf_raw = (z_shuf - z_curr).flatten(1)
+                true_raw = delta_raw.flatten(1)
+                pred_l2 = torch.linalg.vector_norm(pred_raw, dim=1)
+                true_l2 = torch.linalg.vector_norm(true_raw, dim=1)
+                true_chunks.append(true_raw.cpu())
+                cos_chunks.append(F.cosine_similarity(pred_raw, true_raw, dim=1, eps=1e-8).cpu())
+                shuf_cos_chunks.append(F.cosine_similarity(shuf_raw, true_raw, dim=1, eps=1e-8).cpu())
+                mag_chunks.append((pred_l2 / torch.clamp(true_l2, min=1e-8)).cpu())
+                d_pred = torch.sum((z_pred - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
+                d_curr = torch.sum((z_curr - z_next) ** 2, dim=tuple(range(1, z_next.ndim)))
+                closer_chunks.append((d_pred < d_curr).float().cpu())
+                clamp_chunks.append(((pred_norm < 0.0) | (pred_norm > 1.0)).float().flatten(1).mean(dim=1).cpu())
+                mse_chunks.append(((pred_norm - delta_norm) ** 2).flatten(1).mean(dim=1).cpu())
+                n_done += take
+
+            if n_done == 0:
+                continue
+            true_raw_all = torch.cat(true_chunks)
+            true_l2_all = torch.linalg.vector_norm(true_raw_all, dim=1)
+            mag_all = torch.cat(mag_chunks)
+            non_tiny = true_l2_all >= torch.quantile(true_l2_all, 0.10)
+            cos_mean = float(torch.cat(cos_chunks).mean().item())
+            cos_shuffled = float(torch.cat(shuf_cos_chunks).mean().item())
+            alpha_bar = float(sampler.schedule_x.alphas_cumprod[t_value].item())
+            rows.append(
+                {
+                    "t": int(t_value),
+                    "n": int(n_done),
+                    "alpha_bar": alpha_bar,
+                    "noise_amplitude": float(np.sqrt(max(1.0 - alpha_bar, 0.0)) * sampler.noise_std_x),
+                    "mse_normalized_delta": float(torch.cat(mse_chunks).mean().item()),
+                    "cos_true_mean": cos_mean,
+                    "cos_shuffled_mean": cos_shuffled,
+                    "condition_cos_uplift": cos_mean - cos_shuffled,
+                    "mag_ratio_median": float(torch.median(mag_all).item()),
+                    "mag_ratio_filtered_mean": float(mag_all[non_tiny].mean().item()),
+                    "closer_frac": float(torch.cat(closer_chunks).mean().item()),
+                    "clamp_frac": float(torch.cat(clamp_chunks).mean().item()),
+                }
+            )
+
+    unet.train(was_training)
+    return {
+        "definition": (
+            "One UNet call on forward-noised true normalized delta_z at fixed t; "
+            "this is teacher-forced denoising, not random-prior reverse-chain inference."
+        ),
+        "pred_mode": PRED_MODE,
+        "condition_preset": CONDITION_PRESET,
+        "conditioning_mode": UNET_CFG.get("conditioning_mode", "add"),
+        "max_samples": int(max_samples),
+        "rows": rows,
+    }
+
+
+def print_fixed_t_denoising_audit(audit):
+    rows = audit.get("rows", [])
+    print("\n=== Fixed-t denoising audit (q(true delta, t); one UNet call, not inference) ===")
+    print("      t   noise_amp     mse_dn      cos   cos_shuf   uplift   mag_med  mag_filt  closer")
+    for row in rows:
+        print(
+            f"  {row['t']:>5}  {row['noise_amplitude']:>10.4f}  {row['mse_normalized_delta']:>9.3e}  "
+            f"{row['cos_true_mean']:>7.3f}  {row['cos_shuffled_mean']:>9.3f}  "
+            f"{row['condition_cos_uplift']:>+7.3f}  {row['mag_ratio_median']:>8.2f}  "
+            f"{row['mag_ratio_filtered_mean']:>8.2f}  {row['closer_frac']:>6.3f}"
+        )
+    if rows:
+        terminal = rows[-1]
+        print(
+            "  Terminal check: at near-pure noise, usable direction and positive condition uplift "
+            "are required before a full reverse chain can be trusted."
+        )
+        if terminal["condition_cos_uplift"] < 0.05:
+            print(
+                f"  WARNING: t={terminal['t']} condition uplift={terminal['condition_cos_uplift']:+.3f}; "
+                "the denoiser is not materially using c at the sampling start."
+            )
+    print("=== end fixed-t audit ===\n")
 
 
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
@@ -2173,6 +2330,14 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
     ax.axis("off")
 
 
+def _airfoil_rmse(xy_a, xy_b) -> float:
+    a = renorm_airfoil(np.asarray(xy_a, dtype=np.float32))
+    b = renorm_airfoil(np.asarray(xy_b, dtype=np.float32))
+    if a is None or b is None or a.shape != b.shape:
+        return float("nan")
+    return float(np.sqrt(np.mean((a - b) ** 2)))
+
+
 def _latent_to_2d(latent):
     arr = np.asarray(latent, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
@@ -2271,8 +2436,22 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
                 "case_num": case_num,
                 "step_indices": tuple(int(s) for s in chosen_steps),
                 "available_steps": [int(s) for s in available_steps],
+                "selection_source": "configured_case",
             }
         )
+    if not resolved and len(pair_case_nums):
+        for case_num in sorted(set(pair_case_nums.tolist()))[: min(3, len(preferred_specs))]:
+            available_steps = sorted(set(pair_slice_curr[pair_case_nums == int(case_num)].tolist()))
+            if not available_steps:
+                continue
+            resolved.append(
+                {
+                    "case_num": int(case_num),
+                    "step_indices": tuple(int(s) for s in available_steps[: min(4, len(available_steps))]),
+                    "available_steps": [int(s) for s in available_steps],
+                    "selection_source": "fallback_available_test_case",
+                }
+            )
     return resolved
 
 
@@ -2339,7 +2518,8 @@ def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = 
     hits = np.where(mask)[0]
     if len(hits):
         return int(hits[0])
-    return int(max(0, min(int(step_idx), len(trajectory["pair_curr_airfoils_np"]) - 1)))
+    case_msg = "" if case_num is None else f" for case {int(case_num)}"
+    raise ValueError(f"No trajectory pair found{case_msg} at current step {int(step_idx)}.")
 
 
 def _resolve_chain_step_list(steps, T: int):
@@ -2365,10 +2545,11 @@ def plot_step_chain(
     reverse_steps=None,
     filename: str = "chainplot_training.png",
 ):
-    """SDF-style chain plot: initial | forward t=... | reverse t=... | generated | target.
+    """Latent debug chain: AE current | forward t=... | reverse t=... | AE generated | AE target.
 
     One row per optimizer step in `step_indices` (default first 3). Default forward/reverse
-    timestep lists are auto-scaled to sampler.T.
+    timestep lists are auto-scaled to sampler.T. The reverse chain starts from a noised true
+    delta and is therefore a denoising diagnostic, not real inference.
     """
     ensure_dir(plot_dir)
     if len(trajectory["pair_curr_airfoils_np"]) == 0:
@@ -2422,10 +2603,15 @@ def plot_step_chain(
             slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
 
             with torch.no_grad():
-                curr_xy = torch.from_numpy(curr_xy_np).to(device)
-                next_xy = torch.from_numpy(next_xy_np).to(device)
-                z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
-                z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+                z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+                z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+                z_curr = torch.from_numpy(z_curr_np).to(device).float()
+                z_next = torch.from_numpy(z_next_np).to(device).float()
+                reference_xys = decode_latents(
+                    bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device
+                )
+                curr_ae_xy = reference_xys[0]
+                target_ae_xy = reference_xys[1]
                 target_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
 
                 fwd_xys = {}
@@ -2472,6 +2658,9 @@ def plot_step_chain(
                 real_delta_pred_raw = real_z_gen - z_curr
                 real_latent_mse = torch.mean((real_z_gen - z_next) ** 2).item()
                 real_deltazmse = torch.mean((real_delta_pred_raw - delta_true_raw) ** 2).item()
+                target_delta_clamp_frac = (
+                    ((target_true_norm <= 0.0) | (target_true_norm >= 1.0)).float().mean().item()
+                )
                 chain_index_rows.append(
                     {
                         "row_index": int(row_idx),
@@ -2479,8 +2668,17 @@ def plot_step_chain(
                         "pair_index": int(pair_idx),
                         "step_curr": int(slice_curr_actual),
                         "step_next": int(slice_next_actual),
-                        "generated_label": f"generated x_{slice_next_actual}",
-                        "target_label": f"target x_{slice_next_actual}",
+                        "current_plot_source": "AE decode(encode(pair_curr_airfoils_np[pair_index]))",
+                        "generated_plot_source": "AE decode(z_curr + predicted_delta)",
+                        "target_plot_source": "AE decode(encode(pair_next_airfoils_np[pair_index]))",
+                        "generated_label": f"AE generated x_{slice_next_actual}",
+                        "target_label": f"AE target x_{slice_next_actual}",
+                        "raw_current_to_ae_current_rmse": _airfoil_rmse(curr_xy_np[0], curr_ae_xy),
+                        "raw_target_to_ae_target_rmse": _airfoil_rmse(next_xy_np[0], target_ae_xy),
+                        "fwd_t0_to_ae_target_rmse": (
+                            _airfoil_rmse(fwd_xys[0], target_ae_xy) if 0 in fwd_xys else float("nan")
+                        ),
+                        "target_delta_norm_clamp_frac": float(target_delta_clamp_frac),
                         "visible_chain_start_mode": "debug_forward_noised_true_delta",
                         "latent_mse": float(latent_mse),
                         "deltazmse": float(deltazmse),
@@ -2499,15 +2697,16 @@ def plot_step_chain(
                     z_snap = predicted_delta_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
                     rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
 
-            columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
+            columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
             for t_value in fwd_list:
-                columns.append((f"fwd t={t_value}", renorm_airfoil(fwd_xys[t_value]), "#9467bd"))
+                fwd_label = "model target t=0" if int(t_value) == 0 else f"fwd t={t_value}"
+                columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#9467bd"))
             for t_value in rev_list:
                 xy = rev_xys[t_value]
                 rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
                 columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
-            columns.append((f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-            columns.append((f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"))
+            columns.append((f"AE generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
+            columns.append((f"AE target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
 
             for col_idx, (title, xy, color) in enumerate(columns):
                 axis = ax[row_idx, col_idx]
@@ -2520,7 +2719,11 @@ def plot_step_chain(
         if hasattr(bae_model, "change_auto_batch"):
             bae_model.change_auto_batch(old_auto_batch)
 
-    plt.tight_layout()
+    fig.suptitle(
+        f"Latent debug chain from q(true delta), not inference | {RUN_VARIANT_TAG} | case {case_num}",
+        fontsize=10,
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -2531,6 +2734,11 @@ def plot_step_chain(
                 "Per visible chain-plot row. latent_mse and deltazmse measure the plotted debug "
                 "denoising chain, which starts from q(true_delta_z, T-1). real_inference_* uses "
                 "the actual random-delta-noise start used by normal one-step evaluation."
+            ),
+            "run_variant_tag": RUN_VARIANT_TAG,
+            "visible_airfoil_space": (
+                "AE-decoded latent geometry. Current, intermediate, generated, and target panels "
+                "are all decoded from latent values; raw-data reconstruction RMSE is recorded per row."
             ),
             "plot": str(out_path.name),
             "rows": chain_index_rows,
@@ -2553,7 +2761,7 @@ def plot_step_chain_inference(
     reverse_steps=None,
     filename: str = "chainplot_inference.png",
 ):
-    """Chain plot for real inference: random delta prior -> reverse denoising -> generated next."""
+    """Real inference chain in AE-decoded latent geometry: random prior -> generated next."""
     ensure_dir(plot_dir)
     if len(trajectory["pair_curr_airfoils_np"]) == 0:
         return None
@@ -2603,10 +2811,15 @@ def plot_step_chain_inference(
             slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
 
             with torch.no_grad():
-                curr_xy = torch.from_numpy(curr_xy_np).to(device)
-                next_xy = torch.from_numpy(next_xy_np).to(device)
-                z_curr = bae_model.encode(curr_xy, z_ae_mode=True, scale_input=True)
-                z_next = bae_model.encode(next_xy, z_ae_mode=True, scale_input=True)
+                z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+                z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+                z_curr = torch.from_numpy(z_curr_np).to(device).float()
+                z_next = torch.from_numpy(z_next_np).to(device).float()
+                reference_xys = decode_latents(
+                    bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device
+                )
+                curr_ae_xy = reference_xys[0]
+                target_ae_xy = reference_xys[1]
                 start_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
                 pred_norm, _, snapshots = _sample_chain_snapshots(
                     unet=unet,
@@ -2648,6 +2861,11 @@ def plot_step_chain_inference(
                         "pair_index": int(pair_idx),
                         "step_curr": int(slice_curr_actual),
                         "step_next": int(slice_next_actual),
+                        "current_plot_source": "AE decode(encode(pair_curr_airfoils_np[pair_index]))",
+                        "generated_plot_source": "AE decode(z_curr + predicted_delta)",
+                        "target_plot_source": "AE decode(encode(pair_next_airfoils_np[pair_index]))",
+                        "raw_current_to_ae_current_rmse": _airfoil_rmse(curr_xy_np[0], curr_ae_xy),
+                        "raw_target_to_ae_target_rmse": _airfoil_rmse(next_xy_np[0], target_ae_xy),
                         "start_mode": f"{sampler.noise_std_x} * N(0,1)",
                         "latent_mse": float(latent_mse),
                         "deltazmse": float(deltazmse),
@@ -2659,13 +2877,13 @@ def plot_step_chain_inference(
                     }
                 )
 
-            columns = [(f"initial x_{slice_curr_actual}", renorm_airfoil(curr_xy_np[0]), "black")]
+            columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
             for t_value in rev_list:
                 xy = rev_xys[t_value]
                 rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
                 columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
-            columns.append((f"generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-            columns.append((f"target x_{slice_next_actual}", renorm_airfoil(next_xy_np[0]), "black"))
+            columns.append((f"AE generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
+            columns.append((f"AE target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
 
             for col_idx, (title, xy, color) in enumerate(columns):
                 axis = ax[row_idx, col_idx]
@@ -2678,13 +2896,19 @@ def plot_step_chain_inference(
         if hasattr(bae_model, "change_auto_batch"):
             bae_model.change_auto_batch(old_auto_batch)
 
-    plt.tight_layout()
+    fig.suptitle(f"Real inference chain | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
     save_json(
         {
             "metric_definition": "Real inference chain plot: reverse starts from random delta prior, not noised true delta.",
+            "run_variant_tag": RUN_VARIANT_TAG,
+            "visible_airfoil_space": (
+                "AE-decoded latent geometry. Current, generated, and target panels are decoded "
+                "from latent values; raw-data reconstruction RMSE is recorded per row."
+            ),
             "plot": str(out_path.name),
             "rows": inference_index_rows,
         },
@@ -2824,9 +3048,9 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
     for row, idx in enumerate(selected_indices):
         for col, (xy, title, color) in enumerate(
             [
-                (init_xy[idx], "initial", "black"),
-                (target_xy[idx], "target final", "black"),
-                (gen_xy[idx], "generated final", "#9467bd"),
+                (init_xy[idx], "initial data", "black"),
+                (target_xy[idx], "target data final", "black"),
+                (gen_xy[idx], "generated final (AE)", "#9467bd"),
             ]
         ):
             axis = ax[row, col]
@@ -2843,7 +3067,8 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
             va="top",
             fontsize=8,
         )
-    plt.tight_layout()
+    fig.suptitle(f"Full rollout against raw data target | {RUN_VARIANT_TAG}", fontsize=10)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     plt.savefig(plot_dir / "true_vs_generated_bezier_model_b.png", dpi=200)
     plt.close(fig)
 
@@ -2854,6 +3079,7 @@ def main(prepared):
     output_dir = ensure_dir(Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}"))
     csv_dir = ensure_dir(output_dir / "metrics" / "csv")
     plot_dir = ensure_dir(output_dir / "plots")
+    begin_chainplot_run(plot_dir)
 
     #data
     train_traj = prepared["train_trajectory"]
@@ -2937,8 +3163,10 @@ def main(prepared):
     #loader    
     batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, BATCH_SIZE, len(train_split["z_curr"]))
     batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(val_split["z_curr"]))
+    batch_test = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(test_split["z_curr"]))
     train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train, max_slice=max_slice)
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val, max_slice=max_slice)
+    test_loader = make_loader(test_split, shuffle=False, batch_size=batch_test, max_slice=max_slice)
 
     #get unet and sampler
     unet = UNET(**UNET_CFG).to(device)
@@ -2947,6 +3175,18 @@ def main(prepared):
     #train DDM 
     unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
+    set_seed(SEED)
+    fixed_t_audit = evaluate_fixed_t_denoising(
+        unet=unet,
+        sampler=sampler,
+        loader=test_loader,
+        norm_stats=norm_stats,
+        device=device,
+        max_samples=min(512, len(test_split["z_curr"])),
+    )
+    save_json(fixed_t_audit, output_dir / "metrics" / "fixed_t_denoising_audit.json")
+    print_fixed_t_denoising_audit(fixed_t_audit)
+    set_seed(SEED)
 
     #evaluate ddm on test set
     test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
@@ -3058,7 +3298,9 @@ def main(prepared):
             }
         )
 
-    #chainplot from selected cases and steps
+    # Chain plots use the same selected one-step pairs. The inference plot is the
+    # primary result; the training-named plot is retained as a teacher-forced
+    # latent denoising diagnostic for backward-compatible output paths.
     chain_plot_path = None
     chain_plot_inference_path = None
     if selected_chain_specs:
@@ -3094,6 +3336,29 @@ def main(prepared):
             step_indices=chain_step_indices,
             reverse_steps=(sampler.T - 1, sampler.T // 2, sampler.T // 4),
             filename="chainplot_inference.png",
+        )
+        print(f"Chain plot (real inference, AE latent space): {chain_plot_inference_path}")
+        print(f"Chain plot (debug q(true delta) start, AE latent space): {chain_plot_path}")
+        save_json(
+            {
+                "status": "updated",
+                "run_variant_tag": RUN_VARIANT_TAG,
+                "primary_plot": str(Path(chain_plot_inference_path).relative_to(output_dir)),
+                "debug_plot": str(Path(chain_plot_path).relative_to(output_dir)),
+                "case_num": int(first_spec["case_num"]),
+                "step_indices": [int(s) for s in chain_step_indices],
+                "message": "Primary plot is real random-prior inference in AE-decoded latent geometry.",
+            },
+            plot_dir / "chainplot_status.json",
+        )
+    else:
+        save_json(
+            {
+                "status": "unavailable",
+                "run_variant_tag": RUN_VARIANT_TAG,
+                "message": "No selected test trajectory pairs were available for chainplot rendering.",
+            },
+            plot_dir / "chainplot_status.json",
         )
 
     #summary for metrics summary readable
@@ -3145,9 +3410,17 @@ def main(prepared):
                 "selected_cases": selected_case_step_metrics["selected_cases"],
             },
             "selected_case_debug_plots": selected_case_debug_plots,
+            "chain_plot_primary": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+            "chain_plot_debug_latent": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+            "chain_plot_definition": (
+                "chain_plot_inference is the primary random-prior inference plot. "
+                "chain_plot_training is a backward-compatible filename for an AE-latent debug plot "
+                "whose reverse process starts from q(true_delta_z, T-1), not deployable inference."
+            ),
             "condition_signal_audit": condition_signal_audit,
+            "fixed_t_denoising_audit": fixed_t_audit,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
             "phase_a_per_condition_importance": per_cond_test,

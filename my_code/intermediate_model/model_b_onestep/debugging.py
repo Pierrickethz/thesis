@@ -5,8 +5,8 @@ Sieben gezielte Checks die amplitude-collapse / conditioning-ignore
 Probleme diagnostizieren, ohne einen vollen Cluster-Run.
 
 Standalone (synthetische Daten):  python debugging.py
-Mit echten Daten:                  from debugging import run_all_checks
-                                   run_all_checks(prepared, unet=unet)
+Mit echten Daten:                  python debugging.py --real
+Trainierter DDM-Checkpoint:        python debugging.py --real --load-ddm
 
 Checks
 ------
@@ -17,6 +17,7 @@ Checks
 4  Conditioning overfit test — gleiche z_curr, verschiedene c → Output muss sich ändern
 5  Forward→reverse round-trip — erholt der chain das delta überhaupt?
 6  DDPM formula + norm probe — Formel-Korrektheit; aktuelle Norm/Conditioning-Architektur
+7  Fixed-t trained audit      — kann ein geladener DDM am terminalen Noise-Start Richtung finden?
 
 Quellen
 -------
@@ -930,10 +931,10 @@ def _make_synthetic(device, n=1024):
 
 def build_real_debug_prepared(device):
     """
-    Build the real latent train split used by model_b_onestep, without training the DDM.
+    Build the real latent splits used by model_b_onestep, without training the DDM.
 
     Returns the small dict shape expected by run_all_checks(prepared=...):
-      prepared["train"]["z_curr"], ["z_next"], ["c_input"]
+      prepared["train"]["z_curr"], ["z_next"], ["c_input"], plus test and norm_stats.
     """
     import pipeline
 
@@ -962,6 +963,7 @@ def build_real_debug_prepared(device):
     )
 
     train_split = M.build_latent_split(bae_model, train_traj, device, filter_small_steps=True)
+    test_split = M.build_latent_split(bae_model, test_traj, device, filter_small_steps=False)
     max_slice = int(
         max(
             np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),
@@ -985,13 +987,40 @@ def build_real_debug_prepared(device):
     )
     train_split = dict(train_split)
     train_split["c_input"] = c_input
+    delta_mean, delta_scale = M.compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
+    alpha_mean, alpha_scale = M.compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
+    norm_stats = {
+        "condition_mean": condition_mean,
+        "condition_std": condition_std,
+        "delta_mean": delta_mean,
+        "delta_scale": delta_scale,
+        "alpha_mean": alpha_mean,
+        "alpha_scale": alpha_scale,
+        "max_slice": max_slice,
+    }
 
     print(
         "\n  Echte Model-B Daten vorbereitet: "
         f"pairs={len(train_split['z_curr'])}, z={train_split['z_curr'].shape[1:]}, "
         f"c_dim={train_split['c_input'].shape[1]}, condition_preset={M.CONDITION_PRESET}"
     )
-    return {"train": train_split}
+    return {"train": train_split, "test": test_split, "norm_stats": norm_stats}
+
+
+def load_real_ddm_checkpoint(device):
+    from ddm.unets import UNET
+
+    M.update_condition_dim()
+    M.refresh_checkpoint_paths()
+    if not M.DDM_STATE_PATH.exists():
+        raise FileNotFoundError(
+            f"DDM checkpoint fehlt fuer die aktive Konfiguration: {M.DDM_STATE_PATH}"
+        )
+    unet = UNET(**M.UNET_CFG).to(device)
+    unet.load_state_dict(torch.load(M.DDM_STATE_PATH, map_location=device))
+    unet.eval()
+    print(f"Loading model_b_onestep DDM checkpoint: {M.DDM_STATE_PATH}")
+    return unet
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1058,6 +1087,23 @@ def run_all_checks(prepared=None, unet=None) -> dict:
         z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device,
         T_diag=min(50, sampler.T))
     results["ddpm"]        = check_ddpm_formula_and_bn(sampler, unet, device)
+    if unet is not None and prepared is not None and "test" in prepared and "norm_stats" in prepared:
+        test_split = prepared["test"]
+        test_loader = M.make_loader(
+            test_split,
+            shuffle=False,
+            batch_size=min(512, len(test_split["z_curr"])),
+            max_slice=int(prepared["norm_stats"]["max_slice"]),
+        )
+        results["fixed_t_trained_ddm"] = M.evaluate_fixed_t_denoising(
+            unet=unet,
+            sampler=sampler,
+            loader=test_loader,
+            norm_stats=prepared["norm_stats"],
+            device=device,
+            max_samples=min(512, len(test_split["z_curr"])),
+        )
+        M.print_fixed_t_denoising_audit(results["fixed_t_trained_ddm"])
 
     _hdr("FERTIG — alle Checks abgeschlossen")
     return results
@@ -1070,6 +1116,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Build the real Model-B latent train split instead of using synthetic data.",
     )
+    parser.add_argument(
+        "--load-ddm",
+        action="store_true",
+        help="Load the checkpoint for the active Model-B variant and run fixed-t diagnostics (requires --real).",
+    )
     args = parser.parse_args()
+    if args.load_ddm and not args.real:
+        parser.error("--load-ddm requires --real so checkpoint metrics use real latent pairs.")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    run_all_checks(prepared=build_real_debug_prepared(dev) if args.real else None)
+    prepared = build_real_debug_prepared(dev) if args.real else None
+    unet = load_real_ddm_checkpoint(dev) if args.load_ddm else None
+    run_all_checks(prepared=prepared, unet=unet)
