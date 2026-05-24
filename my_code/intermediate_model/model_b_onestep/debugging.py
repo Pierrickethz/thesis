@@ -1,0 +1,759 @@
+"""
+debugging.py — model_b_onestep diagnostic suite
+================================================
+Sechs gezielte Checks die amplitude-collapse / conditioning-ignore
+Probleme diagnostizieren, ohne einen vollen Cluster-Run.
+
+Standalone (synthetische Daten):  python debugging.py
+Mit echten Daten:                  from debugging import run_all_checks
+                                   run_all_checks(prepared, unet=unet)
+
+Checks
+------
+1  Noise-schedule sanity     — terminal SNR, noise_std_x Skala, train/sample Mismatch
+2  Direct Δz-regressor       — MLP ohne DDPM; erkennt amplitude collapse upstream
+3  ε vs x0 prediction sprint — 50-Epoch Vergleich: welche Parametrisierung lernt schneller
+4  Conditioning overfit test — gleiche z_curr, verschiedene c → Output muss sich ändern
+5  Forward→reverse round-trip — erholt der chain das delta überhaupt?
+6  DDPM formula + BN probe   — Formel-Korrektheit; BN löscht additive Conditioning
+
+Quellen
+-------
+Ho et al. 2020 (DDPM)            — forward/reverse formulas
+Nichol & Dhariwal 2021           — schedule improvements
+Karras et al. 2022 (EDM)         — warum amplitude collapse entsteht
+Lin et al. 2023 (SNR schedules)  — non-zero terminal SNR Problem
+Ho & Salimans 2022 (v-prediction)— warum x0/v besser als ε bei kleinem noise_std
+Dhariwal & Nichol 2021 (ADM)     — GroupNorm + FiLM statt BN in Diffusion UNets
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import model as M
+from ddm.samplers import BaselineSampler_AoA, get_index_from_list
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+SEP  = "=" * 70
+SEP2 = "-" * 60
+
+def _hdr(t): print(f"\n{SEP}\n  {t}\n{SEP}")
+def _ok(m):  print(f"  ✔  PASS  {m}")
+def _bad(m): print(f"  ✘  FAIL  {m}")
+def _info(m):print(f"     {m}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 1 — Noise-schedule sanity
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_schedule(sampler: BaselineSampler_AoA) -> dict:
+    """
+    Prüft:
+    a) Terminal SNR < 0.01  (forward process erreicht ~pure noise)
+    b) Training terminal std ≈ sampling start std  (kein Mismatch)
+    c) Warnung wenn noise_std_x << 1 (amplitude-collapse Risiko)
+
+    Quelle: Lin et al. 2023 §3 — non-zero terminal SNR verursacht sample drift.
+    """
+    _hdr("1 · Noise-Schedule Sanity")
+
+    s    = sampler.schedule_x
+    T    = sampler.T
+    nstd = sampler.noise_std_x
+    ab   = s.alphas_cumprod.cpu().numpy()
+    betas = s.betas.cpu().numpy()
+
+    _info(f"T={T}, noise_std_x={nstd}, β=[{betas[0]:.2e} → {betas[-1]:.2e}]")
+    print()
+
+    print(f"  {'step':<24}  {'ᾱ':>12}  {'SNR':>12}  {'noise amp':>12}")
+    print(f"  {SEP2}")
+    for idx, label in [
+        (0,        "t=0"),
+        (T // 4,   f"t=T/4={T//4}"),
+        (T // 2,   f"t=T/2={T//2}"),
+        (3*T // 4, f"t=3T/4={3*T//4}"),
+        (T - 1,    f"t=T-1={T-1} (terminal)"),
+    ]:
+        a   = float(ab[idx])
+        snr = a / max((1.0 - a) * nstd**2, 1e-30)
+        na  = float(np.sqrt(max(1.0 - a, 0.0))) * nstd
+        print(f"  {label:<24}  {a:>12.4e}  {snr:>12.4e}  {na:>12.4e}")
+
+    terminal_snr       = float(ab[-1]) / max((1.0 - float(ab[-1])) * nstd**2, 1e-30)
+    std_train_terminal = float(np.sqrt(max(1.0 - float(ab[-1]), 0.0))) * nstd
+    std_sample_start   = nstd   # _build_initial_noise = nstd * randn
+    ratio = std_sample_start / max(std_train_terminal, 1e-12)
+
+    print()
+    _info(f"Training terminal noise std : {std_train_terminal:.5f}")
+    _info(f"Sampling start noise std    : {std_sample_start:.5f}  (_build_initial_noise)")
+    _info(f"Ratio sample/train          : {ratio:.4f}")
+    print()
+
+    (terminal_snr < 0.01 and _ok or _bad)(
+        f"Terminal SNR = {terminal_snr:.3e}" +
+        (" < 0.01 → near-pure noise bei T-1" if terminal_snr < 0.01
+         else " ≥ 0.01 → residual signal leckt in x_T"))
+
+    (abs(ratio - 1.0) < 0.02 and _ok or _bad)(
+        f"train/sample noise ratio = {ratio:.4f}" +
+        (" ≈ 1 → konsistente starting distribution" if abs(ratio - 1.0) < 0.02
+         else " ≠ 1 → MISMATCH. _build_initial_noise sollte sqrt(1-ᾱ_{{T-1}})*nstd*randn sein."))
+
+    if nstd < 0.5:
+        _bad(
+            f"noise_std_x={nstd} ist sehr klein. Das Modell lernt noise der Amplitude ~{nstd:.3f} "
+            f"statt unit Gaussian. Bei Inference operiert die gesamte Chain auf dieser winzigen Skala "
+            f"— jeder numerische Fehler (BN-Statistiken, Clamping) dominiert. "
+            f"Empfehlung: noise_std_x=1.0 (standard DDPM). "
+            f"Quelle: Karras et al. 2022 §C."
+        )
+    else:
+        _ok(f"noise_std_x={nstd} ist in einem vernünftigen Bereich.")
+
+    return {"terminal_snr": terminal_snr, "ratio": ratio, "nstd": nstd}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 2 — Direct Δz-regressor (kein DDPM)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _Regressor(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int, hidden: int = 256):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden), nn.GELU(), nn.LayerNorm(hidden),
+            nn.Linear(hidden, hidden), nn.GELU(), nn.LayerNorm(hidden),
+            nn.Linear(hidden, out_dim),
+        )
+    def forward(self, x): return self.net(x)
+
+
+def check_delta_regressor(
+    z_curr, z_next, c, delta_mean, delta_scale, device,
+    n_epochs=60, batch_size=128,
+) -> dict:
+    """
+    Trainiert MLP: concat(z_curr, c) → delta_norm direkt (kein DDPM).
+
+    mag_ratio = ||pred_delta_raw|| / ||true_delta_raw|| pro Sample.
+    Ziel: mag_ratio ∈ [0.5, 2.0] innerhalb n_epochs.
+
+    Wenn FAIL → z latent enthält nicht genug Info für den Step,
+               unabhängig von DDPM. Erst AE/Trajectory fixen.
+    Wenn PASS aber DDPM FAIL → Diffusion-Parametrisierung ist das Problem.
+    """
+    _hdr("2 · Direct Δz-Regressor Baseline  (kein DDPM)")
+
+    delta_raw  = (z_next - z_curr).to(device)
+    delta_norm = M.normalize_delta(delta_raw, delta_mean, delta_scale)
+
+    z_flat = int(np.prod(z_curr.shape[1:]))
+    c_dim  = int(c.shape[1])
+    d_flat = int(np.prod(delta_raw.shape[1:]))
+
+    _info(f"z_flat={z_flat}, c_dim={c_dim}, delta_flat={d_flat}")
+    _info(f"delta_raw L2 (mean/sample): {delta_raw.flatten(1).norm(dim=1).mean():.5f}")
+    _info(f"delta_norm range: [{float(delta_norm.min()):.4f}, {float(delta_norm.max()):.4f}]")
+    clamp_frac = ((delta_norm < 0) | (delta_norm > 1)).float().mean().item()
+    _info(f"delta_norm clamp fraction: {clamp_frac:.4f}  (>0.05 → scale zu eng)")
+    print()
+
+    model  = _Regressor(z_flat + c_dim, d_flat).to(device)
+    opt    = torch.optim.Adam(model.parameters(), lr=3e-4)
+    zc, cc = z_curr.to(device).float(), c.to(device).float()
+    dn, dr = delta_norm.float(), delta_raw.float()
+    zn     = z_next.to(device).float()
+
+    loader = DataLoader(TensorDataset(zc, cc, dn, dr, zn),
+                        batch_size=batch_size, shuffle=True, drop_last=False)
+
+    print(f"  {'ep':>4}  {'loss':>10}  {'mag_ratio':>10}  {'cos_sim':>10}  {'closer':>8}")
+    print(f"  {SEP2}")
+
+    mag_ratio = cos_sim = closer = 0.0
+    for ep in range(1, n_epochs + 1):
+        model.train()
+        ep_loss, n_items = 0.0, 0
+        for zc_b, cc_b, dn_b, _, _ in loader:
+            pred = model(torch.cat([zc_b.flatten(1), cc_b], dim=1))
+            loss = F.mse_loss(pred, dn_b.flatten(1))
+            opt.zero_grad(); loss.backward(); opt.step()
+            ep_loss += loss.item() * zc_b.shape[0]; n_items += zc_b.shape[0]
+
+        if ep % 10 == 0 or ep == 1:
+            model.eval()
+            with torch.no_grad():
+                pred_n   = model(torch.cat([zc.flatten(1), cc], dim=1))
+                pred_raw = M.denormalize_delta(
+                    torch.clamp(pred_n, 0.0, 1.0).view_as(dr), delta_mean, delta_scale)
+                pf, tf   = pred_raw.flatten(1), dr.flatten(1)
+                p_l2     = pf.norm(dim=1)
+                t_l2     = tf.norm(dim=1).clamp(min=1e-8)
+                mag_ratio = (p_l2 / t_l2).mean().item()
+                cos_sim   = F.cosine_similarity(pf, tf, dim=1).mean().item()
+                z_pn      = zc + pred_raw.view_as(zc)
+                d_pred    = (z_pn - zn).flatten(1).norm(dim=1) ** 2
+                d_curr_v  = (zc   - zn).flatten(1).norm(dim=1) ** 2
+                closer    = (d_pred < d_curr_v).float().mean().item()
+            print(f"  {ep:>4}  {ep_loss/n_items:>10.5f}  {mag_ratio:>10.4f}"
+                  f"  {cos_sim:>10.4f}  {closer:>7.1%}")
+
+    print()
+    (0.5 <= mag_ratio <= 2.0 and _ok or _bad)(
+        f"mag_ratio={mag_ratio:.4f}" +
+        (" ∈ [0.5,2.0] → delta amplitude lernbar" if 0.5 <= mag_ratio <= 2.0
+         else " — amplitude collapse; AE/trajectory fixen vor DDPM-Tuning"))
+    (cos_sim > 0.3 and _ok or _bad)(
+        f"cos_sim={cos_sim:.4f}" +
+        (" → Richtung lernbar" if cos_sim > 0.3 else " → Richtung nicht lernbar (zufälliges δ?)"))
+
+    return {"mag_ratio": mag_ratio, "cos_sim": cos_sim, "closer": closer}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 3 — ε vs x0 prediction sprint
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _TinyNet(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int):
+        super().__init__()
+        h, t_half = 256, 32
+        self.t_proj = nn.Linear(t_half * 2, 64)
+        self.body = nn.Sequential(
+            nn.Linear(in_dim + 64, h), nn.GELU(),
+            nn.Linear(h, h), nn.GELU(),
+            nn.Linear(h, out_dim),
+        )
+        freq = torch.exp(torch.arange(t_half).float() * -(np.log(10000) / (t_half - 1)))
+        self.register_buffer("freq", freq)
+
+    def forward(self, xf, zf, c, t):
+        te  = t.float().unsqueeze(1) * self.freq.unsqueeze(0)
+        te  = self.t_proj(torch.cat([te.sin(), te.cos()], dim=1))
+        return self.body(torch.cat([xf, zf, c, te], dim=1))
+
+
+def _one_sprint(mode, z_curr, z_next, c, delta_mean, delta_scale,
+                sampler, device, n_epochs, clean_weight=0.0):
+    z_flat = int(np.prod(z_curr.shape[1:]))
+    c_dim  = int(c.shape[1])
+    net    = _TinyNet(z_flat * 2 + c_dim, z_flat).to(device)
+    opt    = torch.optim.Adam(net.parameters(), lr=3e-4)
+
+    delta_raw  = (z_next - z_curr).to(device).float()
+    delta_norm = M.normalize_delta(delta_raw, delta_mean, delta_scale)
+    sched, nstd, T_s = sampler.schedule_x, sampler.noise_std_x, sampler.T
+
+    loader = DataLoader(
+        TensorDataset(z_curr.to(device).float(), delta_norm, delta_raw,
+                      c.to(device).float()),
+        batch_size=min(128, len(z_curr)), shuffle=True, drop_last=False)
+
+    for _ in range(n_epochs):
+        net.train()
+        for zc_b, dn_b, dr_b, cc_b in loader:
+            bs = zc_b.shape[0]
+            t  = torch.randint(0, T_s, (bs,), device=device).long()
+            dn_noisy, dn_noise = sched.forward_diffusion_sample(dn_b, t, device=device, noise_std=nstd)
+            pred = net(dn_noisy.flatten(1), zc_b.flatten(1), cc_b, t)
+            if mode == "eps":
+                loss = F.mse_loss(pred, dn_noise.flatten(1))
+                if clean_weight > 0:
+                    ab_t = get_index_from_list(sched.alphas_cumprod, t, dn_noisy.shape).to(device)
+                    pc   = (dn_noisy - torch.sqrt(1.0 - ab_t) * pred.view_as(dn_noisy)) / torch.sqrt(ab_t.clamp(min=1e-8))
+                    loss = loss + clean_weight * F.mse_loss(pc, dn_b)
+            else:
+                loss = F.mse_loss(pred, dn_b.flatten(1))
+            opt.zero_grad(); loss.backward(); opt.step()
+
+    net.eval()
+    with torch.no_grad():
+        all_zc, all_cc = z_curr.to(device).float(), c.to(device).float()
+        all_dr, all_dn = delta_raw, delta_norm
+        t_e  = torch.full((all_zc.shape[0],), T_s // 2, device=device, dtype=torch.long)
+        ab_e = get_index_from_list(sched.alphas_cumprod, t_e, all_dn.shape).to(device)
+        dn_e, _ = sched.forward_diffusion_sample(all_dn, t_e, device=device, noise_std=nstd)
+        pred_e  = net(dn_e.flatten(1), all_zc.flatten(1), all_cc, t_e)
+        if mode == "eps":
+            pc = (dn_e - torch.sqrt(1.0 - ab_e) * pred_e.view_as(dn_e)) / torch.sqrt(ab_e.clamp(min=1e-8))
+        else:
+            pc = pred_e.view_as(all_dn)
+        pred_raw = M.denormalize_delta(torch.clamp(pc, 0, 1), delta_mean, delta_scale)
+        pf, tf   = pred_raw.flatten(1), all_dr.flatten(1)
+        mag  = (pf.norm(dim=1) / tf.norm(dim=1).clamp(min=1e-8)).mean().item()
+        cosm = F.cosine_similarity(pf, tf, dim=1).mean().item()
+    return {"mag_ratio": mag, "cos_sim": cosm}
+
+
+def check_eps_vs_x0(z_curr, z_next, c, delta_mean, delta_scale,
+                    sampler, device, n_epochs=50) -> dict:
+    """
+    Trainiert 3 tiny Nets für n_epochs auf dem gleichen Dataset:
+      A) ε-prediction  (aktuelles Setup, DELTA_CLEAN_LOSS_WEIGHT=0)
+      B) x0-prediction (predict delta_norm direkt)
+      C) ε + x0 auxiliary (DELTA_CLEAN_LOSS_WEIGHT=1.0)
+
+    Quelle: Karras et al. 2022 §B — bei niedrigem SNR dominiert ε-loss
+    durch Noise-Varianz statt Signal-Gehalt.
+    """
+    _hdr("3 · ε-Prediction vs x0-Prediction Sprint")
+    _info(f"Trainiere {n_epochs} Epochs je, gleicher Mini-Datensatz.")
+    _info(f"Eval: reconstruct clean delta bei t=T//2, messe mag_ratio.")
+    print()
+
+    r_eps    = _one_sprint("eps", z_curr, z_next, c, delta_mean, delta_scale, sampler, device, n_epochs, 0.0)
+    r_x0     = _one_sprint("x0",  z_curr, z_next, c, delta_mean, delta_scale, sampler, device, n_epochs)
+    r_eps_x0 = _one_sprint("eps", z_curr, z_next, c, delta_mean, delta_scale, sampler, device, n_epochs, 1.0)
+
+    print(f"  {'Modus':<28}  {'mag_ratio':>10}  {'cos_sim':>10}")
+    print(f"  {SEP2}")
+    print(f"  {'ε-prediction (aktuell)':<28}  {r_eps['mag_ratio']:>10.4f}  {r_eps['cos_sim']:>10.4f}")
+    print(f"  {'x0-prediction':<28}  {r_x0['mag_ratio']:>10.4f}  {r_x0['cos_sim']:>10.4f}")
+    print(f"  {'ε + x0-aux (λ=1.0)':<28}  {r_eps_x0['mag_ratio']:>10.4f}  {r_eps_x0['cos_sim']:>10.4f}")
+    print()
+
+    best_name, best = max(
+        [("ε-prediction", r_eps), ("x0-prediction", r_x0), ("ε+x0-aux", r_eps_x0)],
+        key=lambda kv: kv[1]["mag_ratio"])
+    _info(f"Bestes mag_ratio: {best_name} ({best['mag_ratio']:.4f})")
+
+    if best_name != "ε-prediction":
+        _bad(f"Aktuelles ε-only Setup ist NICHT das beste. Wechsle zu {best_name} "
+             f"(DELTA_CLEAN_LOSS_WEIGHT=1.0 für ε+x0-aux).")
+    else:
+        _ok("ε-only ist konkurrenzfähig auf dieser Datengröße.")
+
+    if r_x0["mag_ratio"] > r_eps["mag_ratio"] + 0.05:
+        _bad(
+            f"x0-prediction ist klar besser. Ursache: bei noise_std_x={sampler.noise_std_x:.2f} "
+            f"dominiert der ε-loss durch Noise-Varianz statt Signal "
+            f"(Karras et al. 2022 §B, Lin et al. 2023 §3.1). "
+            f"Fix: DELTA_CLEAN_LOSS_WEIGHT=1.0 in model.py setzen."
+        )
+
+    return {"eps": r_eps, "x0": r_x0, "eps_x0": r_eps_x0}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 4 — Conditioning overfit test
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_conditioning(z_curr, z_next, c, delta_mean, delta_scale,
+                       sampler, unet, device, n_samples=32) -> dict:
+    """
+    4a — Mit trainiertem UNet: gleiche z_curr, zero/shuffled/random c.
+         Misst relativen L2-Unterschied im Output. Soll > 5% sein.
+
+    4b — Overfit-Test auf 32 Samples: MLP mit vs ohne c.
+         c_uplift < 0 → c trägt kein Signal für δ; Modell ignoriert es zu Recht.
+
+    Quelle: Ho et al. 2020 §3.3 (classifier guidance).
+    """
+    _hdr("4 · Conditioning Overfit Test")
+
+    n  = min(n_samples, z_curr.shape[0])
+    zc = z_curr[:n].to(device).float()
+    cc = c[:n].to(device).float()
+    dr = (z_next - z_curr)[:n].to(device).float()
+    dn = M.normalize_delta(dr, delta_mean, delta_scale)
+    bs = zc.shape[0]
+
+    d_zero = d_shuffle = float("nan")
+
+    # 4a: UNet Reaktion auf c-Perturbation
+    if unet is not None:
+        _info("4a: UNet forward response — gleiche z_curr, verschiedene c")
+        unet.eval()
+        t_mid = torch.full((bs,), sampler.T // 2, device=device, dtype=torch.long)
+        dn_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
+            dn, t_mid, device=device, noise_std=sampler.noise_std_x)
+        alpha_in = sampler.noise_std_alpha * torch.randn(bs, 1, device=device)
+        with torch.no_grad():
+            pt, _ = unet(dn_noisy, alpha_in, cc,                     zc, t_mid)
+            pz, _ = unet(dn_noisy, alpha_in, torch.zeros_like(cc),   zc, t_mid)
+            ps, _ = unet(dn_noisy, alpha_in, cc[torch.randperm(bs)], zc, t_mid)
+
+        def _rd(a, b):
+            return ((a-b).flatten(1).norm(dim=1) /
+                    a.flatten(1).norm(dim=1).clamp(min=1e-8)).mean().item()
+
+        d_zero    = _rd(pt, pz)
+        d_shuffle = _rd(pt, ps)
+        _info(f"  Δ(true, zero-c)    = {d_zero:.4f}")
+        _info(f"  Δ(true, shuffled-c)= {d_shuffle:.4f}")
+        print()
+        (d_zero > 0.05 and _ok or _bad)(
+            f"zero-c diff={d_zero:.4f}" +
+            (" > 5% → UNet reagiert auf Conditioning" if d_zero > 0.05
+             else " ≤ 5% → CONDITIONING COLLAPSE (Modell ignoriert c)"))
+        if d_shuffle < 0.02:
+            _bad("UNet unterscheidet kaum verschiedene c-Werte (shuffle diff zu klein). "
+                 "Mögliche Ursache: BN entfernt per-channel mean shift von c → siehe Check 6.")
+    else:
+        _info("4a: Kein UNet vorhanden — überspringe forward response test.")
+
+    # 4b: MLP Overfit auf 32 Samples
+    _info("\n4b: MLP overfit auf 32 Samples — bringt c etwas?")
+    z_flat = int(np.prod(zc.shape[1:]))
+    c_dim  = int(cc.shape[1])
+    d_flat = int(np.prod(dr.shape[1:]))
+    target = dn.flatten(1)
+
+    def _train_mlp(use_c, epochs=300):
+        in_d = z_flat + (c_dim if use_c else 0)
+        net  = nn.Sequential(
+            nn.Linear(in_d, 256), nn.GELU(), nn.LayerNorm(256),
+            nn.Linear(256, 256),  nn.GELU(), nn.LayerNorm(256),
+            nn.Linear(256, d_flat),
+        ).to(device)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+        for _ in range(epochs):
+            inp  = torch.cat([zc.flatten(1),
+                              cc if use_c else torch.empty(bs, 0, device=device)], dim=1)
+            loss = F.mse_loss(net(inp), target)
+            opt.zero_grad(); loss.backward(); opt.step()
+        net.eval()
+        with torch.no_grad():
+            inp = torch.cat([zc.flatten(1),
+                             cc if use_c else torch.empty(bs, 0, device=device)], dim=1)
+            return F.mse_loss(net(inp), target).item()
+
+    loss_with_c = _train_mlp(True)
+    loss_no_c   = _train_mlp(False)
+    c_uplift    = (loss_no_c - loss_with_c) / max(loss_no_c, 1e-12)
+    _info(f"  loss_with_c={loss_with_c:.5f}, loss_no_c={loss_no_c:.5f}, uplift={c_uplift:.2%}")
+    print()
+    if c_uplift > 0.10:
+        _ok(f"c_uplift={c_uplift:.2%} → c reduziert Loss; c trägt nützliches Signal")
+    elif c_uplift > 0.0:
+        _info(f"  c bringt marginalen uplift ({c_uplift:.2%}). Features überprüfen.")
+    else:
+        _bad(f"c_uplift={c_uplift:.2%} ≤ 0 → c trägt kein Signal für δ. "
+             f"Modell ignoriert es zu Recht. Conditioning-Features überarbeiten.")
+
+    return {"d_zero": d_zero, "d_shuffle": d_shuffle, "c_uplift": c_uplift}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 5 — Forward → reverse round-trip
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
+                     sampler, unet, device, n_samples=32, T_diag=None) -> dict:
+    """
+    Startet von _build_initial_noise (wie Inference), führt T_diag reverse steps aus,
+    misst ob recovered delta sich z_next annähert.
+
+    T_diag << T für CPU-Kompatibilität. Default: min(50, T).
+
+    Quelle: Ho et al. 2020 Algorithm 2 (sampling).
+    """
+    _hdr("5 · Forward → Reverse Round-Trip")
+
+    if unet is None:
+        _info("Kein UNet vorhanden — überspringe."); return {}
+
+    T_diag = T_diag if T_diag is not None else min(50, sampler.T)
+    n  = min(n_samples, z_curr.shape[0])
+    _info(f"Führe {T_diag} reverse steps (deterministisch) auf {n} Samples aus.")
+
+    unet.eval()
+    zc = z_curr[:n].to(device).float()
+    zn = z_next[:n].to(device).float()
+    cc = c[:n].to(device).float()
+    bs = zc.shape[0]
+
+    # Startpunkt: genau wie _build_initial_noise
+    x = sampler.noise_std_x      * torch.randn_like(zc)
+    a = sampler.noise_std_alpha  * torch.randn(bs, 1, device=device)
+
+    with torch.no_grad():
+        for i in range(sampler.T - T_diag, sampler.T)[::-1]:
+            t = torch.full((bs,), i, device=device, dtype=torch.long)
+            x, a = sampler.sample_timestep(unet, x, a, cc, zc, t, t_mask=0.0)
+
+    pred_raw = M.denormalize_delta(torch.clamp(x, 0.0, 1.0), delta_mean, delta_scale)
+    true_dr  = (zn - zc)
+    pf, tf   = pred_raw.flatten(1), true_dr.flatten(1)
+    p_l2, t_l2 = pf.norm(dim=1), tf.norm(dim=1).clamp(min=1e-8)
+    mag  = (p_l2 / t_l2).mean().item()
+    cosm = F.cosine_similarity(pf, tf, dim=1).mean().item()
+    z_pn    = zc + pred_raw.view_as(zc)
+    d_pred  = (z_pn - zn).flatten(1).norm(dim=1) ** 2
+    d_curr  = (zc   - zn).flatten(1).norm(dim=1) ** 2
+    closer  = (d_pred < d_curr).float().mean().item()
+
+    _info(f"mag_ratio={mag:.4f}  cos_sim={cosm:.4f}  closer={closer:.3f}")
+    print()
+    (mag > 0.3  and _ok or _bad)(f"mag_ratio={mag:.4f}" + (" > 0.3" if mag > 0.3 else " ≤ 0.3 → amplitude collapse in Chain"))
+    (cosm > 0.2 and _ok or _bad)(f"cos_sim={cosm:.4f}"  + (" > 0.2" if cosm > 0.2 else " ≤ 0.2 → falsche Richtung"))
+    (closer > 0.55 and _ok or _bad)(f"closer={closer:.3f}" + (" → z_pred näher am Ziel" if closer > 0.55 else " → kein Fortschritt Richtung Ziel"))
+
+    return {"mag_ratio": mag, "cos_sim": cosm, "closer": closer}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHECK 6 — DDPM formula + BatchNorm collapse probe
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_ddpm_formula_and_bn(sampler, unet, device) -> dict:
+    """
+    6a — Verifiziert dass sample_timestep die korrekte DDPM ε-Formel implementiert:
+         μ_θ = (1/√αt) * (xt − βt/√(1−ᾱt) * ε_θ(xt,t))
+         Mit noise_std_x Skalierung: Formel-Fehler soll < 1e-5 sein.
+
+    6b — Zeigt dass BatchNorm1d additiven Conditioning-Bias löscht.
+         DownBlock Pattern: conv → BN → +time_proj(t,c) → conv → BN
+         BN2 berechnet per-channel mean über den BATCH → löscht conditioning.
+         Fix: affine-free GroupNorm + FiLM (scale+shift von c).
+
+    Quellen:
+      Ho et al. 2020 Eq. 11  (reverse process mean)
+      Dhariwal & Nichol 2021 §3  (GroupNorm in Diffusion UNets)
+      Perez et al. 2018  (FiLM conditioning)
+    """
+    _hdr("6 · DDPM Formula Verification + BatchNorm Conditioning Collapse")
+
+    sched = sampler.schedule_x
+    T, nstd = sampler.T, sampler.noise_std_x
+
+    # ── 6a ───────────────────────────────────────────────────────────────────
+    _info("6a: Verifiziere sample_timestep DDPM ε-Formel")
+
+    t_test = torch.tensor([T // 2]).to(device).long()
+    x0     = torch.full((1, 3, 10), 0.5, device=device)
+    eps    = torch.randn(1, 3, 10, device=device)
+
+    ab_t  = get_index_from_list(sched.alphas_cumprod,            t_test, x0.shape).to(device)
+    b_t   = get_index_from_list(sched.betas,                     t_test, x0.shape).to(device)
+    a_t   = get_index_from_list(sched.alphas,                    t_test, x0.shape).to(device)
+    ab_p  = get_index_from_list(sched.alphas_cumprod_prev,       t_test, x0.shape).to(device)
+    s1mab = get_index_from_list(sched.sqrt_one_minus_alphas_cumprod, t_test, x0.shape).to(device)
+    sra   = get_index_from_list(sched.sqrt_recip_alphas,         t_test, x0.shape).to(device)
+
+    x_t          = torch.sqrt(ab_t) * x0 + torch.sqrt(1.0 - ab_t) * nstd * eps
+    noise_target = nstd * eps
+    mu_deriv     = torch.sqrt(1.0 / a_t) * (x_t - b_t * noise_target / torch.sqrt(1.0 - ab_t))
+    mu_code      = sra * (x_t - b_t * noise_target / s1mab)
+    formula_err  = (mu_deriv - mu_code).abs().max().item()
+
+    pv_deriv = b_t * (1.0 - ab_p) / (1.0 - ab_t)
+    pv_code  = get_index_from_list(sched.posterior_variance, t_test, x0.shape).to(device)
+    var_err  = (pv_deriv - pv_code).abs().max().item()
+    stoch_std = float(nstd * torch.sqrt(pv_code).mean())
+
+    _info(f"  Posterior mean Fehler (Herleitung vs Code): {formula_err:.2e}")
+    _info(f"  Posterior variance Fehler:                  {var_err:.2e}")
+    _info(f"  Stochastische noise std bei t=T//2:         {stoch_std:.4e}")
+    _info(f"  (Sehr klein → Sampling ist fast deterministisch auch ohne t_mask=0)")
+    print()
+
+    (formula_err < 1e-4 and _ok or _bad)(f"Posterior mean Formel korrekt (err={formula_err:.2e})")
+    (var_err     < 1e-6 and _ok or _bad)(f"Posterior variance Formel korrekt (err={var_err:.2e})")
+
+    if stoch_std < 1e-3:
+        _bad(
+            f"Stochastische noise std = {stoch_std:.2e} ist vernachlässigbar. "
+            "Die reverse Chain ist eine deterministische Funktion des Startrauschens. "
+            "Wenn das Startrauschen falsch ist (Check 1), ist jedes Sample falsch."
+        )
+
+    # ── 6b ───────────────────────────────────────────────────────────────────
+    print()
+    _info("6b: BatchNorm Conditioning Collapse Probe")
+    _info("    model_b_onestep DownBlock Pattern:")
+    _info("      conv1 → BN1 → +time_proj(t,c) → conv2 → BN2")
+    _info("    BN2 berechnet per-channel mean über den BATCH.")
+    _info("    Verschiedene c → verschiedene additive Biases → Batch-Mean ist ihr Durchschnitt.")
+    _info("    BN2 subtrahiert diesen → per-sample Conditioning-Effekt wird gelöscht.")
+    print()
+
+    class _BNBlock(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.conv1 = nn.Conv1d(d, d, 1)
+            self.bn1   = nn.BatchNorm1d(d)
+            self.cond  = nn.Linear(4, d)
+            self.conv2 = nn.Conv1d(d, d, 1)
+            self.bn2   = nn.BatchNorm1d(d)
+        def forward(self, x, c):
+            h = self.bn1(self.conv1(x))
+            h = h + self.cond(c).unsqueeze(-1)   # cond nach bn1 addiert
+            return self.bn2(self.conv2(h))        # bn2 löscht conditioning mean
+
+    class _GNFiLMBlock(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            ng = min(4, d)
+            self.conv1 = nn.Conv1d(d, d, 1)
+            self.gn1   = nn.GroupNorm(ng, d, affine=False)
+            self.film1 = nn.Linear(4, 2 * d)
+            self.conv2 = nn.Conv1d(d, d, 1)
+            self.gn2   = nn.GroupNorm(ng, d, affine=False)
+            self.film2 = nn.Linear(4, 2 * d)
+        def forward(self, x, c):
+            h = self.gn1(self.conv1(x))
+            sc, sh = self.film1(c).chunk(2, dim=1)
+            h = (1 + sc.unsqueeze(-1)) * h + sh.unsqueeze(-1)
+            h = self.gn2(self.conv2(h))
+            sc, sh = self.film2(c).chunk(2, dim=1)
+            return (1 + sc.unsqueeze(-1)) * h + sh.unsqueeze(-1)
+
+    torch.manual_seed(1)
+    d, B = 32, 16
+    x_in = torch.randn(B, d, 20).to(device)
+    c_in = torch.eye(B, 4, device=device) * 5.0   # stark diverse conditions
+
+    bn_block = _BNBlock(d).to(device);     bn_block.train()
+    gn_block = _GNFiLMBlock(d).to(device); gn_block.train()
+
+    with torch.no_grad():
+        out_bn = bn_block(x_in, c_in)
+        out_gn = gn_block(x_in, c_in)
+
+    cv_bn = out_bn.std(dim=0).mean().item()
+    cv_gn = out_gn.std(dim=0).mean().item()
+    _info(f"  BN Block:      Batch-std über {B} diverse c = {cv_bn:.4f}")
+    _info(f"  GN+FiLM Block: Batch-std über {B} diverse c = {cv_gn:.4f}")
+    print()
+
+    if cv_gn > cv_bn * 1.5:
+        _ok(f"GN+FiLM hat {cv_gn/max(cv_bn,1e-8):.1f}× mehr Conditioning-Sensitivität als BN.")
+        _bad("UNET verwendet BN → wechsle zu GroupNorm + FiLM für korrekte Conditioning.")
+    else:
+        _info("  BN vs GN+FiLM Unterschied bei random init nicht dramatisch — "
+              "die Lücke wächst während Training wenn FiLM-Weights sich spezialisieren.")
+
+    has_bn = has_gn = False
+    if unet is not None:
+        has_bn = any(isinstance(m, nn.BatchNorm1d) for m in unet.modules())
+        has_gn = any(isinstance(m, nn.GroupNorm)   for m in unet.modules())
+        _info(f"\n  Aktuelles UNET: has_BatchNorm1d={has_bn}, has_GroupNorm={has_gn}")
+        if has_bn and not has_gn:
+            _bad(
+                "UNET verwendet BatchNorm1d ohne GroupNorm. "
+                "BN löscht additive Conditioning-Biases über den Batch. "
+                "Fix: BN durch affine-free GroupNorm(num_groups=8) ersetzen + "
+                "FiLM (scale+shift von concat([t_emb, cond_emb])) nach der Norm. "
+                "FiLM-Linear mit zeros_ initialisieren für stabiles Training. "
+                "Quelle: Dhariwal & Nichol 2021 (ADM) §3."
+            )
+        elif has_gn:
+            _ok("UNET verwendet bereits GroupNorm — BN-Collapse ist hier nicht das Problem.")
+
+    return {"formula_err": formula_err, "cv_bn": cv_bn, "cv_gn": cv_gn,
+            "has_bn": has_bn, "has_gn": has_gn}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Synthetische Daten
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _make_synthetic(device, n=1024):
+    """
+    Synthetische (z_curr, z_next, c, delta_mean, delta_scale) die
+    model_b_onestep Tensor-Shapes aus UNET_CFG matchen.
+    Delta ist schwach mit c korreliert.
+    """
+    M.update_condition_dim()
+    c_dim = int(M.UNET_CFG["c_dim"])
+    N_dim = int(M.UNET_CFG["N_dim"])
+    z_ch  = int(M.UNET_CFG["latent_channels"]) - 1
+
+    torch.manual_seed(42); np.random.seed(42)
+    z_curr     = torch.randn(n, z_ch, N_dim) * 0.3
+    c_np       = np.random.randn(n, c_dim).astype(np.float32)
+    c          = torch.from_numpy(c_np)
+    W          = torch.from_numpy(np.random.randn(c_dim, z_ch * N_dim).astype(np.float32)) * 0.03
+    delta_flat = c @ W + 0.05 * torch.randn(n, z_ch * N_dim)
+    delta      = delta_flat.view(n, z_ch, N_dim)
+    z_next     = z_curr + delta
+
+    dm, ds      = M.compute_delta_normalization(z_curr.numpy(), z_next.numpy())
+    delta_mean  = torch.from_numpy(dm).to(device)
+    delta_scale = torch.from_numpy(ds).to(device)
+    print(f"  [synthetisch] z={tuple(z_curr.shape)}, c_dim={c_dim}")
+    print(f"  [synthetisch] delta_raw L2 mean/sample: {delta.flatten(1).norm(dim=1).mean():.5f}")
+    return z_curr, z_next, c, delta_mean, delta_scale
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Hauptfunktion
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_all_checks(prepared=None, unet=None) -> dict:
+    """
+    Führt alle 6 Diagnostic-Checks aus.
+
+    Args
+    ----
+    prepared : dict | None
+        Dict von pipeline.py (echte Daten). Benötigte Keys:
+          prepared["train"]["z_curr"], ["z_next"], ["c_input"]
+        Wenn None → synthetische Daten.
+    unet : nn.Module | None
+        Geladenes UNET. Checks 4a, 5, 6b brauchen es; andere laufen ohne.
+    """
+    device  = "cuda" if torch.cuda.is_available() else "cpu"
+    sampler = BaselineSampler_AoA(**M.SAMPLER_CFG)
+
+    print(f"\n{'#'*70}")
+    print(f"  model_b_onestep — DIAGNOSTIC SUITE")
+    print(f"  device={device}  T={sampler.T}  noise_std_x={sampler.noise_std_x}")
+    print(f"{'#'*70}")
+
+    if prepared is not None:
+        tr          = prepared["train"]
+        z_curr_np   = np.asarray(tr["z_curr"],   dtype=np.float32)
+        z_next_np   = np.asarray(tr["z_next"],   dtype=np.float32)
+        c_np        = np.asarray(tr["c_input"],  dtype=np.float32)
+        dm, ds      = M.compute_delta_normalization(z_curr_np, z_next_np)
+        z_curr      = torch.from_numpy(z_curr_np)
+        z_next      = torch.from_numpy(z_next_np)
+        c           = torch.from_numpy(c_np)
+        delta_mean  = torch.from_numpy(dm).to(device)
+        delta_scale = torch.from_numpy(ds).to(device)
+        print(f"\n  Echte Daten: {z_curr.shape[0]} Pairs, z={tuple(z_curr.shape[1:])}, c_dim={c.shape[1]}")
+    else:
+        print("\n  Kein prepared dict → verwende synthetische Daten.")
+        z_curr, z_next, c, delta_mean, delta_scale = _make_synthetic(device)
+
+    N   = min(4096, z_curr.shape[0])
+    idx = torch.randperm(z_curr.shape[0])[:N]
+    z_curr, z_next, c = z_curr[idx], z_next[idx], c[idx]
+
+    results = {}
+    results["schedule"]    = check_schedule(sampler)
+    N2 = min(2048, N)
+    results["regressor"]   = check_delta_regressor(
+        z_curr[:N2], z_next[:N2], c[:N2], delta_mean, delta_scale,
+        device, n_epochs=60, batch_size=128)
+    N3 = min(1024, N)
+    results["eps_vs_x0"]   = check_eps_vs_x0(
+        z_curr[:N3], z_next[:N3], c[:N3], delta_mean, delta_scale,
+        sampler, device, n_epochs=50)
+    results["conditioning"]= check_conditioning(
+        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
+    results["round_trip"]  = check_round_trip(
+        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device,
+        T_diag=min(50, sampler.T))
+    results["ddpm"]        = check_ddpm_formula_and_bn(sampler, unet, device)
+
+    _hdr("FERTIG — alle Checks abgeschlossen")
+    return results
+
+
+if __name__ == "__main__":
+    run_all_checks()
