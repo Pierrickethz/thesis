@@ -136,7 +136,7 @@ MAX_INFERENCE_STEPS = 80
 # Loss weights for the supervisor's DDPM setup. `DELTA_CLEAN_LOSS_WEIGHT` is kept
 # configurable, but the active next run disables it after lambda=0.2 understepped.
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
-DELTA_CLEAN_LOSS_WEIGHT = 0.0
+DELTA_CLEAN_LOSS_WEIGHT = 0.3
 MIN_TRAIN_STEP_NORM = 0.0
 
 CHAIN_CASE_SPECS = [
@@ -164,7 +164,7 @@ SAMPLER_CFG = {
     "end_x": 2.0e-2,          # standard DDPM-strength terminal noise: alpha_bar(T-1) near 0.
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
-    "noise_std_x": 0.1,       # inference prior is N(0, 0.1), matching q(delta_T) after training.
+    "noise_std_x": 1.0,       # standard DDPM unit-Gaussian prior; chain operates at full scale.
     "noise_std_alpha": 0.01,
 }
 

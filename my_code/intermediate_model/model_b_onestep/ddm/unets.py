@@ -18,6 +18,11 @@ class TimeEmbedding(nn.Module):
         return torch.cat((torch.sin(angles), torch.cos(angles)), dim=-1)
 
 
+def _make_norm(channels: int) -> nn.Module:
+    num_groups = max(1, channels // 8)
+    return nn.GroupNorm(num_groups, channels)
+
+
 class DownBlock(nn.Module):
 
     def __init__(
@@ -43,8 +48,8 @@ class DownBlock(nn.Module):
         self.time_proj = nn.Sequential(nn.Linear(time_dim, out_channels), activation)
         self.pool = nn.MaxPool1d(kernel_size=2, stride=2)
         self.use_norm = use_norm
-        self.norm1 = nn.BatchNorm1d(out_channels)
-        self.norm2 = nn.BatchNorm1d(out_channels)
+        self.norm1 = _make_norm(out_channels)
+        self.norm2 = _make_norm(out_channels)
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
         x = self.conv1(x)
@@ -86,8 +91,8 @@ class MidBlock(nn.Module):
         self.time_proj = nn.Sequential(nn.Linear(time_dim, hidden_channels), activation)
         self.up = nn.ConvTranspose1d(hidden_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
-        self.norm1 = nn.BatchNorm1d(hidden_channels)
-        self.norm2 = nn.BatchNorm1d(hidden_channels)
+        self.norm1 = _make_norm(hidden_channels)
+        self.norm2 = _make_norm(hidden_channels)
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
         x = self.conv1(x)
@@ -129,8 +134,8 @@ class UpBlock(nn.Module):
         self.up = nn.ConvTranspose1d(in_channels, out_channels, kernel_size=2, stride=2)
         self.use_norm = use_norm
         self.is_last = is_last
-        self.norm1 = nn.BatchNorm1d(in_channels)
-        self.norm2 = nn.BatchNorm1d(in_channels)
+        self.norm1 = _make_norm(in_channels)
+        self.norm2 = _make_norm(in_channels)
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
         x = self.fuse(x)
