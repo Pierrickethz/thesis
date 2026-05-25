@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -216,6 +217,11 @@ DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
+DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", "50"))
+if DDM_CHECKPOINT_INTERVAL < 1:
+    raise ValueError(
+        f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}."
+    )
 
 # With T=1000 reverse, each diagnostic sample = 1000 forward passes. Sample every 50 epochs
 # to keep training time reasonable.
@@ -364,6 +370,7 @@ MODEL_A_AE_STATS_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
+DDM_CHECKPOINT_FILENAME_MAX = 240
 
 
 def _condition_names_for_preset(preset: str):
@@ -416,9 +423,31 @@ def build_variant_tag() -> str:
     return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}"
 
 
+def _checkpoint_variant_for_filename(variant: str) -> str:
+    state_prefix = "ddm_model_b_onestep_"
+    state_suffix = "_unet_state_dict.pt"
+    unshortened = f"{state_prefix}{variant}{state_suffix}"
+    if len(unshortened.encode("utf-8")) <= DDM_CHECKPOINT_FILENAME_MAX:
+        return variant
+
+    digest = hashlib.sha256(variant.encode("utf-8")).hexdigest()[:12]
+    separator = f"__h{digest}__"
+    available = (
+        DDM_CHECKPOINT_FILENAME_MAX
+        - len(state_prefix.encode("utf-8"))
+        - len(state_suffix.encode("utf-8"))
+        - len(separator.encode("utf-8"))
+    )
+    if available < 2:
+        raise ValueError("DDM_CHECKPOINT_FILENAME_MAX is too small for a hashed checkpoint name.")
+    left_chars = available // 2
+    right_chars = available - left_chars
+    return f"{variant[:left_chars]}{separator}{variant[-right_chars:]}"
+
+
 def refresh_checkpoint_paths() -> None:
     global DDM_STATE_PATH, DDM_STATS_PATH
-    variant = build_variant_tag()
+    variant = _checkpoint_variant_for_filename(build_variant_tag())
     DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_unet_state_dict.pt"
     DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_onestep_{variant}_stats.pt"
 
@@ -1200,6 +1229,24 @@ def print_fixed_t_denoising_audit(audit):
     print("=== end fixed-t audit ===\n")
 
 
+def _save_ddm_checkpoint(unet, history, completed_epochs: int) -> None:
+    ensure_dir(DDM_CHECKPOINT_DIR)
+    state_tmp = DDM_STATE_PATH.with_name(f"{DDM_STATE_PATH.name}.tmp")
+    stats_tmp = DDM_STATS_PATH.with_name(f"{DDM_STATS_PATH.name}.tmp")
+    torch.save(unet.state_dict(), state_tmp)
+    torch.save(
+        {
+            "history": history,
+            "completed_epochs": int(completed_epochs),
+            "variant_tag_full": build_variant_tag(),
+            "state_checkpoint": str(DDM_STATE_PATH),
+        },
+        stats_tmp,
+    )
+    state_tmp.replace(DDM_STATE_PATH)
+    stats_tmp.replace(DDM_STATS_PATH)
+
+
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
     ensure_dir(DDM_CHECKPOINT_DIR)
 
@@ -1222,6 +1269,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"ROLLOUT_CONSISTENCY_FRACTION={ROLLOUT_CONSISTENCY_FRACTION}, "
         f"ROLLOUT_CONSISTENCY_START_TIMES={ROLLOUT_CONSISTENCY_START_TIMES}, "
         f"ROLLOUT_CONSISTENCY_WARMUP_EPOCHS={ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}, "
+        f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
@@ -1551,10 +1599,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"gen_thick={smpl['smpl_decoded_thick']:.3f}(true={smpl.get('smpl_true_thick', float('nan')):.3f}), "
                 f"gen_camber={smpl['smpl_decoded_camber']:.3f}(true={smpl.get('smpl_true_camber', float('nan')):.3f})"
             )
+        if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
+            _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
+            print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b_onestep.csv", index=False)
-    torch.save(unet.state_dict(), DDM_STATE_PATH)
-    torch.save({"history": history}, DDM_STATS_PATH)
     return unet, history, False
 
 
@@ -4049,6 +4098,8 @@ def main(prepared):
                 "sample is forward-noised at a configured low-noise start time, and one further "
                 "model call is supervised against the recorded clean delta target."
             ),
+            "ddm_checkpoint_interval": DDM_CHECKPOINT_INTERVAL,
+            "ddm_checkpoint_state_path": str(DDM_STATE_PATH),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "condition_mean": condition_mean.tolist(),
             "condition_std": condition_std.tolist(),
@@ -4466,6 +4517,9 @@ def main(prepared):
             "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
             "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
             "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
+            "checkpoint": str(DDM_STATE_PATH),
+            "checkpoint_variant_full": build_variant_tag(),
+            "checkpoint_interval": DDM_CHECKPOINT_INTERVAL,
             "pure_terminal_validation_history_keys": [
                 "val_pure_terminal_total",
                 "val_pure_terminal_delta_clean",

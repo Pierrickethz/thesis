@@ -8514,3 +8514,36 @@ The ablation succeeds only if deployable bootstrap at low noise, especially
 `t=10` or `t=25` with five reverse calls, moves substantially toward the
 terminal one-shot control without destroying that control. The
 teacher-forced table remains a diagnostic ceiling, not a deployment result.
+
+### 21.49 Rollout-Consistency Training Signal And Checkpoint Save Repair
+
+The first rollout-consistency training run completed all `300` epochs but
+failed at the final `torch.save` call because the new descriptive checkpoint
+filename was `279` characters long, exceeding the filesystem filename limit.
+The trained weights from that terminated process are not recoverable unless
+they were captured externally.
+
+The last in-process reverse diagnostic is nonetheless highly encouraging:
+
+| result at epoch `300` | `cos` | `mag` | `closer` | `xy_rmse` |
+| --- | ---: | ---: | ---: | ---: |
+| rollout-consistency full reverse `SAMPLE[300]` | `0.556` | `0.82` | `0.719` | `0.006` |
+
+For comparison, the phase-balanced checkpoint without rollout consistency
+had collapsed full-reverse behavior despite a good terminal one-shot
+control. The new signal is therefore provisional but directly supports the
+off-policy refinement intervention.
+
+The checkpoint mechanism has now been repaired:
+
+- Valid legacy-length filenames remain unchanged.
+- Overlong DDM checkpoint variants are shortened deterministically with a
+  SHA-256 digest while retaining readable beginning and ending fragments.
+- DDM checkpoints and history are saved atomically every `50` epochs by
+  default, configurable through `MODEL_B_DDM_CHECKPOINT_INTERVAL`.
+- A future post-training diagnostic failure will no longer discard the last
+  saved trained model.
+
+Repeat the same controlled training command from Section 21.48 after
+updating the cluster checkout. The compact checkpoint path is resolved
+automatically for both `pipeline.py` and `debugging.py --load-ddm`.
