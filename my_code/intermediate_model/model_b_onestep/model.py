@@ -1684,12 +1684,19 @@ def evaluate_pair_indices(
         trajectory.get("pair_conditions_np", np.zeros((len(pair_slice_curr), len(CONDITION_COLUMN_NAMES_FULL)))),
         dtype=np.float32,
     )
+    generated_area = _polygon_area_batch(gen_xy_r)
+    area_min_idx = CONDITION_COLUMN_NAMES_FULL.index("area_min")
 
     rows = []
     for local_i, pair_idx in enumerate(pair_indices):
         stats_gen = airfoil_statistics(gen_xy_r[local_i])
         stats_true = airfoil_statistics(target_xy_r[local_i])
         shape_dist = shape_distance(gen_xy_r[local_i], target_xy_r[local_i])
+        area_min = float(raw_conditions[pair_idx, area_min_idx]) if raw_conditions.shape[1] > area_min_idx else float("nan")
+        area_pred = float(generated_area[local_i])
+        area_denom = max(abs(area_min), 1e-8) if np.isfinite(area_min) else float("nan")
+        area_margin_pred = (area_pred - area_min) / area_denom if np.isfinite(area_denom) else float("nan")
+        area_shortfall_rel = max(area_min - area_pred, 0.0) / area_denom if np.isfinite(area_denom) else float("nan")
         rows.append(
             {
                 "sampling_mode": sampling_mode,
@@ -1761,6 +1768,10 @@ def evaluate_pair_indices(
                 "cl_con_current_raw": float(raw_conditions[pair_idx, 9]) if raw_conditions.shape[1] > 9 else float("nan"),
                 "area_con_current_raw": float(raw_conditions[pair_idx, 10]) if raw_conditions.shape[1] > 10 else float("nan"),
                 "cd_val_current_raw": float(raw_conditions[pair_idx, 11]) if raw_conditions.shape[1] > 11 else float("nan"),
+                "area_pred": area_pred,
+                "area_margin_pred": float(area_margin_pred),
+                "area_feasible": float(area_margin_pred >= 0.0) if np.isfinite(area_margin_pred) else float("nan"),
+                "area_shortfall_rel": float(area_shortfall_rel),
                 "delta_thick_overshoot": float(stats_gen["max_thickness"] - stats_true["max_thickness"]) if (stats_gen and stats_true) else float("nan"),
                 "delta_x_thick_err": float(stats_gen["x_max_thickness"] - stats_true["x_max_thickness"]) if (stats_gen and stats_true) else float("nan"),
                 "delta_camber_err": float(stats_gen["max_camber_abs"] - stats_true["max_camber_abs"]) if (stats_gen and stats_true) else float("nan"),
@@ -2040,6 +2051,10 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
         "tip_error_l2": _mean("tip_error_l2"),
         "tip_upper_1_error_l2": _mean("tip_upper_1_error_l2"),
         "tip_lower_1_error_l2": _mean("tip_lower_1_error_l2"),
+        "area_pred": _mean("area_pred"),
+        "area_margin_pred": _mean("area_margin_pred"),
+        "area_feasible_frac": _mean("area_feasible"),
+        "area_shortfall_rel": _mean("area_shortfall_rel"),
         "airfoil_statistics_generated_vs_true": {
             "max_thickness_generated": _mean("gen_max_thickness"),
             "max_thickness_true": _mean("true_max_thickness"),
@@ -2098,17 +2113,22 @@ def evaluate_ddim_step_sweep(bae_model, unet, sampler, trajectory, norm_stats, d
 
 def print_ddim_step_sweep(audit) -> None:
     print("\n=== Pure DDM DDIM step sweep (random prior; no residual initializer) ===")
-    print("  steps      cos  mag_filt  close_raw  close_ae  close_z   xy_rmse")
-    print("  ------------------------------------------------------------------")
+    print("  steps      cos  mag_filt  close_raw  close_ae  close_z   xy_rmse  A_feas  macro_cos  macro|logmag|")
+    print("  --------------------------------------------------------------------------------------------------")
     for step in audit.get("step_budgets", []):
         entry = audit["rows_by_step_budget"].get(str(int(step)), {})
-        overall = entry.get("phase_breakdown", {}).get("overall", {})
+        breakdown = entry.get("phase_breakdown", {})
+        overall = breakdown.get("overall", {})
+        macro = breakdown.get("phase_macro", {})
         if not overall:
             continue
         print(
             f"  {int(step):>5}  {overall['cos_mean']:>+7.3f}  {overall['mag_ratio_raw_filtered_mean']:>8.2f}  "
             f"{overall['closer_raw_xy_frac']:>9.2f}  {overall['closer_ae_xy_frac']:>8.2f}  "
-            f"{overall['closer_latent_frac']:>7.2f}  {overall['xy_rmse']:>8.4f}"
+            f"{overall['closer_latent_frac']:>7.2f}  {overall['xy_rmse']:>8.4f}  "
+            f"{overall.get('area_feasible_frac', float('nan')):>6.2f}  "
+            f"{macro.get('cos_z_mean', float('nan')):>+9.3f}  "
+            f"{macro.get('abs_log_mag_filt_mean', float('nan')):>13.3f}"
         )
     print("  All rows are deployable pure-DDM samples; 1 step equals terminal x0 one-shot.")
     print("=== end pure DDM DDIM step sweep ===\n")
@@ -2169,6 +2189,10 @@ def compute_phase_a_breakdown(rows) -> dict:
         x_thick_err = sub["delta_x_thick_err"].to_numpy(dtype=np.float64) if "delta_x_thick_err" in sub else np.array([np.nan])
         camber_err = sub["delta_camber_err"].to_numpy(dtype=np.float64) if "delta_camber_err" in sub else np.array([np.nan])
         true_delta_l2 = sub["true_delta_raw_l2"].to_numpy(dtype=np.float64) if "true_delta_raw_l2" in sub else np.array([np.nan])
+        area_pred = sub["area_pred"].to_numpy(dtype=np.float64) if "area_pred" in sub else np.array([np.nan])
+        area_margin_pred = sub["area_margin_pred"].to_numpy(dtype=np.float64) if "area_margin_pred" in sub else np.array([np.nan])
+        area_feasible = sub["area_feasible"].to_numpy(dtype=np.float64) if "area_feasible" in sub else np.array([np.nan])
+        area_shortfall_rel = sub["area_shortfall_rel"].to_numpy(dtype=np.float64) if "area_shortfall_rel" in sub else np.array([np.nan])
 
         def _nm(arr):
             arr = arr[np.isfinite(arr)]
@@ -2205,6 +2229,10 @@ def compute_phase_a_breakdown(rows) -> dict:
             "thick_overshoot_mean": _nm(thick_over),
             "x_thick_displacement_mean": _nm(x_thick_err),
             "camber_err_mean": _nm(camber_err),
+            "area_pred_mean": _nm(area_pred),
+            "area_margin_pred_mean": _nm(area_margin_pred),
+            "area_feasible_frac": _nm(area_feasible),
+            "area_shortfall_rel_mean": _nm(area_shortfall_rel),
             "true_delta_raw_l2_mean": _nm(true_delta_l2),
             "true_delta_raw_l2_p50": _np_(true_delta_l2, 50),
             "true_delta_raw_l2_p90": _np_(true_delta_l2, 90),
@@ -2218,6 +2246,21 @@ def compute_phase_a_breakdown(rows) -> dict:
         out["by_slice_bucket"] = {
             label: _summarize(df[(prog >= lo) & (prog < hi)]) for label, lo, hi in buckets
         }
+        valid_phase_rows = [metrics for metrics in out["by_slice_bucket"].values() if metrics.get("n", 0)]
+        if valid_phase_rows:
+            mag_logs = [
+                abs(np.log(max(metrics["mag_ratio_raw_filtered_mean"], 1e-12)))
+                for metrics in valid_phase_rows
+                if np.isfinite(metrics.get("mag_ratio_raw_filtered_mean", float("nan")))
+            ]
+            out["phase_macro"] = {
+                "cos_z_mean": float(np.mean([metrics["cos_mean"] for metrics in valid_phase_rows])),
+                "abs_log_mag_filt_mean": float(np.mean(mag_logs)) if mag_logs else float("nan"),
+                "area_feasible_frac": float(np.mean([metrics["area_feasible_frac"] for metrics in valid_phase_rows])),
+                "area_shortfall_rel_mean": float(np.mean([metrics["area_shortfall_rel_mean"] for metrics in valid_phase_rows])),
+            }
+            out["phase_macro_cos_z"] = out["phase_macro"]["cos_z_mean"]
+            out["phase_macro_abs_log_mag"] = out["phase_macro"]["abs_log_mag_filt_mean"]
 
     if "mach_raw" in df:
         m = df["mach_raw"].to_numpy(dtype=np.float64)
@@ -3497,9 +3540,18 @@ def main(prepared):
                     f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
                     f"closer_raw={m['closer_raw_xy_frac']:.2f}  closer_ae={m['closer_ae_xy_frac']:.2f}  "
                     f"closer_z={m['closer_latent_frac']:.2f}  "
+                    f"A_feas={m['area_feasible_frac']:.2f}  A_short={m['area_shortfall_rel_mean']:.3f}  "
                     f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}  "
                     f"true|Δ|={m['true_delta_raw_l2_mean']:.3f}"
                 )
+        macro = phase_a_breakdown.get("phase_macro", {})
+        if macro:
+            print(
+                f"  phase-macro  cos_z={macro['cos_z_mean']:+.3f}  "
+                f"|log(mag_filt)|={macro['abs_log_mag_filt_mean']:.3f}  "
+                f"A_feas={macro['area_feasible_frac']:.2f}  "
+                f"A_short={macro['area_shortfall_rel_mean']:.3f}"
+            )
     if "by_mach_bucket" in phase_a_breakdown:
         print("by Mach:")
         for bucket, m in phase_a_breakdown["by_mach_bucket"].items():
@@ -3543,8 +3595,17 @@ def main(prepared):
                         f"mag_med={m['mag_ratio_raw_median']:.2f}  mag_filt={m['mag_ratio_raw_filtered_mean']:.2f}  "
                         f"closer_raw={m['closer_raw_xy_frac']:.2f}  closer_ae={m['closer_ae_xy_frac']:.2f}  "
                         f"closer_z={m['closer_latent_frac']:.2f}  "
+                        f"A_feas={m['area_feasible_frac']:.2f}  A_short={m['area_shortfall_rel_mean']:.3f}  "
                         f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}"
                     )
+            macro = terminal_x0_breakdown.get("phase_macro", {})
+            if macro:
+                print(
+                    f"  phase-macro  cos_z={macro['cos_z_mean']:+.3f}  "
+                    f"|log(mag_filt)|={macro['abs_log_mag_filt_mean']:.3f}  "
+                    f"A_feas={macro['area_feasible_frac']:.2f}  "
+                    f"A_short={macro['area_shortfall_rel_mean']:.3f}"
+                )
         print("=== end terminal x0 one-shot ===\n")
 
         ddim_step_sweep = evaluate_ddim_step_sweep(

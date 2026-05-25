@@ -7781,3 +7781,74 @@ The primary decision table should compare:
 
 Do not report the oracle variant as a deployable Model-B result, and do not
 revive the WarmStart/residual model as the primary method.
+
+### 21.31 Training-First Evaluation Gate: Direction, Magnitude, And `A_min`
+
+The deployable `dynamicarea_singlefilm` cluster run shows that denoising is
+learnable under the training distribution, but real random-prior sampling is
+still substantially weaker:
+
+| evaluation | observed result |
+| --- | --- |
+| fixed-`t` at `t=999` on `q(delta_true,t)` | `cos=0.522`, `mag_filt=0.56`, `close_z=0.720` |
+| random-prior terminal `x0`, phase `0-25%` | `cos=0.377`, `mag_filt=0.81`, `close_z=0.47` |
+| random-prior terminal `x0`, phase `75-100%` | `cos=0.255`, `mag_filt=3.75`, `close_z=0.22` |
+| pure-DDM DDIM, `1` versus `50` steps | `cos 0.336 -> 0.282`, `close_z 0.38 -> 0.21` |
+
+This makes `closer_raw` unsuitable as the main selection score: very small
+steps can look harmless without capturing the optimizer transition. New
+training runs are instead compared by random-prior direction, calibrated step
+size, and direct satisfaction of the known area requirement.
+
+The evaluation code now records the following for held-out generated steps:
+
+```text
+area_pred
+area_margin_pred = (area_pred - area_min) / abs(area_min)
+area_feasible_frac
+area_shortfall_rel = max(area_min - area_pred, 0) / abs(area_min)
+
+phase_macro_cos_z
+phase_macro_abs_log_mag
+```
+
+`A_min` remains a static case requirement. The generated area and its margin
+are recomputed from the predicted airfoil, so this feasibility check is
+deployable and does not use the unknown target step. The phase macro metrics
+give all four trajectory phases equal voting weight, including the sparse
+late phase where the current model fails most strongly.
+
+### 21.32 Immediate Experiment: Train The Oracle DDM Before Altering Training
+
+The earlier `oracle_probe` diagnostics trained only a small diagnostic
+regressor. They did not measure whether a diffusion model can use current
+aerodynamic information from a real random prior. The immediate next
+experiment therefore remains a full `x0`/FiLM DDM:
+
+```bash
+MODEL_B_CONDITION_PRESET=oracle_current_constraints \
+MODEL_B_RUN_VARIANT_TAG=oracleconstraints_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+
+MODEL_B_CONDITION_PRESET=oracle_current_constraints \
+MODEL_B_RUN_VARIANT_TAG=oracleconstraints_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Decision gate:
+
+```text
+If terminal_x0 phase_macro_cos_z improves by at least +0.05 over
+dynamicarea_singlefilm, or area feasibility improves materially:
+    implement a deployable online current-solver conditioning interface.
+
+Otherwise:
+    retain the deployable dynamic-area condition vector and test exact
+    pure-noise terminal training next.
+```
+
+This sequence intentionally defers `MODEL_B_PURE_TERMINAL_FRACTION`,
+noise-augmentation ablation, phase-balanced sampling, `T=400`, and a
+stochastic conditional prior until the Oracle information gate is observed.
+Otherwise several plausible explanations would change in one run and the
+result would not identify which mechanism helped.

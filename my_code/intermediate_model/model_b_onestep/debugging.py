@@ -1135,18 +1135,27 @@ def run_all_checks(prepared=None, unet=None) -> dict:
             print(
                 f"\n  {'phase':>8}  {'n':>4}  {'cos':>7}  {'mag_med':>8}  "
                 f"{'mag_filt':>8}  {'close_raw':>9}  {'close_ae':>8}  {'close_z':>8}  "
-                f"{'xy_rmse':>8}  {'thick_over':>10}"
+                f"{'A_feas':>7}  {'A_short':>7}  {'xy_rmse':>8}  {'thick_over':>10}"
             )
-            print(f"  {'-' * 105}")
+            print(f"  {'-' * 123}")
             for bucket, metrics in phases.items():
                 if metrics.get("n", 0):
                     print(
                         f"  {bucket:>8}  {metrics['n']:>4}  {metrics['cos_mean']:>+7.3f}  "
                         f"{metrics['mag_ratio_raw_median']:>8.2f}  {metrics['mag_ratio_raw_filtered_mean']:>8.2f}  "
                         f"{metrics['closer_raw_xy_frac']:>9.2f}  {metrics['closer_ae_xy_frac']:>8.2f}  "
-                        f"{metrics['closer_latent_frac']:>8.2f}  {metrics['xy_rmse']:>8.4f}  "
-                        f"{metrics['thick_overshoot_mean']:>+10.4f}"
+                        f"{metrics['closer_latent_frac']:>8.2f}  "
+                        f"{metrics['area_feasible_frac']:>7.2f}  {metrics['area_shortfall_rel_mean']:>7.3f}  "
+                        f"{metrics['xy_rmse']:>8.4f}  {metrics['thick_overshoot_mean']:>+10.4f}"
                     )
+            macro = results["terminal_x0_one_shot"]["phase_breakdown"].get("phase_macro", {})
+            if macro:
+                _info(
+                    f"phase-macro: cos_z={macro['cos_z_mean']:+.3f}, "
+                    f"|log(mag_filt)|={macro['abs_log_mag_filt_mean']:.3f}, "
+                    f"A_feas={macro['area_feasible_frac']:.2f}, "
+                    f"A_short={macro['area_shortfall_rel_mean']:.3f}"
+                )
             _info(
                 "close_raw nutzt das echte Daten-Airfoil; close_ae entfernt den AE-Rekonstruktionsboden; "
                 "close_z misst den Latentraum wie der Fixed-t-Audit."
