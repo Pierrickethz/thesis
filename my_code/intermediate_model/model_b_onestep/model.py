@@ -53,6 +53,17 @@ def _env_bool(name: str, default: bool = False) -> bool:
         return False
     raise ValueError(f"{name} must be a boolean value, got '{value}'.")
 
+
+def _env_int_tuple(name: str, default) -> tuple[int, ...]:
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        values = tuple(int(value) for value in default)
+    else:
+        values = tuple(int(value.strip()) for value in raw_value.split(",") if value.strip())
+    if not values or any(value < 0 for value in values):
+        raise ValueError(f"{name} must contain non-negative comma-separated integers, got '{raw_value}'.")
+    return values
+
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
 AE_CP_LAYERS = [384, 384, 384]
@@ -272,6 +283,36 @@ if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":
 # Oversample sparse trajectory phases in the training loader only. Validation
 # and evaluation retain the observed trajectory distribution.
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
+# Optional off-policy auxiliary for the deployable short reverse-chain issue:
+# generate a terminal x0 seed from the model, lightly noise that seed, then
+# supervise a refinement call back to the recorded clean delta target.
+ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)
+ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
+ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple(
+    "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100)
+)
+ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
+if ROLLOUT_CONSISTENCY_WEIGHT < 0.0:
+    raise ValueError(
+        f"MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT must be non-negative, got {ROLLOUT_CONSISTENCY_WEIGHT}."
+    )
+if not 0.0 < ROLLOUT_CONSISTENCY_FRACTION <= 1.0:
+    raise ValueError(
+        "MODEL_B_ROLLOUT_CONSISTENCY_FRACTION must be in (0, 1], "
+        f"got {ROLLOUT_CONSISTENCY_FRACTION}."
+    )
+if ROLLOUT_CONSISTENCY_WARMUP_EPOCHS < 0:
+    raise ValueError(
+        "MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS must be non-negative, "
+        f"got {ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}."
+    )
+if ROLLOUT_CONSISTENCY_WEIGHT > 0.0 and PRED_MODE != "x0":
+    raise ValueError("Rollout consistency training is only defined for PRED_MODE='x0'.")
+if any(start_t >= int(SAMPLER_CFG["T"]) for start_t in ROLLOUT_CONSISTENCY_START_TIMES):
+    raise ValueError(
+        "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES must be below sampler T="
+        f"{SAMPLER_CFG['T']}, got {ROLLOUT_CONSISTENCY_START_TIMES}."
+    )
 
 # UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
 # folder is fully self-contained. The overrides below are model_b_onestep-specific.
@@ -364,7 +405,15 @@ def build_variant_tag() -> str:
         else ""
     )
     phase_balanced_tag = "_phasebalanced" if PHASE_BALANCED_TRAINING else ""
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}"
+    rollout_consistency_tag = (
+        f"_rollconsw{ROLLOUT_CONSISTENCY_WEIGHT:.2f}"
+        f"_frac{ROLLOUT_CONSISTENCY_FRACTION:.2f}"
+        f"_t{'-'.join(str(t) for t in ROLLOUT_CONSISTENCY_START_TIMES)}"
+        f"_warm{ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}"
+        if ROLLOUT_CONSISTENCY_WEIGHT > 0.0
+        else ""
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -1169,6 +1218,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
         f"PURE_TERMINAL_FRACTION={PURE_TERMINAL_FRACTION}, "
         f"PHASE_BALANCED_TRAINING={PHASE_BALANCED_TRAINING}, "
+        f"ROLLOUT_CONSISTENCY_WEIGHT={ROLLOUT_CONSISTENCY_WEIGHT}, "
+        f"ROLLOUT_CONSISTENCY_FRACTION={ROLLOUT_CONSISTENCY_FRACTION}, "
+        f"ROLLOUT_CONSISTENCY_START_TIMES={ROLLOUT_CONSISTENCY_START_TIMES}, "
+        f"ROLLOUT_CONSISTENCY_WARMUP_EPOCHS={ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
@@ -1197,6 +1250,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_mag_ratio": [],
         "train_closer_frac": [],
         "train_clamp_frac": [],
+        "train_rollout_consistency_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1223,11 +1277,17 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     }
 
 
-    def run_epoch(loader, training: bool, pure_terminal_fraction: float = 0.0):
+    def run_epoch(
+        loader,
+        training: bool,
+        pure_terminal_fraction: float = 0.0,
+        enable_rollout_consistency: bool = False,
+    ):
         unet.train(training)
         bae_model.eval()
-        # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio, closer_frac, clamp_frac]
-        totals = np.zeros(8, dtype=np.float64)
+        # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
+        #           closer_frac, clamp_frac, rollout_consistency_loss]
+        totals = np.zeros(9, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1324,6 +1384,51 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
+                loss_rollout_consistency = total.new_tensor(float("nan"))
+                if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
+                    n_rollout = min(
+                        bs,
+                        max(1, int(round(bs * ROLLOUT_CONSISTENCY_FRACTION))),
+                    )
+                    rollout_idx = torch.randperm(bs, device=device)[:n_rollout]
+                    terminal_t = torch.full(
+                        (n_rollout,), sampler.T - 1, device=device, dtype=torch.long
+                    )
+                    terminal_delta_noise = sampler.noise_std_x * torch.randn_like(delta[rollout_idx])
+                    terminal_alpha_noise = sampler.noise_std_alpha * torch.randn(
+                        (n_rollout, 1), device=device
+                    )
+                    with torch.no_grad():
+                        rollout_seed, _ = unet(
+                            terminal_delta_noise,
+                            terminal_alpha_noise,
+                            c[rollout_idx],
+                            z_curr[rollout_idx],
+                            terminal_t,
+                        )
+                        available_t = torch.tensor(
+                            ROLLOUT_CONSISTENCY_START_TIMES,
+                            device=device,
+                            dtype=torch.long,
+                        )
+                        rollout_t = available_t[
+                            torch.randint(0, len(ROLLOUT_CONSISTENCY_START_TIMES), (n_rollout,), device=device)
+                        ]
+                        rollout_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
+                            rollout_seed.detach(),
+                            rollout_t,
+                            device=device,
+                            noise_std=sampler.noise_std_x,
+                        )
+                    rollout_pred, _ = unet(
+                        rollout_noisy,
+                        terminal_alpha_noise,
+                        c[rollout_idx],
+                        z_curr[rollout_idx],
+                        rollout_t,
+                    )
+                    loss_rollout_consistency = F.mse_loss(rollout_pred, delta[rollout_idx])
+                    total = total + ROLLOUT_CONSISTENCY_WEIGHT * loss_rollout_consistency
 
                 #adjust weights and backprop
                 if training:
@@ -1356,21 +1461,33 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         mag_ratio_val,
                         closer_frac_val,
                         clamp_frac_val,
+                        0.0 if torch.isnan(loss_rollout_consistency) else loss_rollout_consistency.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
                 n_items += bs
 
-        return totals / max(1, n_items)
+        result = totals / max(1, n_items)
+        if not training or not enable_rollout_consistency or ROLLOUT_CONSISTENCY_WEIGHT <= 0.0:
+            result[8] = float("nan")
+        return result
 
     #validation
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
-        train_vals = run_epoch(train_loader, training=True, pure_terminal_fraction=PURE_TERMINAL_FRACTION)
+        rollout_consistency_active = (
+            ROLLOUT_CONSISTENCY_WEIGHT > 0.0 and epoch > ROLLOUT_CONSISTENCY_WARMUP_EPOCHS
+        )
+        train_vals = run_epoch(
+            train_loader,
+            training=True,
+            pure_terminal_fraction=PURE_TERMINAL_FRACTION,
+            enable_rollout_consistency=rollout_consistency_active,
+        )
         val_vals = run_epoch(val_loader, training=False)
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(8, float("nan"), dtype=np.float64)
+            else np.full(9, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
@@ -1378,6 +1495,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             train_vals,
         ):
             history[key].append(float(value))
+        history["train_rollout_consistency_loss"].append(float(train_vals[8]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -1416,6 +1534,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"  PURE_TERMINAL[{epoch}] loss={pure_terminal_val_vals[0]:.2e}, "
                 f"delta={pure_terminal_val_vals[3]:.2e}, mag={pure_terminal_val_vals[5]:.2f}, "
                 f"closer={pure_terminal_val_vals[6]:.3f}, clamp={pure_terminal_val_vals[7]:.3f}"
+            )
+        if rollout_consistency_active:
+            print(
+                f"  ROLLOUT_CONSISTENCY[{epoch}] loss={train_vals[8]:.2e}, "
+                f"weight={ROLLOUT_CONSISTENCY_WEIGHT:.2f}, "
+                f"fraction={ROLLOUT_CONSISTENCY_FRACTION:.2f}, "
+                f"start_t={ROLLOUT_CONSISTENCY_START_TIMES}"
             )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
@@ -3915,6 +4040,15 @@ def main(prepared):
                 "four progress buckets [0,.25), [.25,.5), [.5,.75), [.75,1]; validation "
                 "and evaluation remain in their observed distribution."
             ),
+            "rollout_consistency_weight": ROLLOUT_CONSISTENCY_WEIGHT,
+            "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
+            "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
+            "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
+            "rollout_consistency_definition": (
+                "Optional training-only off-policy x0 auxiliary. A detached terminal x0 model "
+                "sample is forward-noised at a configured low-noise start time, and one further "
+                "model call is supervised against the recorded clean delta target."
+            ),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "condition_mean": condition_mean.tolist(),
             "condition_std": condition_std.tolist(),
@@ -4316,7 +4450,9 @@ def main(prepared):
             "loss_definition": (
                 "x0-mode predicts clean normalized delta_z. Optional raw latent closer hinge is "
                 "controlled by RAW_CLOSER_LOSS_WEIGHT. If pure_terminal_fraction is positive, "
-                "that fraction is trained from the exact Gaussian inference start."
+                "that fraction is trained from the exact Gaussian inference start. If "
+                "rollout_consistency_weight is positive, an additional off-policy refinement "
+                "loss trains on lightly noised terminal model samples."
             ),
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
@@ -4326,6 +4462,10 @@ def main(prepared):
             "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
             "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
             "phase_balanced_training": bool(PHASE_BALANCED_TRAINING),
+            "rollout_consistency_weight": ROLLOUT_CONSISTENCY_WEIGHT,
+            "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
+            "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
+            "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
             "pure_terminal_validation_history_keys": [
                 "val_pure_terminal_total",
                 "val_pure_terminal_delta_clean",

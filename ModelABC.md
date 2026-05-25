@@ -8420,3 +8420,97 @@ MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
 MODEL_B_PHASE_BALANCED_TRAINING=1 \
 python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
 ```
+
+### 21.47 Low-Noise Result: The Model Cannot Refine Its Own One-Shot State
+
+The low-noise extension separates the reverse-chain failure sharply. The
+terminal one-shot control is still strong:
+
+| deployable control | macro `cos_z` | `mag_filt` | `closer_z` |
+| --- | ---: | ---: | ---: |
+| terminal `x0`, one call | `0.527` | `0.71` | `0.72` |
+
+However, adding even a very small amount of noise to that model-generated
+seed and applying another denoising call immediately degrades it:
+
+| deployable bootstrap start | noise amplitude | reverse calls | macro `cos_z` | `mag_filt` | `closer_z` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `10` | `0.0468` | `1` | `0.401` | `1.67` | `0.32` |
+| `10` | `0.0468` | `5` | `0.376` | `2.53` | `0.12` |
+| `25` | `0.0951` | `1` | `0.367` | `1.79` | `0.28` |
+| `50` | `0.1733` | `1` | `0.339` | `1.79` | `0.26` |
+| `100` | `0.3238` | `1` | `0.316` | `1.78` | `0.25` |
+
+In contrast, the diagnostic teacher-forced chain works when it starts from
+a valid noised recorded transition:
+
+| teacher-forced start | noise amplitude | reverse calls | macro `cos_z` | `mag_filt` | `closer_z` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `10` | `0.0468` | `1` | `0.760` | `0.89` | `0.85` |
+| `10` | `0.0468` | `5` | `0.686` | `0.95` | `0.81` |
+| `50` | `0.1733` | `5` | `0.568` | `0.92` | `0.72` |
+| `100` | `0.3238` | `5` | `0.521` | `0.89` | `0.68` |
+| `500` | `0.9603` | `5` | `0.483` | `0.81` | `0.65` |
+
+This supports the off-policy state hypothesis. The learned denoiser is able
+to return from `q(true_delta_z, t)` states, including after several reverse
+calls. It fails when a deployable reverse procedure returns its own
+imperfect `x0` prediction to the network. Thus the current problem is not
+simply the absence of signal at `t=500`, nor an inability to represent
+step-dependent transitions. It is a train/inference mismatch in iterative
+use: training observes noised true deltas, while a deployed chain observes
+noised model-generated deltas.
+
+### 21.48 Implemented Next Ablation: Off-Policy Rollout-Consistency Training
+
+The next optional training ablation directly targets that mismatch without
+changing the deployable condition inputs or making the terminal one-shot the
+final method:
+
+```text
+seed_delta = stop_gradient(model(random_terminal_prior, z_curr, c, T-1))
+seed_t     = q(seed_delta, t_low), t_low in {10, 25, 50, 100}
+pred_delta = model(seed_t, z_curr, c, t_low)
+loss       += weight * MSE(pred_delta, true_delta)
+```
+
+The new auxiliary is disabled by default. When enabled, it operates on only
+a configurable fraction of each training batch and starts after a warmup so
+that the initial terminal seed is not arbitrary noise. It creates a distinct
+checkpoint suffix containing its weight, fraction, timesteps, and warmup.
+The history CSV reports `train_rollout_consistency_loss`.
+
+First controlled run:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+```
+
+Evaluate the resulting checkpoint with:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+The ablation succeeds only if deployable bootstrap at low noise, especially
+`t=10` or `t=25` with five reverse calls, moves substantially toward the
+terminal one-shot control without destroying that control. The
+teacher-forced table remains a diagnostic ceiling, not a deployment result.
