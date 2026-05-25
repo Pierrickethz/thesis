@@ -37,6 +37,13 @@ SEED = 42
 BATCH_SIZE = 32
 RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_singlefilm")
 
+
+def _env_float(name: str, default: float) -> float:
+    value = float(os.environ.get(name, str(default)))
+    if not np.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}.")
+    return value
+
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
 AE_CP_LAYERS = [384, 384, 384]
@@ -229,6 +236,19 @@ INFERENCE_AVERAGE_STEPS = False
 # The target delta is then re-computed as z_next - z_curr_aug so the model learns a correction
 # from a slightly perturbed current state. Disabled if NOISE_AUG_SIGMA_FACTOR <= 0.
 NOISE_AUG_SIGMA_FACTOR = 1.0 / 3.0
+# Fraction of training samples deliberately presented at the exact deployable
+# random-prior terminal state. This isolates the q(delta_true, T-1) leakage
+# hypothesis while leaving the ordinary validation distribution unchanged.
+PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.0)
+if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:
+    raise ValueError(
+        f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}."
+    )
+if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":
+    raise ValueError(
+        "MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; "
+        "a replaced random prior has no supervised epsilon target."
+    )
 
 # UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
 # folder is fully self-contained. The overrides below are model_b_onestep-specific.
@@ -314,7 +334,8 @@ def build_variant_tag() -> str:
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
     closer_tag = f"closer{RAW_CLOSER_LOSS_WEIGHT:.2f}" if RAW_CLOSER_LOSS_WEIGHT > 0 else "nocloser"
     scope_tag = "deployable" if active_conditions_are_deployable() else "oracle"
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}"
+    terminal_tag = f"_pureterm{PURE_TERMINAL_FRACTION:.2f}" if PURE_TERMINAL_FRACTION > 0.0 else ""
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -1091,6 +1112,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"DETERMINISTIC_SAMPLING={DETERMINISTIC_SAMPLING}, "
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
+        f"PURE_TERMINAL_FRACTION={PURE_TERMINAL_FRACTION}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
@@ -1127,6 +1149,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_mag_ratio": [],
         "val_closer_frac": [],
         "val_clamp_frac": [],
+        "val_pure_terminal_total": [],
+        "val_pure_terminal_noise": [],
+        "val_pure_terminal_alpha": [],
+        "val_pure_terminal_delta_clean": [],
+        "val_pure_terminal_closer_loss": [],
+        "val_pure_terminal_mag_ratio": [],
+        "val_pure_terminal_closer_frac": [],
+        "val_pure_terminal_clamp_frac": [],
         "smpl_cos": [],
         "smpl_mag": [],
         "smpl_closer": [],
@@ -1137,7 +1167,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     }
 
 
-    def run_epoch(loader, training: bool):
+    def run_epoch(loader, training: bool, pure_terminal_fraction: float = 0.0):
         unet.train(training)
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio, closer_frac, clamp_frac]
@@ -1175,6 +1205,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 delta = normalize_delta(delta_raw, delta_mean, delta_scale)
 
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
+                pure_terminal_mask = torch.zeros(bs, device=device, dtype=torch.bool)
+                if pure_terminal_fraction > 0.0:
+                    n_terminal = min(bs, max(1, int(round(bs * pure_terminal_fraction))))
+                    pure_terminal_mask[torch.randperm(bs, device=device)[:n_terminal]] = True
+                    t[pure_terminal_mask] = sampler.T - 1
 
                 #forward diffusion of delta
                 delta_noisy, delta_noise = sampler.schedule_x.forward_diffusion_sample(
@@ -1191,12 +1226,26 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     device=device,
                     noise_std=sampler.noise_std_alpha,
                 )
+                if bool(pure_terminal_mask.any()):
+                    # Match the actual inference start exactly. The AoA prior is
+                    # supplied to the UNet as context, but its epsilon loss is
+                    # undefined for these deliberately non-forward-diffused rows.
+                    delta_noisy[pure_terminal_mask] = sampler.noise_std_x * torch.randn_like(
+                        delta_noisy[pure_terminal_mask]
+                    )
+                    alpha_noisy[pure_terminal_mask] = sampler.noise_std_alpha * torch.randn_like(
+                        alpha_noisy[pure_terminal_mask]
+                    )
 
                 #predict: x0-mode outputs clean delta directly; eps-mode outputs noise
                 model_out, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
 
                 #compute losses
-                loss_alpha = base_loss(alpha_noise_pred, alpha_noise.view(bs, 1))
+                valid_alpha_mask = ~pure_terminal_mask
+                if bool(valid_alpha_mask.any()):
+                    loss_alpha = base_loss(alpha_noise_pred[valid_alpha_mask], alpha_noise.view(bs, 1)[valid_alpha_mask])
+                else:
+                    loss_alpha = alpha_noise_pred.new_tensor(0.0)
                 if PRED_MODE == "x0":
                     delta_pred = model_out
                     # min-SNR-γ weighted MSE (Hang et al. 2023): clamp SNR(t) to γ so
@@ -1260,8 +1309,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     #validation
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
-        train_vals = run_epoch(train_loader, training=True)
+        train_vals = run_epoch(train_loader, training=True, pure_terminal_fraction=PURE_TERMINAL_FRACTION)
         val_vals = run_epoch(val_loader, training=False)
+        pure_terminal_val_vals = (
+            run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
+            if PURE_TERMINAL_FRACTION > 0.0
+            else np.full(8, float("nan"), dtype=np.float64)
+        )
         history["epoch"].append(epoch)
         for key, value in zip(
             ("train_total", "train_noise", "train_alpha", "train_delta_clean", "train_closer_loss", "train_mag_ratio", "train_closer_frac", "train_clamp_frac"),
@@ -1271,6 +1325,20 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
+        ):
+            history[key].append(float(value))
+        for key, value in zip(
+            (
+                "val_pure_terminal_total",
+                "val_pure_terminal_noise",
+                "val_pure_terminal_alpha",
+                "val_pure_terminal_delta_clean",
+                "val_pure_terminal_closer_loss",
+                "val_pure_terminal_mag_ratio",
+                "val_pure_terminal_closer_frac",
+                "val_pure_terminal_clamp_frac",
+            ),
+            pure_terminal_val_vals,
         ):
             history[key].append(float(value))
 
@@ -1287,6 +1355,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}"
         )
+        if PURE_TERMINAL_FRACTION > 0.0:
+            print(
+                f"  PURE_TERMINAL[{epoch}] loss={pure_terminal_val_vals[0]:.2e}, "
+                f"delta={pure_terminal_val_vals[3]:.2e}, mag={pure_terminal_val_vals[5]:.2f}, "
+                f"closer={pure_terminal_val_vals[6]:.3f}, clamp={pure_terminal_val_vals[7]:.3f}"
+            )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
                 f"  SAMPLE[{epoch}] "
@@ -3438,6 +3512,12 @@ def main(prepared):
             "active_conditions_are_deployable": bool(active_conditions_are_deployable()),
             "oracle_only_condition_names": sorted(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES)),
             "area_margin_definition": "(polygon_area(current_airfoil) - area_min) / abs(area_min); recomputed from generated geometry in rollout",
+            "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
+            "pure_terminal_definition": (
+                "Training-only fraction whose t=T-1 delta and AoA inputs are replaced by the "
+                "same independent Gaussian priors used at inference; alpha loss is excluded "
+                "on those deliberately non-forward-diffused samples."
+            ),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "condition_mean": condition_mean.tolist(),
             "condition_std": condition_std.tolist(),
@@ -3782,13 +3862,25 @@ def main(prepared):
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
             "epochs": DDM_TRAIN_EPOCHS,
-            "loss_definition": "x0-mode predicts clean normalized delta_z. Optional raw latent closer hinge is controlled by RAW_CLOSER_LOSS_WEIGHT.",
+            "loss_definition": (
+                "x0-mode predicts clean normalized delta_z. Optional raw latent closer hinge is "
+                "controlled by RAW_CLOSER_LOSS_WEIGHT. If pure_terminal_fraction is positive, "
+                "that fraction is trained from the exact Gaussian inference start."
+            ),
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
             "raw_closer_loss_weight": RAW_CLOSER_LOSS_WEIGHT,
             "raw_closer_margin": RAW_CLOSER_MARGIN,
             "raw_closer_min_true_l2": RAW_CLOSER_MIN_TRUE_L2,
             "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
+            "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
+            "pure_terminal_validation_history_keys": [
+                "val_pure_terminal_total",
+                "val_pure_terminal_delta_clean",
+                "val_pure_terminal_mag_ratio",
+                "val_pure_terminal_closer_frac",
+                "val_pure_terminal_clamp_frac",
+            ],
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "loaded_from_checkpoint": bool(loaded_ddm),

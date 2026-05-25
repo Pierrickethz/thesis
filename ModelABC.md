@@ -7852,3 +7852,96 @@ noise-augmentation ablation, phase-balanced sampling, `T=400`, and a
 stochastic conditional prior until the Oracle information gate is observed.
 Otherwise several plausible explanations would change in one run and the
 result would not identify which mechanism helped.
+
+### 21.33 Oracle DDM Result: No Directional Justification For Solver Conditioning
+
+The trained `oracleconstraints_singlefilm` DDM has now been evaluated. Its
+random-prior terminal `x0` result is weaker in direction than the deployable
+dynamic-area reference:
+
+| metric | `dynamicarea_singlefilm` reference | `oracleconstraints_singlefilm` | change |
+| --- | ---: | ---: | ---: |
+| terminal `x0` phase-macro `cos_z` | `0.318` | `0.273` | `-0.045` |
+| terminal `x0` phase-macro `abs(log(mag_filt))` | `0.527` | `0.457` | `-13.3%` |
+| DDIM `1` to `50` macro `cos_z`, oracle | n/a | `0.273 -> 0.232` | reverse refinement worsens |
+
+The magnitude score becomes slightly less poor, but does not meet the planned
+`15%` improvement threshold and is accompanied by worse direction. Moreover,
+the per-condition oracle audit reports:
+
+```text
+cl_con_current std=0.000
+area_con_current std=0.000
+cd_val_current drop=-0.001
+```
+
+Thus these current-aerodynamic oracle fields do not provide evidence for
+building an online solver-conditioning path at this point. The new
+`area_feasible_frac` metric was not yet recorded for the old dynamic-area
+checkpoint, so one zero-training-cost baseline debug invocation should still
+be run before formally closing the alternative area-feasibility branch:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Unless that check reveals a major oracle-only area-feasibility advantage, the
+next training experiment is exact pure-noise terminal exposure with the
+deployable dynamic-area condition vector.
+
+### 21.34 Implemented Next Training Ablation: Exact Pure-Noise Terminal Exposure
+
+The code now accepts:
+
+```text
+MODEL_B_PURE_TERMINAL_FRACTION
+```
+
+For a configured training fraction, for example `0.25`, the DDM receives:
+
+```text
+t = T - 1
+delta_t = Normal(0, I)
+alpha_t = Normal(0, noise_std_alpha^2)
+target = delta_true_norm
+```
+
+This exactly matches the random inputs supplied at terminal inference rather
+than relying on the very small residual `sqrt(alpha_bar_T) * delta_true`
+present in `q(delta_true, T-1)`. Ordinary validation remains unchanged.
+Additionally, the training CSV stores a pure-terminal validation curve:
+
+```text
+val_pure_terminal_total
+val_pure_terminal_delta_clean
+val_pure_terminal_mag_ratio
+val_pure_terminal_closer_frac
+val_pure_terminal_clamp_frac
+```
+
+The AoA epsilon loss is excluded only on forced pure-terminal samples because
+their AoA input is deliberately replaced by the inference prior and no longer
+has a valid forward-diffusion epsilon label. The delta `x0` loss, which is the
+Model-B question, remains fully supervised on those samples.
+
+After the no-training-cost baseline metric refresh above, run:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+The checkpoint filename includes `pureterm0.25`; the existing reference
+checkpoint is not overwritten. Keep this ablation only if terminal `x0`
+phase-macro `cos_z` increases by at least `0.03`, or
+`phase_macro_abs_log_mag` improves by at least `15%`, without losing more than
+`0.02` in `area_feasible_frac`.
