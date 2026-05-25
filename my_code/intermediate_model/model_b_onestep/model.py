@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 # Put this folder on sys.path so plain imports of sibling modules work
 # whether this file is run directly, imported as a package, or loaded via spec.
@@ -43,6 +43,15 @@ def _env_float(name: str, default: float) -> float:
     if not np.isfinite(value):
         raise ValueError(f"{name} must be finite, got {value}.")
     return value
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name, "1" if default else "0").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean value, got '{value}'.")
 
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
@@ -256,6 +265,9 @@ if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":
         "MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; "
         "a replaced random prior has no supervised epsilon target."
     )
+# Oversample sparse trajectory phases in the training loader only. Validation
+# and evaluation retain the observed trajectory distribution.
+PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
 
 # UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
 # folder is fully self-contained. The overrides below are model_b_onestep-specific.
@@ -347,7 +359,8 @@ def build_variant_tag() -> str:
         if not np.isclose(NOISE_AUG_SIGMA_FACTOR, DEFAULT_NOISE_AUG_SIGMA_FACTOR)
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}"
+    phase_balanced_tag = "_phasebalanced" if PHASE_BALANCED_TRAINING else ""
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -851,7 +864,13 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
     }
 
 
-def make_loader(split, shuffle: bool, batch_size: int, max_slice: int):
+def _trajectory_phase_bins(c_curr_np: np.ndarray) -> np.ndarray:
+    progress_idx = CONDITION_COLUMN_NAMES_FULL.index("progress")
+    progress = np.clip(np.asarray(c_curr_np, dtype=np.float32)[:, progress_idx], 0.0, 1.0)
+    return np.clip((4.0 * progress).astype(np.int64), 0, 3)
+
+
+def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_balanced: bool = False):
     dataset = BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
@@ -861,7 +880,27 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int):
         split["alpha_curr"],
         split["alpha_next"],
     )
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=False)
+    sampler = None
+    if phase_balanced:
+        phase_bins = _trajectory_phase_bins(split["c_curr"])
+        counts = np.bincount(phase_bins, minlength=4).astype(np.int64)
+        weights = np.asarray([1.0 / max(int(counts[b]), 1) for b in phase_bins], dtype=np.float64)
+        sampler = WeightedRandomSampler(
+            torch.from_numpy(weights),
+            num_samples=len(dataset),
+            replacement=True,
+        )
+        print(
+            "Phase-balanced training sampling enabled: "
+            f"observed_counts={counts.tolist()}, expected_equal_share_over_nonempty_phases."
+        )
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=bool(shuffle and sampler is None),
+        sampler=sampler,
+        drop_last=False,
+    )
 
 
 def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device, max_samples: int = 64, every_epoch: bool = True):
@@ -1125,6 +1164,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"MULTI_STEP_COMPRESSIONS={MULTI_STEP_COMPRESSIONS}, "
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
         f"PURE_TERMINAL_FRACTION={PURE_TERMINAL_FRACTION}, "
+        f"PHASE_BALANCED_TRAINING={PHASE_BALANCED_TRAINING}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
@@ -3530,6 +3570,12 @@ def main(prepared):
                 "same independent Gaussian priors used at inference; alpha loss is excluded "
                 "on those deliberately non-forward-diffused samples."
             ),
+            "phase_balanced_training": bool(PHASE_BALANCED_TRAINING),
+            "phase_balanced_training_definition": (
+                "Training-only WeightedRandomSampler using inverse-frequency weights for "
+                "four progress buckets [0,.25), [.25,.5), [.5,.75), [.75,1]; validation "
+                "and evaluation remain in their observed distribution."
+            ),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "condition_mean": condition_mean.tolist(),
             "condition_std": condition_std.tolist(),
@@ -3566,7 +3612,13 @@ def main(prepared):
     batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, BATCH_SIZE, len(train_split["z_curr"]))
     batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(val_split["z_curr"]))
     batch_test = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(test_split["z_curr"]))
-    train_loader = make_loader(train_split, shuffle=True, batch_size=batch_train, max_slice=max_slice)
+    train_loader = make_loader(
+        train_split,
+        shuffle=True,
+        batch_size=batch_train,
+        max_slice=max_slice,
+        phase_balanced=PHASE_BALANCED_TRAINING,
+    )
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val, max_slice=max_slice)
     test_loader = make_loader(test_split, shuffle=False, batch_size=batch_test, max_slice=max_slice)
 
@@ -3886,6 +3938,7 @@ def main(prepared):
             "raw_closer_min_true_l2": RAW_CLOSER_MIN_TRUE_L2,
             "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
             "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
+            "phase_balanced_training": bool(PHASE_BALANCED_TRAINING),
             "pure_terminal_validation_history_keys": [
                 "val_pure_terminal_total",
                 "val_pure_terminal_delta_clean",

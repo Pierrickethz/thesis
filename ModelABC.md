@@ -8019,3 +8019,154 @@ Retain the no-augmentation setting only if terminal `x0` phase-macro `cos_z`
 increases by at least `0.02`, and late-phase (`75-100%`) `mag_filt` moves
 towards `1.0` without losing more than `0.02` in phase-macro
 `area_feasible_frac`.
+
+### 21.37 Valid No-Augmentation Result: Retain For One-Shot, Reverse Chain Is Now Primary
+
+The first attempted no-augmentation launch still printed
+`NOISE_AUG_SIGMA_FACTOR=0.3333333333333333` and therefore was not an
+ablation. The valid run loaded the checkpoint ending in
+`_pureterm0.25_noiseaug0.00_unet_state_dict.pt`. Its terminal `x0` result
+improves the retained pure-terminal basis:
+
+| terminal `x0` phase-macro metric | pure-terminal with augmentation | pure-terminal without augmentation | change |
+| --- | ---: | ---: | ---: |
+| `cos_z` | `0.484` | `0.534` | `+0.050` |
+| `abs(log(mag_filt))` | `0.571` | `0.252` | much better calibrated |
+| `area_feasible_frac` | `0.98` | `0.99` | `+0.01` |
+| `area_shortfall_rel` | `0.000` | `0.000` | retained |
+
+The late-phase magnitude changes from `1.03` to `1.19`, which alone moves
+slightly away from unity. It does not outweigh the large macro magnitude
+improvement and the improved direction and area feasibility. Therefore the
+new retained training basis is:
+
+```text
+cashen_progress_area_dynamic + FiLM + x0
++ PURE_TERMINAL_FRACTION=0.25
++ NOISE_AUG_SIGMA_FACTOR=0.0
+```
+
+One-shot remains a useful control result, but the scientific target is now
+the reverse chain. On the same no-augmentation checkpoint it fails sharply:
+
+| pure-DDM inference mode | macro `cos_z` | macro `abs(log(mag_filt))` | `A_feas` |
+| --- | ---: | ---: | ---: |
+| terminal `x0`, `1` step | `0.534` | `0.252` | `0.99` |
+| DDIM `5` steps | `0.255` | `1.251` | `0.31` |
+| DDIM `50` steps | `0.253` | `1.524` | `0.33` |
+
+This result says that the model can predict a useful clean delta from the
+terminal prior, but the current repeated reverse updates amplify error rather
+than refining it.
+
+There is also a specific chain confounder to keep visible: forced
+pure-terminal training masks the AoA/alpha epsilon loss after replacing the
+terminal alpha input by its inference prior, while iterative DDIM sampling
+still propagates the alpha prediction at every step. Near `t=999`,
+`sqrt(alpha_bar)` is approximately `0.00635`, so alpha reconstruction errors
+can be strongly amplified. Phase balancing below is a controlled data
+ablation; it must not be interpreted as repairing this alpha-path issue.
+Before drawing conclusions from shorter schedules or conditional priors, add
+an alpha-context reverse-chain probe or a supervised deployable treatment of
+the terminal alpha path.
+
+### 21.38 Step Identity Hypothesis: Current Input Already Distinguishes `1 -> 5` From `10 -> 15`
+
+The retained preset does not condition only on fixed initial-case numbers.
+For each generated step, the DDM consumes:
+
+```text
+z_curr
+mach, reynolds, cl_target, area_min
+progress
+area_margin(current generated geometry)
+```
+
+The static objective values are intentionally shared within a case, but
+`z_curr` changes with the current airfoil. In addition, `progress` is computed
+from the current trajectory position, and `area_margin` is recomputed from
+the current generated airfoil during rollout. Thus, for the same `case_num`,
+a `1 -> 5` transition and a `10 -> 15` transition are distinguishable without
+leaking the unknown target airfoil or future solver result.
+
+What is not currently included is current aerodynamic solver feedback such as
+`cd_val_current`. The oracle experiment did not show directional benefit from
+those unavailable-at-deployment features, so the deployable geometry and
+progress route remains the justified one.
+
+### 21.39 Hypothesis: Start The Reverse Chain From A Signal-Retaining Noisy State
+
+The proposed experiment is to avoid starting only from near-pure Gaussian
+noise and instead reverse from a state around `t=500`, where some structured
+target signal may remain. The fixed-`t` diagnostic already supports the
+motivation for this idea on the valid no-augmentation checkpoint:
+
+| fixed-`t` input | `cos` | shuffled-`c` uplift | `mag_filt` | `closer_z` |
+| --- | ---: | ---: | ---: | ---: |
+| `q(delta_true, 500)` | `0.570` | `+0.102` | `0.78` | `0.708` |
+| `q(delta_true, 999)` | `0.548` | `+0.079` | `0.75` | `0.692` |
+
+However, `q(delta_true, 500)` is a teacher-forced diagnostic: at deployment
+the true next-step delta is not available. Supplying that noisy target state
+directly would leak the answer.
+
+The deployable counterpart of this hypothesis is a stochastic conditional
+prior:
+
+```text
+delta_t ~ p_phi(delta_t | z_curr, c_current),  t in {400, 500}
+delta_0 ~ reverse_DDM(delta_t, z_curr, c_current)
+```
+
+This is not a deterministic residual initializer. It remains a conditional
+generative model if `p_phi` represents and samples a distribution. It is kept
+as the planned signal-retaining-prior experiment after the controlled
+phase-balance test and after the alpha-path chain probe, because otherwise a
+reverse improvement could not be attributed cleanly.
+
+### 21.40 Implemented Next Ablation: Phase-Balanced Training For Reverse-Relevant Transitions
+
+The current pair population is not equal across trajectory phases, while the
+late transitions are exactly where step calibration is fragile. The code now
+accepts:
+
+```text
+MODEL_B_PHASE_BALANCED_TRAINING=1
+```
+
+When enabled, only the training loader uses inverse-frequency weighted
+sampling across the four `progress` buckets:
+
+```text
+[0, 0.25), [0.25, 0.50), [0.50, 0.75), [0.75, 1.00]
+```
+
+Validation and all reported inference metrics remain on their natural
+distribution. The checkpoint name receives `_phasebalanced`, so this
+experiment cannot overwrite the retained no-augmentation checkpoint.
+
+Run the next controlled experiment:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Because reverse inference is now the primary interest, retain this ablation
+only if its DDIM `5`-step reverse result materially improves over the current
+chain reference (`macro cos_z=0.255`, `A_feas=0.31`) without sacrificing the
+terminal control result (`macro cos_z=0.534`, `A_feas=0.99`). If the
+one-shot control remains strong but the reverse chain remains collapsed, run
+the alpha-path probe before moving to the shorter-schedule or stochastic
+conditional-prior experiments.
