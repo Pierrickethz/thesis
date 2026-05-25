@@ -7362,6 +7362,78 @@ retraining:
 python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
 ```
 
+### 21.52 Condition Gate Result And Condition-Preserving Rollout Ablation
+
+The correct rollout-consistency checkpoint was loaded and the sampler-level
+condition audit now resolves the remaining question:
+
+| deployable sampler | calls | `cos_true` | `cos_shuf` | uplift |
+| --- | ---: | ---: | ---: | ---: |
+| terminal `x0` control | `1` | `0.578` | `0.502` | `+0.076` |
+| DDIM reverse chain | `5` | `0.510` | `0.469` | `+0.042` |
+
+Thus DDIM-5 is not condition-blind, but iterative refinement preserves only
+about `55%` of the measured one-shot condition uplift. The individual
+DDIM-5 condition shuffles reinforce the concern:
+
+| condition | cosine drop |
+| --- | ---: |
+| `mach` | `+0.021` |
+| `cl_target` | `+0.006` |
+| `progress` | `+0.002` |
+| `reynolds` | `+0.000` |
+| `area_min` | `-0.006` |
+| `area_margin` | `-0.006` |
+
+This is not a return of the old collapse: DDIM-5 remains geometrically
+stable and feasible. It is a more precise second problem: refinement partly
+washes out the condition response already present in the terminal sample.
+
+Because the first audit used only `64` full-shuffle and `32` per-condition
+samples, the diagnostic now defaults to `256` for each before committing to
+another long training run. Re-evaluate the saved rollout-consistency
+checkpoint with the command from Section 21.51 after updating the code.
+
+If the larger audit confirms the attenuated DDIM-5 uplift, the next optional
+training ablation is `MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT`. On a
+rollout-consistency batch it computes terminal samples under true and
+shuffled conditions with a shared prior, noising each with the same
+realization. The refinement response difference is then trained to retain
+the detached terminal response difference:
+
+```text
+teacher_response = terminal_x0(true_c) - terminal_x0(shuffled_c)
+student_response = refine(true_c)      - refine(shuffled_c)
+loss += weight * MSE(student_response, teacher_response) / mean(teacher_response^2)
+```
+
+The true-condition refinement branch remains supervised by the recorded
+target through the existing rollout-consistency loss. The new term does not
+make shuffled predictions into targets; it only prevents iterative
+refinement from erasing a condition effect that the one-shot model already
+learned.
+
+First condition-preserving training candidate:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons_condpres \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT=0.010 \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+```
+
+Accept this new variant only if DDIM-5 keeps the repaired reverse metrics
+near `mag_filt=0.95`, `closer_z=0.58`, `A_feas=0.99` while lifting sampler
+condition uplift toward the terminal-control value and restoring positive
+measured use of `progress` or area-related conditions.
+
 Decision after this result:
 
 ```text

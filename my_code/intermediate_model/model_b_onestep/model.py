@@ -232,6 +232,12 @@ DDIM_ALPHA_PROBE_STEPS = (5, 50)
 DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
 DDIM_INTERMEDIATE_START_TIMES = (10, 25, 50, 100, 250, 500)
 DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
+DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
+DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
+    os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
+)
+if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:
+    raise ValueError("Deployable condition audit sample counts must be positive.")
 
 SAMPLER_CFG = {
     "T": 1000,
@@ -298,6 +304,7 @@ ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple(
     "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100)
 )
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
+ROLLOUT_CONDITION_PRESERVE_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT", 0.0)
 if ROLLOUT_CONSISTENCY_WEIGHT < 0.0:
     raise ValueError(
         f"MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT must be non-negative, got {ROLLOUT_CONSISTENCY_WEIGHT}."
@@ -314,6 +321,16 @@ if ROLLOUT_CONSISTENCY_WARMUP_EPOCHS < 0:
     )
 if ROLLOUT_CONSISTENCY_WEIGHT > 0.0 and PRED_MODE != "x0":
     raise ValueError("Rollout consistency training is only defined for PRED_MODE='x0'.")
+if ROLLOUT_CONDITION_PRESERVE_WEIGHT < 0.0:
+    raise ValueError(
+        "MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT must be non-negative, "
+        f"got {ROLLOUT_CONDITION_PRESERVE_WEIGHT}."
+    )
+if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0 and ROLLOUT_CONSISTENCY_WEIGHT <= 0.0:
+    raise ValueError(
+        "MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT requires positive "
+        "MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT."
+    )
 if any(start_t >= int(SAMPLER_CFG["T"]) for start_t in ROLLOUT_CONSISTENCY_START_TIMES):
     raise ValueError(
         "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES must be below sampler T="
@@ -420,7 +437,12 @@ def build_variant_tag() -> str:
         if ROLLOUT_CONSISTENCY_WEIGHT > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}"
+    rollout_condition_tag = (
+        f"_condpresw{ROLLOUT_CONDITION_PRESERVE_WEIGHT:.3f}"
+        if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0
+        else ""
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1269,6 +1291,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"ROLLOUT_CONSISTENCY_FRACTION={ROLLOUT_CONSISTENCY_FRACTION}, "
         f"ROLLOUT_CONSISTENCY_START_TIMES={ROLLOUT_CONSISTENCY_START_TIMES}, "
         f"ROLLOUT_CONSISTENCY_WARMUP_EPOCHS={ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}, "
+        f"ROLLOUT_CONDITION_PRESERVE_WEIGHT={ROLLOUT_CONDITION_PRESERVE_WEIGHT}, "
         f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
@@ -1299,6 +1322,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_closer_frac": [],
         "train_clamp_frac": [],
         "train_rollout_consistency_loss": [],
+        "train_rollout_condition_preserve_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1334,8 +1358,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         unet.train(training)
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
-        #           closer_frac, clamp_frac, rollout_consistency_loss]
-        totals = np.zeros(9, dtype=np.float64)
+        #           closer_frac, clamp_frac, rollout_consistency_loss,
+        #           rollout_condition_preserve_loss]
+        totals = np.zeros(10, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1433,6 +1458,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
                 loss_rollout_consistency = total.new_tensor(float("nan"))
+                loss_rollout_condition_preserve = total.new_tensor(float("nan"))
                 if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
                     n_rollout = min(
                         bs,
@@ -1446,12 +1472,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     terminal_alpha_noise = sampler.noise_std_alpha * torch.randn(
                         (n_rollout, 1), device=device
                     )
+                    rollout_c = c[rollout_idx]
+                    rollout_z_curr = z_curr[rollout_idx]
                     with torch.no_grad():
                         rollout_seed, _ = unet(
                             terminal_delta_noise,
                             terminal_alpha_noise,
-                            c[rollout_idx],
-                            z_curr[rollout_idx],
+                            rollout_c,
+                            rollout_z_curr,
                             terminal_t,
                         )
                         available_t = torch.tensor(
@@ -1462,21 +1490,65 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         rollout_t = available_t[
                             torch.randint(0, len(ROLLOUT_CONSISTENCY_START_TIMES), (n_rollout,), device=device)
                         ]
-                        rollout_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
+                        rollout_noisy, rollout_diffusion_noise = sampler.schedule_x.forward_diffusion_sample(
                             rollout_seed.detach(),
                             rollout_t,
                             device=device,
                             noise_std=sampler.noise_std_x,
                         )
+                        if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0 and n_rollout > 1:
+                            rollout_c_shuf = torch.roll(rollout_c, shifts=1, dims=0)
+                            rollout_seed_shuf, _ = unet(
+                                terminal_delta_noise,
+                                terminal_alpha_noise,
+                                rollout_c_shuf,
+                                rollout_z_curr,
+                                terminal_t,
+                            )
+                            sqrt_alpha_t = get_index_from_list(
+                                sampler.schedule_x.sqrt_alphas_cumprod,
+                                rollout_t,
+                                rollout_seed_shuf.shape,
+                            ).to(device)
+                            sqrt_noise_t = get_index_from_list(
+                                sampler.schedule_x.sqrt_one_minus_alphas_cumprod,
+                                rollout_t,
+                                rollout_seed_shuf.shape,
+                            ).to(device)
+                            rollout_noisy_shuf = (
+                                sqrt_alpha_t * rollout_seed_shuf.detach()
+                                + sqrt_noise_t * rollout_diffusion_noise
+                            )
                     rollout_pred, _ = unet(
                         rollout_noisy,
                         terminal_alpha_noise,
-                        c[rollout_idx],
-                        z_curr[rollout_idx],
+                        rollout_c,
+                        rollout_z_curr,
                         rollout_t,
                     )
                     loss_rollout_consistency = F.mse_loss(rollout_pred, delta[rollout_idx])
                     total = total + ROLLOUT_CONSISTENCY_WEIGHT * loss_rollout_consistency
+                    if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0 and n_rollout > 1:
+                        rollout_pred_shuf, _ = unet(
+                            rollout_noisy_shuf,
+                            terminal_alpha_noise,
+                            rollout_c_shuf,
+                            rollout_z_curr,
+                            rollout_t,
+                        )
+                        terminal_condition_response = (rollout_seed - rollout_seed_shuf).detach()
+                        refined_condition_response = rollout_pred - rollout_pred_shuf
+                        response_energy = torch.clamp(
+                            torch.mean(terminal_condition_response**2),
+                            min=1e-6,
+                        )
+                        loss_rollout_condition_preserve = (
+                            F.mse_loss(refined_condition_response, terminal_condition_response)
+                            / response_energy
+                        )
+                        total = total + (
+                            ROLLOUT_CONDITION_PRESERVE_WEIGHT * loss_rollout_condition_preserve
+                        )
 
                 #adjust weights and backprop
                 if training:
@@ -1510,6 +1582,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         closer_frac_val,
                         clamp_frac_val,
                         0.0 if torch.isnan(loss_rollout_consistency) else loss_rollout_consistency.item(),
+                        (
+                            0.0
+                            if torch.isnan(loss_rollout_condition_preserve)
+                            else loss_rollout_condition_preserve.item()
+                        ),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -1518,6 +1595,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         result = totals / max(1, n_items)
         if not training or not enable_rollout_consistency or ROLLOUT_CONSISTENCY_WEIGHT <= 0.0:
             result[8] = float("nan")
+            result[9] = float("nan")
+        elif ROLLOUT_CONDITION_PRESERVE_WEIGHT <= 0.0:
+            result[9] = float("nan")
         return result
 
     #validation
@@ -1535,7 +1615,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(9, float("nan"), dtype=np.float64)
+            else np.full(10, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
@@ -1544,6 +1624,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         ):
             history[key].append(float(value))
         history["train_rollout_consistency_loss"].append(float(train_vals[8]))
+        history["train_rollout_condition_preserve_loss"].append(float(train_vals[9]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -1590,6 +1671,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"fraction={ROLLOUT_CONSISTENCY_FRACTION:.2f}, "
                 f"start_t={ROLLOUT_CONSISTENCY_START_TIMES}"
             )
+            if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0:
+                print(
+                    f"  ROLLOUT_CONDITION_PRESERVE[{epoch}] loss={train_vals[9]:.2e}, "
+                    f"weight={ROLLOUT_CONDITION_PRESERVE_WEIGHT:.3f}"
+                )
         if not np.isnan(smpl.get("smpl_cos", float("nan"))):
             print(
                 f"  SAMPLE[{epoch}] "
@@ -3184,20 +3270,20 @@ def print_deployable_sampler_condition_importance(audit) -> None:
     if not audit.get("available"):
         return
     print("\n=== Deployable sampler condition importance (matched random prior) ===")
-    print("  sampler          calls  cos_true  cos_shuf   uplift")
-    print("  ----------------------------------------------------")
+    print("  sampler          calls      n  cos_true  cos_shuf   uplift")
+    print("  -----------------------------------------------------------")
     for label in ("terminal_x0", "ddim_5"):
         row = audit.get("full_condition_shuffle_by_sampler", {}).get(label, {})
         if not row.get("available"):
             continue
         calls = 1 if label == "terminal_x0" else int(row.get("ddim_steps", 5))
         print(
-            f"  {label:<16} {calls:>5}  {row['cos_true_mean']:>8.3f}  "
+            f"  {label:<16} {calls:>5}  {row['n_samples']:>5}  {row['cos_true_mean']:>8.3f}  "
             f"{row['cos_shuf_mean']:>8.3f}  {row['cos_uplift_true_minus_shuf']:>+7.3f}"
         )
     detail = audit.get("ddim_5_per_condition", {})
     if detail.get("available"):
-        print("  DDIM-5 per-condition drops:")
+        print(f"  DDIM-5 per-condition drops (n={detail['n_samples']}):")
         for row in detail.get("by_condition", []):
             print(f"    {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}")
     print("  Gate: prefer the stable DDIM-5 chain only if its condition uplift remains meaningfully positive.")
@@ -4249,6 +4335,7 @@ def main(prepared):
             "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
             "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
             "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
+            "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
             "rollout_consistency_definition": (
                 "Optional training-only off-policy x0 auxiliary. A detached terminal x0 model "
                 "sample is forward-noised at a configured low-noise start time, and one further "
@@ -4525,8 +4612,8 @@ def main(prepared):
             trajectory=test_traj,
             norm_stats=norm_stats,
             device=device,
-            n_samples=64,
-            per_condition_samples=32,
+            n_samples=DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
+            per_condition_samples=DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             seed=SEED,
         )
         save_json(
@@ -4679,7 +4766,9 @@ def main(prepared):
                 "controlled by RAW_CLOSER_LOSS_WEIGHT. If pure_terminal_fraction is positive, "
                 "that fraction is trained from the exact Gaussian inference start. If "
                 "rollout_consistency_weight is positive, an additional off-policy refinement "
-                "loss trains on lightly noised terminal model samples."
+                "loss trains on lightly noised terminal model samples. If "
+                "rollout_condition_preserve_weight is positive, a relative response-distillation "
+                "loss preserves terminal condition sensitivity during refinement."
             ),
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
@@ -4693,6 +4782,9 @@ def main(prepared):
             "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
             "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
             "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
+            "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
+            "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
+            "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             "checkpoint": str(DDM_STATE_PATH),
             "checkpoint_variant_full": build_variant_tag(),
             "checkpoint_interval": DDM_CHECKPOINT_INTERVAL,

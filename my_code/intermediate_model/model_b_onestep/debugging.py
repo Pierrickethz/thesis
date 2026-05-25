@@ -1211,8 +1211,8 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 trajectory=prepared["test_trajectory"],
                 norm_stats=prepared["norm_stats"],
                 device=device,
-                n_samples=64,
-                per_condition_samples=32,
+                n_samples=M.DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
+                per_condition_samples=M.DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
                 seed=M.SEED,
             )
             M.print_deployable_sampler_condition_importance(results["deployable_sampler_condition_importance"])
