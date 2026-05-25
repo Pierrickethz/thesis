@@ -2900,8 +2900,52 @@ def compute_phase_a_breakdown(rows) -> dict:
     return out
 
 
-def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 64, seed: int = 42):
-    """Compare cosine sim of generated delta when conditions are TRUE vs SHUFFLED. <0.05 gap = conditions barely used."""
+def _sample_condition_probe(
+    unet,
+    sampler,
+    noise,
+    alpha_noise,
+    c_tensor,
+    z_curr,
+    sampling_mode: str,
+    ddim_steps: int | None,
+):
+    """Run one deployable sampling path for a controlled condition shuffle probe."""
+    if sampling_mode == "reverse_chain":
+        return _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+    if sampling_mode == "terminal_x0":
+        if PRED_MODE != "x0":
+            raise ValueError("terminal_x0 condition probing is only defined for PRED_MODE='x0'.")
+        terminal_t = torch.full((len(z_curr),), sampler.T - 1, device=z_curr.device, dtype=torch.long)
+        return unet.infer(noise, alpha_noise, c_tensor, z_curr, terminal_t)
+    if sampling_mode == "ddim_x0":
+        if ddim_steps is None:
+            raise ValueError("ddim_steps is required for sampling_mode='ddim_x0'.")
+        return _sample_ddim_x0(
+            unet,
+            sampler,
+            noise,
+            alpha_noise,
+            c_tensor,
+            z_curr,
+            num_steps=int(ddim_steps),
+        )
+    raise ValueError(f"Unknown condition-probe sampling_mode '{sampling_mode}'.")
+
+
+def run_condition_importance_test(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device,
+    n_samples: int = 64,
+    seed: int = 42,
+    sampling_mode: str = "reverse_chain",
+    ddim_steps: int | None = None,
+):
+    """Compare cosine similarity under true vs fully shuffled conditions for one sampler."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
     if n_pairs == 0:
         return {"available": False}
@@ -2941,7 +2985,16 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_condition_probe(
+                unet,
+                sampler,
+                noise,
+                alpha_noise,
+                c_tensor,
+                z_curr,
+                sampling_mode=sampling_mode,
+                ddim_steps=ddim_steps,
+            )
             z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -2956,14 +3009,27 @@ def run_condition_importance_test(bae_model, unet, sampler, trajectory, norm_sta
     return {
         "available": True,
         "n_samples": int(take),
+        "sampling_mode": sampling_mode,
+        "ddim_steps": int(ddim_steps) if ddim_steps is not None else None,
         "cos_true_mean": float(np.mean(cos_true)),
         "cos_shuf_mean": float(np.mean(cos_shuf)),
         "cos_uplift_true_minus_shuf": float(np.mean(cos_true) - np.mean(cos_shuf)),
-        "interpretation": "uplift > 0.05 means conditions are used; < 0.05 means conditions are essentially ignored",
+        "interpretation": "larger positive uplift means this sampler benefits from the condition inputs",
     }
 
 
-def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm_stats, device, n_samples: int = 32, seed: int = 42):
+def run_per_condition_importance_test(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device,
+    n_samples: int = 32,
+    seed: int = 42,
+    sampling_mode: str = "reverse_chain",
+    ddim_steps: int | None = None,
+):
     """Shuffle one normalized condition channel at a time and measure cosine drop."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
     if n_pairs == 0:
@@ -3001,7 +3067,16 @@ def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
         with torch.no_grad():
-            pred_norm, _ = _sample_reverse(unet, sampler, noise, alpha_noise, c_tensor, z_curr, T=sampler.T)
+            pred_norm, _ = _sample_condition_probe(
+                unet,
+                sampler,
+                noise,
+                alpha_noise,
+                c_tensor,
+                z_curr,
+                sampling_mode=sampling_mode,
+                ddim_steps=ddim_steps,
+            )
             z_pred_next = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
         delta_raw = z_pred_next - z_curr
         pred_flat = delta_raw.flatten(1)
@@ -3041,11 +3116,92 @@ def run_per_condition_importance_test(bae_model, unet, sampler, trajectory, norm
     return {
         "available": True,
         "n_samples": int(take),
+        "sampling_mode": sampling_mode,
+        "ddim_steps": int(ddim_steps) if ddim_steps is not None else None,
         "condition_input_mode": CONDITION_INPUT_MODE,
         "condition_names": condition_names,
         "cos_true_mean": base_mean,
         "by_condition": rows_sorted,
     }
+
+
+def evaluate_deployable_sampler_condition_importance(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device,
+    n_samples: int = 64,
+    per_condition_samples: int = 32,
+    seed: int = 42,
+):
+    """Compare condition use in the one-shot control and the selected DDIM-5 chain."""
+    if PRED_MODE != "x0":
+        return {"available": False, "reason": "Sampler condition audit requires PRED_MODE='x0'."}
+    sampler_specs = (
+        ("terminal_x0", "terminal_x0", None),
+        ("ddim_5", "ddim_x0", 5),
+    )
+    full_shuffle = {}
+    for label, sampling_mode, ddim_steps in sampler_specs:
+        full_shuffle[label] = run_condition_importance_test(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=trajectory,
+            norm_stats=norm_stats,
+            device=device,
+            n_samples=n_samples,
+            seed=seed,
+            sampling_mode=sampling_mode,
+            ddim_steps=ddim_steps,
+        )
+    ddim_5_per_condition = run_per_condition_importance_test(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=trajectory,
+        norm_stats=norm_stats,
+        device=device,
+        n_samples=per_condition_samples,
+        seed=seed,
+        sampling_mode="ddim_x0",
+        ddim_steps=5,
+    )
+    return {
+        "available": True,
+        "definition": (
+            "Deployable sampler condition audit using matched random priors for true and shuffled "
+            "conditions. terminal_x0 is the one-call control; ddim_5 is the selected short chain."
+        ),
+        "full_condition_shuffle_by_sampler": full_shuffle,
+        "ddim_5_per_condition": ddim_5_per_condition,
+    }
+
+
+def print_deployable_sampler_condition_importance(audit) -> None:
+    if not audit.get("available"):
+        return
+    print("\n=== Deployable sampler condition importance (matched random prior) ===")
+    print("  sampler          calls  cos_true  cos_shuf   uplift")
+    print("  ----------------------------------------------------")
+    for label in ("terminal_x0", "ddim_5"):
+        row = audit.get("full_condition_shuffle_by_sampler", {}).get(label, {})
+        if not row.get("available"):
+            continue
+        calls = 1 if label == "terminal_x0" else int(row.get("ddim_steps", 5))
+        print(
+            f"  {label:<16} {calls:>5}  {row['cos_true_mean']:>8.3f}  "
+            f"{row['cos_shuf_mean']:>8.3f}  {row['cos_uplift_true_minus_shuf']:>+7.3f}"
+        )
+    detail = audit.get("ddim_5_per_condition", {})
+    if detail.get("available"):
+        print("  DDIM-5 per-condition drops:")
+        for row in detail.get("by_condition", []):
+            print(f"    {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}")
+    print("  Gate: prefer the stable DDIM-5 chain only if its condition uplift remains meaningfully positive.")
+    print("=== end deployable sampler condition importance ===\n")
 
 
 def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: int):
@@ -4236,6 +4392,7 @@ def main(prepared):
     ddim_alpha_context_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_bootstrap_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_teacher_forced_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
+    deployable_sampler_condition_importance = {"available": False, "reason": "PRED_MODE is not x0"}
     if PRED_MODE == "x0":
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
@@ -4345,7 +4502,7 @@ def main(prepared):
         print(
             f"condition importance: cos_true={cond_test['cos_true_mean']:.3f}  "
             f"cos_shuf={cond_test['cos_shuf_mean']:.3f}  uplift={cond_test['cos_uplift_true_minus_shuf']:+.3f}  "
-            f"(>0.05 means conditions used, <0.05 means ignored)"
+            f"(larger positive uplift means stronger measured condition use)"
         )
 
     set_seed(SEED)
@@ -4358,6 +4515,25 @@ def main(prepared):
                 f"  {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}  "
                 f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
             )
+
+    if PRED_MODE == "x0":
+        set_seed(SEED)
+        deployable_sampler_condition_importance = evaluate_deployable_sampler_condition_importance(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            n_samples=64,
+            per_condition_samples=32,
+            seed=SEED,
+        )
+        save_json(
+            deployable_sampler_condition_importance,
+            output_dir / "metrics" / "deployable_sampler_condition_importance.json",
+        )
+        print_deployable_sampler_condition_importance(deployable_sampler_condition_importance)
 
     print("=== end Phase A ===\n")
     one_step_metrics = evaluate_one_step_transitions(
@@ -4562,6 +4738,7 @@ def main(prepared):
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,
             "phase_a_per_condition_importance": per_cond_test,
+            "deployable_sampler_condition_importance": deployable_sampler_condition_importance,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")

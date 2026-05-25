@@ -8547,3 +8547,82 @@ The checkpoint mechanism has now been repaired:
 Repeat the same controlled training command from Section 21.48 after
 updating the cluster checkout. The compact checkpoint path is resolved
 automatically for both `pipeline.py` and `debugging.py --load-ddm`.
+
+### 21.50 Confirmed Result: Rollout Consistency Repairs The Reverse Chain
+
+The repeated rollout-consistency training run completed successfully and
+saved the compact checkpoint at epoch `300`. The final training-time sample
+was no longer provisional:
+
+| epoch `300` sample | `cos` | `mag` | `closer` | `xy_rmse` |
+| --- | ---: | ---: | ---: | ---: |
+| rollout-consistency reverse sample | `0.570` | `0.89` | `0.656` | `0.007` |
+
+More importantly, the deployable pure-DDIM sweep no longer deteriorates
+after the terminal one-shot call:
+
+| sampler | macro `cos_z` | `mag_filt` | `closer_z` | `A_feas` |
+| --- | ---: | ---: | ---: | ---: |
+| no-rollcons DDIM, `5` calls | `0.306` | `2.34` | `0.12` | `0.78` |
+| rollcons terminal `x0`, `1` call | `0.529` | `0.76` | `0.71` | `0.99` |
+| rollcons DDIM, `5` calls | `0.456` | `0.95` | `0.58` | `0.99` |
+| rollcons DDIM, `50` calls | `0.452` | `0.95` | `0.58` | `0.99` |
+
+The full reverse rollout likewise improves from phase-macro `cos_z=0.256`,
+`|log(mag_filt)|=1.479`, `A_feas=0.88` without rollout consistency to
+`cos_z=0.446`, `|log(mag_filt)|=0.259`, `A_feas=0.99` with it.
+
+This confirms the user's intermediate-noise hypothesis in the useful form:
+the failure was not that the model needed a target-derived `t=500` start.
+It needed training on its own imperfect intermediate states. Note that
+`t=500` still means noise amplitude `0.9603`; low-noise refinement in this
+schedule is represented by `t=10`, `25`, `50`, or `100`.
+
+The practical reverse-chain candidate is now deterministic DDIM with `5`
+calls. More calls add cost without improving the metrics, and terminal
+one-shot remains the stronger control rather than the selected chain.
+
+### 21.51 Remaining Gate: Does Stable DDIM Still Use The Conditions?
+
+There is one unresolved regression risk. On the ordinary Phase-A condition
+shuffle test, the rollout-consistency model reports:
+
+| model | `cos_true` | `cos_shuf` | uplift |
+| --- | ---: | ---: | ---: |
+| phase-balanced, no rollcons | `0.320` | `0.255` | `+0.065` |
+| phase-balanced with rollcons | `0.499` | `0.461` | `+0.038` |
+
+The chain is much more accurate and stable, but its measured dependence on
+the conditions is weaker. In particular, the reported per-condition drops
+for the rollout-consistency run are only `mach=+0.020`,
+`cl_target=+0.007`, and `progress=+0.004`; the dynamic area signals are
+near zero or negative in this sample.
+
+The diagnostic suite now adds a matched-random-prior condition audit for the
+two directly relevant deployable samplers:
+
+- terminal `x0` one-shot, as the retained control;
+- pure DDIM with `5` reverse calls, as the reverse-chain candidate.
+
+It reports full-condition shuffle uplift for both samplers and
+per-condition drops for DDIM-5. Accept DDIM-5 as the preferred reverse
+sampler only if its shuffle uplift remains meaningfully positive; if it is
+near zero while one-shot remains condition-sensitive, the next ablation
+must strengthen conditional use during rollout-consistency training.
+
+Use the rollout-consistency checkpoint for this test. Omitting the
+rollout-consistency tag and settings silently selects the older
+phase-balanced checkpoint:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```

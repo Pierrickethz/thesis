@@ -1204,6 +1204,18 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 seed=M.SEED,
             )
             M.print_ddim_teacher_forced_start_probe(results["ddim_teacher_forced_start_probe"])
+            results["deployable_sampler_condition_importance"] = M.evaluate_deployable_sampler_condition_importance(
+                bae_model=prepared["bae_model"],
+                unet=unet,
+                sampler=sampler,
+                trajectory=prepared["test_trajectory"],
+                norm_stats=prepared["norm_stats"],
+                device=device,
+                n_samples=64,
+                per_condition_samples=32,
+                seed=M.SEED,
+            )
+            M.print_deployable_sampler_condition_importance(results["deployable_sampler_condition_importance"])
 
     _hdr("FERTIG — alle Checks abgeschlossen")
     return results
