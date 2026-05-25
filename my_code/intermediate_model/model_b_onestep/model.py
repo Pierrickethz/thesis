@@ -235,7 +235,14 @@ INFERENCE_AVERAGE_STEPS = False
 # to z_curr with expected vector magnitude NOISE_AUG_SIGMA_FACTOR * ||z_next - z_curr||.
 # The target delta is then re-computed as z_next - z_curr_aug so the model learns a correction
 # from a slightly perturbed current state. Disabled if NOISE_AUG_SIGMA_FACTOR <= 0.
-NOISE_AUG_SIGMA_FACTOR = 1.0 / 3.0
+DEFAULT_NOISE_AUG_SIGMA_FACTOR = 1.0 / 3.0
+NOISE_AUG_SIGMA_FACTOR = _env_float(
+    "MODEL_B_NOISE_AUG_SIGMA_FACTOR", DEFAULT_NOISE_AUG_SIGMA_FACTOR
+)
+if NOISE_AUG_SIGMA_FACTOR < 0.0:
+    raise ValueError(
+        f"MODEL_B_NOISE_AUG_SIGMA_FACTOR must be non-negative, got {NOISE_AUG_SIGMA_FACTOR}."
+    )
 # Fraction of training samples deliberately presented at the exact deployable
 # random-prior terminal state. This isolates the q(delta_true, T-1) leakage
 # hypothesis while leaving the ordinary validation distribution unchanged.
@@ -335,7 +342,12 @@ def build_variant_tag() -> str:
     closer_tag = f"closer{RAW_CLOSER_LOSS_WEIGHT:.2f}" if RAW_CLOSER_LOSS_WEIGHT > 0 else "nocloser"
     scope_tag = "deployable" if active_conditions_are_deployable() else "oracle"
     terminal_tag = f"_pureterm{PURE_TERMINAL_FRACTION:.2f}" if PURE_TERMINAL_FRACTION > 0.0 else ""
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}"
+    noise_aug_tag = (
+        f"_noiseaug{NOISE_AUG_SIGMA_FACTOR:.2f}"
+        if not np.isclose(NOISE_AUG_SIGMA_FACTOR, DEFAULT_NOISE_AUG_SIGMA_FACTOR)
+        else ""
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}"
 
 
 def refresh_checkpoint_paths() -> None:

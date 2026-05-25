@@ -7945,3 +7945,77 @@ checkpoint is not overwritten. Keep this ablation only if terminal `x0`
 phase-macro `cos_z` increases by at least `0.03`, or
 `phase_macro_abs_log_mag` improves by at least `15%`, without losing more than
 `0.02` in `area_feasible_frac`.
+
+### 21.35 Pure-Terminal Result: Retain As The New Deployable Training Basis
+
+The metric-refreshed `dynamicarea_singlefilm` checkpoint and the trained
+`dynamicarea_pureterminal_singlefilm` checkpoint now give a direct
+deployable comparison:
+
+| terminal `x0` phase-macro metric | dynamic-area reference | pure-terminal `0.25` | change |
+| --- | ---: | ---: | ---: |
+| `cos_z` | `0.318` | `0.484` | `+0.166` |
+| `abs(log(mag_filt))` | `0.525` | `0.571` | `+0.046` (worse) |
+| `area_feasible_frac` | `0.91` | `0.98` | `+0.07` |
+| `area_shortfall_rel` | `0.001` | `0.000` | improved |
+
+The primary direction gate passes by a large margin, and the area guardrail
+improves rather than degrading. Therefore exact pure-terminal exposure is
+retained as the new deployable training basis.
+
+The result also narrows the remaining problem:
+
+| pure-terminal sampling mode | phase-macro `cos_z` | phase-macro `abs(log(mag_filt))` | interpretation |
+| --- | ---: | ---: | --- |
+| terminal `x0`, one step | `0.484` | `0.571` | strong direction, conservative early magnitude |
+| DDIM `5` steps | `0.325` | `0.450` | magnitude improves, direction collapses |
+| DDIM `50` steps | `0.317` | `0.456` | no useful iterative refinement |
+
+Thus the DDM now learns a valuable output directly from the real random prior,
+but the current iterative reverse path still damages that prediction. This
+does not justify removing diffusion from Model B; it means later sampling or
+short-schedule experiments must demonstrate improvement over the one-step DDM
+output rather than assuming that more reverse updates are useful.
+
+### 21.36 Implemented Next Ablation: Disable Training-Only Current-State Noise
+
+The retained pure-terminal run still uses:
+
+```text
+NOISE_AUG_SIGMA_FACTOR = 1 / 3
+```
+
+This perturbs `z_curr` only in training and simultaneously changes the target
+delta to compensate for that perturbation. Validation and deployed inference
+receive the unperturbed current latent. Since pure-terminal training has
+already repaired the dominant inference-start mismatch, the next isolated
+test is whether this additional training-only state distribution now hurts
+direction or magnitude calibration.
+
+The code now accepts:
+
+```text
+MODEL_B_NOISE_AUG_SIGMA_FACTOR
+```
+
+The reference value remains `1/3`; setting it to `0.0` disables only this
+augmentation and appends `_noiseaug0.00` to the checkpoint name. Run:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Retain the no-augmentation setting only if terminal `x0` phase-macro `cos_z`
+increases by at least `0.02`, and late-phase (`75-100%`) `mag_filt` moves
+towards `1.0` without losing more than `0.02` in phase-macro
+`area_feasible_frac`.
