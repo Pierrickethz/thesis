@@ -211,6 +211,8 @@ DDM_BATCH_TEST = 64
 DDM_DIAG_SAMPLE_EVERY = 50
 DDM_DIAG_SAMPLE_BATCH = 32
 DDIM_AUDIT_STEPS = (1, 5, 10, 25, 50)
+DDIM_ALPHA_PROBE_STEPS = (5, 50)
+DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
 
 SAMPLER_CFG = {
     "T": 1000,
@@ -1658,6 +1660,7 @@ def evaluate_pair_indices(
     pair_indices,
     sampling_mode: str = "reverse_chain",
     ddim_steps: int | None = None,
+    ddim_alpha_mode: str = "propagate",
 ):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
@@ -1703,7 +1706,14 @@ def evaluate_pair_indices(
             if ddim_steps is None:
                 raise ValueError("ddim_steps is required for sampling_mode='ddim_x0'.")
             delta_norm, alpha_pred_norm = _sample_ddim_x0(
-                unet, sampler, noise_delta, alpha_noise, c, z_curr, num_steps=int(ddim_steps)
+                unet,
+                sampler,
+                noise_delta,
+                alpha_noise,
+                c,
+                z_curr,
+                num_steps=int(ddim_steps),
+                alpha_mode=ddim_alpha_mode,
             )
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
@@ -2258,6 +2268,88 @@ def print_ddim_step_sweep(audit) -> None:
         )
     print("  All rows are deployable pure-DDM samples; 1 step equals terminal x0 one-shot.")
     print("=== end pure DDM DDIM step sweep ===\n")
+
+
+def evaluate_ddim_alpha_context_probe(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_indices,
+    seed: int = SEED,
+):
+    """Probe whether recurrent AoA context destabilizes multi-step DDIM geometry."""
+    pair_indices = np.asarray(pair_indices, dtype=np.int64)
+    rows_by_mode = {}
+    for alpha_mode in DDIM_ALPHA_PROBE_MODES:
+        mode_sweep = {}
+        for num_steps in DDIM_ALPHA_PROBE_STEPS:
+            set_seed(int(seed))
+            rows, _ = evaluate_pair_indices(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=trajectory,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=pair_indices,
+                sampling_mode="ddim_x0",
+                ddim_steps=int(num_steps),
+                ddim_alpha_mode=alpha_mode,
+            )
+            mode_sweep[str(int(num_steps))] = {
+                "num_steps": int(num_steps),
+                "summary": summarize_one_step_metrics(rows, total_requested_pairs=len(pair_indices)),
+                "phase_breakdown": compute_phase_a_breakdown(rows),
+            }
+        rows_by_mode[alpha_mode] = mode_sweep
+
+    delta_abar_terminal = float(sampler.schedule_x.alphas_cumprod[sampler.T - 1])
+    alpha_abar_terminal = float(sampler.schedule_AoA.alphas_cumprod[sampler.T - 1])
+    return {
+        "definition": (
+            "Pure x0-DDM diagnostic from the same random delta/AoA prior. The alpha_mode changes only "
+            "the recurrent AoA input context used by later geometry predictions; no target or oracle "
+            "initializer is provided."
+        ),
+        "alpha_modes": list(DDIM_ALPHA_PROBE_MODES),
+        "step_budgets": [int(step) for step in DDIM_ALPHA_PROBE_STEPS],
+        "terminal_sqrt_alpha_bar_delta": float(np.sqrt(delta_abar_terminal)),
+        "terminal_sqrt_alpha_bar_aoa": float(np.sqrt(alpha_abar_terminal)),
+        "rows_by_alpha_mode": rows_by_mode,
+    }
+
+
+def print_ddim_alpha_context_probe(audit) -> None:
+    print("\n=== DDIM alpha-context probe (diagnostic; no target initializer) ===")
+    print(
+        "  terminal sqrt(alpha_bar): "
+        f"delta={audit['terminal_sqrt_alpha_bar_delta']:.4e}, "
+        f"AoA={audit['terminal_sqrt_alpha_bar_aoa']:.4e}"
+    )
+    print("  Note: terminal AoA q(x_t|x_0) retains signal, while deployable inference starts AoA from random prior.")
+    print("  alpha_mode         steps      cos  mag_filt  close_z   xy_rmse  A_feas  macro_cos  macro|logmag|")
+    print("  -------------------------------------------------------------------------------------------------")
+    for alpha_mode in audit.get("alpha_modes", []):
+        for step in audit.get("step_budgets", []):
+            entry = audit["rows_by_alpha_mode"].get(alpha_mode, {}).get(str(int(step)), {})
+            breakdown = entry.get("phase_breakdown", {})
+            overall = breakdown.get("overall", {})
+            macro = breakdown.get("phase_macro", {})
+            if not overall:
+                continue
+            print(
+                f"  {alpha_mode:<18} {int(step):>5}  {overall['cos_mean']:>+7.3f}  "
+                f"{overall['mag_ratio_raw_filtered_mean']:>8.2f}  {overall['closer_latent_frac']:>7.2f}  "
+                f"{overall['xy_rmse']:>8.4f}  {overall.get('area_feasible_frac', float('nan')):>6.2f}  "
+                f"{macro.get('cos_z_mean', float('nan')):>+9.3f}  "
+                f"{macro.get('abs_log_mag_filt_mean', float('nan')):>13.3f}"
+            )
+    print("  freeze_terminal and zero_after_start isolate recurrent AoA context; neither repairs the initial AoA-prior mismatch.")
+    print("  Neither diagnostic mode uses target information.")
+    print("=== end DDIM alpha-context probe ===\n")
 
 
 def _le_radius_proxy(xy: np.ndarray) -> float:
@@ -2874,7 +2966,7 @@ def _ddim_timestep_schedule(T: int, num_steps: int) -> list[int]:
     return list(dict.fromkeys(int(t) for t in schedule))
 
 
-def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: int):
+def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: int, alpha_mode: str = "propagate"):
     """Pure deterministic DDIM geometry sample from the same random delta prior.
 
     The network remains an x0-predicting DDM. This only replaces the reverse
@@ -2882,16 +2974,25 @@ def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: 
     """
     if PRED_MODE != "x0":
         raise ValueError("DDIM x0 audit is only defined for PRED_MODE='x0'.")
+    if alpha_mode not in DDIM_ALPHA_PROBE_MODES:
+        raise ValueError(f"Unknown DDIM alpha_mode '{alpha_mode}'.")
     device = noise_x.device
     x = noise_x.detach().clone().to(device)
     alpha = noise_alpha.detach().clone().to(device)
+    terminal_alpha = alpha.detach().clone()
     bs = x.shape[0]
     times = _ddim_timestep_schedule(sampler.T, num_steps)
     x0_pred = None
     with torch.no_grad():
         for step_idx, time_value in enumerate(times):
             t = torch.full((bs,), int(time_value), device=device, dtype=torch.long)
-            x0_pred, alpha_eps = model.infer(x, alpha, c, z_curr, t)
+            if alpha_mode == "zero_after_start":
+                alpha_input = terminal_alpha if step_idx == 0 else torch.zeros_like(alpha)
+            elif alpha_mode == "freeze_terminal":
+                alpha_input = terminal_alpha
+            else:
+                alpha_input = alpha
+            x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t)
             if step_idx == len(times) - 1:
                 break
             next_time = int(times[step_idx + 1])
@@ -2901,14 +3002,19 @@ def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: 
             eps_x = (x - torch.sqrt(abar_t) * x0_pred) / torch.sqrt(torch.clamp(1.0 - abar_t, min=1e-12))
             x = torch.sqrt(abar_next) * x0_pred + torch.sqrt(torch.clamp(1.0 - abar_next, min=0.0)) * eps_x
 
-            abar_alpha_t = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, t, alpha.shape)
-            abar_alpha_next = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, next_t, alpha.shape)
-            alpha0_pred = (alpha - torch.sqrt(torch.clamp(1.0 - abar_alpha_t, min=0.0)) * alpha_eps) / torch.sqrt(
-                torch.clamp(abar_alpha_t, min=1e-12)
-            )
-            alpha = torch.sqrt(abar_alpha_next) * alpha0_pred + torch.sqrt(
-                torch.clamp(1.0 - abar_alpha_next, min=0.0)
-            ) * alpha_eps
+            if alpha_mode == "propagate":
+                abar_alpha_t = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, t, alpha.shape)
+                abar_alpha_next = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, next_t, alpha.shape)
+                alpha0_pred = (
+                    alpha - torch.sqrt(torch.clamp(1.0 - abar_alpha_t, min=0.0)) * alpha_eps
+                ) / torch.sqrt(torch.clamp(abar_alpha_t, min=1e-12))
+                alpha = torch.sqrt(abar_alpha_next) * alpha0_pred + torch.sqrt(
+                    torch.clamp(1.0 - abar_alpha_next, min=0.0)
+                ) * alpha_eps
+            elif alpha_mode == "freeze_terminal":
+                alpha = terminal_alpha
+            else:
+                alpha = torch.zeros_like(alpha)
     return x0_pred, torch.full_like(alpha, float("nan"))
 
 
@@ -3709,6 +3815,7 @@ def main(prepared):
     terminal_x0_summary = {"available": False, "reason": "PRED_MODE is not x0"}
     terminal_x0_breakdown = {}
     ddim_step_sweep = {"available": False, "reason": "PRED_MODE is not x0"}
+    ddim_alpha_context_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     if PRED_MODE == "x0":
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
@@ -3765,6 +3872,20 @@ def main(prepared):
         ddim_step_sweep["available"] = True
         save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
         print_ddim_step_sweep(ddim_step_sweep)
+
+        ddim_alpha_context_probe = evaluate_ddim_alpha_context_probe(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            seed=SEED,
+        )
+        ddim_alpha_context_probe["available"] = True
+        save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
+        print_ddim_alpha_context_probe(ddim_alpha_context_probe)
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -3957,6 +4078,7 @@ def main(prepared):
             "terminal_x0_phase_breakdown": terminal_x0_breakdown,
             "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
             "pure_ddm_ddim_step_sweep": ddim_step_sweep,
+            "ddim_alpha_context_probe": ddim_alpha_context_probe,
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],

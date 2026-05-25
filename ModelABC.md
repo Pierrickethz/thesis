@@ -8062,13 +8062,14 @@ than refining it.
 There is also a specific chain confounder to keep visible: forced
 pure-terminal training masks the AoA/alpha epsilon loss after replacing the
 terminal alpha input by its inference prior, while iterative DDIM sampling
-still propagates the alpha prediction at every step. Near `t=999`,
-`sqrt(alpha_bar)` is approximately `0.00635`, so alpha reconstruction errors
-can be strongly amplified. Phase balancing below is a controlled data
-ablation; it must not be interpreted as repairing this alpha-path issue.
-Before drawing conclusions from shorter schedules or conditional priors, add
-an alpha-context reverse-chain probe or a supervised deployable treatment of
-the terminal alpha path.
+still propagates the alpha prediction at every step as a context channel for
+later geometry predictions. The very small terminal
+`sqrt(alpha_bar)=0.00635` belongs to the delta/geometry schedule, not the
+separate milder AoA schedule, and must not be used as an AoA amplification
+argument. The valid concern is an AoA context-distribution mismatch. Phase
+balancing below is a controlled data ablation; it must not be interpreted as
+repairing this alpha-path issue. Before drawing conclusions from shorter
+schedules or conditional priors, add an alpha-context reverse-chain probe.
 
 ### 21.38 Step Identity Hypothesis: Current Input Already Distinguishes `1 -> 5` From `10 -> 15`
 
@@ -8170,3 +8171,92 @@ terminal control result (`macro cos_z=0.534`, `A_feas=0.99`). If the
 one-shot control remains strong but the reverse chain remains collapsed, run
 the alpha-path probe before moving to the shorter-schedule or stochastic
 conditional-prior experiments.
+
+### 21.41 Phase-Balanced Result: Retain It As The Reverse-Chain Basis
+
+The phase-balanced checkpoint ends in
+`_pureterm0.25_noiseaug0.00_phasebalanced_unet_state_dict.pt`. It retains the
+terminal one-shot control while improving the first multi-step reverse
+budget:
+
+| metric | no augmentation | phase balanced | change |
+| --- | ---: | ---: | ---: |
+| terminal `x0` macro `cos_z` | `0.534` | `0.527` | `-0.007` |
+| terminal `x0` macro `abs(log(mag_filt))` | `0.252` | `0.266` | `+0.014` |
+| terminal `x0` `A_feas` | `0.99` | `0.99` | retained |
+| DDIM `5` macro `cos_z` | `0.255` | `0.306` | `+0.051` |
+| DDIM `5` macro `abs(log(mag_filt))` | `1.251` | `1.119` | improved |
+| DDIM `5` `A_feas` | `0.31` | `0.78` | `+0.47` |
+| DDIM `5` `closer_z` | `0.05` | `0.12` | `+0.07` |
+
+The ablation therefore passes the reverse-chain retention gate. It makes the
+iterative result less destructive without erasing the one-shot evidence.
+It does not solve reverse generation: DDIM `5` still has
+`mag_filt=2.34` and `closer_z=0.12`, versus `mag_filt=0.71` and
+`closer_z=0.72` in terminal one-shot.
+
+The full Phase A reverse rollout confirms the same conclusion:
+
+| Phase A macro metric | no augmentation | phase balanced |
+| --- | ---: | ---: |
+| `cos_z` | `0.252` | `0.256` |
+| `abs(log(mag_filt))` | `1.648` | `1.479` |
+| `A_feas` | `0.53` | `0.88` |
+
+The phase-balanced chain also reaches condition-importance uplift `+0.065`.
+Conditioning is no longer the leading failure explanation; the remaining
+problem is how repeated reverse updates propagate and amplify an imperfect
+prediction.
+
+### 21.42 Implemented Alpha-Context Probe Before The `t=500` Prior Experiment
+
+The code now evaluates the phase-balanced checkpoint under three DDIM
+alpha-context modes, with identical sampled delta and AoA priors:
+
+| mode | geometry calls after the shared terminal call receive | purpose |
+| --- | --- | --- |
+| `propagate` | current reconstructed AoA state | current reverse behavior |
+| `freeze_terminal` | original sampled terminal AoA input | isolate recurrent AoA feedback |
+| `zero_after_start` | zero AoA channel | test whether later AoA context is actively harmful |
+
+All three modes share the same sampled alpha input at the terminal first
+call. `freeze_terminal` and `zero_after_start` are diagnostics only. Neither
+receives the true next delta, target airfoil, or solver information. The
+report also prints the terminal `sqrt(alpha_bar)` separately for the geometry
+and AoA schedules, so the context hypothesis cannot be confused with
+geometry-noise scaling. A local sampler check gives:
+
+| terminal schedule | `sqrt(alpha_bar)` |
+| --- | ---: |
+| delta/geometry | `0.00635` |
+| AoA | `0.94176` |
+
+Thus the AoA forward process at `t=999` still retains most of its clean
+signal, while deployment starts that input from a random AoA prior. The new
+probe isolates whether recursively propagating that mismatched context is
+already enough to explain the geometry collapse; it does not by itself fix
+the initial AoA-prior mismatch.
+
+This probe runs on the existing checkpoint; do not retrain first:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Decision rule:
+
+- If `freeze_terminal` or `zero_after_start` markedly improves DDIM `5` direction,
+  magnitude, and `closer_z` over `propagate`, recurrent AoA feedback is a
+  confirmed failure mechanism; repair the AoA context path before
+  introducing a new initial-state model.
+- If all three modes remain close, recurrent AoA feedback is not sufficient
+  to explain the collapse. The broader AoA-prior mismatch remains open, but
+  the next geometry-focused experiment can advance the user's
+  signal-retaining hypothesis with a deployable stochastic conditional prior
+  around `t=500`; a plain teacher-forced `q(delta_true, 500)` start remains
+  diagnostic only.
