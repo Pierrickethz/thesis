@@ -213,6 +213,8 @@ DDM_DIAG_SAMPLE_BATCH = 32
 DDIM_AUDIT_STEPS = (1, 5, 10, 25, 50)
 DDIM_ALPHA_PROBE_STEPS = (5, 50)
 DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
+DDIM_BOOTSTRAP_START_TIMES = (250, 500, 750)
+DDIM_BOOTSTRAP_REVERSE_STEPS = (1, 5)
 
 SAMPLER_CFG = {
     "T": 1000,
@@ -1661,6 +1663,7 @@ def evaluate_pair_indices(
     sampling_mode: str = "reverse_chain",
     ddim_steps: int | None = None,
     ddim_alpha_mode: str = "propagate",
+    ddim_start_t: int | None = None,
 ):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
@@ -1714,6 +1717,31 @@ def evaluate_pair_indices(
                 z_curr,
                 num_steps=int(ddim_steps),
                 alpha_mode=ddim_alpha_mode,
+            )
+        elif sampling_mode == "bootstrap_ddim_x0":
+            if PRED_MODE != "x0":
+                raise ValueError("bootstrap_ddim_x0 sampling is only defined for PRED_MODE='x0'.")
+            if ddim_steps is None or ddim_start_t is None:
+                raise ValueError("ddim_steps and ddim_start_t are required for sampling_mode='bootstrap_ddim_x0'.")
+            terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
+            seed_delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
+            start_t = torch.full((len(pair_indices),), int(ddim_start_t), device=device, dtype=torch.long)
+            bootstrap_delta_t, _ = sampler.schedule_x.forward_diffusion_sample(
+                seed_delta_norm,
+                start_t,
+                device=device,
+                noise_std=sampler.noise_std_x,
+            )
+            delta_norm, alpha_pred_norm = _sample_ddim_x0(
+                unet,
+                sampler,
+                bootstrap_delta_t,
+                alpha_noise,
+                c,
+                z_curr,
+                num_steps=int(ddim_steps),
+                alpha_mode=ddim_alpha_mode,
+                start_t=int(ddim_start_t),
             )
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
@@ -2352,6 +2380,77 @@ def print_ddim_alpha_context_probe(audit) -> None:
     print("=== end DDIM alpha-context probe ===\n")
 
 
+def evaluate_ddim_bootstrap_start_probe(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_indices,
+    seed: int = SEED,
+):
+    """Test a deployable signal-retaining DDIM start obtained from the terminal DDM sample."""
+    pair_indices = np.asarray(pair_indices, dtype=np.int64)
+    rows_by_start = {}
+    for start_t in DDIM_BOOTSTRAP_START_TIMES:
+        step_sweep = {}
+        for num_steps in DDIM_BOOTSTRAP_REVERSE_STEPS:
+            set_seed(int(seed))
+            rows, _ = evaluate_pair_indices(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=trajectory,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=pair_indices,
+                sampling_mode="bootstrap_ddim_x0",
+                ddim_steps=int(num_steps),
+                ddim_start_t=int(start_t),
+            )
+            step_sweep[str(int(num_steps))] = {
+                "num_steps": int(num_steps),
+                "summary": summarize_one_step_metrics(rows, total_requested_pairs=len(pair_indices)),
+                "phase_breakdown": compute_phase_a_breakdown(rows),
+            }
+        rows_by_start[str(int(start_t))] = step_sweep
+    return {
+        "definition": (
+            "Deployable stochastic bootstrap probe: draw a terminal x0 DDM geometry sample, forward-noise "
+            "that sampled delta to start_t, then run deterministic DDIM reverse calls from start_t. The "
+            "true target delta is never used."
+        ),
+        "start_times": [int(start_t) for start_t in DDIM_BOOTSTRAP_START_TIMES],
+        "reverse_step_budgets": [int(step) for step in DDIM_BOOTSTRAP_REVERSE_STEPS],
+        "rows_by_start_time": rows_by_start,
+    }
+
+
+def print_ddim_bootstrap_start_probe(audit) -> None:
+    print("\n=== Stochastic bootstrap DDIM start probe (deployable; no true-target start) ===")
+    print("  seed: terminal x0 DDM sample -> forward noise to start_t -> short DDIM reverse chain")
+    print("  start_t  reverse_calls      cos  mag_filt  close_z   xy_rmse  A_feas  macro_cos  macro|logmag|")
+    print("  ------------------------------------------------------------------------------------------------")
+    for start_t in audit.get("start_times", []):
+        for num_steps in audit.get("reverse_step_budgets", []):
+            entry = audit["rows_by_start_time"].get(str(int(start_t)), {}).get(str(int(num_steps)), {})
+            breakdown = entry.get("phase_breakdown", {})
+            overall = breakdown.get("overall", {})
+            macro = breakdown.get("phase_macro", {})
+            if not overall:
+                continue
+            print(
+                f"  {int(start_t):>7}  {int(num_steps):>13}  {overall['cos_mean']:>+7.3f}  "
+                f"{overall['mag_ratio_raw_filtered_mean']:>8.2f}  {overall['closer_latent_frac']:>7.2f}  "
+                f"{overall['xy_rmse']:>8.4f}  {overall.get('area_feasible_frac', float('nan')):>6.2f}  "
+                f"{macro.get('cos_z_mean', float('nan')):>+9.3f}  "
+                f"{macro.get('abs_log_mag_filt_mean', float('nan')):>13.3f}"
+            )
+    print("  Each row includes one extra terminal x0 seed call; it is a sampler probe, not equal-compute ranking.")
+    print("=== end stochastic bootstrap DDIM start probe ===\n")
+
+
 def _le_radius_proxy(xy: np.ndarray) -> float:
     """Crude LE-curvature proxy: 1/r where r is fit-circle-radius through the leading 3 points."""
     try:
@@ -2957,20 +3056,34 @@ def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
     return x, alpha
 
 
-def _ddim_timestep_schedule(T: int, num_steps: int) -> list[int]:
+def _ddim_timestep_schedule(T: int, num_steps: int, start_t: int | None = None) -> list[int]:
     if int(num_steps) < 1:
         raise ValueError("DDIM num_steps must be positive.")
+    start_t = int(T) - 1 if start_t is None else int(start_t)
+    if not 0 <= start_t < int(T):
+        raise ValueError(f"DDIM start_t must be within [0, {int(T) - 1}], got {start_t}.")
     if int(num_steps) == 1:
-        return [int(T) - 1]
-    schedule = np.rint(np.linspace(int(T) - 1, 0, int(num_steps))).astype(np.int64).tolist()
+        return [start_t]
+    schedule = np.rint(np.linspace(start_t, 0, int(num_steps))).astype(np.int64).tolist()
     return list(dict.fromkeys(int(t) for t in schedule))
 
 
-def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: int, alpha_mode: str = "propagate"):
-    """Pure deterministic DDIM geometry sample from the same random delta prior.
+def _sample_ddim_x0(
+    model,
+    sampler,
+    noise_x,
+    noise_alpha,
+    c,
+    z_curr,
+    num_steps: int,
+    alpha_mode: str = "propagate",
+    start_t: int | None = None,
+):
+    """Deterministic DDIM geometry sample from the supplied delta state.
 
-    The network remains an x0-predicting DDM. This only replaces the reverse
-    discretization in an audit, without introducing a direct/residual model.
+    The network remains an x0-predicting DDM. With the default start_t this
+    is the pure terminal-prior audit; other start times support deployable
+    intermediate-state probes without introducing a direct/residual model.
     """
     if PRED_MODE != "x0":
         raise ValueError("DDIM x0 audit is only defined for PRED_MODE='x0'.")
@@ -2981,7 +3094,7 @@ def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: 
     alpha = noise_alpha.detach().clone().to(device)
     terminal_alpha = alpha.detach().clone()
     bs = x.shape[0]
-    times = _ddim_timestep_schedule(sampler.T, num_steps)
+    times = _ddim_timestep_schedule(sampler.T, num_steps, start_t=start_t)
     x0_pred = None
     with torch.no_grad():
         for step_idx, time_value in enumerate(times):
@@ -3816,6 +3929,7 @@ def main(prepared):
     terminal_x0_breakdown = {}
     ddim_step_sweep = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_alpha_context_probe = {"available": False, "reason": "PRED_MODE is not x0"}
+    ddim_bootstrap_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     if PRED_MODE == "x0":
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
@@ -3886,6 +4000,20 @@ def main(prepared):
         ddim_alpha_context_probe["available"] = True
         save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
         print_ddim_alpha_context_probe(ddim_alpha_context_probe)
+
+        ddim_bootstrap_start_probe = evaluate_ddim_bootstrap_start_probe(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            seed=SEED,
+        )
+        ddim_bootstrap_start_probe["available"] = True
+        save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
+        print_ddim_bootstrap_start_probe(ddim_bootstrap_start_probe)
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -4079,6 +4207,7 @@ def main(prepared):
             "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
             "pure_ddm_ddim_step_sweep": ddim_step_sweep,
             "ddim_alpha_context_probe": ddim_alpha_context_probe,
+            "ddim_bootstrap_start_probe": ddim_bootstrap_start_probe,
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],

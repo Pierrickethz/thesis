@@ -8260,3 +8260,75 @@ Decision rule:
   signal-retaining hypothesis with a deployable stochastic conditional prior
   around `t=500`; a plain teacher-forced `q(delta_true, 500)` start remains
   diagnostic only.
+
+### 21.43 Alpha-Context Result: Recursive AoA Feedback Does Not Explain The Collapse
+
+The phase-balanced checkpoint was evaluated with all three alpha-context
+modes. The geometry metrics are effectively unchanged:
+
+| alpha mode | steps | `mag_filt` | `closer_z` | macro `cos_z` | macro `abs(log(mag_filt))` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `propagate` | `5` | `2.34` | `0.12` | `0.306` | `1.119` |
+| `freeze_terminal` | `5` | `2.34` | `0.12` | `0.306` | `1.119` |
+| `zero_after_start` | `5` | `2.34` | `0.12` | `0.306` | `1.119` |
+| `propagate` | `50` | `2.88` | `0.06` | `0.274` | `1.323` |
+| `freeze_terminal` | `50` | `2.88` | `0.06` | `0.274` | `1.324` |
+| `zero_after_start` | `50` | `2.89` | `0.06` | `0.274` | `1.324` |
+
+The broader AoA train/inference mismatch remains real because the terminal
+AoA forward schedule retains signal while deployable inference starts from a
+random value. However, removing or freezing recurrent AoA context after the
+shared first call does not repair the geometry chain. The current reverse
+collapse should therefore not be attributed to Alpha feedback.
+
+### 21.44 Implemented Deployable Signal-Retaining Start Probe Around `t=500`
+
+The next probe follows the proposed partial-noise hypothesis without leaking
+`delta_true`. Because this DDM models the normalized latent transition
+`delta_z = z_next - z_curr`, the compatible quantity to partially noise is a
+sampled delta, not the raw airfoil:
+
+```text
+delta_seed ~ terminal_x0_DDM(noise, z_curr, c_current)
+delta_t    ~ q(delta_t | delta_seed),  t in {250, 500, 750}
+delta_out  ~ reverse_DDIM(delta_t, z_curr, c_current)
+```
+
+This is a deployable stochastic bootstrap probe. It uses the already strong
+terminal one-shot as a sampled conditional seed, forwards that sampled seed
+to an intermediate noise level, and then tests whether a short reverse chain
+can preserve or improve it. It is not yet a separately trained
+`p_phi(delta_t | z_curr, c_current)` prior, and every reported row has one
+additional terminal seed call. Its purpose is to decide whether training such
+a prior is scientifically worthwhile.
+
+The new report evaluates:
+
+| setting | values |
+| --- | --- |
+| intermediate start time | `250`, `500`, `750` |
+| DDIM reverse calls after the start | `1`, `5` |
+| reference controls | terminal one-shot and pure random-prior DDIM sweep |
+
+Run it on the existing phase-balanced checkpoint; no retraining is required:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Interpret the new `Stochastic bootstrap DDIM start probe` table as follows:
+
+- If the `t=500`, `5`-call row clearly improves on pure DDIM-5
+  (`macro cos_z=0.306`, `closer_z=0.12`, `mag_filt=2.34`) and approaches the
+  terminal one-shot control (`macro cos_z=0.527`, `closer_z=0.72`,
+  `mag_filt=0.71`), proceed to a dedicated stochastic conditional prior
+  trained to produce `delta_500`.
+- If even this signal-retaining bootstrap is degraded by repeated reverse
+  updates, the bottleneck is not merely the missing start signal. The next
+  intervention should target iterative x0/DDIM consistency or rollout-aware
+  training rather than another initial-state model.
