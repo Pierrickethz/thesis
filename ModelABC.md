@@ -8332,3 +8332,91 @@ Interpret the new `Stochastic bootstrap DDIM start probe` table as follows:
   updates, the bottleneck is not merely the missing start signal. The next
   intervention should target iterative x0/DDIM consistency or rollout-aware
   training rather than another initial-state model.
+
+### 21.45 Bootstrap Result: `t=500` Was Not A Small-Noise Start
+
+The deployable bootstrap probe has now been run on the phase-balanced
+checkpoint. The important schedule correction is that the proposed
+`t=500` experiment does not represent lightly noised geometry:
+
+| start time | geometry noise amplitude |
+| ---: | ---: |
+| `250` | `0.6918` |
+| `500` | `0.9603` |
+| `750` | `0.9983` |
+
+The measured bootstrap results were:
+
+| start time | reverse calls | macro `cos_z` | `mag_filt` | `closer_z` |
+| ---: | ---: | ---: | ---: | ---: |
+| `250` | `1` | `0.283` | `1.80` | `0.21` |
+| `250` | `5` | `0.306` | `2.58` | `0.09` |
+| `500` | `1` | `0.277` | `1.81` | `0.19` |
+| `500` | `5` | `0.309` | `2.41` | `0.11` |
+| `750` | `1` | `0.268` | `1.84` | `0.17` |
+| `750` | `5` | `0.303` | `2.38` | `0.11` |
+
+The strong one-shot control remains `macro cos_z=0.527`,
+`mag_filt=0.71`, and `closer_z=0.72`. Pure DDIM with five calls already
+has `macro cos_z=0.306`, `mag_filt=2.34`, and `closer_z=0.12`.
+Therefore the `t=500`, five-call bootstrap does not improve the failing
+chain in a material way: it reaches nearly the same direction, slightly
+worse magnitude, and slightly worse latent closeness.
+
+This result rejects a dedicated `delta_500` start-prior experiment for now,
+but it does not yet reject the original low-noise hypothesis. The tested
+starts mostly remove the useful geometry signal that terminal one-shot had
+already produced.
+
+### 21.46 Implemented Low-Noise And Teacher-Forced Chain-Separation Probe
+
+Two follow-up tables now use the same intermediate start grid and print its
+actual noise amplitude:
+
+| start time | noise amplitude | intended role |
+| ---: | ---: | --- |
+| `10` | `0.0468` | very small refinement perturbation |
+| `25` | `0.0951` | small perturbation |
+| `50` | `0.1733` | mild perturbation |
+| `100` | `0.3238` | moderate perturbation |
+| `250` | `0.6918` | existing high-noise reference |
+| `500` | `0.9603` | existing nearly-pure-noise reference |
+
+The deployable `Stochastic bootstrap DDIM start probe` now applies these
+levels to a terminal one-shot model sample before one or five DDIM reverse
+calls. It never consumes the recorded target.
+
+The new `Teacher-forced intermediate DDIM chain probe` starts instead from
+`q(true_delta_z, t)` and `q(true_alpha_next, t)` and runs the same reverse
+calls. This second table intentionally uses recorded target information and
+is diagnostic only. It cannot be reported as deployable inference.
+
+This experiment separates two hypotheses:
+
+- If the teacher-forced low-noise rows remain strong over five calls while
+  deployable bootstrap rows collapse, the reverse map can refine valid
+  states and the failure is the generated start distribution or its
+  off-manifold perturbation.
+- If even teacher-forced low-noise rows degrade over repeated calls, the
+  x0/DDIM reverse iteration itself is inconsistent; rollout-aware or
+  self-consistency training should precede any new initial-state model.
+- If low-noise bootstrap rows match or improve terminal one-shot, retain a
+  short deployable refinement chain and only consider a learned intermediate
+  prior if that chain still lacks diversity or calibration.
+
+This also preserves the separate trajectory-phase hypothesis. The model
+does receive deployable step-varying information through `z_curr`,
+`progress`, and geometry-derived area context, and phase-balanced training
+has already helped the reverse chain. The remaining test is whether repeated
+denoising can preserve that step-dependent information.
+
+No retraining is required for this diagnostic extension:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```

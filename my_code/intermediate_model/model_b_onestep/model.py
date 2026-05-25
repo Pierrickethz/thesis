@@ -213,8 +213,8 @@ DDM_DIAG_SAMPLE_BATCH = 32
 DDIM_AUDIT_STEPS = (1, 5, 10, 25, 50)
 DDIM_ALPHA_PROBE_STEPS = (5, 50)
 DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
-DDIM_BOOTSTRAP_START_TIMES = (250, 500, 750)
-DDIM_BOOTSTRAP_REVERSE_STEPS = (1, 5)
+DDIM_INTERMEDIATE_START_TIMES = (10, 25, 50, 100, 250, 500)
+DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 
 SAMPLER_CFG = {
     "T": 1000,
@@ -1743,6 +1743,40 @@ def evaluate_pair_indices(
                 alpha_mode=ddim_alpha_mode,
                 start_t=int(ddim_start_t),
             )
+        elif sampling_mode == "teacher_forced_ddim_x0":
+            if PRED_MODE != "x0":
+                raise ValueError("teacher_forced_ddim_x0 sampling is only defined for PRED_MODE='x0'.")
+            if ddim_steps is None or ddim_start_t is None:
+                raise ValueError("ddim_steps and ddim_start_t are required for sampling_mode='teacher_forced_ddim_x0'.")
+            z_next = torch.from_numpy(z_next_np).to(device).float()
+            true_delta_norm = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
+            alpha_next_norm = torch.from_numpy(
+                normalize_alpha(trajectory["pair_next_alpha_np"][pair_indices], alpha_mean, alpha_scale)
+            ).to(device).float()
+            start_t = torch.full((len(pair_indices),), int(ddim_start_t), device=device, dtype=torch.long)
+            teacher_delta_t, _ = sampler.schedule_x.forward_diffusion_sample(
+                true_delta_norm,
+                start_t,
+                device=device,
+                noise_std=sampler.noise_std_x,
+            )
+            teacher_alpha_t, _ = sampler.schedule_AoA.forward_diffusion_sample(
+                alpha_next_norm,
+                start_t,
+                device=device,
+                noise_std=sampler.noise_std_alpha,
+            )
+            delta_norm, alpha_pred_norm = _sample_ddim_x0(
+                unet,
+                sampler,
+                teacher_delta_t,
+                teacher_alpha_t,
+                c,
+                z_curr,
+                num_steps=int(ddim_steps),
+                alpha_mode=ddim_alpha_mode,
+                start_t=int(ddim_start_t),
+            )
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
         z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
@@ -2380,6 +2414,17 @@ def print_ddim_alpha_context_probe(audit) -> None:
     print("=== end DDIM alpha-context probe ===\n")
 
 
+def _ddim_start_time_metadata(sampler, start_times) -> dict:
+    metadata = {}
+    for start_t in start_times:
+        alpha_bar = float(sampler.schedule_x.alphas_cumprod[int(start_t)])
+        metadata[str(int(start_t))] = {
+            "signal_amp": float(np.sqrt(alpha_bar)),
+            "noise_amp": float(np.sqrt(max(1.0 - alpha_bar, 0.0))),
+        }
+    return metadata
+
+
 def evaluate_ddim_bootstrap_start_probe(
     bae_model,
     unet,
@@ -2393,9 +2438,9 @@ def evaluate_ddim_bootstrap_start_probe(
     """Test a deployable signal-retaining DDIM start obtained from the terminal DDM sample."""
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     rows_by_start = {}
-    for start_t in DDIM_BOOTSTRAP_START_TIMES:
+    for start_t in DDIM_INTERMEDIATE_START_TIMES:
         step_sweep = {}
-        for num_steps in DDIM_BOOTSTRAP_REVERSE_STEPS:
+        for num_steps in DDIM_INTERMEDIATE_REVERSE_STEPS:
             set_seed(int(seed))
             rows, _ = evaluate_pair_indices(
                 bae_model=bae_model,
@@ -2421,8 +2466,9 @@ def evaluate_ddim_bootstrap_start_probe(
             "that sampled delta to start_t, then run deterministic DDIM reverse calls from start_t. The "
             "true target delta is never used."
         ),
-        "start_times": [int(start_t) for start_t in DDIM_BOOTSTRAP_START_TIMES],
-        "reverse_step_budgets": [int(step) for step in DDIM_BOOTSTRAP_REVERSE_STEPS],
+        "start_times": [int(start_t) for start_t in DDIM_INTERMEDIATE_START_TIMES],
+        "reverse_step_budgets": [int(step) for step in DDIM_INTERMEDIATE_REVERSE_STEPS],
+        "start_time_metadata": _ddim_start_time_metadata(sampler, DDIM_INTERMEDIATE_START_TIMES),
         "rows_by_start_time": rows_by_start,
     }
 
@@ -2430,9 +2476,10 @@ def evaluate_ddim_bootstrap_start_probe(
 def print_ddim_bootstrap_start_probe(audit) -> None:
     print("\n=== Stochastic bootstrap DDIM start probe (deployable; no true-target start) ===")
     print("  seed: terminal x0 DDM sample -> forward noise to start_t -> short DDIM reverse chain")
-    print("  start_t  reverse_calls      cos  mag_filt  close_z   xy_rmse  A_feas  macro_cos  macro|logmag|")
-    print("  ------------------------------------------------------------------------------------------------")
+    print("  start_t  noise_amp  reverse_calls      cos  mag_filt  close_z   xy_rmse  A_feas  macro_cos  macro|logmag|")
+    print("  -----------------------------------------------------------------------------------------------------------")
     for start_t in audit.get("start_times", []):
+        noise_amp = audit.get("start_time_metadata", {}).get(str(int(start_t)), {}).get("noise_amp", float("nan"))
         for num_steps in audit.get("reverse_step_budgets", []):
             entry = audit["rows_by_start_time"].get(str(int(start_t)), {}).get(str(int(num_steps)), {})
             breakdown = entry.get("phase_breakdown", {})
@@ -2441,7 +2488,7 @@ def print_ddim_bootstrap_start_probe(audit) -> None:
             if not overall:
                 continue
             print(
-                f"  {int(start_t):>7}  {int(num_steps):>13}  {overall['cos_mean']:>+7.3f}  "
+                f"  {int(start_t):>7}  {noise_amp:>9.4f}  {int(num_steps):>13}  {overall['cos_mean']:>+7.3f}  "
                 f"{overall['mag_ratio_raw_filtered_mean']:>8.2f}  {overall['closer_latent_frac']:>7.2f}  "
                 f"{overall['xy_rmse']:>8.4f}  {overall.get('area_feasible_frac', float('nan')):>6.2f}  "
                 f"{macro.get('cos_z_mean', float('nan')):>+9.3f}  "
@@ -2449,6 +2496,79 @@ def print_ddim_bootstrap_start_probe(audit) -> None:
             )
     print("  Each row includes one extra terminal x0 seed call; it is a sampler probe, not equal-compute ranking.")
     print("=== end stochastic bootstrap DDIM start probe ===\n")
+
+
+def evaluate_ddim_teacher_forced_start_probe(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_indices,
+    seed: int = SEED,
+):
+    """Measure reverse consistency from valid noised target states; never a deployment sampler."""
+    pair_indices = np.asarray(pair_indices, dtype=np.int64)
+    rows_by_start = {}
+    for start_t in DDIM_INTERMEDIATE_START_TIMES:
+        step_sweep = {}
+        for num_steps in DDIM_INTERMEDIATE_REVERSE_STEPS:
+            set_seed(int(seed))
+            rows, _ = evaluate_pair_indices(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=trajectory,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=pair_indices,
+                sampling_mode="teacher_forced_ddim_x0",
+                ddim_steps=int(num_steps),
+                ddim_start_t=int(start_t),
+            )
+            step_sweep[str(int(num_steps))] = {
+                "num_steps": int(num_steps),
+                "summary": summarize_one_step_metrics(rows, total_requested_pairs=len(pair_indices)),
+                "phase_breakdown": compute_phase_a_breakdown(rows),
+            }
+        rows_by_start[str(int(start_t))] = step_sweep
+    return {
+        "definition": (
+            "Diagnostic-only reverse-consistency probe: start from q(true normalized delta_z, start_t) "
+            "and q(true normalized alpha_next, start_t), then run deterministic DDIM reverse calls. "
+            "This uses target information and is never deployable inference."
+        ),
+        "start_times": [int(start_t) for start_t in DDIM_INTERMEDIATE_START_TIMES],
+        "reverse_step_budgets": [int(step) for step in DDIM_INTERMEDIATE_REVERSE_STEPS],
+        "start_time_metadata": _ddim_start_time_metadata(sampler, DDIM_INTERMEDIATE_START_TIMES),
+        "rows_by_start_time": rows_by_start,
+    }
+
+
+def print_ddim_teacher_forced_start_probe(audit) -> None:
+    print("\n=== Teacher-forced intermediate DDIM chain probe (diagnostic only; uses true target) ===")
+    print("  start: q(true delta_z, start_t), q(true alpha_next, start_t) -> DDIM reverse chain")
+    print("  start_t  noise_amp  reverse_calls      cos  mag_filt  close_z   xy_rmse  A_feas  macro_cos  macro|logmag|")
+    print("  -----------------------------------------------------------------------------------------------------------")
+    for start_t in audit.get("start_times", []):
+        noise_amp = audit.get("start_time_metadata", {}).get(str(int(start_t)), {}).get("noise_amp", float("nan"))
+        for num_steps in audit.get("reverse_step_budgets", []):
+            entry = audit["rows_by_start_time"].get(str(int(start_t)), {}).get(str(int(num_steps)), {})
+            breakdown = entry.get("phase_breakdown", {})
+            overall = breakdown.get("overall", {})
+            macro = breakdown.get("phase_macro", {})
+            if not overall:
+                continue
+            print(
+                f"  {int(start_t):>7}  {noise_amp:>9.4f}  {int(num_steps):>13}  {overall['cos_mean']:>+7.3f}  "
+                f"{overall['mag_ratio_raw_filtered_mean']:>8.2f}  {overall['closer_latent_frac']:>7.2f}  "
+                f"{overall['xy_rmse']:>8.4f}  {overall.get('area_feasible_frac', float('nan')):>6.2f}  "
+                f"{macro.get('cos_z_mean', float('nan')):>+9.3f}  "
+                f"{macro.get('abs_log_mag_filt_mean', float('nan')):>13.3f}"
+            )
+    print("  This table uses the recorded target to diagnose chain consistency; it is not deployable.")
+    print("=== end teacher-forced intermediate DDIM chain probe ===\n")
 
 
 def _le_radius_proxy(xy: np.ndarray) -> float:
@@ -3930,6 +4050,7 @@ def main(prepared):
     ddim_step_sweep = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_alpha_context_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_bootstrap_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
+    ddim_teacher_forced_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     if PRED_MODE == "x0":
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
@@ -4014,6 +4135,23 @@ def main(prepared):
         ddim_bootstrap_start_probe["available"] = True
         save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
         print_ddim_bootstrap_start_probe(ddim_bootstrap_start_probe)
+
+        ddim_teacher_forced_start_probe = evaluate_ddim_teacher_forced_start_probe(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            seed=SEED,
+        )
+        ddim_teacher_forced_start_probe["available"] = True
+        save_json(
+            ddim_teacher_forced_start_probe,
+            output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
+        )
+        print_ddim_teacher_forced_start_probe(ddim_teacher_forced_start_probe)
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -4208,6 +4346,7 @@ def main(prepared):
             "pure_ddm_ddim_step_sweep": ddim_step_sweep,
             "ddim_alpha_context_probe": ddim_alpha_context_probe,
             "ddim_bootstrap_start_probe": ddim_bootstrap_start_probe,
+            "ddim_teacher_forced_start_probe": ddim_teacher_forced_start_probe,
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],
