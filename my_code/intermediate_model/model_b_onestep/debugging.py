@@ -252,7 +252,7 @@ def check_delta_regressor(
 
 def check_holdout_direct_regressor(prepared, device, n_epochs=60, batch_size=256) -> dict:
     """Train a deterministic delta predictor on train only and score decoded test pairs."""
-    _hdr("10 · Held-Out Direct Delta Baseline")
+    _hdr("11 · Held-Out Direct Delta Baseline")
     _info("Trainiere f(z_curr, c) -> delta_norm nur auf Train; Auswertung auf vollem Testsplit.")
 
     train_split = prepared["train"]
@@ -318,8 +318,8 @@ def check_holdout_direct_regressor(prepared, device, n_epochs=60, batch_size=256
                 f"{metrics['thick_overshoot_mean']:>+10.4f}"
             )
     _info(
-        "Dieser Hold-out-Vergleich entscheidet, ob ein deterministischer Transition-Head "
-        "sinnvoller ist als weitere Diffusion-/Closer-Loss-Tuning-Runden."
+        "Dieser Hold-out-Vergleich ist eine Kontrollbaseline: das DDM sollte auf den "
+        "relevanten Zielmetriken einen belegbaren Mehrwert gegenueber ihr liefern."
     )
     return {"summary": summary, "phase_breakdown": breakdown}
 
@@ -757,7 +757,7 @@ def check_conditioning(z_curr, z_next, c, delta_mean, delta_scale,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
-                     sampler, unet, device, n_samples=32) -> dict:
+                     sampler, unet, device, warm_mlp=None, n_samples=32) -> dict:
     """
     Startet von _build_initial_noise und führt die volle Reverse-Kette exakt
     wie die Modell-Inferenz aus. Ein partieller Lauf darf nicht als clean
@@ -771,7 +771,14 @@ def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
         _info("Kein UNet vorhanden — überspringe."); return {}
 
     n  = min(n_samples, z_curr.shape[0])
-    _info(f"Führe volle Reverse-Kette mit T={sampler.T} auf {n} Samples aus.")
+    if warm_mlp is not None and getattr(M, "USE_WARM_START", False):
+        _info(
+            "Führe die konfigurierte Warm-Start-Kette "
+            f"(WarmStartMLP -> q(delta_rough,t={M.WARM_START_T - 1}) -> "
+            f"{M.WARM_START_T} Reverse-Schritte) auf {n} Samples aus."
+        )
+    else:
+        _info(f"Führe volle Reverse-Kette mit T={sampler.T} auf {n} Samples aus.")
 
     unet.eval()
     zc = z_curr[:n].to(device).float()
@@ -784,7 +791,7 @@ def check_round_trip(z_curr, z_next, c, delta_mean, delta_scale,
     a = sampler.noise_std_alpha  * torch.randn(bs, 1, device=device)
 
     with torch.no_grad():
-        x, a = M._sample_reverse(unet, sampler, x, a, cc, zc, T=sampler.T)
+        x, a = M._sample_reverse(unet, sampler, x, a, cc, zc, T=sampler.T, warm_mlp=warm_mlp)
 
     pred_raw = M.denormalize_delta(torch.clamp(x, 0.0, 1.0), delta_mean, delta_scale)
     true_dr  = (zn - zc)
@@ -1093,7 +1100,7 @@ def build_real_debug_prepared(device):
     }
 
 
-def load_real_ddm_checkpoint(device):
+def load_real_ddm_checkpoint(device, prepared=None):
     from ddm.unets import UNET
 
     M.update_condition_dim()
@@ -1106,14 +1113,32 @@ def load_real_ddm_checkpoint(device):
     unet.load_state_dict(torch.load(M.DDM_STATE_PATH, map_location=device))
     unet.eval()
     print(f"Loading model_b_onestep DDM checkpoint: {M.DDM_STATE_PATH}")
-    return unet
+    warm_mlp = None
+    if getattr(M, "USE_WARM_START", False):
+        if prepared is None:
+            raise ValueError("USE_WARM_START=True requires prepared real data when loading the DDM.")
+        if M.WARM_START_STATE_PATH is None or not M.WARM_START_STATE_PATH.exists():
+            raise FileNotFoundError(
+                "WarmStartMLP checkpoint fehlt fuer die aktive Konfiguration: "
+                f"{M.WARM_START_STATE_PATH}"
+            )
+        z_flat_dim = int(np.prod(np.asarray(prepared["train"]["z_curr"]).shape[1:]))
+        warm_mlp = M.WarmStartMLP(
+            z_flat_dim,
+            int(M.UNET_CFG["c_dim"]),
+            int(M.WARM_START_HIDDEN),
+        ).to(device)
+        warm_mlp.load_state_dict(torch.load(M.WARM_START_STATE_PATH, map_location=device))
+        warm_mlp.eval()
+        print(f"Loading model_b_onestep WarmStartMLP checkpoint: {M.WARM_START_STATE_PATH}")
+    return unet, warm_mlp
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Hauptfunktion
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_all_checks(prepared=None, unet=None) -> dict:
+def run_all_checks(prepared=None, unet=None, warm_mlp=None) -> dict:
     """
     Führt alle Diagnostic-Checks aus.
 
@@ -1125,6 +1150,8 @@ def run_all_checks(prepared=None, unet=None) -> dict:
         Wenn None → synthetische Daten.
     unet : nn.Module | None
         Geladenes UNET. Checks 4a, 5, 6b brauchen es; andere laufen ohne.
+    warm_mlp : nn.Module | None
+        Geladener WarmStartMLP fuer konfigurierte Warm-Start-Inferenz.
     """
     device  = "cuda" if torch.cuda.is_available() else "cpu"
     sampler = BaselineSampler_AoA(**M.SAMPLER_CFG)
@@ -1170,7 +1197,7 @@ def run_all_checks(prepared=None, unet=None) -> dict:
     results["conditioning"]= check_conditioning(
         z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
     results["round_trip"]  = check_round_trip(
-        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
+        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device, warm_mlp=warm_mlp)
     results["ddpm"]        = check_ddpm_formula_and_bn(sampler, unet, device)
     if unet is not None and prepared is not None and "test" in prepared and "norm_stats" in prepared:
         test_split = prepared["test"]
@@ -1276,6 +1303,63 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 "Nur eine deutliche Verbesserung von close_z und close_ae/raw wuerde "
                 "Ensemble-Inferenz als naechsten Hebel rechtfertigen."
             )
+            if warm_mlp is not None:
+                warm_only_rows, _ = M.evaluate_pair_indices(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                    pair_indices=pair_indices,
+                    sampling_mode="warm_start_mlp",
+                    warm_mlp=warm_mlp,
+                )
+                warm_ddm_rows, _ = M.evaluate_pair_indices(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                    pair_indices=pair_indices,
+                    sampling_mode="reverse_chain",
+                    warm_mlp=warm_mlp,
+                )
+                results["warm_start_ablation"] = {
+                    "mlp_alone": {
+                        "summary": M.summarize_one_step_metrics(warm_only_rows, total_requested_pairs=len(pair_indices)),
+                        "phase_breakdown": M.compute_phase_a_breakdown(warm_only_rows),
+                    },
+                    "ddm_refined": {
+                        "summary": M.summarize_one_step_metrics(warm_ddm_rows, total_requested_pairs=len(pair_indices)),
+                        "phase_breakdown": M.compute_phase_a_breakdown(warm_ddm_rows),
+                    },
+                }
+                _hdr("10 · WarmStartMLP Alone vs Warm-Start DDM")
+                _info(
+                    "Gleiche Testpaare: der erste Lauf ist nur die Initialisierung; "
+                    "der zweite laesst das DDM daraus den Reverse-Prozess ausfuehren."
+                )
+                print(
+                    f"\n  {'model':>14}  {'phase':>8}  {'n':>4}  {'cos':>7}  {'mag_filt':>8}  "
+                    f"{'close_raw':>9}  {'close_ae':>8}  {'close_z':>8}  {'xy_rmse':>8}"
+                )
+                print(f"  {'-' * 86}")
+                for label, key in (("MLP only", "mlp_alone"), ("MLP + DDM", "ddm_refined")):
+                    phases = results["warm_start_ablation"][key]["phase_breakdown"].get("by_slice_bucket", {})
+                    for bucket, metrics in phases.items():
+                        if metrics.get("n", 0):
+                            print(
+                                f"  {label:>14}  {bucket:>8}  {metrics['n']:>4}  {metrics['cos_mean']:>+7.3f}  "
+                                f"{metrics['mag_ratio_raw_filtered_mean']:>8.2f}  "
+                                f"{metrics['closer_raw_xy_frac']:>9.2f}  {metrics['closer_ae_xy_frac']:>8.2f}  "
+                                f"{metrics['closer_latent_frac']:>8.2f}  {metrics['xy_rmse']:>8.4f}"
+                            )
+                _info(
+                    "Der Warm-Start-Pfad ist wissenschaftlich nur dann ein DDM-Gewinn, "
+                    "wenn MLP + DDM die MLP-only-Baseline auf Held-out-Daten verbessert."
+                )
             results["holdout_direct_delta"] = check_holdout_direct_regressor(prepared, device)
 
     _hdr("FERTIG — alle Checks abgeschlossen")
@@ -1299,5 +1383,8 @@ if __name__ == "__main__":
         parser.error("--load-ddm requires --real so checkpoint metrics use real latent pairs.")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     prepared = build_real_debug_prepared(dev) if args.real else None
-    unet = load_real_ddm_checkpoint(dev) if args.load_ddm else None
-    run_all_checks(prepared=prepared, unet=unet)
+    if args.load_ddm:
+        unet, warm_mlp = load_real_ddm_checkpoint(dev, prepared=prepared)
+    else:
+        unet, warm_mlp = None, None
+    run_all_checks(prepared=prepared, unet=unet, warm_mlp=warm_mlp)

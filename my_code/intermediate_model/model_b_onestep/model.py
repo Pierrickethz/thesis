@@ -1758,6 +1758,13 @@ def evaluate_pair_indices(
             flat_pred = direct_predictor(torch.cat([z_curr.flatten(1), c], dim=1))
             delta_norm = flat_pred.view_as(z_curr)
             alpha_pred_norm = torch.full((len(pair_indices), 1), float("nan"), device=device)
+        elif sampling_mode == "warm_start_mlp":
+            if warm_mlp is None:
+                raise ValueError("warm_start_mlp sampling requires a trained warm_mlp.")
+            warm_mlp.eval()
+            flat_pred = warm_mlp(z_curr.flatten(1), c)
+            delta_norm = flat_pred.view_as(z_curr)
+            alpha_pred_norm = torch.full((len(pair_indices), 1), float("nan"), device=device)
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
         z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
@@ -2849,18 +2856,50 @@ def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, devic
     return sampler.noise_std_x * eps
 
 
-def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, start_from=None, init_noise_std: float = 0.5):
+def _sample_chain_snapshots(
+    unet,
+    sampler,
+    c,
+    z_curr,
+    requested_steps,
+    device,
+    start_from=None,
+    start_alpha=None,
+    init_noise_std: float = 0.5,
+    warm_mlp=None,
+):
     requested = {int(s) for s in requested_steps}
-    if start_from is not None:
+    chain_T = int(sampler.T)
+    if USE_WARM_START and warm_mlp is not None:
+        warm_mlp.eval()
+        with torch.no_grad():
+            delta_rough = warm_mlp(z_curr.flatten(1), c).reshape_as(z_curr)
+            t_vec = torch.full(
+                (z_curr.shape[0],), WARM_START_T - 1, device=device, dtype=torch.long
+            )
+            delta, _ = sampler.schedule_x.forward_diffusion_sample(
+                delta_rough, t_vec, device=device, noise_std=sampler.noise_std_x
+            )
+        alpha = (
+            start_alpha.detach().clone()
+            if start_alpha is not None
+            else sampler.noise_std_alpha * torch.randn(z_curr.shape[0], 1, device=device)
+        )
+        chain_T = int(WARM_START_T)
+    elif start_from is not None:
         delta = start_from + init_noise_std * torch.randn_like(start_from)
-        alpha = 0.5 + init_noise_std * torch.randn(z_curr.shape[0], 1, device=device)
+        alpha = (
+            start_alpha.detach().clone()
+            if start_alpha is not None
+            else 0.5 + init_noise_std * torch.randn(z_curr.shape[0], 1, device=device)
+        )
     else:
         delta = sampler.noise_std_x * torch.randn_like(z_curr)
         alpha = sampler.noise_std_alpha * torch.randn(z_curr.shape[0], 1, device=device)
     snapshots = {}
     sampler_t_mask = 0.0 if DETERMINISTIC_SAMPLING else None
     with torch.no_grad():
-        for i in range(sampler.T - 1, -1, -1):
+        for i in range(chain_T - 1, -1, -1):
             if i in requested:
                 snapshots[i] = {"delta": delta.clone(), "alpha": alpha.clone()}
             t = torch.full((z_curr.shape[0],), i, device=device, dtype=torch.long)
@@ -3121,8 +3160,9 @@ def plot_step_chain_inference(
     step_indices=(0, 5, 10),
     reverse_steps=None,
     filename: str = "chainplot_inference.png",
+    warm_mlp=None,
 ):
-    """Real inference chain in AE-decoded latent geometry: random prior -> generated next."""
+    """Configured inference chain in AE-decoded latent geometry."""
     ensure_dir(plot_dir)
     if len(trajectory["pair_curr_airfoils_np"]) == 0:
         return None
@@ -3131,7 +3171,8 @@ def plot_step_chain_inference(
     if not step_indices:
         return None
 
-    T = int(sampler.T)
+    use_warm_start = bool(USE_WARM_START and warm_mlp is not None)
+    T = int(WARM_START_T if use_warm_start else sampler.T)
     if reverse_steps is None:
         reverse_steps = (T - 1, 2 * T // 3, T // 3)
     rev_list = _resolve_chain_step_list(reverse_steps, T)
@@ -3182,6 +3223,7 @@ def plot_step_chain_inference(
                 curr_ae_xy = reference_xys[0]
                 target_ae_xy = reference_xys[1]
                 start_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
+                start_alpha = sampler.noise_std_alpha * torch.randn((1, 1), device=device)
                 pred_norm, _, snapshots = _sample_chain_snapshots(
                     unet=unet,
                     sampler=sampler,
@@ -3190,7 +3232,9 @@ def plot_step_chain_inference(
                     requested_steps=rev_list,
                     device=device,
                     start_from=start_delta,
+                    start_alpha=start_alpha,
                     init_noise_std=0.0,
+                    warm_mlp=warm_mlp,
                 )
                 z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
                 gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
@@ -3227,7 +3271,11 @@ def plot_step_chain_inference(
                         "target_plot_source": "AE decode(encode(pair_next_airfoils_np[pair_index]))",
                         "raw_current_to_ae_current_rmse": _airfoil_rmse(curr_xy_np[0], curr_ae_xy),
                         "raw_target_to_ae_target_rmse": _airfoil_rmse(next_xy_np[0], target_ae_xy),
-                        "start_mode": f"{sampler.noise_std_x} * N(0,1)",
+                        "start_mode": (
+                            f"q(WarmStartMLP delta, t={WARM_START_T - 1})"
+                            if use_warm_start
+                            else f"{sampler.noise_std_x} * N(0,1)"
+                        ),
                         "latent_mse": float(latent_mse),
                         "deltazmse": float(deltazmse),
                         "true_delta_raw_l2": float(true_delta_l2.item()),
@@ -3241,7 +3289,7 @@ def plot_step_chain_inference(
             columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
             for t_value in rev_list:
                 xy = rev_xys[t_value]
-                rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
+                rev_label = f"rev start t={t_value}" if int(t_value) == T - 1 else f"rev t={t_value}"
                 columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
             columns.append((f"AE generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
             columns.append((f"AE target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
@@ -3257,14 +3305,23 @@ def plot_step_chain_inference(
         if hasattr(bae_model, "change_auto_batch"):
             bae_model.change_auto_batch(old_auto_batch)
 
-    fig.suptitle(f"Real inference chain | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
+    start_label = (
+        f"warm start at t={WARM_START_T - 1}"
+        if use_warm_start
+        else "random prior"
+    )
+    fig.suptitle(f"Real inference chain ({start_label}) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     out_path = plot_dir / filename
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
     save_json(
         {
-            "metric_definition": "Real inference chain plot: reverse starts from random delta prior, not noised true delta.",
+            "metric_definition": (
+                "Real configured inference chain plot: reverse starts from "
+                f"{'q(WarmStartMLP delta, t=' + str(WARM_START_T - 1) + ')' if use_warm_start else 'random delta prior'}, "
+                "not noised true delta."
+            ),
             "run_variant_tag": RUN_VARIANT_TAG,
             "visible_airfoil_space": (
                 "AE-decoded latent geometry. Current, generated, and target panels are decoded "
@@ -3785,8 +3842,8 @@ def main(prepared):
             plot_dir=plot_dir,
             case_num=int(first_spec["case_num"]),
             step_indices=chain_step_indices,
-            reverse_steps=(sampler.T - 1, sampler.T // 2, sampler.T // 4),
             filename="chainplot_inference.png",
+            warm_mlp=warm_mlp,
         )
         print(f"Chain plot (real inference, AE latent space): {chain_plot_inference_path}")
         print(f"Chain plot (debug q(true delta) start, AE latent space): {chain_plot_path}")
@@ -3798,7 +3855,11 @@ def main(prepared):
                 "debug_plot": str(Path(chain_plot_path).relative_to(output_dir)),
                 "case_num": int(first_spec["case_num"]),
                 "step_indices": [int(s) for s in chain_step_indices],
-                "message": "Primary plot is real random-prior inference in AE-decoded latent geometry.",
+                "message": (
+                    "Primary plot is real inference from "
+                    f"{'q(WarmStartMLP delta, t=' + str(WARM_START_T - 1) + ')' if USE_WARM_START and warm_mlp is not None else 'a random terminal prior'} "
+                    "in AE-decoded latent geometry."
+                ),
             },
             plot_dir / "chainplot_status.json",
         )
@@ -3827,6 +3888,10 @@ def main(prepared):
         "DDM_Model_B_Onestep": {
             "model": MODEL_ALIAS,
             "run_variant_tag": RUN_VARIANT_TAG,
+            "use_warm_start": bool(USE_WARM_START),
+            "warm_start_t": int(WARM_START_T) if USE_WARM_START else None,
+            "warm_start_weight": float(WARM_START_WEIGHT) if USE_WARM_START else None,
+            "warm_start_checkpoint": str(WARM_START_STATE_PATH) if USE_WARM_START else None,
             "use_initial_conditions_only": bool(USE_INITIAL_CONDITIONS_ONLY),
             "deterministic_sampling": bool(DETERMINISTIC_SAMPLING),
             "multi_step_compressions": list(MULTI_STEP_COMPRESSIONS),
@@ -3872,7 +3937,8 @@ def main(prepared):
             "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
             "chain_plot_definition": (
-                "chain_plot_inference is the primary random-prior inference plot. "
+                "chain_plot_inference is the primary configured inference plot; with USE_WARM_START "
+                "it starts from q(WarmStartMLP delta, WARM_START_T-1). "
                 "chain_plot_training is a backward-compatible filename for an AE-latent debug plot "
                 "whose reverse process starts from q(true_delta_z, T-1), not deployable inference."
             ),
