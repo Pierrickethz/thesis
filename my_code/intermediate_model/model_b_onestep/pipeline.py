@@ -35,7 +35,21 @@ _CD_P01: float | None = None
 _CD_P99: float | None = None
 
 
-def _conditions_for_rows(df_split, row_indices, initial_row_by_case):
+def _polygon_area(xy) -> float:
+    """Area of an ordered airfoil contour, accepting either (2, N) or (N, 2)."""
+    pts = np.asarray(xy, dtype=np.float32)
+    if pts.ndim != 2:
+        raise ValueError(f"Expected 2-D airfoil contour, got shape {pts.shape}.")
+    if pts.shape[0] == 2:
+        x, y = pts[0], pts[1]
+    elif pts.shape[1] == 2:
+        x, y = pts[:, 0], pts[:, 1]
+    else:
+        raise ValueError(f"Expected airfoil contour with two coordinate axes, got shape {pts.shape}.")
+    return float(0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _conditions_for_rows(df_split, row_indices, initial_row_by_case, airfoils_np):
     rows = df_split.loc[row_indices]
     initial_rows = [initial_row_by_case[int(case_num)] for case_num in rows["case_num"]]
 
@@ -51,6 +65,22 @@ def _conditions_for_rows(df_split, row_indices, initial_row_by_case):
     if _CD_P01 is not None and _CD_P99 is not None:
         cd_val = np.clip(cd_val, _CD_P01, _CD_P99)
 
+    # Deployable dynamic geometry signal: it can be recomputed from the current
+    # generated airfoil during rollout and does not require aerodynamic truth.
+    area_current = np.asarray(
+        [_polygon_area(airfoils_np[int(row["_row_idx"])]) for _, row in rows.iterrows()],
+        dtype=np.float32,
+    )
+    area_margin = ((area_current - area_min) / np.maximum(np.abs(area_min), 1e-8)).astype(np.float32)
+
+    # Oracle-only ablation signals: current solver values are available for
+    # held-out trajectory rows, but are not deployable unless recomputed online.
+    cl_con_current = rows["cl_con"].to_numpy(dtype=np.float32)
+    area_con_current = rows["area_con"].to_numpy(dtype=np.float32)
+    cd_val_current = rows["cd_val"].to_numpy(dtype=np.float32)
+    if _CD_P01 is not None and _CD_P99 is not None:
+        cd_val_current = np.clip(cd_val_current, _CD_P01, _CD_P99)
+
     progress = np.zeros(len(rows), dtype=np.float32)
     for case_num in rows["case_num"].astype(int).unique():
         case_mask = rows["case_num"].to_numpy(dtype=np.int64) == int(case_num)
@@ -64,7 +94,22 @@ def _conditions_for_rows(df_split, row_indices, initial_row_by_case):
         ranks = np.searchsorted(sorted_unique, row_slices)
         progress[case_mask] = np.clip(ranks.astype(np.float32) / float(denom), 0.0, 1.0)
 
-    return np.column_stack([mach, reynolds, cl_target, progress, area_min, cl_con, area_con, cd_val]).astype(np.float32)
+    return np.column_stack(
+        [
+            mach,
+            reynolds,
+            cl_target,
+            progress,
+            area_min,
+            cl_con,
+            area_con,
+            cd_val,
+            area_margin,
+            cl_con_current,
+            area_con_current,
+            cd_val_current,
+        ]
+    ).astype(np.float32)
 
 
 def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, split_name: str):
@@ -142,8 +187,8 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, sp
     return {
         "pair_curr_airfoils_np": airfoils_np[pair_curr_idx],
         "pair_next_airfoils_np": airfoils_np[pair_next_idx],
-        "pair_conditions_np": _conditions_for_rows(df_split, pair_curr_idx, initial_row_by_case),
-        "pair_next_conditions_np": _conditions_for_rows(df_split, pair_next_idx, initial_row_by_case),
+        "pair_conditions_np": _conditions_for_rows(df_split, pair_curr_idx, initial_row_by_case, airfoils_np),
+        "pair_next_conditions_np": _conditions_for_rows(df_split, pair_next_idx, initial_row_by_case, airfoils_np),
         "pair_alpha_np": df_split.loc[pair_curr_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "pair_next_alpha_np": df_split.loc[pair_next_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "pair_case_nums_np": np.asarray(pair_case_nums, dtype=np.int64),
@@ -153,12 +198,13 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, sp
         "case_init_airfoils_np": airfoils_np[case_start_idx],
         "case_first_next_airfoils_np": airfoils_np[case_first_next_idx],
         "case_final_airfoils_np": airfoils_np[case_final_idx],
-        "case_conditions_np": _conditions_for_rows(df_split, case_start_idx, initial_row_by_case),
-        "case_final_conditions_np": _conditions_for_rows(df_split, case_final_idx, initial_row_by_case),
+        "case_conditions_np": _conditions_for_rows(df_split, case_start_idx, initial_row_by_case, airfoils_np),
+        "case_final_conditions_np": _conditions_for_rows(df_split, case_final_idx, initial_row_by_case, airfoils_np),
         "case_alpha_np": df_split.loc[case_start_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "case_final_alpha_np": df_split.loc[case_final_idx, ["alpha"]].to_numpy(dtype=np.float32),
         "case_rollout_conditions_list": [
-            _conditions_for_rows(df_split, row_indices, initial_row_by_case) for row_indices in case_rollout_row_indices
+            _conditions_for_rows(df_split, row_indices, initial_row_by_case, airfoils_np)
+            for row_indices in case_rollout_row_indices
         ],
         "case_rollout_slices_list": [
             np.asarray(slices, dtype=np.int64) for slices in case_rollout_slices

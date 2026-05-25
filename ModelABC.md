@@ -7632,3 +7632,152 @@ direction is a deterministic conditional transition head, possibly followed
 by a carefully bounded geometry objective. If it also fails, the conditioning
 variables do not identify the observed next transition well enough and the
 dataset/target definition must be revisited before more UNet tuning.
+
+### 21.26 BA-Scope Decision: Keep Model B a Genuine Conditional DDM
+
+The warm-start/residual experiment is not retained as the Model-B direction.
+It supplied a deterministic transition estimate before the diffusion model and
+therefore made the strongest result attributable to an MLP rather than to the
+DDM studied in this thesis. The result is still useful as a falsification:
+
+| held-out method | early-phase cosine | early-phase close_raw | late-phase cosine | late-phase close_raw |
+| --- | ---: | ---: | ---: | ---: |
+| `WarmStartMLP only` | `0.518` | `0.69` | `0.308` | `0.30` |
+| `WarmStartMLP + DDM` | `0.255` | `0.03` | `0.188` | `0.00` |
+| held-out direct-delta control | `0.577` | `0.69` | `0.406` | `0.31` |
+
+The DDM did not refine a good initializer; it damaged it. Model B must
+therefore remain the conditional generative transition model:
+
+```text
+p_theta(delta_z_k | z_k, c_k)
+```
+
+with a random diffusion prior at inference, no residual head and no external
+deterministic initializer in the reported main experiment.
+
+### 21.27 Implemented Step 1: Pure-DDM DDIM Discretization Audit
+
+The model still uses `x0` prediction, which is a valid diffusion
+parameterization: the UNet predicts the clean latent optimizer step
+`delta_z_0` from a noisy `delta_z_t`. It is not a direct regressor because its
+input at inference is sampled from the diffusion prior and inference still
+follows a diffusion reverse discretization.
+
+`model.py` and `debugging.py` now evaluate a pure deterministic DDIM sweep:
+
+```text
+sampling input:     delta_z_T ~ N(0, I)
+condition:          current Model-B condition vector
+reverse budgets:    1, 5, 10, 25, 50 denoiser evaluations
+forbidden elements: no WarmStartMLP, no residual correction, no q(true_delta)
+```
+
+The `1`-step DDIM entry is the terminal `x0` one-shot baseline. Improvement at
+`5` to `25` steps would demonstrate that iterative diffusion contributes
+usefully without changing the thesis question. Deterioration as steps increase
+would diagnose reverse-process drift, not a lack of DDM identity.
+
+Reported metrics are `cos`, `mag_filt`, `close_raw`, `close_ae`, `close_z`,
+and `xy_rmse`, written to:
+
+```text
+outputs/frac100/metrics/pure_ddm_ddim_step_sweep.json
+```
+
+### 21.28 Implemented Step 2: Deployable Dynamic Constraint Conditioning
+
+The previous `cashen_progress` vector contained case-level initial quantities
+and progress, but did not tell the model whether its *current generated
+geometry* is near the area constraint. This is especially harmful late in an
+optimization trajectory, where a small direction error can violate an active
+constraint.
+
+The new default preset is:
+
+```text
+cashen_progress_area_dynamic =
+    [mach, reynolds, cl_target, area_min, progress, area_margin]
+
+area_margin =
+    (polygon_area(current_airfoil) - area_min) / abs(area_min)
+```
+
+`area_margin` is deployable: after the recorded airfoil is encoded, training
+and one-step evaluation recompute it from the AE-decoded current latent; during
+a free rollout it is recomputed after every generated step from the same
+AE-decoded geometry. It therefore supplies live
+constraint-state information without using the unknown SLSQP next step or an
+aerodynamic oracle.
+
+The next main training run should evaluate whether this closes the late-phase
+gap, particularly `75-100%` `cos`, `close_z`, `close_raw`, and thickness
+overshoot.
+
+### 21.29 Implemented Step 3: Oracle Current-Constraint Ablation
+
+For diagnosis only, the pipeline also exposes:
+
+```text
+oracle_current_constraints =
+    [mach, reynolds, cl_target, area_min, progress, area_margin,
+     cl_con_current, area_con_current, cd_val_current]
+```
+
+`cl_con_current`, `area_con_current`, and `cd_val_current` come from the
+recorded current SLSQP trajectory row. They test whether missing live
+aerodynamic/constraint state is the information bottleneck. They are not
+deployable in a generated rollout unless a solver or trained surrogate
+recomputes them online.
+
+Accordingly, the code labels this preset as oracle-only and skips full free
+rollout metrics for it. Only held-out one-step metrics are valid for the
+oracle comparison. Interpretation:
+
+```text
+oracle much better than dynamic area:
+    live aerodynamic constraint information is worth approximating with
+    an online solver/surrogate in a later experiment.
+
+oracle not materially better:
+    the limiting factor is more likely diffusion training/transition
+    ambiguity than missing constraint feedback.
+```
+
+### 21.30 Cluster Run Order After This Change
+
+The local code is prepared; training and pushing remain on the cluster
+workflow. Run the deployable DDM first:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+Then run the diagnostic oracle ablation as a separate checkpoint:
+
+```bash
+MODEL_B_CONDITION_PRESET=oracle_current_constraints \
+MODEL_B_RUN_VARIANT_TAG=oracleconstraints_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+
+MODEL_B_CONDITION_PRESET=oracle_current_constraints \
+MODEL_B_RUN_VARIANT_TAG=oracleconstraints_singlefilm \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+The primary decision table should compare:
+
+| variant | evaluation scope | purpose |
+| --- | --- | --- |
+| old `cashen_progress` pure DDM | reference held-out inference | establish previous failure |
+| new `cashen_progress_area_dynamic` pure DDM | deployable rollout and DDIM sweep | thesis-valid candidate |
+| `oracle_current_constraints` DDM | held-out one-step only | information-bottleneck diagnosis |
+
+Do not report the oracle variant as a deployable Model-B result, and do not
+revive the WarmStart/residual model as the primary method.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import sys
@@ -34,7 +35,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = "cashenprogress_singlefilm"
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_singlefilm")
 
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
@@ -118,16 +119,42 @@ TRAJECTORY_PAIR_MODE = "local_step"
 # NOTE: USE_INITIAL_CONDITIONS_ONLY (below, default True) is the active flag.
 # This older name is kept only for backward-compatible metrics output.
 USE_INITIAL_CASE_CONDITIONS_ONLY = False
-CONDITION_COLUMN_NAMES_FULL = ["mach", "reynolds", "cl_target", "progress", "area_min", "cl_con", "area_con", "cd_val"]
+CONDITION_COLUMN_NAMES_FULL = [
+    "mach",
+    "reynolds",
+    "cl_target",
+    "progress",
+    "area_min",
+    "cl_con",
+    "area_con",
+    "cd_val",
+    "area_margin",
+    "cl_con_current",
+    "area_con_current",
+    "cd_val_current",
+]
 CONDITION_PRESETS = {
     "cashen": ["mach", "reynolds", "cl_target", "area_min"],
     "cashen_progress": ["mach", "reynolds", "cl_target", "area_min", "progress"],
+    "cashen_progress_area_dynamic": ["mach", "reynolds", "cl_target", "area_min", "progress", "area_margin"],
+    "oracle_current_constraints": [
+        "mach",
+        "reynolds",
+        "cl_target",
+        "area_min",
+        "progress",
+        "area_margin",
+        "cl_con_current",
+        "area_con_current",
+        "cd_val_current",
+    ],
     "full": ["mach", "reynolds", "cl_target", "progress", "area_min", "cl_con", "area_con", "cd_val"],
     "mach_cl_progress": ["mach", "cl_target", "progress"],
     "mach_cl_progress_clcon": ["mach", "cl_target", "progress", "cl_con"],
     "mach_re_cltarget_progress": ["mach", "reynolds", "cl_target", "progress"],
 }
-CONDITION_PRESET = "cashen_progress"
+CONDITION_PRESET = os.environ.get("MODEL_B_CONDITION_PRESET", "cashen_progress_area_dynamic")
+ORACLE_ONLY_CONDITION_NAMES = {"cl_con_current", "area_con_current", "cd_val_current"}
 CONDITION_INPUT_MODE = "current"
 # step_compression is always 5 (MULTI_STEP_COMPRESSIONS=[5] only), std=0 → zero information.
 # Set to False to drop it from the condition vector and reduce c_dim by 1.
@@ -167,6 +194,7 @@ DDM_BATCH_TEST = 64
 # to keep training time reasonable.
 DDM_DIAG_SAMPLE_EVERY = 50
 DDM_DIAG_SAMPLE_BATCH = 32
+DDIM_AUDIT_STEPS = (1, 5, 10, 25, 50)
 
 SAMPLER_CFG = {
     "T": 1000,
@@ -180,9 +208,9 @@ SAMPLER_CFG = {
 
 # Diffusion target: always predict the latent delta z_next - z_curr.
 
-# Use c_initial only as conditioning at every optimization step (supervisor's instruction).
-# All condition fields are read from the case's initial row (mach, reynolds, cl_target,
-# cl_initial, area_initial, cd_initial). Progress stays as the only slice-varying signal.
+# Static design/task fields are read from the initial row. The deployable
+# `area_margin` condition is recomputed from the current geometry; oracle
+# current-aerodynamic fields exist only for labelled one-step ablations.
 USE_INITIAL_CONDITIONS_ONLY = True
 
 # Deterministic sampling: drop per-step Gaussian noise injection in the reverse chain.
@@ -264,6 +292,10 @@ ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
 ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
 
 
+def active_conditions_are_deployable() -> bool:
+    return not bool(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES))
+
+
 def update_condition_dim() -> None:
     if CONDITION_INPUT_MODE != "current":
         raise ValueError(f"Unsupported CONDITION_INPUT_MODE '{CONDITION_INPUT_MODE}'")
@@ -281,7 +313,8 @@ def build_variant_tag() -> str:
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
     closer_tag = f"closer{RAW_CLOSER_LOSS_WEIGHT:.2f}" if RAW_CLOSER_LOSS_WEIGHT > 0 else "nocloser"
-    return f"{CONDITION_PRESET}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}"
+    scope_tag = "deployable" if active_conditions_are_deployable() else "oracle"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}"
 
 
 def refresh_checkpoint_paths() -> None:
@@ -478,6 +511,38 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         parts.append(sc_norm)
 
     return np.concatenate(parts, axis=1).astype(np.float32)
+
+
+def _polygon_area_batch(xy_batch: np.ndarray) -> np.ndarray:
+    """Compute enclosed area for decoded airfoils in either (B, 2, N) or (B, N, 2)."""
+    arr = np.asarray(xy_batch, dtype=np.float32)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected batched airfoil contours, got shape {arr.shape}.")
+    if arr.shape[1] == 2:
+        x, y = arr[:, 0, :], arr[:, 1, :]
+    elif arr.shape[2] == 2:
+        x, y = arr[:, :, 0], arr[:, :, 1]
+    else:
+        raise ValueError(f"Expected two coordinate axes in airfoil contours, got shape {arr.shape}.")
+    return (0.5 * np.abs(np.sum(x * np.roll(y, -1, axis=1) - y * np.roll(x, -1, axis=1), axis=1))).astype(np.float32)
+
+
+def update_deployable_rollout_conditions(raw_conditions: np.ndarray, z_curr, bae_model, device: str) -> np.ndarray:
+    """Recompute geometry-only conditions from the generated current airfoil at rollout time."""
+    updated = np.asarray(raw_conditions, dtype=np.float32).copy()
+    if "area_margin" not in ACTIVE_CONDITION_NAMES:
+        return updated
+    area_idx = CONDITION_COLUMN_NAMES_FULL.index("area_margin")
+    area_min_idx = CONDITION_COLUMN_NAMES_FULL.index("area_min")
+    if torch.is_tensor(z_curr):
+        z_curr_np = z_curr.detach().cpu().numpy().astype(np.float32)
+    else:
+        z_curr_np = np.asarray(z_curr, dtype=np.float32)
+    decoded_xy = decode_latents(bae_model, z_curr_np, device=device)
+    area_current = _polygon_area_batch(decoded_xy)
+    area_min = updated[:, area_min_idx]
+    updated[:, area_idx] = (area_current - area_min) / np.maximum(np.abs(area_min), 1e-8)
+    return updated
 
 
 def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
@@ -719,6 +784,15 @@ def renorm_airfoil_batch(xy_batch: np.ndarray):
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
     z_curr = encode_airfoils(bae_model, trajectory["pair_curr_airfoils_np"], device=device, batch_size=batch_size)
     z_next = encode_airfoils(bae_model, trajectory["pair_next_airfoils_np"], device=device, batch_size=batch_size)
+    c_curr = np.asarray(trajectory["pair_conditions_np"], dtype=np.float32).copy()
+    c_next = np.asarray(trajectory["pair_next_conditions_np"], dtype=np.float32).copy()
+    if "area_margin" in ACTIVE_CONDITION_NAMES:
+        # Use the same AE-visible geometry at training/evaluation time that is
+        # available after a generated rollout step.
+        c_curr = update_deployable_rollout_conditions(c_curr, z_curr, bae_model, device)
+        c_next = update_deployable_rollout_conditions(c_next, z_next, bae_model, device)
+        trajectory["pair_conditions_np"] = c_curr
+        trajectory["pair_next_conditions_np"] = c_next
 
     keep = np.ones(len(z_curr), dtype=bool)
     #optinally filter out pairs with small delta
@@ -732,8 +806,8 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "z_next": z_next[keep],
         "x_curr": np.asarray(trajectory["pair_curr_airfoils_np"][keep], dtype=np.float32),
         "x_next": np.asarray(trajectory["pair_next_airfoils_np"][keep], dtype=np.float32),
-        "c_curr": trajectory["pair_conditions_np"][keep],
-        "c_next": trajectory["pair_next_conditions_np"][keep],
+        "c_curr": c_curr[keep],
+        "c_next": c_next[keep],
         "slice_curr": np.asarray(trajectory["pair_slice_curr_np"][keep], dtype=np.int64),
         "slice_next": np.asarray(trajectory["pair_slice_next_np"][keep], dtype=np.int64),
         "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
@@ -1022,7 +1096,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
-        f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}."
+        f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}, "
+        f"deployable_conditions={active_conditions_are_deployable()}."
     )
 
     #adam optimizer
@@ -1229,6 +1304,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
 
 def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str, seed: int = 42):
+    if not active_conditions_are_deployable():
+        raise ValueError(
+            "Full rollout is not deployable with oracle current constraint conditions; "
+            "use one-step oracle metrics only or select a deployable preset."
+        )
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
@@ -1252,21 +1332,30 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             active_idx = np.nonzero(n_steps_per_case > step_idx)[0]
             if len(active_idx) == 0:
                 continue
+            active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
+            z_active = z.index_select(0, active_tensor_idx)
+            raw_curr = np.concatenate(
+                [condition_paths[int(i)][step_idx : step_idx + 1] for i in active_idx],
+                axis=0,
+            )
+            raw_curr = update_deployable_rollout_conditions(raw_curr, z_active, bae_model, device)
+            raw_next = np.concatenate(
+                [condition_paths[int(i)][step_idx + 1 : step_idx + 2] for i in active_idx],
+                axis=0,
+            )
             c_batch = np.concatenate(
                 [
                     build_condition_inputs(
-                        condition_paths[int(i)][step_idx : step_idx + 1],
-                        condition_paths[int(i)][step_idx + 1 : step_idx + 2],
+                        raw_curr[local_idx : local_idx + 1],
+                        raw_next[local_idx : local_idx + 1],
                         slice_paths[int(i)][step_idx : step_idx + 1],
                         slice_paths[int(i)][step_idx + 1 : step_idx + 2],
                         max_slice=max_slice,
                     )
-                    for i in active_idx
+                    for local_idx, i in enumerate(active_idx)
                 ],
                 axis=0,
             )
-            active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
-            z_active = z.index_select(0, active_tensor_idx)
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
@@ -1433,7 +1522,17 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     return metrics
 
 
-def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices, sampling_mode: str = "reverse_chain"):
+def evaluate_pair_indices(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_indices,
+    sampling_mode: str = "reverse_chain",
+    ddim_steps: int | None = None,
+):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
         return [], {}
@@ -1474,6 +1573,12 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
             # AoA remains epsilon-parameterized and requires a reverse chain;
             # this diagnostic intentionally evaluates the one-shot geometry only.
             alpha_pred_norm = torch.full_like(alpha_noise, float("nan"))
+        elif sampling_mode == "ddim_x0":
+            if ddim_steps is None:
+                raise ValueError("ddim_steps is required for sampling_mode='ddim_x0'.")
+            delta_norm, alpha_pred_norm = _sample_ddim_x0(
+                unet, sampler, noise_delta, alpha_noise, c, z_curr, num_steps=int(ddim_steps)
+            )
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
         z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
@@ -1575,7 +1680,10 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
     pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", np.zeros(len(trajectory["pair_curr_airfoils_np"]))), dtype=np.int64)
     pair_slice_next = np.asarray(trajectory.get("pair_slice_next_np", pair_slice_curr + STEP_COMPRESSION), dtype=np.int64)
     pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(pair_slice_curr))), dtype=np.int64)
-    raw_conditions = np.asarray(trajectory.get("pair_conditions_np", np.zeros((len(pair_slice_curr), 8))), dtype=np.float32)
+    raw_conditions = np.asarray(
+        trajectory.get("pair_conditions_np", np.zeros((len(pair_slice_curr), len(CONDITION_COLUMN_NAMES_FULL)))),
+        dtype=np.float32,
+    )
 
     rows = []
     for local_i, pair_idx in enumerate(pair_indices):
@@ -1649,6 +1757,10 @@ def evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, devi
                 "cl_con_raw": float(raw_conditions[pair_idx, 5]) if raw_conditions.shape[1] > 5 else float("nan"),
                 "area_con_raw": float(raw_conditions[pair_idx, 6]) if raw_conditions.shape[1] > 6 else float("nan"),
                 "cd_val_raw": float(raw_conditions[pair_idx, 7]) if raw_conditions.shape[1] > 7 else float("nan"),
+                "area_margin_raw": float(raw_conditions[pair_idx, 8]) if raw_conditions.shape[1] > 8 else float("nan"),
+                "cl_con_current_raw": float(raw_conditions[pair_idx, 9]) if raw_conditions.shape[1] > 9 else float("nan"),
+                "area_con_current_raw": float(raw_conditions[pair_idx, 10]) if raw_conditions.shape[1] > 10 else float("nan"),
+                "cd_val_current_raw": float(raw_conditions[pair_idx, 11]) if raw_conditions.shape[1] > 11 else float("nan"),
                 "delta_thick_overshoot": float(stats_gen["max_thickness"] - stats_true["max_thickness"]) if (stats_gen and stats_true) else float("nan"),
                 "delta_x_thick_err": float(stats_gen["x_max_thickness"] - stats_true["x_max_thickness"]) if (stats_gen and stats_true) else float("nan"),
                 "delta_camber_err": float(stats_gen["max_camber_abs"] - stats_true["max_camber_abs"]) if (stats_gen and stats_true) else float("nan"),
@@ -1950,6 +2062,56 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
         },
     }
     return metrics
+
+
+def evaluate_ddim_step_sweep(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices, seed: int = SEED):
+    """Compare pure DDM inference under deterministic DDIM step budgets."""
+    pair_indices = np.asarray(pair_indices, dtype=np.int64)
+    sweep = {}
+    for num_steps in DDIM_AUDIT_STEPS:
+        set_seed(int(seed))
+        rows, _ = evaluate_pair_indices(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=trajectory,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=pair_indices,
+            sampling_mode="ddim_x0",
+            ddim_steps=int(num_steps),
+        )
+        sweep[str(int(num_steps))] = {
+            "num_steps": int(num_steps),
+            "summary": summarize_one_step_metrics(rows, total_requested_pairs=len(pair_indices)),
+            "phase_breakdown": compute_phase_a_breakdown(rows),
+        }
+    return {
+        "definition": (
+            "Pure x0-DDM inference from the unit-Gaussian delta prior using deterministic DDIM "
+            "discretization; there is no MLP, residual correction, or q(true_delta) initialization."
+        ),
+        "step_budgets": [int(step) for step in DDIM_AUDIT_STEPS],
+        "rows_by_step_budget": sweep,
+    }
+
+
+def print_ddim_step_sweep(audit) -> None:
+    print("\n=== Pure DDM DDIM step sweep (random prior; no residual initializer) ===")
+    print("  steps      cos  mag_filt  close_raw  close_ae  close_z   xy_rmse")
+    print("  ------------------------------------------------------------------")
+    for step in audit.get("step_budgets", []):
+        entry = audit["rows_by_step_budget"].get(str(int(step)), {})
+        overall = entry.get("phase_breakdown", {}).get("overall", {})
+        if not overall:
+            continue
+        print(
+            f"  {int(step):>5}  {overall['cos_mean']:>+7.3f}  {overall['mag_ratio_raw_filtered_mean']:>8.2f}  "
+            f"{overall['closer_raw_xy_frac']:>9.2f}  {overall['closer_ae_xy_frac']:>8.2f}  "
+            f"{overall['closer_latent_frac']:>7.2f}  {overall['xy_rmse']:>8.4f}"
+        )
+    print("  All rows are deployable pure-DDM samples; 1 step equals terminal x0 one-shot.")
+    print("=== end pure DDM DDIM step sweep ===\n")
 
 
 def _le_radius_proxy(xy: np.ndarray) -> float:
@@ -2532,6 +2694,53 @@ def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
             t = torch.full((bs,), i, device=device, dtype=torch.long)
             x, alpha = sampler.sample_timestep(model, x, alpha, c, z_curr, t, t_mask=0.0, pred_mode=PRED_MODE)
     return x, alpha
+
+
+def _ddim_timestep_schedule(T: int, num_steps: int) -> list[int]:
+    if int(num_steps) < 1:
+        raise ValueError("DDIM num_steps must be positive.")
+    if int(num_steps) == 1:
+        return [int(T) - 1]
+    schedule = np.rint(np.linspace(int(T) - 1, 0, int(num_steps))).astype(np.int64).tolist()
+    return list(dict.fromkeys(int(t) for t in schedule))
+
+
+def _sample_ddim_x0(model, sampler, noise_x, noise_alpha, c, z_curr, num_steps: int):
+    """Pure deterministic DDIM geometry sample from the same random delta prior.
+
+    The network remains an x0-predicting DDM. This only replaces the reverse
+    discretization in an audit, without introducing a direct/residual model.
+    """
+    if PRED_MODE != "x0":
+        raise ValueError("DDIM x0 audit is only defined for PRED_MODE='x0'.")
+    device = noise_x.device
+    x = noise_x.detach().clone().to(device)
+    alpha = noise_alpha.detach().clone().to(device)
+    bs = x.shape[0]
+    times = _ddim_timestep_schedule(sampler.T, num_steps)
+    x0_pred = None
+    with torch.no_grad():
+        for step_idx, time_value in enumerate(times):
+            t = torch.full((bs,), int(time_value), device=device, dtype=torch.long)
+            x0_pred, alpha_eps = model.infer(x, alpha, c, z_curr, t)
+            if step_idx == len(times) - 1:
+                break
+            next_time = int(times[step_idx + 1])
+            abar_t = get_index_from_list(sampler.schedule_x.alphas_cumprod, t, x.shape)
+            next_t = torch.full((bs,), next_time, device=device, dtype=torch.long)
+            abar_next = get_index_from_list(sampler.schedule_x.alphas_cumprod, next_t, x.shape)
+            eps_x = (x - torch.sqrt(abar_t) * x0_pred) / torch.sqrt(torch.clamp(1.0 - abar_t, min=1e-12))
+            x = torch.sqrt(abar_next) * x0_pred + torch.sqrt(torch.clamp(1.0 - abar_next, min=0.0)) * eps_x
+
+            abar_alpha_t = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, t, alpha.shape)
+            abar_alpha_next = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, next_t, alpha.shape)
+            alpha0_pred = (alpha - torch.sqrt(torch.clamp(1.0 - abar_alpha_t, min=0.0)) * alpha_eps) / torch.sqrt(
+                torch.clamp(abar_alpha_t, min=1e-12)
+            )
+            alpha = torch.sqrt(abar_alpha_next) * alpha0_pred + torch.sqrt(
+                torch.clamp(1.0 - abar_alpha_next, min=0.0)
+            ) * alpha_eps
+    return x0_pred, torch.full_like(alpha, float("nan"))
 
 
 def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, device, generator: torch.Generator | None = None):
@@ -3183,6 +3392,9 @@ def main(prepared):
             "condition_preset": CONDITION_PRESET,
             "condition_input_mode": CONDITION_INPUT_MODE,
             "active_condition_names": list(ACTIVE_CONDITION_NAMES),
+            "active_conditions_are_deployable": bool(active_conditions_are_deployable()),
+            "oracle_only_condition_names": sorted(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES)),
+            "area_margin_definition": "(polygon_area(current_airfoil) - area_min) / abs(area_min); recomputed from generated geometry in rollout",
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "condition_mean": condition_mean.tolist(),
             "condition_std": condition_std.tolist(),
@@ -3243,8 +3455,19 @@ def main(prepared):
     print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
 
-    #evaluate ddm on test set
-    test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    # A full free rollout cannot legitimately consume current solver values
+    # unless a solver/surrogate is actually called after every generated step.
+    if active_conditions_are_deployable():
+        test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+    else:
+        test_metrics = {
+            "available": False,
+            "reason": (
+                "Skipped: active oracle current constraints are known only on recorded trajectory rows; "
+                "full rollout would leak unavailable aerodynamic information."
+            ),
+            "valid_evaluation_scope": "held-out one-step oracle ablation only",
+        }
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
@@ -3289,6 +3512,7 @@ def main(prepared):
 
     terminal_x0_summary = {"available": False, "reason": "PRED_MODE is not x0"}
     terminal_x0_breakdown = {}
+    ddim_step_sweep = {"available": False, "reason": "PRED_MODE is not x0"}
     if PRED_MODE == "x0":
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
@@ -3322,6 +3546,20 @@ def main(prepared):
                         f"xy_rmse={m['xy_rmse']:.4f}  thick_over={m['thick_overshoot_mean']:+.4f}"
                     )
         print("=== end terminal x0 one-shot ===\n")
+
+        ddim_step_sweep = evaluate_ddim_step_sweep(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            seed=SEED,
+        )
+        ddim_step_sweep["available"] = True
+        save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
+        print_ddim_step_sweep(ddim_step_sweep)
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -3477,6 +3715,8 @@ def main(prepared):
             "condition_preset": CONDITION_PRESET,
             "condition_input_mode": CONDITION_INPUT_MODE,
             "active_condition_names": list(ACTIVE_CONDITION_NAMES),
+            "active_conditions_are_deployable": bool(active_conditions_are_deployable()),
+            "oracle_only_condition_names": sorted(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES)),
             "append_step_compression": bool(APPEND_STEP_COMPRESSION),
             "use_progress_condition": bool(USE_PROGRESS_CONDITION),
             "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
@@ -3498,6 +3738,7 @@ def main(prepared):
             "terminal_x0_metrics_summary": terminal_x0_summary,
             "terminal_x0_phase_breakdown": terminal_x0_breakdown,
             "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
+            "pure_ddm_ddim_step_sweep": ddim_step_sweep,
             "one_step_transition_metrics": one_step_metrics,
             "selected_case_step_metrics": {
                 "csv": selected_case_step_metrics["csv"],

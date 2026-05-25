@@ -1151,6 +1151,17 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 "close_raw nutzt das echte Daten-Airfoil; close_ae entfernt den AE-Rekonstruktionsboden; "
                 "close_z misst den Latentraum wie der Fixed-t-Audit."
             )
+            results["pure_ddm_ddim_step_sweep"] = M.evaluate_ddim_step_sweep(
+                bae_model=prepared["bae_model"],
+                unet=unet,
+                sampler=sampler,
+                trajectory=prepared["test_trajectory"],
+                norm_stats=prepared["norm_stats"],
+                device=device,
+                pair_indices=pair_indices,
+                seed=M.SEED,
+            )
+            M.print_ddim_step_sweep(results["pure_ddm_ddim_step_sweep"])
 
     _hdr("FERTIG — alle Checks abgeschlossen")
     return results
