@@ -4154,12 +4154,16 @@ def _sample_ddim_x0(
     num_steps: int,
     alpha_mode: str = "propagate",
     start_t: int | None = None,
+    return_snapshots: bool = False,
 ):
     """Deterministic DDIM geometry sample from the supplied delta state.
 
     The network remains an x0-predicting DDM. With the default start_t this
     is the pure terminal-prior audit; other start times support deployable
     intermediate-state probes without introducing a direct/residual model.
+
+    If return_snapshots=True, also returns a dict {timestep: x_tensor} capturing
+    the noisy state x at the start, middle, and later positions of the DDIM chain.
     """
     if PRED_MODE != "x0":
         raise ValueError("DDIM x0 audit is only defined for PRED_MODE='x0'.")
@@ -4171,9 +4175,14 @@ def _sample_ddim_x0(
     terminal_alpha = alpha.detach().clone()
     bs = x.shape[0]
     times = _ddim_timestep_schedule(sampler.T, num_steps, start_t=start_t)
+    total = len(times)
+    snap_indices = {0, total // 3, 2 * total // 3} if return_snapshots else set()
+    snapshots = {}
     x0_pred = None
     with torch.no_grad():
         for step_idx, time_value in enumerate(times):
+            if step_idx in snap_indices:
+                snapshots[int(time_value)] = x.detach().clone()
             t = torch.full((bs,), int(time_value), device=device, dtype=torch.long)
             if AOA_TARGET_MODE == "delta_x0":
                 # In delta mode AoA is observed current-state context, not a diffused chain state.
@@ -4209,6 +4218,8 @@ def _sample_ddim_x0(
                 alpha = terminal_alpha
             else:
                 alpha = torch.zeros_like(alpha)
+    if return_snapshots:
+        return x0_pred, torch.full_like(alpha, float("nan")), snapshots
     return x0_pred, torch.full_like(alpha, float("nan"))
 
 
@@ -4521,8 +4532,10 @@ def plot_step_chain_inference(
         ddim_steps = int(ddim_steps)
         alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
         alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
-        n_empty = 2
-        n_cols_d = 1 + len(fwd_list) + 1 + n_empty + 2
+        # Layout mirrors plot_step_chain:
+        # initial | fwd×4 | rev_start | rev_mid | rev_later | generated | target  (10 cols)
+        n_rev = 3
+        n_cols_d = 1 + len(fwd_list) + n_rev + 2
         n_rows = len(step_indices)
         fig, ax = plt.subplots(n_rows, n_cols_d, figsize=(2.4 * n_cols_d, 2.6 * n_rows))
         if n_rows == 1:
@@ -4576,14 +4589,18 @@ def plot_step_chain_inference(
                         z_noisy = predicted_delta_to_z_next(noisy_delta, z_curr, delta_mean_t, delta_scale_t)
                         fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
                     noise_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
-                    noise_start_xy = decode_latents(
-                        bae_model,
-                        predicted_delta_to_z_next(noise_delta, z_curr, delta_mean_t, delta_scale_t).detach().cpu().numpy(),
-                        device=device,
-                    )[0]
-                    ddim_pred_norm, _ = _sample_ddim_x0(
-                        unet, sampler, noise_delta, alpha_input_d, c, z_curr, num_steps=ddim_steps,
+                    # Run DDIM and capture intermediate x snapshots (start, 1/3, 2/3 of chain)
+                    ddim_pred_norm, _, ddim_snapshots = _sample_ddim_x0(
+                        unet, sampler, noise_delta, alpha_input_d, c, z_curr,
+                        num_steps=ddim_steps, return_snapshots=True,
                     )
+                    # Decode snapshots: noisy delta state at those timesteps
+                    rev_t_list = sorted(ddim_snapshots.keys(), reverse=True)  # high t → low t
+                    rev_xys = {}
+                    for t_val in rev_t_list:
+                        snap_x = ddim_snapshots[t_val]
+                        z_snap = predicted_delta_to_z_next(snap_x, z_curr, delta_mean_t, delta_scale_t)
+                        rev_xys[t_val] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
                     z_gen = predicted_delta_to_z_next(ddim_pred_norm, z_curr, delta_mean_t, delta_scale_t)
                     gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
                     delta_true_raw = z_next - z_curr
@@ -4603,6 +4620,7 @@ def plot_step_chain_inference(
                         "step_curr": int(slice_curr_actual),
                         "step_next": int(slice_next_actual),
                         "inference_mode": f"ddim_x0_{ddim_steps}steps",
+                        "rev_snapshot_timesteps": rev_t_list,
                         "latent_mse": float(latent_mse),
                         "deltazmse": float(deltazmse),
                         "true_delta_raw_l2": float(true_delta_l2.item()),
@@ -4615,9 +4633,9 @@ def plot_step_chain_inference(
                 for t_value in fwd_list:
                     fwd_label = "delta t=0" if int(t_value) == 0 else f"fwd t={t_value}"
                     columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c"))
-                columns.append(("ddim start (noise)", renorm_airfoil(noise_start_xy), "#d62728"))
-                for _ in range(n_empty):
-                    columns.append(("", None, "black"))
+                for t_val in rev_t_list:
+                    rev_label = f"rev start t={t_val}" if t_val == max(rev_t_list) else f"rev t={t_val}"
+                    columns.append((rev_label, renorm_airfoil(rev_xys[t_val]), "#9467bd"))
                 columns.append((f"ddim_{ddim_steps}s x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
                 columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
                 for col_idx, (title, xy, color) in enumerate(columns):
@@ -4630,7 +4648,7 @@ def plot_step_chain_inference(
         finally:
             if hasattr(bae_model, "change_auto_batch"):
                 bae_model.change_auto_batch(old_auto_batch)
-        fig.suptitle(f"DDIM iterative inference ({ddim_steps}s) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
+        fig.suptitle(f"DDIM reverse diffusion ({ddim_steps} steps) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
         fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
         out_path = plot_dir / filename
         plt.savefig(out_path, dpi=200)
