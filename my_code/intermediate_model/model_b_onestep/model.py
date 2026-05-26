@@ -289,10 +289,6 @@ if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_
         "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE must be one of "
         f"reverse_chain, terminal_x0, ddim_x0, bootstrap_ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'."
     )
-if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"]):
-    raise ValueError(
-        f"MODEL_B_BOOTSTRAP_DDIM_START_T must be in [1, T-1], got {BOOTSTRAP_DDIM_START_T}."
-    )
 if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:
     raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
 if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain"}:
@@ -404,6 +400,10 @@ if any(start_t >= int(SAMPLER_CFG["T"]) for start_t in ROLLOUT_CONSISTENCY_START
     raise ValueError(
         "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES must be below sampler T="
         f"{SAMPLER_CFG['T']}, got {ROLLOUT_CONSISTENCY_START_TIMES}."
+    )
+if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"]):
+    raise ValueError(
+        f"MODEL_B_BOOTSTRAP_DDIM_START_T must be in [1, T-1], got {BOOTSTRAP_DDIM_START_T}."
     )
 
 # UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
