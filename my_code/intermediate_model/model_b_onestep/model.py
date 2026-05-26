@@ -5654,9 +5654,9 @@ def main(prepared):
             "loaded_from_checkpoint": bool(ae_loaded_from_checkpoint),
             "epochs_trained": int(ae_stats.get("epoch", 0)) if ae_stats else None,
             "val_loss_last": float(ae_stats.get("cur_loss", float("nan"))) if ae_stats else None,
-            "val_loss_best": float(min(ae_stats["test_loss"])) if ae_stats and ae_stats.get("test_loss") else None,
-            "train_loss_last": float(ae_stats["train_loss"][-1]) if ae_stats and ae_stats.get("train_loss") else None,
-            "train_loss_best": float(min(ae_stats["train_loss"])) if ae_stats and ae_stats.get("train_loss") else None,
+            "val_loss_best": float(np.min(ae_stats["test_loss"])) if ae_stats and ae_stats.get("test_loss") is not None else None,
+            "train_loss_last": float(ae_stats["train_loss"][-1]) if ae_stats and ae_stats.get("train_loss") is not None else None,
+            "train_loss_best": float(np.min(ae_stats["train_loss"])) if ae_stats and ae_stats.get("train_loss") is not None else None,
             "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
         },
         "DDM_Model_B_Onestep": {
