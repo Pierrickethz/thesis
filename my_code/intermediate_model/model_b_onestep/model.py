@@ -220,8 +220,8 @@ if AOA_TARGET_MODE not in {"absolute_eps", "delta_x0"}:
     )
 # Plain x0-MSE for the next controlled run. Earlier min-SNR weighting set high-noise
 # timesteps (where real sampling starts) to 0.2, while the x0 sprint favored x0 directly.
-SNR_GAMMA = 1.0
-SNR_MIN_WEIGHT = 1.0
+SNR_GAMMA = 5.0        # standard min-SNR-γ (Hang et al. 2023); emphasises low-noise (refinement) steps
+SNR_MIN_WEIGHT = 0.05  # down-weights high-noise steps so the chain learns to refine, not just denoise noise
 MIN_TRAIN_STEP_NORM = 0.0
 RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
@@ -263,10 +263,13 @@ ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CAN
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
 ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
     "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
-    "terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain",
+    "bootstrap_ddim_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain",
 ).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
-ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
+ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "10"))
+# Bootstrap-DDIM: rough estimate via terminal_x0, then forward-noise to start_t, then DDIM chain.
+# start_t controls how much we trust the rough estimate: higher = more DDIM refinement.
+BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
@@ -281,10 +284,14 @@ if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):
     raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
 if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:
     raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
-if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_x0"}:
+if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_x0", "bootstrap_ddim_x0"}:
     raise ValueError(
         "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE must be one of "
-        f"reverse_chain, terminal_x0, ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'."
+        f"reverse_chain, terminal_x0, ddim_x0, bootstrap_ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'."
+    )
+if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"]):
+    raise ValueError(
+        f"MODEL_B_BOOTSTRAP_DDIM_START_T must be in [1, T-1], got {BOOTSTRAP_DDIM_START_T}."
     )
 if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:
     raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
@@ -1864,7 +1871,8 @@ def rollout_cases(
     seed: int = 42,
     geometry_sampling_mode: str = "reverse_chain",
     geometry_delta_gain: float = 1.0,
-    ddim_steps: int = 5,
+    ddim_steps: int = 10,
+    ddim_start_t: int = 200,
     aoa_sampling_mode: str = "same",
 ):
     if not active_conditions_are_deployable():
@@ -1872,7 +1880,7 @@ def rollout_cases(
             "Full rollout is not deployable with oracle current constraint conditions; "
             "use one-step oracle metrics only or select a deployable preset."
         )
-    if geometry_sampling_mode not in {"reverse_chain", "terminal_x0", "ddim_x0"}:
+    if geometry_sampling_mode not in {"reverse_chain", "terminal_x0", "ddim_x0", "bootstrap_ddim_x0"}:
         raise ValueError(f"Unknown rollout geometry_sampling_mode '{geometry_sampling_mode}'.")
     if aoa_sampling_mode not in {"same", "reverse_chain"}:
         raise ValueError(f"Unknown rollout aoa_sampling_mode '{aoa_sampling_mode}'.")
@@ -1961,6 +1969,19 @@ def rollout_cases(
                     c,
                     z_active,
                     num_steps=int(ddim_steps),
+                )
+            elif geometry_sampling_mode == "bootstrap_ddim_x0":
+                # Phase 1: rough estimate via single forward pass at t=T-1
+                terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
+                seed_delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t)
+                # Phase 2: re-noise to ddim_start_t, then refine with DDIM chain
+                start_t_tensor = torch.full((len(active_idx),), int(ddim_start_t), device=device, dtype=torch.long)
+                bootstrap_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
+                    seed_delta_norm, start_t_tensor, device=device, noise_std=sampler.noise_std_x,
+                )
+                delta_norm, geometry_alpha_pred = _sample_ddim_x0(
+                    unet, sampler, bootstrap_noisy, alpha_input, c, z_active,
+                    num_steps=int(ddim_steps), start_t=int(ddim_start_t),
                 )
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
@@ -2073,7 +2094,8 @@ def evaluate_generation(
     plot_dir: Path | None,
     geometry_sampling_mode: str = "reverse_chain",
     geometry_delta_gain: float = 1.0,
-    ddim_steps: int = 5,
+    ddim_steps: int = 10,
+    ddim_start_t: int = 200,
     aoa_sampling_mode: str = "same",
 ):
     gen_xy, gen_latents, gen_alpha = rollout_cases(
@@ -2087,6 +2109,7 @@ def evaluate_generation(
         geometry_sampling_mode=geometry_sampling_mode,
         geometry_delta_gain=geometry_delta_gain,
         ddim_steps=ddim_steps,
+        ddim_start_t=ddim_start_t,
         aoa_sampling_mode=aoa_sampling_mode,
     )
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
@@ -5259,6 +5282,7 @@ def main(prepared):
             geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
             geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
             ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
+            ddim_start_t=BOOTSTRAP_DDIM_START_T,
             aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
         )
     else:
