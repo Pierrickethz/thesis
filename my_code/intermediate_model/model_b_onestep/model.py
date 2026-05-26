@@ -248,6 +248,11 @@ TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple(
 )
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.30)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
+ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
+    "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE", "reverse_chain"
+).strip().lower()
+ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
+ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
     os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
@@ -261,6 +266,13 @@ if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):
     raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
 if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:
     raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
+if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_x0"}:
+    raise ValueError(
+        "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE must be one of "
+        f"reverse_chain, terminal_x0, ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'."
+    )
+if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:
+    raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
@@ -4480,7 +4492,12 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
         ax[row, 2].text(
             0.02,
             0.95,
-            f"alpha true={float(alpha_true[idx]):.3f}\nalpha gen={float(alpha_pred[idx]):.3f}",
+            (
+                f"alpha true={float(alpha_true[idx]):.3f}\n"
+                f"alpha gen={float(alpha_pred[idx]):.3f}"
+                if np.isfinite(alpha_pred[idx]).all()
+                else f"alpha true={float(alpha_true[idx]):.3f}\nalpha gen=n/a"
+            ),
             transform=ax[row, 2].transAxes,
             ha="left",
             va="top",
@@ -4643,7 +4660,24 @@ def main(prepared):
     # A full free rollout cannot legitimately consume current solver values
     # unless a solver/surrogate is actually called after every generated step.
     if active_conditions_are_deployable():
-        test_metrics = evaluate_generation(bae_model, unet, sampler, test_traj, norm_stats, device, plot_dir)
+        print(
+            "Generated-trajectory geometry sampler: "
+            f"mode={ROLLOUT_GEOMETRY_SAMPLING_MODE}, "
+            f"delta_gain={ROLLOUT_GEOMETRY_DELTA_GAIN:.2f}, "
+            f"ddim_steps={ROLLOUT_GEOMETRY_DDIM_STEPS}"
+        )
+        test_metrics = evaluate_generation(
+            bae_model,
+            unet,
+            sampler,
+            test_traj,
+            norm_stats,
+            device,
+            plot_dir,
+            geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
+            geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
+            ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
+        )
     else:
         test_metrics = {
             "available": False,
@@ -5045,6 +5079,9 @@ def main(prepared):
             "terminal_x0_gain_audit_values": list(TERMINAL_X0_GAIN_AUDIT_VALUES),
             "rollout_terminal_x0_candidate_gain": ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN,
             "rollout_ddim_candidate_steps": ROLLOUT_DDIM_CANDIDATE_STEPS,
+            "rollout_geometry_sampling_mode": ROLLOUT_GEOMETRY_SAMPLING_MODE,
+            "rollout_geometry_delta_gain": ROLLOUT_GEOMETRY_DELTA_GAIN,
+            "rollout_geometry_ddim_steps": ROLLOUT_GEOMETRY_DDIM_STEPS,
             "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
             "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             "deployable_condition_ddim_steps": list(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5))),

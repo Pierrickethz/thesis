@@ -8718,3 +8718,36 @@ column is therefore explicitly marked unavailable rather than treated as a
 prediction. Do not make `terminal_x0_g1.30` the default until its fully
 generated final geometry improves over DDIM-5 without an unacceptable
 late-trajectory failure.
+
+### 21.55 Full Generated Rollout Rejects Gain And Selects Unscaled Terminal x0
+
+The final-rollout gate resolves the geometry sampler comparison on the
+retained `rollcons` checkpoint:
+
+| sampler | `xy_rmse` | `close_xy` | `latent_mse` | `close_z` |
+| --- | ---: | ---: | ---: | ---: |
+| `terminal_x0_g1.00` | `0.0066` | `0.89` | `7.3604e-03` | `0.86` |
+| `terminal_x0_g1.30` | `0.0069` | `0.84` | `8.9409e-03` | `0.81` |
+| `ddim_5` | `0.0088` | `0.71` | `1.9851e-02` | `0.31` |
+
+Although `gain=1.30` best calibrates a single predicted delta magnitude, it
+worsens the fully generated trajectory. The gain is therefore rejected.
+DDIM-5 is also rejected as the deployment geometry path: its first
+refinement already reduced condition uplift, and its final generated
+geometry is much worse than the unscaled terminal prediction.
+
+The selected geometry candidate is now `terminal_x0` with
+`geometry_delta_gain=1.00`. It remains opt-in until the full pipeline output
+is regenerated, because it intentionally has no valid AoA prediction. The
+production evaluation can be run without retraining or changing the
+checkpoint by adding:
+
+```bash
+MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=terminal_x0 \
+MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN=1.0 \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+```
+
+With this mode, generated geometry metrics and plots use the selected
+terminal sampler, while AoA is reported as unavailable rather than inferred
+from an invalid one-call epsilon output.
