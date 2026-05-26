@@ -1872,10 +1872,11 @@ def rollout_cases(
         raise ValueError(f"geometry_delta_gain must be positive and finite, got {geometry_delta_gain}.")
     if ddim_steps < 1:
         raise ValueError(f"ddim_steps must be positive, got {ddim_steps}.")
-    if AOA_TARGET_MODE == "delta_x0" and geometry_sampling_mode != "terminal_x0":
+    if AOA_TARGET_MODE == "delta_x0" and geometry_sampling_mode == "reverse_chain":
         raise ValueError(
-            "delta_x0 AoA rollouts require terminal_x0 geometry sampling; "
-            "reverse/DDIM AoA recurrence is defined only for legacy absolute_eps."
+            "delta_x0 AoA rollouts do not support the legacy DDPM reverse_chain because it "
+            "diffuses absolute AoA. Use terminal_x0 or ddim_x0, which holds alpha_curr "
+            "fixed as context and accumulates predicted delta_alpha."
         )
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
@@ -2204,6 +2205,13 @@ def evaluate_rollout_sampler_sweep(
         sampler_specs = (
             ("terminal_x0_deltaAoA_g1.00", "terminal_x0", 1.0, None, "same"),
             (
+                f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}_deltaAoA",
+                "ddim_x0",
+                1.0,
+                int(ROLLOUT_DDIM_CANDIDATE_STEPS),
+                "same",
+            ),
+            (
                 f"terminal_x0_deltaAoA_g{ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN:.2f}",
                 "terminal_x0",
                 float(ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN),
@@ -2253,7 +2261,9 @@ def evaluate_rollout_sampler_sweep(
     return {
         "definition": (
             "Deployable generated-trajectory comparison. terminal_x0_deltaAoA modes apply one "
-            "terminal geometry prediction and one additive predicted delta_alpha per transition."
+            "terminal geometry prediction and one additive predicted delta_alpha per transition; "
+            "ddim_deltaAoA runs iterative deterministic reverse diffusion over geometry while "
+            "holding observed alpha_curr fixed, then adds its final predicted delta_alpha."
             if AOA_TARGET_MODE == "delta_x0"
             else
             "Deployable generated-trajectory geometry comparison. terminal_x0 modes apply one "
@@ -2279,7 +2289,7 @@ def print_rollout_sampler_sweep(audit) -> None:
             f"{stats.get('max_camber_abs_generated', float('nan')):>10.4f}  {aoa_label:>7}"
         )
     if AOA_TARGET_MODE == "delta_x0":
-        print("  AoA_MAE now measures accumulated predicted delta_alpha across the generated trajectory.")
+        print("  AoA_MAE measures accumulated predicted delta_alpha; DDIM keeps observed alpha_curr as context.")
     else:
         print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
     print("=== end generated multi-step rollout sampler sweep ===\n")
@@ -4482,6 +4492,8 @@ def plot_step_chain_inference(
     case_num: int | None = None,
     step_indices=(0, 5, 10),
     reverse_steps=None,
+    forward_steps=None,
+    ddim_steps=None,
     filename: str = "chainplot_inference.png",
 ):
     """Real inference chain in AE-decoded latent geometry: random prior -> generated next."""
@@ -4494,13 +4506,150 @@ def plot_step_chain_inference(
         return None
 
     T = int(sampler.T)
-    if reverse_steps is None:
-        reverse_steps = (T - 1, 2 * T // 3, T // 3)
-    rev_list = _resolve_chain_step_list(reverse_steps, T)
+    if forward_steps is None:
+        forward_steps = (0, T // 4, T // 2, T - 1)
+    fwd_list = _resolve_chain_step_list(forward_steps, T)
 
     delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+
+    if AOA_TARGET_MODE == "delta_x0":
+        # DDIM iterative chain: initial | fwd... | noise_start | [empty×2] | generated_ddim | target
+        if ddim_steps is None:
+            ddim_steps = ROLLOUT_DDIM_CANDIDATE_STEPS
+        ddim_steps = int(ddim_steps)
+        alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+        alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+        n_empty = 2
+        n_cols_d = 1 + len(fwd_list) + 1 + n_empty + 2
+        n_rows = len(step_indices)
+        fig, ax = plt.subplots(n_rows, n_cols_d, figsize=(2.4 * n_cols_d, 2.6 * n_rows))
+        if n_rows == 1:
+            ax = np.asarray(ax).reshape(1, n_cols_d)
+        inference_index_rows = []
+        unet.eval()
+        bae_model.eval()
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(True)
+        try:
+            for row_idx, step_idx in enumerate(step_indices):
+                pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
+                curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+                next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+                sc_arr_cp = trajectory.get("pair_step_compressions_np")
+                sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
+                c_np = build_condition_inputs(
+                    trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+                    trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+                    trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
+                    trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
+                    max_slice=max_slice,
+                    step_compressions_np=sc_cp,
+                )
+                c = torch.from_numpy(c_np).to(device).float()
+                slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
+                slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
+                alpha_curr_raw = torch.from_numpy(
+                    np.asarray(trajectory["pair_alpha_np"][pair_idx:pair_idx + 1], dtype=np.float32).reshape(1, 1)
+                ).to(device)
+                alpha_input_d = normalize_alpha_tensor(alpha_curr_raw, alpha_mean_t, alpha_scale_t)
+                with torch.no_grad():
+                    z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+                    z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+                    z_curr = torch.from_numpy(z_curr_np).to(device).float()
+                    z_next = torch.from_numpy(z_next_np).to(device).float()
+                    reference_xys = decode_latents(bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device)
+                    curr_ae_xy = reference_xys[0]
+                    target_ae_xy = reference_xys[1]
+                    delta_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
+                    fwd_xys = {}
+                    for t_value in fwd_list:
+                        if int(t_value) == 0:
+                            noisy_delta = delta_true_norm.detach().clone()
+                        else:
+                            t_ten = torch.tensor([t_value], device=device, dtype=torch.long)
+                            noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
+                                delta_true_norm, t_ten, device=device, noise_std=sampler.noise_std_x,
+                            )
+                        z_noisy = predicted_delta_to_z_next(noisy_delta, z_curr, delta_mean_t, delta_scale_t)
+                        fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
+                    noise_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
+                    noise_start_xy = decode_latents(
+                        bae_model,
+                        predicted_delta_to_z_next(noise_delta, z_curr, delta_mean_t, delta_scale_t).detach().cpu().numpy(),
+                        device=device,
+                    )[0]
+                    ddim_pred_norm, _ = _sample_ddim_x0(
+                        unet, sampler, noise_delta, alpha_input_d, c, z_curr, num_steps=ddim_steps,
+                    )
+                    z_gen = predicted_delta_to_z_next(ddim_pred_norm, z_curr, delta_mean_t, delta_scale_t)
+                    gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
+                    delta_true_raw = z_next - z_curr
+                    delta_pred_raw = z_gen - z_curr
+                    latent_mse = torch.mean((z_gen - z_next) ** 2).item()
+                    deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
+                    pred_delta_l2 = torch.linalg.vector_norm(delta_pred_raw.flatten(1), dim=1)
+                    true_delta_l2 = torch.linalg.vector_norm(delta_true_raw.flatten(1), dim=1)
+                    delta_cosine = torch.sum(
+                        delta_pred_raw.flatten(1) * delta_true_raw.flatten(1), dim=1
+                    ) / torch.clamp(pred_delta_l2 * true_delta_l2, min=1e-12)
+                    pred_clamp_frac = ((ddim_pred_norm < 0.0) | (ddim_pred_norm > 1.0)).float().mean().item()
+                    inference_index_rows.append({
+                        "row_index": int(row_idx),
+                        "case_num": None if case_num is None else int(case_num),
+                        "pair_index": int(pair_idx),
+                        "step_curr": int(slice_curr_actual),
+                        "step_next": int(slice_next_actual),
+                        "inference_mode": f"ddim_x0_{ddim_steps}steps",
+                        "latent_mse": float(latent_mse),
+                        "deltazmse": float(deltazmse),
+                        "true_delta_raw_l2": float(true_delta_l2.item()),
+                        "pred_delta_raw_l2": float(pred_delta_l2.item()),
+                        "delta_raw_l2_ratio": float((pred_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)).item()),
+                        "delta_cosine": float(delta_cosine.item()),
+                        "pred_norm_clamp_frac": float(pred_clamp_frac),
+                    })
+                columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
+                for t_value in fwd_list:
+                    fwd_label = "delta t=0" if int(t_value) == 0 else f"fwd t={t_value}"
+                    columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c"))
+                columns.append(("ddim start (noise)", renorm_airfoil(noise_start_xy), "#d62728"))
+                for _ in range(n_empty):
+                    columns.append(("", None, "black"))
+                columns.append((f"ddim_{ddim_steps}s x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
+                columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
+                for col_idx, (title, xy, color) in enumerate(columns):
+                    axis = ax[row_idx, col_idx]
+                    if xy is not None:
+                        axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
+                    axis.set_title(title, fontsize=9)
+                    axis.set_aspect("equal", adjustable="box")
+                    axis.axis("off")
+        finally:
+            if hasattr(bae_model, "change_auto_batch"):
+                bae_model.change_auto_batch(old_auto_batch)
+        fig.suptitle(f"DDIM iterative inference ({ddim_steps}s) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+        out_path = plot_dir / filename
+        plt.savefig(out_path, dpi=200)
+        plt.close(fig)
+        save_json(
+            {
+                "metric_definition": f"DDIM iterative chain ({ddim_steps} steps). Green=fwd diffusion of true delta; red=DDIM noise start; purple=generated.",
+                "run_variant_tag": RUN_VARIANT_TAG,
+                "ddim_steps": ddim_steps,
+                "plot": str(out_path.name),
+                "rows": inference_index_rows,
+            },
+            plot_dir / "chainplot_inference_index.json",
+        )
+        return out_path
+
+    if reverse_steps is None:
+        reverse_steps = (T - 1, 2 * T // 3, T // 3)
+    rev_list = _resolve_chain_step_list(reverse_steps, T)
 
     n_cols = 1 + len(rev_list) + 2
     n_rows = len(step_indices)
@@ -4636,6 +4785,164 @@ def plot_step_chain_inference(
             "rows": inference_index_rows,
         },
         plot_dir / "chainplot_inference_index.json",
+    )
+    return out_path
+
+
+def plot_step_chain_direct_jump(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path,
+    case_num: int | None = None,
+    step_indices=(0, 5, 10),
+    forward_steps=None,
+    filename: str = "chainplot_direct_jump.png",
+):
+    """Direct-jump inference: initial | fwd... | [empty×3] | generated | target.
+
+    Single terminal x0 call (no reverse diffusion). Only defined for delta_x0 mode.
+    """
+    if AOA_TARGET_MODE != "delta_x0":
+        return None
+    ensure_dir(plot_dir)
+    if len(trajectory["pair_curr_airfoils_np"]) == 0:
+        return None
+    step_indices = tuple(step_indices)[:3]
+    if not step_indices:
+        return None
+
+    T = int(sampler.T)
+    if forward_steps is None:
+        forward_steps = (0, T // 4, T // 2, T - 1)
+    fwd_list = _resolve_chain_step_list(forward_steps, T)
+
+    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+
+    n_empty = 3
+    n_cols = 1 + len(fwd_list) + n_empty + 2
+    n_rows = len(step_indices)
+    fig, ax = plt.subplots(n_rows, n_cols, figsize=(2.4 * n_cols, 2.6 * n_rows))
+    if n_rows == 1:
+        ax = np.asarray(ax).reshape(1, n_cols)
+
+    index_rows = []
+    unet.eval()
+    bae_model.eval()
+    old_auto_batch = getattr(bae_model, "auto_batch", False)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
+    try:
+        for row_idx, step_idx in enumerate(step_indices):
+            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
+            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
+            sc_arr_cp = trajectory.get("pair_step_compressions_np")
+            sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
+            c_np = build_condition_inputs(
+                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
+                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
+                max_slice=max_slice,
+                step_compressions_np=sc_cp,
+            )
+            c = torch.from_numpy(c_np).to(device).float()
+            slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
+            slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
+            alpha_curr_raw = torch.from_numpy(
+                np.asarray(trajectory["pair_alpha_np"][pair_idx:pair_idx + 1], dtype=np.float32).reshape(1, 1)
+            ).to(device)
+            alpha_input = normalize_alpha_tensor(alpha_curr_raw, alpha_mean_t, alpha_scale_t)
+            with torch.no_grad():
+                z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
+                z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
+                z_curr = torch.from_numpy(z_curr_np).to(device).float()
+                z_next = torch.from_numpy(z_next_np).to(device).float()
+                reference_xys = decode_latents(bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device)
+                curr_ae_xy = reference_xys[0]
+                target_ae_xy = reference_xys[1]
+                delta_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
+                fwd_xys = {}
+                for t_value in fwd_list:
+                    if int(t_value) == 0:
+                        noisy_delta = delta_true_norm.detach().clone()
+                    else:
+                        t_ten = torch.tensor([t_value], device=device, dtype=torch.long)
+                        noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
+                            delta_true_norm, t_ten, device=device, noise_std=sampler.noise_std_x,
+                        )
+                    z_noisy = predicted_delta_to_z_next(noisy_delta, z_curr, delta_mean_t, delta_scale_t)
+                    fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
+                noise_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
+                terminal_t = torch.full((1,), sampler.T - 1, device=device, dtype=torch.long)
+                pred_norm, _ = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
+                z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
+                gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
+                delta_true_raw = z_next - z_curr
+                delta_pred_raw = z_gen - z_curr
+                latent_mse = torch.mean((z_gen - z_next) ** 2).item()
+                deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
+                pred_delta_l2 = torch.linalg.vector_norm(delta_pred_raw.flatten(1), dim=1)
+                true_delta_l2 = torch.linalg.vector_norm(delta_true_raw.flatten(1), dim=1)
+                delta_cosine = torch.sum(
+                    delta_pred_raw.flatten(1) * delta_true_raw.flatten(1), dim=1
+                ) / torch.clamp(pred_delta_l2 * true_delta_l2, min=1e-12)
+                pred_clamp_frac = ((pred_norm < 0.0) | (pred_norm > 1.0)).float().mean().item()
+                index_rows.append({
+                    "row_index": int(row_idx),
+                    "case_num": None if case_num is None else int(case_num),
+                    "pair_index": int(pair_idx),
+                    "step_curr": int(slice_curr_actual),
+                    "step_next": int(slice_next_actual),
+                    "inference_mode": "terminal_x0_direct_jump",
+                    "latent_mse": float(latent_mse),
+                    "deltazmse": float(deltazmse),
+                    "true_delta_raw_l2": float(true_delta_l2.item()),
+                    "pred_delta_raw_l2": float(pred_delta_l2.item()),
+                    "delta_raw_l2_ratio": float((pred_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)).item()),
+                    "delta_cosine": float(delta_cosine.item()),
+                    "pred_norm_clamp_frac": float(pred_clamp_frac),
+                })
+            columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
+            for t_value in fwd_list:
+                fwd_label = "delta t=0" if int(t_value) == 0 else f"fwd t={t_value}"
+                columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c"))
+            for _ in range(n_empty):
+                columns.append(("", None, "black"))
+            columns.append((f"direct x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
+            columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
+            for col_idx, (title, xy, color) in enumerate(columns):
+                axis = ax[row_idx, col_idx]
+                if xy is not None:
+                    axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
+                axis.set_title(title, fontsize=9)
+                axis.set_aspect("equal", adjustable="box")
+                axis.axis("off")
+    finally:
+        if hasattr(bae_model, "change_auto_batch"):
+            bae_model.change_auto_batch(old_auto_batch)
+
+    fig.suptitle(f"Direct-jump inference (terminal x0) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    out_path = plot_dir / filename
+    plt.savefig(out_path, dpi=200)
+    plt.close(fig)
+    save_json(
+        {
+            "metric_definition": "Terminal x0 direct-jump. Green=fwd diffusion of true delta; empty=no reverse chain; purple=generated (single pass at t=T-1).",
+            "run_variant_tag": RUN_VARIANT_TAG,
+            "plot": str(out_path.name),
+            "rows": index_rows,
+        },
+        plot_dir / "chainplot_direct_jump_index.json",
     )
     return out_path
 
@@ -5136,21 +5443,22 @@ def main(prepared):
         save_json(terminal_x0_gain_sweep, output_dir / "metrics" / "terminal_x0_gain_sweep.json")
         print_terminal_x0_gain_sweep(terminal_x0_gain_sweep)
 
-        if AOA_TARGET_MODE == "absolute_eps":
-            ddim_step_sweep = evaluate_ddim_step_sweep(
-                bae_model=bae_model,
-                unet=unet,
-                sampler=sampler,
-                trajectory=test_traj,
-                norm_stats=norm_stats,
-                device=device,
-                pair_indices=all_test_pair_indices,
-                seed=SEED,
-            )
-            ddim_step_sweep["available"] = True
-            save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
-            print_ddim_step_sweep(ddim_step_sweep)
+        # DDIM step sweep runs for both delta_x0 and absolute_eps (ddim_x0 mode supports both)
+        ddim_step_sweep = evaluate_ddim_step_sweep(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            seed=SEED,
+        )
+        ddim_step_sweep["available"] = True
+        save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
+        print_ddim_step_sweep(ddim_step_sweep)
 
+        if AOA_TARGET_MODE == "absolute_eps":
             ddim_alpha_context_probe = evaluate_ddim_alpha_context_probe(
                 bae_model=bae_model,
                 unet=unet,
@@ -5196,24 +5504,16 @@ def main(prepared):
             )
             print_ddim_teacher_forced_start_probe(ddim_teacher_forced_start_probe)
         else:
-            ddim_skip_reason = (
-                "Skipped in delta_x0 mode: DDIM/reverse-chain probes do not produce "
-                "the additive terminal-x0 AoA rollout selected for deployment."
-            )
-            ddim_step_sweep = {"available": False, "reason": ddim_skip_reason}
-            ddim_alpha_context_probe = {"available": False, "reason": ddim_skip_reason}
-            ddim_bootstrap_start_probe = {"available": False, "reason": ddim_skip_reason}
-            ddim_teacher_forced_start_probe = {"available": False, "reason": ddim_skip_reason}
-            save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
+            abs_probe_skip = "Skipped in delta_x0 mode: alpha_mode probes only apply to absolute_eps."
+            ddim_alpha_context_probe = {"available": False, "reason": abs_probe_skip}
+            ddim_bootstrap_start_probe = {"available": False, "reason": abs_probe_skip}
+            ddim_teacher_forced_start_probe = {"available": False, "reason": abs_probe_skip}
             save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
             save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
             save_json(
                 ddim_teacher_forced_start_probe,
                 output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
             )
-            print("\n=== DDIM chain probes skipped ===")
-            print(f"  {ddim_skip_reason}")
-            print("=== end DDIM chain probes ===\n")
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
@@ -5306,6 +5606,7 @@ def main(prepared):
     # latent denoising diagnostic for backward-compatible output paths.
     chain_plot_path = None
     chain_plot_inference_path = None
+    chain_plot_direct_jump_path = None
     if selected_chain_specs and AOA_TARGET_MODE == "absolute_eps":
         first_spec = selected_chain_specs[0]
         chain_step_indices = tuple(first_spec["step_indices"])[:3]
@@ -5354,19 +5655,49 @@ def main(prepared):
             },
             plot_dir / "chainplot_status.json",
         )
-    elif selected_chain_specs:
+    elif selected_chain_specs and AOA_TARGET_MODE == "delta_x0":
+        first_spec = selected_chain_specs[0]
+        chain_step_indices = tuple(first_spec["step_indices"])[:3]
+        set_seed(SEED)
+        chain_plot_inference_path = plot_step_chain_inference(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            plot_dir=plot_dir,
+            case_num=int(first_spec["case_num"]),
+            step_indices=chain_step_indices,
+            filename="chainplot_inference.png",
+        )
+        set_seed(SEED)
+        chain_plot_direct_jump_path = plot_step_chain_direct_jump(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            plot_dir=plot_dir,
+            case_num=int(first_spec["case_num"]),
+            step_indices=chain_step_indices,
+            filename="chainplot_direct_jump.png",
+        )
+        print(f"Chain plot (DDIM iterative inference): {chain_plot_inference_path}")
+        print(f"Chain plot (direct jump terminal x0): {chain_plot_direct_jump_path}")
         save_json(
             {
-                "status": "unavailable",
+                "status": "updated",
                 "run_variant_tag": RUN_VARIANT_TAG,
-                "message": (
-                    "Reverse diffusion chainplots are disabled for delta_x0 AoA mode; "
-                    "generated trajectory and terminal-x0 metrics are the valid deployment path."
-                ),
+                "inference_plot": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+                "direct_jump_plot": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
+                "case_num": int(first_spec["case_num"]),
+                "step_indices": [int(s) for s in chain_step_indices],
+                "message": "delta_x0: DDIM iterative + direct-jump terminal x0 chain plots.",
             },
             plot_dir / "chainplot_status.json",
         )
-        print("Chain plots skipped: delta_x0 AoA uses additive terminal-x0 rollout transitions.")
     else:
         save_json(
             {
@@ -5476,11 +5807,12 @@ def main(prepared):
             },
             "selected_case_debug_plots": selected_case_debug_plots,
             "chain_plot_primary": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+            "chain_plot_direct_jump": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
             "chain_plot_debug_latent": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
             "chain_plot_definition": (
-                "Reverse-chain plots are intentionally unavailable for delta_x0 AoA mode."
+                "delta_x0: chain_plot_inference is DDIM iterative; chain_plot_direct_jump is terminal x0 single step."
                 if AOA_TARGET_MODE == "delta_x0"
                 else
                 "chain_plot_inference is the primary random-prior inference plot. "
@@ -5493,6 +5825,38 @@ def main(prepared):
             "phase_a_condition_importance": cond_test,
             "phase_a_per_condition_importance": per_cond_test,
             "deployable_sampler_condition_importance": deployable_sampler_condition_importance,
+        },
+        "ddm": {
+            "definition": "DDM training loss summary. Use history_csv in DDM_Model_B_Onestep for epoch-by-epoch breakdown.",
+            "epochs_trained": len(history.get("epoch", [])),
+            "train_total_last": float(history["train_total"][-1]) if history.get("train_total") else None,
+            "train_total_best": float(min(history["train_total"])) if history.get("train_total") else None,
+            "val_total_last": float(history["val_total"][-1]) if history.get("val_total") else None,
+            "val_total_best": float(min(history["val_total"])) if history.get("val_total") else None,
+            "val_noise_last": float(history["val_noise"][-1]) if history.get("val_noise") else None,
+            "val_alpha_last": float(history["val_alpha"][-1]) if history.get("val_alpha") else None,
+            "val_delta_clean_last": float(history["val_delta_clean"][-1]) if history.get("val_delta_clean") else None,
+            "val_delta_clean_best": float(min(history["val_delta_clean"])) if history.get("val_delta_clean") else None,
+            "val_mag_ratio_last": float(history["val_mag_ratio"][-1]) if history.get("val_mag_ratio") else None,
+            "val_closer_frac_last": float(history["val_closer_frac"][-1]) if history.get("val_closer_frac") else None,
+            "val_clamp_frac_last": float(history["val_clamp_frac"][-1]) if history.get("val_clamp_frac") else None,
+            "val_pure_terminal_total_last": float(history["val_pure_terminal_total"][-1]) if history.get("val_pure_terminal_total") else None,
+            "val_pure_terminal_delta_clean_last": float(history["val_pure_terminal_delta_clean"][-1]) if history.get("val_pure_terminal_delta_clean") else None,
+            "val_pure_terminal_mag_ratio_last": float(history["val_pure_terminal_mag_ratio"][-1]) if history.get("val_pure_terminal_mag_ratio") else None,
+            "val_pure_terminal_closer_frac_last": float(history["val_pure_terminal_closer_frac"][-1]) if history.get("val_pure_terminal_closer_frac") else None,
+            "smpl_cos_last": float(history["smpl_cos"][-1]) if history.get("smpl_cos") else None,
+            "smpl_mag_last": float(history["smpl_mag"][-1]) if history.get("smpl_mag") else None,
+            "smpl_closer_last": float(history["smpl_closer"][-1]) if history.get("smpl_closer") else None,
+        },
+        "one_step": {
+            "definition": (
+                "Comparison of direct-jump (terminal x0, single forward pass) vs "
+                "iterative DDIM reverse diffusion. Both use the same random delta prior."
+            ),
+            "direct_jump": one_step_summary if AOA_TARGET_MODE == "delta_x0" else terminal_x0_summary,
+            "iterative_inference": ddim_step_sweep,
+            "direct_jump_chain_plot": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
+            "iterative_inference_chain_plot": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
