@@ -7362,91 +7362,6 @@ retraining:
 python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
 ```
 
-### 21.52 Condition Gate Result And Condition-Preserving Rollout Ablation
-
-The correct rollout-consistency checkpoint was loaded and the sampler-level
-condition audit now resolves the remaining question:
-
-| deployable sampler | calls | `cos_true` | `cos_shuf` | uplift |
-| --- | ---: | ---: | ---: | ---: |
-| terminal `x0` control | `1` | `0.578` | `0.502` | `+0.076` |
-| DDIM reverse chain | `5` | `0.510` | `0.469` | `+0.042` |
-
-Thus DDIM-5 is not condition-blind, but iterative refinement preserves only
-about `55%` of the measured one-shot condition uplift. The individual
-DDIM-5 condition shuffles reinforce the concern:
-
-| condition | cosine drop |
-| --- | ---: |
-| `mach` | `+0.021` |
-| `cl_target` | `+0.006` |
-| `progress` | `+0.002` |
-| `reynolds` | `+0.000` |
-| `area_min` | `-0.006` |
-| `area_margin` | `-0.006` |
-
-This is not a return of the old collapse: DDIM-5 remains geometrically
-stable and feasible. It is a more precise second problem: refinement partly
-washes out the condition response already present in the terminal sample.
-
-Because the first audit used only `64` full-shuffle and `32` per-condition
-samples, the diagnostic now defaults to `256` for each before committing to
-another long training run. Re-evaluate the saved rollout-consistency
-checkpoint with the command from Section 21.51 after updating the code.
-
-If the larger audit confirms the attenuated DDIM-5 uplift, the next optional
-training ablation is `MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT`. On a
-rollout-consistency batch it computes terminal samples under true and
-shuffled conditions with a shared prior, noising each with the same
-realization. The refinement response difference is then trained to retain
-the detached terminal response difference:
-
-```text
-teacher_response = terminal_x0(true_c) - terminal_x0(shuffled_c)
-student_response = refine(true_c)      - refine(shuffled_c)
-loss += weight * MSE(student_response, teacher_response) / mean(teacher_response^2)
-```
-
-The true-condition refinement branch remains supervised by the recorded
-target through the existing rollout-consistency loss. The new term does not
-make shuffled predictions into targets; it only prevents iterative
-refinement from erasing a condition effect that the one-shot model already
-learned.
-
-First condition-preserving training candidate:
-
-```bash
-MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
-MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons_condpres \
-MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
-MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
-MODEL_B_PHASE_BALANCED_TRAINING=1 \
-MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
-MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
-MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
-MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
-MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT=0.010 \
-python3 my_code/intermediate_model/model_b_onestep/pipeline.py
-```
-
-Accept this new variant only if DDIM-5 keeps the repaired reverse metrics
-near `mag_filt=0.95`, `closer_z=0.58`, `A_feas=0.99` while lifting sampler
-condition uplift toward the terminal-control value and restoring positive
-measured use of `progress` or area-related conditions.
-
-Decision after this result:
-
-```text
-- Do not re-enable a strong closer loss: it already improved closeness by
-  collapsing the predicted update magnitude to about 0.1.
-- Do not continue pruning conditions based only on this run: the five-input
-  variant is worse and still ignores c.
-- First measure fixed-t terminal performance. If t=999 also has weak cosine
-  and near-zero condition uplift, prioritize a model/objective that learns
-  next-step direction from z_curr and c directly, or explicitly upweights
-  terminal-noise training, before tuning geometry losses.
-```
-
 ### 21.22 Fixed-`t` Result: The Reverse Chain Destroys a Usable Terminal Prediction
 
 The new trained-checkpoint audit was executed on the real
@@ -8685,6 +8600,57 @@ must strengthen conditional use during rollout-consistency training.
 Use the rollout-consistency checkpoint for this test. Omitting the
 rollout-consistency tag and settings silently selects the older
 phase-balanced checkpoint:
+
+```bash
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
+```
+
+### 21.52 Confirmed Condition Gate And Rejected Condition-Preserve Candidate
+
+The larger matched-prior audit (`n=256`) confirms that the retained
+rollout-consistency checkpoint is condition-sensitive, but the DDIM-5
+refinement attenuates part of that signal:
+
+| deployable sampler | calls | `cos_true` | `cos_shuf` | uplift |
+| --- | ---: | ---: | ---: | ---: |
+| terminal `x0` control | `1` | `0.548` | `0.467` | `+0.081` |
+| DDIM reverse chain | `5` | `0.477` | `0.439` | `+0.038` |
+
+The DDIM-5 per-condition drops are dominated by `mach=+0.046`;
+`cl_target=+0.007`, `area_min=+0.005`, `progress=+0.004`, and
+`area_margin=+0.003` are only weak signals. The reverse chain is therefore
+usable and not condition-blind, but it does not preserve all of the
+terminal control's measured condition response.
+
+The first condition-preserving rollout candidate
+(`MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT=0.010`) does not pass the gate:
+
+| checkpoint | DDIM-5 `macro_cos` | DDIM-5 `mag_filt` | DDIM-5 `close_z` | DDIM-5 uplift |
+| --- | ---: | ---: | ---: | ---: |
+| retained `rollcons` | `0.456` | `0.95` | `0.58` | `+0.038` |
+| `rollcons_condpres` | `0.407` | `1.01` | `0.52` | `+0.029` |
+
+Its full reverse macro cosine also drops from `0.446` to `0.391`, while
+`|log(mag_filt)|` worsens from `0.259` to `0.359`. Retain the original
+`rollcons` checkpoint as the current reverse-chain model. Since this
+candidate was trained from scratch and its weighted preserve contribution
+was only about `0.010 * 0.003 = 3e-5`, do not interpret the decline as a
+clean proof that any condition-preservation objective is harmful. It is
+enough to reject this candidate and avoid a blind stronger rerun.
+
+The next diagnostic adds matched-prior condition uplift for DDIM budgets
+`2`, `3`, `5`, and `10` in addition to terminal one-shot. It tests whether
+condition attenuation happens at the first refinement call or accumulates
+over repeated updates, without another training run:
 
 ```bash
 MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \

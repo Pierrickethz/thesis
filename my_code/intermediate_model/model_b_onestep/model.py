@@ -236,8 +236,13 @@ DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_COND
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
     os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
 )
+DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple(
+    "MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS", (2, 3, 5, 10)
+)
 if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:
     raise ValueError("Deployable condition audit sample counts must be positive.")
+if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
+    raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
 SAMPLER_CFG = {
     "T": 1000,
@@ -3222,15 +3227,14 @@ def evaluate_deployable_sampler_condition_importance(
     per_condition_samples: int = 32,
     seed: int = 42,
 ):
-    """Compare condition use in the one-shot control and the selected DDIM-5 chain."""
+    """Map condition use from the one-shot control through short DDIM budgets."""
     if PRED_MODE != "x0":
         return {"available": False, "reason": "Sampler condition audit requires PRED_MODE='x0'."}
-    sampler_specs = (
-        ("terminal_x0", "terminal_x0", None),
-        ("ddim_5", "ddim_x0", 5),
-    )
+    ddim_step_budgets = tuple(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5)))
+    sampler_specs = [("terminal_x0", "terminal_x0", None)]
+    sampler_specs.extend((f"ddim_{steps}", "ddim_x0", steps) for steps in ddim_step_budgets)
     full_shuffle = {}
-    for label, sampling_mode, ddim_steps in sampler_specs:
+    for label, sampling_mode, sampler_ddim_steps in sampler_specs:
         full_shuffle[label] = run_condition_importance_test(
             bae_model=bae_model,
             unet=unet,
@@ -3241,7 +3245,7 @@ def evaluate_deployable_sampler_condition_importance(
             n_samples=n_samples,
             seed=seed,
             sampling_mode=sampling_mode,
-            ddim_steps=ddim_steps,
+            ddim_steps=sampler_ddim_steps,
         )
     ddim_5_per_condition = run_per_condition_importance_test(
         bae_model=bae_model,
@@ -3259,8 +3263,10 @@ def evaluate_deployable_sampler_condition_importance(
         "available": True,
         "definition": (
             "Deployable sampler condition audit using matched random priors for true and shuffled "
-            "conditions. terminal_x0 is the one-call control; ddim_5 is the selected short chain."
+            "conditions. terminal_x0 is the one-call control; DDIM budgets locate where refinement "
+            "loses or retains conditional direction."
         ),
+        "ddim_step_budgets": list(ddim_step_budgets),
         "full_condition_shuffle_by_sampler": full_shuffle,
         "ddim_5_per_condition": ddim_5_per_condition,
     }
@@ -3272,8 +3278,7 @@ def print_deployable_sampler_condition_importance(audit) -> None:
     print("\n=== Deployable sampler condition importance (matched random prior) ===")
     print("  sampler          calls      n  cos_true  cos_shuf   uplift")
     print("  -----------------------------------------------------------")
-    for label in ("terminal_x0", "ddim_5"):
-        row = audit.get("full_condition_shuffle_by_sampler", {}).get(label, {})
+    for label, row in audit.get("full_condition_shuffle_by_sampler", {}).items():
         if not row.get("available"):
             continue
         calls = 1 if label == "terminal_x0" else int(row.get("ddim_steps", 5))
@@ -4785,6 +4790,7 @@ def main(prepared):
             "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
             "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
             "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
+            "deployable_condition_ddim_steps": list(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5))),
             "checkpoint": str(DDM_STATE_PATH),
             "checkpoint_variant_full": build_variant_tag(),
             "checkpoint_interval": DDM_CHECKPOINT_INTERVAL,
