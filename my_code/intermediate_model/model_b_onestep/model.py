@@ -246,6 +246,8 @@ DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple(
     "MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45)
 )
+ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.30)
+ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
     os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
@@ -257,6 +259,8 @@ if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMP
     raise ValueError("Deployable condition audit sample counts must be positive.")
 if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):
     raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
+if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:
+    raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
@@ -1714,12 +1718,29 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     return unet, history, False
 
 
-def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str, seed: int = 42):
+def rollout_cases(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    seed: int = 42,
+    geometry_sampling_mode: str = "reverse_chain",
+    geometry_delta_gain: float = 1.0,
+    ddim_steps: int = 5,
+):
     if not active_conditions_are_deployable():
         raise ValueError(
             "Full rollout is not deployable with oracle current constraint conditions; "
             "use one-step oracle metrics only or select a deployable preset."
         )
+    if geometry_sampling_mode not in {"reverse_chain", "terminal_x0", "ddim_x0"}:
+        raise ValueError(f"Unknown rollout geometry_sampling_mode '{geometry_sampling_mode}'.")
+    if not np.isfinite(geometry_delta_gain) or geometry_delta_gain <= 0.0:
+        raise ValueError(f"geometry_delta_gain must be positive and finite, got {geometry_delta_gain}.")
+    if ddim_steps < 1:
+        raise ValueError(f"ddim_steps must be positive, got {ddim_steps}.")
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
@@ -1733,7 +1754,7 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
     alpha_scale = norm_stats["alpha_scale"]
 
     z = torch.from_numpy(z_curr).to(device).float()
-    alpha_pred_all = torch.zeros((len(z_curr), 1), device=device)
+    alpha_pred_all = torch.full((len(z_curr), 1), float("nan"), device=device)
     n_steps_per_case = np.asarray([min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths],dtype=np.int64,)
     max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
 
@@ -1770,8 +1791,26 @@ def rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device: str,
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
-            delta_norm, alpha_pred = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T)
-            z_next_active = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            if geometry_sampling_mode == "reverse_chain":
+                delta_norm, alpha_pred = _sample_reverse(
+                    unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T
+                )
+            elif geometry_sampling_mode == "ddim_x0":
+                delta_norm, alpha_pred = _sample_ddim_x0(
+                    unet,
+                    sampler,
+                    noise_delta,
+                    alpha_noise,
+                    c,
+                    z_active,
+                    num_steps=int(ddim_steps),
+                )
+            else:
+                terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
+                delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_active, terminal_t)
+                alpha_pred = torch.full_like(alpha_noise, float("nan"))
+            z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            z_next_active = z_active + float(geometry_delta_gain) * (z_next_base - z_active)
             z[active_tensor_idx] = z_next_active
             alpha_pred_all[active_tensor_idx] = alpha_pred
 
@@ -1839,11 +1878,34 @@ def compute_geometry_error_metrics(pred_xy: np.ndarray, true_xy: np.ndarray) -> 
     }
 
 
-def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device: str, plot_dir: Path):
-    gen_xy, gen_latents, gen_alpha = rollout_cases(bae_model, unet, sampler, trajectory, norm_stats, device=device, seed=SEED)
+def evaluate_generation(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    plot_dir: Path | None,
+    geometry_sampling_mode: str = "reverse_chain",
+    geometry_delta_gain: float = 1.0,
+    ddim_steps: int = 5,
+):
+    gen_xy, gen_latents, gen_alpha = rollout_cases(
+        bae_model,
+        unet,
+        sampler,
+        trajectory,
+        norm_stats,
+        device=device,
+        seed=SEED,
+        geometry_sampling_mode=geometry_sampling_mode,
+        geometry_delta_gain=geometry_delta_gain,
+        ddim_steps=ddim_steps,
+    )
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
     init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
     target_latents = encode_airfoils(bae_model, target_xy, device=device)
+    init_latents = encode_airfoils(bae_model, init_xy, device=device)
 
     gen_xy_r, valid_idx = renorm_airfoil_batch(gen_xy)
     target_xy_r, target_valid_idx = renorm_airfoil_batch(target_xy)
@@ -1857,14 +1919,21 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     gen_alpha_valid = np.asarray(gen_alpha[common_idx], dtype=np.float32)
     alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)[common_idx]
     target_latents_valid = np.asarray(target_latents[common_idx], dtype=np.float32)
+    init_latents_valid = np.asarray(init_latents[common_idx], dtype=np.float32)
     gen_latents_valid = np.asarray(gen_latents[common_idx], dtype=np.float32)
 
     diff = gen_xy_r - target_xy_r
+    baseline_diff = init_xy_r - target_xy_r
     rollout_xy_mse = float(np.mean(diff**2))
     rollout_xy_mae = float(np.mean(np.abs(diff)))
     rollout_xy_rmse = float(np.sqrt(rollout_xy_mse))
     xy_mse_per = np.mean(diff**2, axis=(1, 2))
+    xy_baseline_mse_per = np.mean(baseline_diff**2, axis=(1, 2))
     xy_mae_per = np.mean(np.abs(diff), axis=(1, 2))
+    latent_mse_per = np.mean((gen_latents_valid - target_latents_valid) ** 2, axis=tuple(range(1, gen_latents_valid.ndim)))
+    latent_baseline_mse_per = np.mean(
+        (init_latents_valid - target_latents_valid) ** 2, axis=tuple(range(1, init_latents_valid.ndim))
+    )
     geometry_metrics = compute_geometry_error_metrics(gen_xy_r, target_xy_r)
     gen_stats = [airfoil_statistics(xy) for xy in gen_xy_r]
     true_stats = [airfoil_statistics(xy) for xy in target_xy_r]
@@ -1872,9 +1941,14 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
     shape_mse_vals = [float(d["mse"]) for d in shape_dists if d is not None and np.isfinite(d["mse"])]
     shape_mae_vals = [float(d["mae"]) for d in shape_dists if d is not None and np.isfinite(d["mae"])]
     worst_idx = int(np.argmax(xy_mse_per)) if len(xy_mse_per) else 0
+    alpha_valid = np.isfinite(gen_alpha_valid) & np.isfinite(alpha_true)
+    aoa_error = (gen_alpha_valid - alpha_true)[alpha_valid]
 
     metrics = {
-        "metric_definition": "full iterative rollout generated final vs target final, renorm_airfoil same point order",
+        "metric_definition": "full generated rollout final vs target final, renorm_airfoil same point order",
+        "geometry_sampling_mode": geometry_sampling_mode,
+        "geometry_delta_gain": float(geometry_delta_gain),
+        "ddim_steps": int(ddim_steps) if geometry_sampling_mode == "ddim_x0" else None,
         "generated_cases": int(len(gen_xy_r)),
         "dropped_invalid_cases": int(len(gen_xy) - len(gen_xy_r)),
         "rollout_xy_mse": rollout_xy_mse,
@@ -1890,14 +1964,17 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
         "xy_mse_sample_max": float(np.max(xy_mse_per)),
         "xy_mae_sample_mean": float(np.mean(xy_mae_per)),
         "xy_mae_sample_median": float(np.median(xy_mae_per)),
+        "xy_closer_frac_raw_data": float(np.mean(xy_mse_per < xy_baseline_mse_per)),
         "xy_worst_sample_index": int(worst_idx),
         "xy_worst_case_num": int(case_nums_valid[worst_idx]),
         "shape_mse": float(np.mean(shape_mse_vals)) if shape_mse_vals else float("nan"),
         "shape_mae": float(np.mean(shape_mae_vals)) if shape_mae_vals else float("nan"),
-        "latent_mse": float(np.mean((gen_latents_valid - target_latents_valid) ** 2)),
-        "aoa_mae": float(np.mean(np.abs(gen_alpha_valid - alpha_true))),
-        "aoa_rmse": float(np.sqrt(np.mean((gen_alpha_valid - alpha_true) ** 2))),
-        "aoa_bias": float(np.mean(gen_alpha_valid - alpha_true)),
+        "latent_mse": float(np.mean(latent_mse_per)),
+        "latent_closer_frac": float(np.mean(latent_mse_per < latent_baseline_mse_per)),
+        "aoa_available": bool(aoa_error.size),
+        "aoa_mae": float(np.mean(np.abs(aoa_error))) if aoa_error.size else float("nan"),
+        "aoa_rmse": float(np.sqrt(np.mean(aoa_error**2))) if aoa_error.size else float("nan"),
+        "aoa_bias": float(np.mean(aoa_error)) if aoa_error.size else float("nan"),
         "point_error_mean_l2": geometry_metrics["point_error_mean_l2"],
         "point_error_p95_l2": geometry_metrics["point_error_p95_l2"],
         "point_error_max_l2": geometry_metrics["point_error_max_l2"],
@@ -1929,8 +2006,68 @@ def evaluate_generation(bae_model, unet, sampler, trajectory, norm_stats, device
             "le_camber_mean_true": mean_stat_dicts(true_stats, "le_camber_mean"),
         },
     }
-    plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir)
+    if plot_dir is not None:
+        plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir)
     return metrics
+
+
+def evaluate_rollout_sampler_sweep(bae_model, unet, sampler, trajectory, norm_stats, device: str):
+    """Compare candidate geometry samplers over a fully generated multi-step rollout."""
+    sampler_specs = (
+        ("terminal_x0_g1.00", "terminal_x0", 1.0, None),
+        (
+            f"terminal_x0_g{ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN:.2f}",
+            "terminal_x0",
+            float(ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN),
+            None,
+        ),
+        (
+            f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}",
+            "ddim_x0",
+            1.0,
+            int(ROLLOUT_DDIM_CANDIDATE_STEPS),
+        ),
+    )
+    rows_by_sampler = {}
+    for label, sampling_mode, delta_gain, ddim_steps in sampler_specs:
+        set_seed(SEED)
+        rows_by_sampler[label] = evaluate_generation(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=trajectory,
+            norm_stats=norm_stats,
+            device=device,
+            plot_dir=None,
+            geometry_sampling_mode=sampling_mode,
+            geometry_delta_gain=float(delta_gain),
+            ddim_steps=int(ddim_steps or ROLLOUT_DDIM_CANDIDATE_STEPS),
+        )
+    return {
+        "definition": (
+            "Deployable generated-trajectory geometry comparison. terminal_x0 modes apply one "
+            "terminal x0 geometry prediction per rollout transition; ddim_x0 uses a short DDIM "
+            "geometry chain. AoA is unavailable for terminal_x0 and is not a selection metric here."
+        ),
+        "rows_by_sampler": rows_by_sampler,
+    }
+
+
+def print_rollout_sampler_sweep(audit) -> None:
+    print("\n=== Generated multi-step rollout sampler sweep (deployable geometry) ===")
+    print("  sampler                 xy_rmse  close_xy  latent_mse  close_z  thick_gen  camber_gen  AoA")
+    print("  --------------------------------------------------------------------------------------------")
+    for label, metrics in audit.get("rows_by_sampler", {}).items():
+        stats = metrics.get("airfoil_statistics_generated_vs_true", {})
+        aoa_label = "yes" if metrics.get("aoa_available", False) else "n/a"
+        print(
+            f"  {label:<22} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
+            f"{metrics['latent_mse']:>10.4e}  {metrics['latent_closer_frac']:>7.2f}  "
+            f"{stats.get('max_thickness_generated', float('nan')):>9.4f}  "
+            f"{stats.get('max_camber_abs_generated', float('nan')):>10.4f}  {aoa_label:>3}"
+        )
+    print("  Select a terminal-x0 gain only if it improves the generated final geometry, not just one-step calibration.")
+    print("=== end generated multi-step rollout sampler sweep ===\n")
 
 
 def evaluate_pair_indices(
@@ -4516,6 +4653,19 @@ def main(prepared):
             ),
             "valid_evaluation_scope": "held-out one-step oracle ablation only",
         }
+    rollout_sampler_sweep = {"available": False, "reason": "Requires deployable conditions and PRED_MODE='x0'."}
+    if active_conditions_are_deployable() and PRED_MODE == "x0":
+        rollout_sampler_sweep = evaluate_rollout_sampler_sweep(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+        )
+        rollout_sampler_sweep["available"] = True
+        save_json(rollout_sampler_sweep, output_dir / "metrics" / "rollout_sampler_sweep.json")
+        print_rollout_sampler_sweep(rollout_sampler_sweep)
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
@@ -4893,6 +5043,8 @@ def main(prepared):
             "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
             "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
             "terminal_x0_gain_audit_values": list(TERMINAL_X0_GAIN_AUDIT_VALUES),
+            "rollout_terminal_x0_candidate_gain": ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN,
+            "rollout_ddim_candidate_steps": ROLLOUT_DDIM_CANDIDATE_STEPS,
             "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
             "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             "deployable_condition_ddim_steps": list(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5))),
@@ -4911,6 +5063,7 @@ def main(prepared):
             "loaded_from_checkpoint": bool(loaded_ddm),
             "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
             "generation_metrics": test_metrics,
+            "rollout_sampler_sweep": rollout_sampler_sweep,
             "one_step_metrics_summary": one_step_summary,
             "one_step_all_pair_metrics_csv": "csv/one_step_all_pair_metrics.csv",
             "terminal_x0_metrics_summary": terminal_x0_summary,

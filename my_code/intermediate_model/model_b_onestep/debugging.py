@@ -1227,6 +1227,16 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 seed=M.SEED,
             )
             M.print_deployable_sampler_condition_importance(results["deployable_sampler_condition_importance"])
+            if M.active_conditions_are_deployable():
+                results["rollout_sampler_sweep"] = M.evaluate_rollout_sampler_sweep(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                )
+                M.print_rollout_sampler_sweep(results["rollout_sampler_sweep"])
 
     _hdr("FERTIG — alle Checks abgeschlossen")
     return results

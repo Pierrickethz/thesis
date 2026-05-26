@@ -8695,3 +8695,26 @@ the first-refinement regression or late-phase geometric overshoot.
 
 Run the same retained-checkpoint command after updating the code. The output
 now includes `Terminal x0 raw-delta gain sweep (deployable; no refinement)`.
+
+### 21.54 Implemented Final-Rollout Gate For The Gained One-Shot Candidate
+
+The one-step gain result is strong enough to test, but it must not yet
+silently replace the production rollout. The deployed workflow repeatedly
+feeds generated geometry into the next transition, so a gain that repairs a
+single transition can still compound badly over a complete trajectory.
+
+The diagnostic suite now adds `Generated multi-step rollout sampler sweep
+(deployable geometry)` for three valid geometry samplers:
+
+| candidate | purpose |
+| --- | --- |
+| `terminal_x0_g1.00` | condition-preserving one-shot control |
+| `terminal_x0_g1.30` | magnitude-calibrated one-shot candidate |
+| `ddim_5` | stable iterative refinement comparator |
+
+This is a geometry-selection gate. Terminal `x0` does not provide a valid
+one-call AoA estimate because AoA remains epsilon-parameterized; its AoA
+column is therefore explicitly marked unavailable rather than treated as a
+prediction. Do not make `terminal_x0_g1.30` the default until its fully
+generated final geometry improves over DDIM-5 without an unacceptable
+late-trajectory failure.
