@@ -36,7 +36,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_logmag")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_gain130")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -227,7 +227,7 @@ RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
-LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.5)
+LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.0)
 
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
@@ -266,7 +266,7 @@ ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
     "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
     "terminal_x0",
 ).strip().lower()
-ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
+ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.30)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "10"))
 # Bootstrap-DDIM: rough estimate via terminal_x0, then forward-noise to start_t, then DDIM chain.
 # start_t controls how much we trust the rough estimate: higher = more DDIM refinement.
