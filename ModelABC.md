@@ -8743,6 +8743,7 @@ production evaluation can be run without retraining or changing the
 checkpoint by adding:
 
 ```bash
+MODEL_B_LOAD_DDM=1 \
 MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=terminal_x0 \
 MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN=1.0 \
 python3 my_code/intermediate_model/model_b_onestep/pipeline.py
@@ -8751,3 +8752,54 @@ python3 my_code/intermediate_model/model_b_onestep/pipeline.py
 With this mode, generated geometry metrics and plots use the selected
 terminal sampler, while AoA is reported as unavailable rather than inferred
 from an invalid one-call epsilon output.
+
+### 21.56 Independent Retrain Confirms Geometry Selection; Add Hybrid AoA Gate
+
+The first full pipeline execution with `terminal_x0` unintentionally trained
+a fresh `rollcons` replicate because `pipeline.py` still used the module
+default `LOADING_DDM=False`. The run is therefore not a pure checkpoint-load
+evaluation, but it is useful replication evidence: it reaches the same
+sampler conclusion with stronger absolute geometry.
+
+| sampler | `xy_rmse` | `close_xy` | `latent_mse` | `close_z` |
+| --- | ---: | ---: | ---: | ---: |
+| `terminal_x0_g1.00` | `0.0059` | `0.91` | `6.9444e-03` | `0.87` |
+| `terminal_x0_g1.30` | `0.0063` | `0.90` | `8.6319e-03` | `0.81` |
+| `ddim_5` | `0.0077` | `0.74` | `1.5364e-02` | `0.49` |
+
+The new replicate again rejects both gain amplification and DDIM
+refinement. Its matched-prior condition test also retains the earlier
+pattern: terminal `x0` uplift is `+0.078`, while DDIM-5 falls to `+0.042`.
+
+Two integration fixes now follow from this result:
+
+1. `MODEL_B_LOAD_DDM=1` makes pipeline evaluation load the matching DDM
+   checkpoint rather than training another replicate.
+2. `MODEL_B_ROLLOUT_AOA_SAMPLING_MODE=reverse_chain` enables a hybrid
+   deployment probe: terminal `x0` controls geometry, while an independent
+   existing reverse-chain pass supplies final-state AoA only.
+
+The rollout sweep now includes `terminal_x0_g1.00_revAoA` and reports actual
+`AoA_MAE` rather than a yes/no availability flag. This row must preserve the
+selected terminal geometry metrics exactly up to numerical noise; its sole
+decision question is whether reverse-chain AoA is accurate enough to retain
+or whether AoA requires a separate model redesign. Since AoA does not feed
+the selected terminal geometry rollout, the expensive reverse pass is run
+only at each case's final transition.
+
+```bash
+MODEL_B_LOAD_DDM=1 \
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=terminal_x0 \
+MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN=1.0 \
+MODEL_B_ROLLOUT_AOA_SAMPLING_MODE=reverse_chain \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+```

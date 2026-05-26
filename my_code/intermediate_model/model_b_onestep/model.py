@@ -55,6 +55,10 @@ def _env_bool(name: str, default: bool = False) -> bool:
     raise ValueError(f"{name} must be a boolean value, got '{value}'.")
 
 
+LOADING_AE = _env_bool("MODEL_B_LOAD_AE", LOADING_AE)
+LOADING_DDM = _env_bool("MODEL_B_LOAD_DDM", LOADING_DDM)
+
+
 def _env_int_tuple(name: str, default) -> tuple[int, ...]:
     raw_value = os.environ.get(name)
     if raw_value is None:
@@ -253,6 +257,7 @@ ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
 ).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
+ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
     os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
@@ -273,6 +278,11 @@ if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_
     )
 if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:
     raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
+if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain"}:
+    raise ValueError(
+        "MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be one of same, reverse_chain; "
+        f"got '{ROLLOUT_AOA_SAMPLING_MODE}'."
+    )
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
@@ -1741,6 +1751,7 @@ def rollout_cases(
     geometry_sampling_mode: str = "reverse_chain",
     geometry_delta_gain: float = 1.0,
     ddim_steps: int = 5,
+    aoa_sampling_mode: str = "same",
 ):
     if not active_conditions_are_deployable():
         raise ValueError(
@@ -1749,6 +1760,8 @@ def rollout_cases(
         )
     if geometry_sampling_mode not in {"reverse_chain", "terminal_x0", "ddim_x0"}:
         raise ValueError(f"Unknown rollout geometry_sampling_mode '{geometry_sampling_mode}'.")
+    if aoa_sampling_mode not in {"same", "reverse_chain"}:
+        raise ValueError(f"Unknown rollout aoa_sampling_mode '{aoa_sampling_mode}'.")
     if not np.isfinite(geometry_delta_gain) or geometry_delta_gain <= 0.0:
         raise ValueError(f"geometry_delta_gain must be positive and finite, got {geometry_delta_gain}.")
     if ddim_steps < 1:
@@ -1804,11 +1817,11 @@ def rollout_cases(
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
             if geometry_sampling_mode == "reverse_chain":
-                delta_norm, alpha_pred = _sample_reverse(
+                delta_norm, geometry_alpha_pred = _sample_reverse(
                     unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T
                 )
             elif geometry_sampling_mode == "ddim_x0":
-                delta_norm, alpha_pred = _sample_ddim_x0(
+                delta_norm, geometry_alpha_pred = _sample_ddim_x0(
                     unet,
                     sampler,
                     noise_delta,
@@ -1820,7 +1833,24 @@ def rollout_cases(
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
                 delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_active, terminal_t)
+                geometry_alpha_pred = torch.full_like(alpha_noise, float("nan"))
+            if aoa_sampling_mode == "reverse_chain" and geometry_sampling_mode != "reverse_chain":
                 alpha_pred = torch.full_like(alpha_noise, float("nan"))
+                final_local_idx = np.nonzero(n_steps_per_case[active_idx] == step_idx + 1)[0]
+                if len(final_local_idx):
+                    final_local_tensor_idx = torch.as_tensor(final_local_idx, dtype=torch.long, device=device)
+                    _, final_alpha_pred = _sample_reverse(
+                        unet,
+                        sampler,
+                        noise_delta.index_select(0, final_local_tensor_idx),
+                        alpha_noise.index_select(0, final_local_tensor_idx),
+                        c.index_select(0, final_local_tensor_idx),
+                        z_active.index_select(0, final_local_tensor_idx),
+                        T=sampler.T,
+                    )
+                    alpha_pred[final_local_tensor_idx] = final_alpha_pred
+            else:
+                alpha_pred = geometry_alpha_pred
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_next_active = z_active + float(geometry_delta_gain) * (z_next_base - z_active)
             z[active_tensor_idx] = z_next_active
@@ -1901,6 +1931,7 @@ def evaluate_generation(
     geometry_sampling_mode: str = "reverse_chain",
     geometry_delta_gain: float = 1.0,
     ddim_steps: int = 5,
+    aoa_sampling_mode: str = "same",
 ):
     gen_xy, gen_latents, gen_alpha = rollout_cases(
         bae_model,
@@ -1913,6 +1944,7 @@ def evaluate_generation(
         geometry_sampling_mode=geometry_sampling_mode,
         geometry_delta_gain=geometry_delta_gain,
         ddim_steps=ddim_steps,
+        aoa_sampling_mode=aoa_sampling_mode,
     )
     target_xy = np.asarray(trajectory["case_final_airfoils_np"], dtype=np.float32)
     init_xy = np.asarray(trajectory["case_init_airfoils_np"], dtype=np.float32)
@@ -1961,6 +1993,7 @@ def evaluate_generation(
         "geometry_sampling_mode": geometry_sampling_mode,
         "geometry_delta_gain": float(geometry_delta_gain),
         "ddim_steps": int(ddim_steps) if geometry_sampling_mode == "ddim_x0" else None,
+        "aoa_sampling_mode": aoa_sampling_mode,
         "generated_cases": int(len(gen_xy_r)),
         "dropped_invalid_cases": int(len(gen_xy) - len(gen_xy_r)),
         "rollout_xy_mse": rollout_xy_mse,
@@ -2023,25 +2056,40 @@ def evaluate_generation(
     return metrics
 
 
-def evaluate_rollout_sampler_sweep(bae_model, unet, sampler, trajectory, norm_stats, device: str):
+def evaluate_rollout_sampler_sweep(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    precomputed_rows_by_sampler: dict | None = None,
+):
     """Compare candidate geometry samplers over a fully generated multi-step rollout."""
     sampler_specs = (
-        ("terminal_x0_g1.00", "terminal_x0", 1.0, None),
+        ("terminal_x0_g1.00", "terminal_x0", 1.0, None, "same"),
+        ("terminal_x0_g1.00_revAoA", "terminal_x0", 1.0, None, "reverse_chain"),
         (
             f"terminal_x0_g{ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN:.2f}",
             "terminal_x0",
             float(ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN),
             None,
+            "same",
         ),
         (
             f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}",
             "ddim_x0",
             1.0,
             int(ROLLOUT_DDIM_CANDIDATE_STEPS),
+            "same",
         ),
     )
+    precomputed_rows_by_sampler = precomputed_rows_by_sampler or {}
     rows_by_sampler = {}
-    for label, sampling_mode, delta_gain, ddim_steps in sampler_specs:
+    for label, sampling_mode, delta_gain, ddim_steps, aoa_sampling_mode in sampler_specs:
+        if label in precomputed_rows_by_sampler:
+            rows_by_sampler[label] = precomputed_rows_by_sampler[label]
+            continue
         set_seed(SEED)
         rows_by_sampler[label] = evaluate_generation(
             bae_model=bae_model,
@@ -2054,12 +2102,14 @@ def evaluate_rollout_sampler_sweep(bae_model, unet, sampler, trajectory, norm_st
             geometry_sampling_mode=sampling_mode,
             geometry_delta_gain=float(delta_gain),
             ddim_steps=int(ddim_steps or ROLLOUT_DDIM_CANDIDATE_STEPS),
+            aoa_sampling_mode=aoa_sampling_mode,
         )
     return {
         "definition": (
             "Deployable generated-trajectory geometry comparison. terminal_x0 modes apply one "
             "terminal x0 geometry prediction per rollout transition; ddim_x0 uses a short DDIM "
-            "geometry chain. AoA is unavailable for terminal_x0 and is not a selection metric here."
+            "geometry chain. The terminal_x0_revAoA row preserves terminal geometry while "
+            "obtaining final-state AoA from an independent reverse-chain pass."
         ),
         "rows_by_sampler": rows_by_sampler,
     }
@@ -2067,18 +2117,18 @@ def evaluate_rollout_sampler_sweep(bae_model, unet, sampler, trajectory, norm_st
 
 def print_rollout_sampler_sweep(audit) -> None:
     print("\n=== Generated multi-step rollout sampler sweep (deployable geometry) ===")
-    print("  sampler                 xy_rmse  close_xy  latent_mse  close_z  thick_gen  camber_gen  AoA")
-    print("  --------------------------------------------------------------------------------------------")
+    print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_gen  camber_gen  AoA_MAE")
+    print("  ------------------------------------------------------------------------------------------------")
     for label, metrics in audit.get("rows_by_sampler", {}).items():
         stats = metrics.get("airfoil_statistics_generated_vs_true", {})
-        aoa_label = "yes" if metrics.get("aoa_available", False) else "n/a"
+        aoa_label = f"{metrics['aoa_mae']:.4f}" if metrics.get("aoa_available", False) else "n/a"
         print(
-            f"  {label:<22} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
+            f"  {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
             f"{metrics['latent_mse']:>10.4e}  {metrics['latent_closer_frac']:>7.2f}  "
             f"{stats.get('max_thickness_generated', float('nan')):>9.4f}  "
-            f"{stats.get('max_camber_abs_generated', float('nan')):>10.4f}  {aoa_label:>3}"
+            f"{stats.get('max_camber_abs_generated', float('nan')):>10.4f}  {aoa_label:>7}"
         )
-    print("  Select a terminal-x0 gain only if it improves the generated final geometry, not just one-step calibration.")
+    print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
     print("=== end generated multi-step rollout sampler sweep ===\n")
 
 
@@ -4664,7 +4714,8 @@ def main(prepared):
             "Generated-trajectory geometry sampler: "
             f"mode={ROLLOUT_GEOMETRY_SAMPLING_MODE}, "
             f"delta_gain={ROLLOUT_GEOMETRY_DELTA_GAIN:.2f}, "
-            f"ddim_steps={ROLLOUT_GEOMETRY_DDIM_STEPS}"
+            f"ddim_steps={ROLLOUT_GEOMETRY_DDIM_STEPS}, "
+            f"aoa_mode={ROLLOUT_AOA_SAMPLING_MODE}"
         )
         test_metrics = evaluate_generation(
             bae_model,
@@ -4677,6 +4728,7 @@ def main(prepared):
             geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
             geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
             ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
+            aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
         )
     else:
         test_metrics = {
@@ -4689,6 +4741,14 @@ def main(prepared):
         }
     rollout_sampler_sweep = {"available": False, "reason": "Requires deployable conditions and PRED_MODE='x0'."}
     if active_conditions_are_deployable() and PRED_MODE == "x0":
+        precomputed_rows_by_sampler = {}
+        if ROLLOUT_GEOMETRY_SAMPLING_MODE == "terminal_x0" and np.isclose(ROLLOUT_GEOMETRY_DELTA_GAIN, 1.0):
+            selected_label = (
+                "terminal_x0_g1.00_revAoA"
+                if ROLLOUT_AOA_SAMPLING_MODE == "reverse_chain"
+                else "terminal_x0_g1.00"
+            )
+            precomputed_rows_by_sampler[selected_label] = test_metrics
         rollout_sampler_sweep = evaluate_rollout_sampler_sweep(
             bae_model=bae_model,
             unet=unet,
@@ -4696,6 +4756,7 @@ def main(prepared):
             trajectory=test_traj,
             norm_stats=norm_stats,
             device=device,
+            precomputed_rows_by_sampler=precomputed_rows_by_sampler,
         )
         rollout_sampler_sweep["available"] = True
         save_json(rollout_sampler_sweep, output_dir / "metrics" / "rollout_sampler_sweep.json")
@@ -5082,6 +5143,7 @@ def main(prepared):
             "rollout_geometry_sampling_mode": ROLLOUT_GEOMETRY_SAMPLING_MODE,
             "rollout_geometry_delta_gain": ROLLOUT_GEOMETRY_DELTA_GAIN,
             "rollout_geometry_ddim_steps": ROLLOUT_GEOMETRY_DDIM_STEPS,
+            "rollout_aoa_sampling_mode": ROLLOUT_AOA_SAMPLING_MODE,
             "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
             "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             "deployable_condition_ddim_steps": list(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5))),
