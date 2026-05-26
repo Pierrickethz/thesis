@@ -5177,64 +5177,7 @@ def main(prepared):
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
     }
-    save_json(
-        {
-            "step_compression": STEP_COMPRESSION,
-            "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
-            "kept_pairs": train_split["kept_pairs"],
-            "dropped_pairs": train_split["dropped_pairs"],
-            "condition_preset": CONDITION_PRESET,
-            "condition_input_mode": CONDITION_INPUT_MODE,
-            "active_condition_names": list(ACTIVE_CONDITION_NAMES),
-            "active_conditions_are_deployable": bool(active_conditions_are_deployable()),
-            "oracle_only_condition_names": sorted(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES)),
-            "area_margin_definition": "(polygon_area(current_airfoil) - area_min) / abs(area_min); recomputed from generated geometry in rollout",
-            "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
-            "aoa_target_mode": AOA_TARGET_MODE,
-            "pure_terminal_definition": (
-                "Training-only fraction whose t=T-1 delta input is replaced by the same "
-                "Gaussian prior used at inference. In delta_x0 AoA mode, alpha_curr remains "
-                "an observed rollout state and delta_alpha remains supervised on these rows."
-                if AOA_TARGET_MODE == "delta_x0"
-                else
-                "Training-only fraction whose t=T-1 delta and AoA inputs are replaced by the "
-                "same independent Gaussian priors used at inference; alpha loss is excluded "
-                "on those deliberately non-forward-diffused samples."
-            ),
-            "phase_balanced_training": bool(PHASE_BALANCED_TRAINING),
-            "phase_balanced_training_definition": (
-                "Training-only WeightedRandomSampler using inverse-frequency weights for "
-                "four progress buckets [0,.25), [.25,.5), [.5,.75), [.75,1]; validation "
-                "and evaluation remain in their observed distribution."
-            ),
-            "rollout_consistency_weight": ROLLOUT_CONSISTENCY_WEIGHT,
-            "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
-            "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
-            "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
-            "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
-            "rollout_consistency_definition": (
-                "Optional training-only off-policy x0 auxiliary. A detached terminal x0 model "
-                "sample is forward-noised at a configured low-noise start time, and one further "
-                "model call is supervised against the recorded clean delta target."
-            ),
-            "ddm_checkpoint_interval": DDM_CHECKPOINT_INTERVAL,
-            "ddm_checkpoint_state_path": str(DDM_STATE_PATH),
-            "use_progress_condition": bool(USE_PROGRESS_CONDITION),
-            "condition_mean": condition_mean.tolist(),
-            "condition_std": condition_std.tolist(),
-            "delta_scale_min": float(delta_scale.min()),
-            "delta_scale_max": float(delta_scale.max()),
-            "delta_scale_mean": float(delta_scale.mean()),
-            "alpha_mean": alpha_mean.tolist(),
-            "alpha_scale": alpha_scale.tolist(),
-            "alpha_delta_mean": alpha_delta_mean.tolist(),
-            "alpha_delta_scale": alpha_delta_scale.tolist(),
-            "max_slice": max_slice,
-        },
-        output_dir / "metrics" / "bezier_model_b_normalization.json",
-    )
     condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
-    save_json(condition_signal_audit, output_dir / "metrics" / "condition_signal_audit.json")
     audit_models = condition_signal_audit.get("models", {})
     if audit_models:
         print("condition signal audit (ridge -> normalized delta_z):")
@@ -5283,7 +5226,6 @@ def main(prepared):
         device=device,
         max_samples=len(test_split["z_curr"]),
     )
-    save_json(fixed_t_audit, output_dir / "metrics" / "fixed_t_denoising_audit.json")
     print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
 
@@ -5343,7 +5285,6 @@ def main(prepared):
             precomputed_rows_by_sampler=precomputed_rows_by_sampler,
         )
         rollout_sampler_sweep["available"] = True
-        save_json(rollout_sampler_sweep, output_dir / "metrics" / "rollout_sampler_sweep.json")
         print_rollout_sampler_sweep(rollout_sampler_sweep)
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
@@ -5359,12 +5300,9 @@ def main(prepared):
     #metrics summary and diagnostics
     one_step_summary = summarize_one_step_metrics(all_one_step_rows, total_requested_pairs=len(all_test_pair_indices))
     pd.DataFrame(all_one_step_rows).to_csv(csv_dir / "one_step_all_pair_metrics.csv", index=False)
-    save_json(one_step_summary, output_dir / "metrics" / "one_step_metrics_summary.json")
-    save_json(format_metrics_for_readability(one_step_summary),output_dir / "metrics" / "one_step_metrics_summary_readable.json",)
 
     print("\n=== Phase A diagnostics ===")
     phase_a_breakdown = compute_phase_a_breakdown(all_one_step_rows)
-    save_json(phase_a_breakdown, output_dir / "metrics" / "phase_a_breakdown.json")
     if "by_slice_bucket" in phase_a_breakdown:
         print("by trajectory phase:")
         for bucket, m in phase_a_breakdown["by_slice_bucket"].items():
@@ -5422,8 +5360,6 @@ def main(prepared):
         terminal_x0_summary["available"] = True
         terminal_x0_breakdown = compute_phase_a_breakdown(terminal_x0_rows)
         pd.DataFrame(terminal_x0_rows).to_csv(csv_dir / "terminal_x0_all_pair_metrics.csv", index=False)
-        save_json(terminal_x0_summary, output_dir / "metrics" / "terminal_x0_metrics_summary.json")
-        save_json(terminal_x0_breakdown, output_dir / "metrics" / "terminal_x0_phase_breakdown.json")
         print("\n=== Terminal x0 one-shot diagnostic (random prior; no reverse chain) ===")
         if "by_slice_bucket" in terminal_x0_breakdown:
             print("by trajectory phase:")
@@ -5458,7 +5394,6 @@ def main(prepared):
             seed=SEED,
         )
         terminal_x0_gain_sweep["available"] = True
-        save_json(terminal_x0_gain_sweep, output_dir / "metrics" / "terminal_x0_gain_sweep.json")
         print_terminal_x0_gain_sweep(terminal_x0_gain_sweep)
 
         # DDIM step sweep runs for both delta_x0 and absolute_eps (ddim_x0 mode supports both)
@@ -5473,7 +5408,6 @@ def main(prepared):
             seed=SEED,
         )
         ddim_step_sweep["available"] = True
-        save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
         print_ddim_step_sweep(ddim_step_sweep)
 
         if AOA_TARGET_MODE == "absolute_eps":
@@ -5488,7 +5422,6 @@ def main(prepared):
                 seed=SEED,
             )
             ddim_alpha_context_probe["available"] = True
-            save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
             print_ddim_alpha_context_probe(ddim_alpha_context_probe)
 
             ddim_bootstrap_start_probe = evaluate_ddim_bootstrap_start_probe(
@@ -5502,7 +5435,6 @@ def main(prepared):
                 seed=SEED,
             )
             ddim_bootstrap_start_probe["available"] = True
-            save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
             print_ddim_bootstrap_start_probe(ddim_bootstrap_start_probe)
 
             ddim_teacher_forced_start_probe = evaluate_ddim_teacher_forced_start_probe(
@@ -5516,26 +5448,15 @@ def main(prepared):
                 seed=SEED,
             )
             ddim_teacher_forced_start_probe["available"] = True
-            save_json(
-                ddim_teacher_forced_start_probe,
-                output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
-            )
             print_ddim_teacher_forced_start_probe(ddim_teacher_forced_start_probe)
         else:
             abs_probe_skip = "Skipped in delta_x0 mode: alpha_mode probes only apply to absolute_eps."
             ddim_alpha_context_probe = {"available": False, "reason": abs_probe_skip}
             ddim_bootstrap_start_probe = {"available": False, "reason": abs_probe_skip}
             ddim_teacher_forced_start_probe = {"available": False, "reason": abs_probe_skip}
-            save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
-            save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
-            save_json(
-                ddim_teacher_forced_start_probe,
-                output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
-            )
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
-    save_json(cond_test, output_dir / "metrics" / "phase_a_condition_importance.json")
     if cond_test.get("available"):
         print(
             f"condition importance: cos_true={cond_test['cos_true_mean']:.3f}  "
@@ -5545,7 +5466,6 @@ def main(prepared):
 
     set_seed(SEED)
     per_cond_test = run_per_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=32)
-    save_json(per_cond_test, output_dir / "metrics" / "phase_a_per_condition_importance.json")
     if per_cond_test.get("available"):
         print("per-condition importance (shuffle one condition; positive drop means used):")
         for row in per_cond_test["by_condition"]:
@@ -5566,10 +5486,6 @@ def main(prepared):
             n_samples=DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
             per_condition_samples=DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             seed=SEED,
-        )
-        save_json(
-            deployable_sampler_condition_importance,
-            output_dir / "metrics" / "deployable_sampler_condition_importance.json",
         )
         print_deployable_sampler_condition_importance(deployable_sampler_condition_importance)
 
@@ -5736,7 +5652,12 @@ def main(prepared):
             "checkpoint": str(AE_STATE_PATH),
             "source_checkpoint": None,
             "loaded_from_checkpoint": bool(ae_loaded_from_checkpoint),
-            "stats": ae_stats,
+            "epochs_trained": int(ae_stats.get("epoch", 0)) if ae_stats else None,
+            "val_loss_last": float(ae_stats.get("cur_loss", float("nan"))) if ae_stats else None,
+            "val_loss_best": float(min(ae_stats["test_loss"])) if ae_stats and ae_stats.get("test_loss") else None,
+            "train_loss_last": float(ae_stats["train_loss"][-1]) if ae_stats and ae_stats.get("train_loss") else None,
+            "train_loss_best": float(min(ae_stats["train_loss"])) if ae_stats and ae_stats.get("train_loss") else None,
+            "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
         },
         "DDM_Model_B_Onestep": {
             "model": MODEL_ALIAS,
@@ -5794,6 +5715,20 @@ def main(prepared):
             "checkpoint": str(DDM_STATE_PATH),
             "checkpoint_variant_full": build_variant_tag(),
             "checkpoint_interval": DDM_CHECKPOINT_INTERVAL,
+            "normalization": {
+                "kept_pairs": train_split["kept_pairs"],
+                "dropped_pairs": train_split["dropped_pairs"],
+                "max_slice": max_slice,
+                "condition_mean": condition_mean.tolist(),
+                "condition_std": condition_std.tolist(),
+                "delta_scale_min": float(delta_scale.min()),
+                "delta_scale_max": float(delta_scale.max()),
+                "delta_scale_mean": float(delta_scale.mean()),
+                "alpha_mean": alpha_mean.tolist(),
+                "alpha_scale": alpha_scale.tolist(),
+                "alpha_delta_mean": alpha_delta_mean.tolist(),
+                "alpha_delta_scale": alpha_delta_scale.tolist(),
+            },
             "pure_terminal_validation_history_keys": [
                 "val_pure_terminal_total",
                 "val_pure_terminal_delta_clean",
