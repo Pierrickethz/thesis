@@ -1190,50 +1190,66 @@ def run_all_checks(prepared=None, unet=None) -> dict:
                 seed=M.SEED,
             )
             M.print_terminal_x0_gain_sweep(results["terminal_x0_gain_sweep"])
-            results["pure_ddm_ddim_step_sweep"] = M.evaluate_ddim_step_sweep(
-                bae_model=prepared["bae_model"],
-                unet=unet,
-                sampler=sampler,
-                trajectory=prepared["test_trajectory"],
-                norm_stats=prepared["norm_stats"],
-                device=device,
-                pair_indices=pair_indices,
-                seed=M.SEED,
-            )
-            M.print_ddim_step_sweep(results["pure_ddm_ddim_step_sweep"])
-            results["ddim_alpha_context_probe"] = M.evaluate_ddim_alpha_context_probe(
-                bae_model=prepared["bae_model"],
-                unet=unet,
-                sampler=sampler,
-                trajectory=prepared["test_trajectory"],
-                norm_stats=prepared["norm_stats"],
-                device=device,
-                pair_indices=pair_indices,
-                seed=M.SEED,
-            )
-            M.print_ddim_alpha_context_probe(results["ddim_alpha_context_probe"])
-            results["ddim_bootstrap_start_probe"] = M.evaluate_ddim_bootstrap_start_probe(
-                bae_model=prepared["bae_model"],
-                unet=unet,
-                sampler=sampler,
-                trajectory=prepared["test_trajectory"],
-                norm_stats=prepared["norm_stats"],
-                device=device,
-                pair_indices=pair_indices,
-                seed=M.SEED,
-            )
-            M.print_ddim_bootstrap_start_probe(results["ddim_bootstrap_start_probe"])
-            results["ddim_teacher_forced_start_probe"] = M.evaluate_ddim_teacher_forced_start_probe(
-                bae_model=prepared["bae_model"],
-                unet=unet,
-                sampler=sampler,
-                trajectory=prepared["test_trajectory"],
-                norm_stats=prepared["norm_stats"],
-                device=device,
-                pair_indices=pair_indices,
-                seed=M.SEED,
-            )
-            M.print_ddim_teacher_forced_start_probe(results["ddim_teacher_forced_start_probe"])
+            if M.AOA_TARGET_MODE == "absolute_eps":
+                results["pure_ddm_ddim_step_sweep"] = M.evaluate_ddim_step_sweep(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                    pair_indices=pair_indices,
+                    seed=M.SEED,
+                )
+                M.print_ddim_step_sweep(results["pure_ddm_ddim_step_sweep"])
+                results["ddim_alpha_context_probe"] = M.evaluate_ddim_alpha_context_probe(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                    pair_indices=pair_indices,
+                    seed=M.SEED,
+                )
+                M.print_ddim_alpha_context_probe(results["ddim_alpha_context_probe"])
+                results["ddim_bootstrap_start_probe"] = M.evaluate_ddim_bootstrap_start_probe(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                    pair_indices=pair_indices,
+                    seed=M.SEED,
+                )
+                M.print_ddim_bootstrap_start_probe(results["ddim_bootstrap_start_probe"])
+                results["ddim_teacher_forced_start_probe"] = M.evaluate_ddim_teacher_forced_start_probe(
+                    bae_model=prepared["bae_model"],
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=prepared["test_trajectory"],
+                    norm_stats=prepared["norm_stats"],
+                    device=device,
+                    pair_indices=pair_indices,
+                    seed=M.SEED,
+                )
+                M.print_ddim_teacher_forced_start_probe(results["ddim_teacher_forced_start_probe"])
+            else:
+                ddim_skip_reason = (
+                    "Skipped in delta_x0 mode: DDIM/reverse-chain probes do not produce "
+                    "the additive terminal-x0 AoA rollout selected for deployment."
+                )
+                for key in (
+                    "pure_ddm_ddim_step_sweep",
+                    "ddim_alpha_context_probe",
+                    "ddim_bootstrap_start_probe",
+                    "ddim_teacher_forced_start_probe",
+                ):
+                    results[key] = {"available": False, "reason": ddim_skip_reason}
+                print("\n=== DDIM chain probes skipped ===")
+                print(f"  {ddim_skip_reason}")
+                print("=== end DDIM chain probes ===\n")
             results["deployable_sampler_condition_importance"] = M.evaluate_deployable_sampler_condition_importance(
                 bae_model=prepared["bae_model"],
                 unet=unet,

@@ -8857,3 +8857,52 @@ python3 my_code/intermediate_model/model_b_onestep/pipeline.py
 
 The decision metric is now straightforward: retain the new mode only if it
 preserves terminal geometry and materially lowers full-rollout `AoA_MAE`.
+
+### 21.58 Delta AoA Passes the Deployment Gate
+
+The first `delta_x0` training run completed with the new `_aoadeltax0`
+checkpoint suffix. It fixes the AoA failure of the hybrid absolute-AoA
+approach while keeping final generated geometry competitive:
+
+| sampler | `xy_rmse` | `close_xy` | `latent_mse` | `close_z` | `AoA_MAE` | condition uplift |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| legacy terminal geometry + reverse-chain AoA | `0.0059` | `0.91` | `6.9444e-03` | `0.87` | `8.1794` | `+0.078` |
+| `terminal_x0_deltaAoA_g1.00` | `0.0059` | `0.88` | `9.6340e-03` | `0.73` | `0.5507` | `+0.100` |
+| `terminal_x0_deltaAoA_g1.30` | `0.0065` | `0.83` | `1.1800e-02` | `0.65` | `0.5733` | n/a |
+
+The selected `g1.00` delta-AoA rollout reduces accumulated angle error by
+`93.3%` relative to the failed hybrid row (`8.1794 -> 0.5507`). It preserves
+the final raw geometry RMSE of `0.0059`, although its latent closeness is
+weaker. The amplified `g1.30` version remains rejected because it worsens
+both geometry and AoA.
+
+The loss plot is consistent with the configured experiment: the train-loss
+jump at epoch 50 coincides with
+`MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50`, when the rollout consistency
+objective is first added. The validation curve remains stable after that
+change, so the discontinuity is expected objective composition rather than
+evidence of sudden overfitting.
+
+The retained candidate for complete output is therefore:
+
+```bash
+MODEL_B_LOAD_DDM=1 \
+MODEL_B_AOA_TARGET_MODE=delta_x0 \
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=terminal_x0 \
+MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN=1.0 \
+MODEL_B_ROLLOUT_AOA_SAMPLING_MODE=same \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+```
+
+DDIM and reverse-chain AoA probes are skipped in `delta_x0` evaluation:
+they model the abandoned recurrent absolute-AoA semantics, not the deployed
+additive terminal-`x0` transition.

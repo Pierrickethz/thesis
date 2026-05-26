@@ -5136,64 +5136,84 @@ def main(prepared):
         save_json(terminal_x0_gain_sweep, output_dir / "metrics" / "terminal_x0_gain_sweep.json")
         print_terminal_x0_gain_sweep(terminal_x0_gain_sweep)
 
-        ddim_step_sweep = evaluate_ddim_step_sweep(
-            bae_model=bae_model,
-            unet=unet,
-            sampler=sampler,
-            trajectory=test_traj,
-            norm_stats=norm_stats,
-            device=device,
-            pair_indices=all_test_pair_indices,
-            seed=SEED,
-        )
-        ddim_step_sweep["available"] = True
-        save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
-        print_ddim_step_sweep(ddim_step_sweep)
+        if AOA_TARGET_MODE == "absolute_eps":
+            ddim_step_sweep = evaluate_ddim_step_sweep(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=test_traj,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=all_test_pair_indices,
+                seed=SEED,
+            )
+            ddim_step_sweep["available"] = True
+            save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
+            print_ddim_step_sweep(ddim_step_sweep)
 
-        ddim_alpha_context_probe = evaluate_ddim_alpha_context_probe(
-            bae_model=bae_model,
-            unet=unet,
-            sampler=sampler,
-            trajectory=test_traj,
-            norm_stats=norm_stats,
-            device=device,
-            pair_indices=all_test_pair_indices,
-            seed=SEED,
-        )
-        ddim_alpha_context_probe["available"] = True
-        save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
-        print_ddim_alpha_context_probe(ddim_alpha_context_probe)
+            ddim_alpha_context_probe = evaluate_ddim_alpha_context_probe(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=test_traj,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=all_test_pair_indices,
+                seed=SEED,
+            )
+            ddim_alpha_context_probe["available"] = True
+            save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
+            print_ddim_alpha_context_probe(ddim_alpha_context_probe)
 
-        ddim_bootstrap_start_probe = evaluate_ddim_bootstrap_start_probe(
-            bae_model=bae_model,
-            unet=unet,
-            sampler=sampler,
-            trajectory=test_traj,
-            norm_stats=norm_stats,
-            device=device,
-            pair_indices=all_test_pair_indices,
-            seed=SEED,
-        )
-        ddim_bootstrap_start_probe["available"] = True
-        save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
-        print_ddim_bootstrap_start_probe(ddim_bootstrap_start_probe)
+            ddim_bootstrap_start_probe = evaluate_ddim_bootstrap_start_probe(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=test_traj,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=all_test_pair_indices,
+                seed=SEED,
+            )
+            ddim_bootstrap_start_probe["available"] = True
+            save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
+            print_ddim_bootstrap_start_probe(ddim_bootstrap_start_probe)
 
-        ddim_teacher_forced_start_probe = evaluate_ddim_teacher_forced_start_probe(
-            bae_model=bae_model,
-            unet=unet,
-            sampler=sampler,
-            trajectory=test_traj,
-            norm_stats=norm_stats,
-            device=device,
-            pair_indices=all_test_pair_indices,
-            seed=SEED,
-        )
-        ddim_teacher_forced_start_probe["available"] = True
-        save_json(
-            ddim_teacher_forced_start_probe,
-            output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
-        )
-        print_ddim_teacher_forced_start_probe(ddim_teacher_forced_start_probe)
+            ddim_teacher_forced_start_probe = evaluate_ddim_teacher_forced_start_probe(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=test_traj,
+                norm_stats=norm_stats,
+                device=device,
+                pair_indices=all_test_pair_indices,
+                seed=SEED,
+            )
+            ddim_teacher_forced_start_probe["available"] = True
+            save_json(
+                ddim_teacher_forced_start_probe,
+                output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
+            )
+            print_ddim_teacher_forced_start_probe(ddim_teacher_forced_start_probe)
+        else:
+            ddim_skip_reason = (
+                "Skipped in delta_x0 mode: DDIM/reverse-chain probes do not produce "
+                "the additive terminal-x0 AoA rollout selected for deployment."
+            )
+            ddim_step_sweep = {"available": False, "reason": ddim_skip_reason}
+            ddim_alpha_context_probe = {"available": False, "reason": ddim_skip_reason}
+            ddim_bootstrap_start_probe = {"available": False, "reason": ddim_skip_reason}
+            ddim_teacher_forced_start_probe = {"available": False, "reason": ddim_skip_reason}
+            save_json(ddim_step_sweep, output_dir / "metrics" / "pure_ddm_ddim_step_sweep.json")
+            save_json(ddim_alpha_context_probe, output_dir / "metrics" / "ddim_alpha_context_probe.json")
+            save_json(ddim_bootstrap_start_probe, output_dir / "metrics" / "ddim_bootstrap_start_probe.json")
+            save_json(
+                ddim_teacher_forced_start_probe,
+                output_dir / "metrics" / "ddim_teacher_forced_start_probe.json",
+            )
+            print("\n=== DDIM chain probes skipped ===")
+            print(f"  {ddim_skip_reason}")
+            print("=== end DDIM chain probes ===\n")
 
     set_seed(SEED)
     cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
