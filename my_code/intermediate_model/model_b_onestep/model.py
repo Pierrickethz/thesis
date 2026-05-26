@@ -36,7 +36,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_singlefilm")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_logmag")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -227,6 +227,7 @@ RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
+LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.5)
 
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
@@ -263,7 +264,7 @@ ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CAN
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
 ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
     "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
-    "bootstrap_ddim_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain",
+    "terminal_x0",
 ).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "10"))
@@ -1436,6 +1437,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
+        f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
+        f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
@@ -1467,6 +1470,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_rollout_consistency_loss": [],
         "train_rollout_condition_preserve_loss": [],
         "train_direction_loss": [],
+        "train_log_mag_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1476,6 +1480,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_closer_frac": [],
         "val_clamp_frac": [],
         "val_direction_loss": [],
+        "val_log_mag_loss": [],
         "val_pure_terminal_total": [],
         "val_pure_terminal_noise": [],
         "val_pure_terminal_alpha": [],
@@ -1504,8 +1509,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
         #           closer_frac, clamp_frac, rollout_consistency_loss,
-        #           rollout_condition_preserve_loss, direction_loss]
-        totals = np.zeros(11, dtype=np.float64)
+        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss]
+        totals = np.zeros(12, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1620,6 +1625,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
                 loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
+                _pred_l2 = delta_pred.flatten(1).norm(dim=1)
+                _true_l2 = delta.detach().flatten(1).norm(dim=1)
+                loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
+                total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
                 loss_rollout_consistency = total.new_tensor(float("nan"))
                 loss_rollout_condition_preserve = total.new_tensor(float("nan"))
                 if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
@@ -1753,6 +1762,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                             else loss_rollout_condition_preserve.item()
                         ),
                         loss_direction.item(),
+                        loss_log_mag.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -1781,7 +1791,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(10, float("nan"), dtype=np.float64)
+            else np.full(12, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
@@ -1792,12 +1802,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_rollout_consistency_loss"].append(float(train_vals[8]))
         history["train_rollout_condition_preserve_loss"].append(float(train_vals[9]))
         history["train_direction_loss"].append(float(train_vals[10]))
+        history["train_log_mag_loss"].append(float(train_vals[11]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
         ):
             history[key].append(float(value))
         history["val_direction_loss"].append(float(val_vals[10]))
+        history["val_log_mag_loss"].append(float(val_vals[11]))
         for key, value in zip(
             (
                 "val_pure_terminal_total",
@@ -1824,7 +1836,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
-            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}"
+            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, logmag={val_vals[11]:.3f}"
         )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
