@@ -226,6 +226,7 @@ MIN_TRAIN_STEP_NORM = 0.0
 RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
+DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
@@ -1458,6 +1459,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_clamp_frac": [],
         "train_rollout_consistency_loss": [],
         "train_rollout_condition_preserve_loss": [],
+        "train_direction_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1466,6 +1468,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_mag_ratio": [],
         "val_closer_frac": [],
         "val_clamp_frac": [],
+        "val_direction_loss": [],
         "val_pure_terminal_total": [],
         "val_pure_terminal_noise": [],
         "val_pure_terminal_alpha": [],
@@ -1494,8 +1497,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
         #           closer_frac, clamp_frac, rollout_consistency_loss,
-        #           rollout_condition_preserve_loss]
-        totals = np.zeros(10, dtype=np.float64)
+        #           rollout_condition_preserve_loss, direction_loss]
+        totals = np.zeros(11, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1608,6 +1611,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
+                loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
+                total = total + DIRECTION_LOSS_WEIGHT * loss_direction
                 loss_rollout_consistency = total.new_tensor(float("nan"))
                 loss_rollout_condition_preserve = total.new_tensor(float("nan"))
                 if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
@@ -1740,6 +1745,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                             if torch.isnan(loss_rollout_condition_preserve)
                             else loss_rollout_condition_preserve.item()
                         ),
+                        loss_direction.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -1778,11 +1784,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             history[key].append(float(value))
         history["train_rollout_consistency_loss"].append(float(train_vals[8]))
         history["train_rollout_condition_preserve_loss"].append(float(train_vals[9]))
+        history["train_direction_loss"].append(float(train_vals[10]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
         ):
             history[key].append(float(value))
+        history["val_direction_loss"].append(float(val_vals[10]))
         for key, value in zip(
             (
                 "val_pure_terminal_total",
@@ -1809,7 +1817,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
-            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}"
+            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}"
         )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
