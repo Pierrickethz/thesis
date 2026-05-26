@@ -8664,3 +8664,34 @@ MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
 MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
 python3 my_code/intermediate_model/model_b_onestep/debugging.py --real --load-ddm
 ```
+
+### 21.53 Condition Attenuation Happens On The First Refinement Call
+
+The condition-retention sweep on the retained `rollcons` checkpoint shows
+that the loss is immediate, not cumulative:
+
+| deployable sampler | calls | `cos_true` | `cos_shuf` | uplift |
+| --- | ---: | ---: | ---: | ---: |
+| terminal `x0` control | `1` | `0.548` | `0.467` | `+0.081` |
+| DDIM | `2` | `0.474` | `0.437` | `+0.037` |
+| DDIM | `3` | `0.477` | `0.439` | `+0.038` |
+| DDIM | `5` | `0.477` | `0.439` | `+0.038` |
+| DDIM | `10` | `0.475` | `0.438` | `+0.037` |
+
+The first DDIM refinement discards roughly half of the one-shot condition
+uplift; later calls do not materially worsen it or recover it. This makes a
+second condition-preserving refinement loss a poor next blind training
+choice.
+
+The terminal one-shot already dominates DDIM-5 in directional and control
+metrics (`macro_cos=0.529` versus `0.456`, `close_z=0.71` versus `0.58`,
+and condition uplift `+0.081` versus `+0.038`). DDIM-5 mainly improves its
+magnitude calibration (`mag_filt=0.95` versus `0.76`). The next no-training
+diagnostic therefore multiplies the terminal one-shot raw latent delta by
+positive gains `1.00`, `1.15`, `1.30`, and `1.45` before decoding. A
+positive scalar cannot change latent cosine direction or measured condition
+uplift; it tests whether a calibrated one-shot can recover magnitude without
+the first-refinement regression or late-phase geometric overshoot.
+
+Run the same retained-checkpoint command after updating the code. The output
+now includes `Terminal x0 raw-delta gain sweep (deployable; no refinement)`.

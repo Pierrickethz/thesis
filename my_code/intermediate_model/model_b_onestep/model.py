@@ -65,6 +65,17 @@ def _env_int_tuple(name: str, default) -> tuple[int, ...]:
         raise ValueError(f"{name} must contain non-negative comma-separated integers, got '{raw_value}'.")
     return values
 
+
+def _env_float_tuple(name: str, default) -> tuple[float, ...]:
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        values = tuple(float(value) for value in default)
+    else:
+        values = tuple(float(value.strip()) for value in raw_value.split(",") if value.strip())
+    if not values or any(not np.isfinite(value) for value in values):
+        raise ValueError(f"{name} must contain finite comma-separated floats, got '{raw_value}'.")
+    return values
+
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
 AE_CP_LAYERS = [384, 384, 384]
@@ -232,6 +243,9 @@ DDIM_ALPHA_PROBE_STEPS = (5, 50)
 DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
 DDIM_INTERMEDIATE_START_TIMES = (10, 25, 50, 100, 250, 500)
 DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
+TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple(
+    "MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45)
+)
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
     os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
@@ -241,6 +255,8 @@ DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple(
 )
 if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:
     raise ValueError("Deployable condition audit sample counts must be positive.")
+if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):
+    raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
@@ -1929,10 +1945,13 @@ def evaluate_pair_indices(
     ddim_steps: int | None = None,
     ddim_alpha_mode: str = "propagate",
     ddim_start_t: int | None = None,
+    delta_gain: float = 1.0,
 ):
     pair_indices = np.asarray(pair_indices, dtype=np.int64)
     if len(pair_indices) == 0:
         return [], {}
+    if not np.isfinite(delta_gain) or delta_gain <= 0.0:
+        raise ValueError(f"delta_gain must be positive and finite, got {delta_gain}.")
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -2044,7 +2063,8 @@ def evaluate_pair_indices(
             )
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
-        z_gen = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
+        z_gen_base = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
+        z_gen = z_curr + float(delta_gain) * (z_gen_base - z_curr)
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
@@ -2163,6 +2183,7 @@ def evaluate_pair_indices(
         rows.append(
             {
                 "sampling_mode": sampling_mode,
+                "delta_gain": float(delta_gain),
                 "step_curr": int(pair_slice_curr[pair_idx]),
                 "step_next": int(pair_slice_next[pair_idx]),
                 "case_num": int(pair_case_nums[pair_idx]),
@@ -2250,6 +2271,7 @@ def evaluate_pair_indices(
 
     arrays = {
         "sampling_mode": sampling_mode,
+        "delta_gain": float(delta_gain),
         "gen_latents": gen_latents,
         "gen_xy": gen_xy_r,
         "curr_xy": curr_xy_r,
@@ -2540,6 +2562,73 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
         },
     }
     return metrics
+
+
+def evaluate_terminal_x0_gain_sweep(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    pair_indices,
+    seed: int = SEED,
+):
+    """Test positive post-hoc gains on the deployable terminal one-shot delta."""
+    pair_indices = np.asarray(pair_indices, dtype=np.int64)
+    sweep = {}
+    for gain in TERMINAL_X0_GAIN_AUDIT_VALUES:
+        set_seed(int(seed))
+        rows, _ = evaluate_pair_indices(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=trajectory,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=pair_indices,
+            sampling_mode="terminal_x0",
+            delta_gain=float(gain),
+        )
+        sweep[f"{float(gain):.3f}"] = {
+            "gain": float(gain),
+            "summary": summarize_one_step_metrics(rows, total_requested_pairs=len(pair_indices)),
+            "phase_breakdown": compute_phase_a_breakdown(rows),
+        }
+    return {
+        "definition": (
+            "Deployable terminal x0 post-processing probe: multiply the raw predicted latent delta by "
+            "a positive scalar before decoding. Positive gain leaves latent direction and condition "
+            "cosine uplift unchanged while testing magnitude calibration and geometric overshoot."
+        ),
+        "gain_values": [float(gain) for gain in TERMINAL_X0_GAIN_AUDIT_VALUES],
+        "rows_by_gain": sweep,
+    }
+
+
+def print_terminal_x0_gain_sweep(audit) -> None:
+    print("\n=== Terminal x0 raw-delta gain sweep (deployable; no refinement) ===")
+    print("  gain      cos  mag_filt  close_z   xy_rmse  A_feas  late_mag  late_cz  macro_cos  macro|logmag|")
+    print("  -----------------------------------------------------------------------------------------------")
+    for gain in audit.get("gain_values", []):
+        entry = audit["rows_by_gain"].get(f"{float(gain):.3f}", {})
+        breakdown = entry.get("phase_breakdown", {})
+        overall = breakdown.get("overall", {})
+        macro = breakdown.get("phase_macro", {})
+        late = breakdown.get("by_slice_bucket", {}).get("75-100%", {})
+        if not overall:
+            continue
+        print(
+            f"  {float(gain):>4.2f}  {overall['cos_mean']:>+7.3f}  {overall['mag_ratio_raw_filtered_mean']:>8.2f}  "
+            f"{overall['closer_latent_frac']:>7.2f}  {overall['xy_rmse']:>8.4f}  "
+            f"{overall.get('area_feasible_frac', float('nan')):>6.2f}  "
+            f"{late.get('mag_ratio_raw_filtered_mean', float('nan')):>8.2f}  "
+            f"{late.get('closer_latent_frac', float('nan')):>7.2f}  "
+            f"{macro.get('cos_z_mean', float('nan')):>+9.3f}  "
+            f"{macro.get('abs_log_mag_filt_mean', float('nan')):>13.3f}"
+        )
+    print("  Gain is a scalar on the predicted latent delta; positive gain does not alter its cosine direction.")
+    print("=== end terminal x0 raw-delta gain sweep ===\n")
 
 
 def evaluate_ddim_step_sweep(bae_model, unet, sampler, trajectory, norm_stats, device: str, pair_indices, seed: int = SEED):
@@ -3291,7 +3380,7 @@ def print_deployable_sampler_condition_importance(audit) -> None:
         print(f"  DDIM-5 per-condition drops (n={detail['n_samples']}):")
         for row in detail.get("by_condition", []):
             print(f"    {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}")
-    print("  Gate: prefer the stable DDIM-5 chain only if its condition uplift remains meaningfully positive.")
+    print("  Gate: retain DDIM-5 only if its magnitude benefit outweighs the one-shot direction/condition loss.")
     print("=== end deployable sampler condition importance ===\n")
 
 
@@ -4480,6 +4569,7 @@ def main(prepared):
 
     terminal_x0_summary = {"available": False, "reason": "PRED_MODE is not x0"}
     terminal_x0_breakdown = {}
+    terminal_x0_gain_sweep = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_step_sweep = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_alpha_context_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_bootstrap_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
@@ -4527,6 +4617,20 @@ def main(prepared):
                     f"A_short={macro['area_shortfall_rel_mean']:.3f}"
                 )
         print("=== end terminal x0 one-shot ===\n")
+
+        terminal_x0_gain_sweep = evaluate_terminal_x0_gain_sweep(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            pair_indices=all_test_pair_indices,
+            seed=SEED,
+        )
+        terminal_x0_gain_sweep["available"] = True
+        save_json(terminal_x0_gain_sweep, output_dir / "metrics" / "terminal_x0_gain_sweep.json")
+        print_terminal_x0_gain_sweep(terminal_x0_gain_sweep)
 
         ddim_step_sweep = evaluate_ddim_step_sweep(
             bae_model=bae_model,
@@ -4788,6 +4892,7 @@ def main(prepared):
             "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
             "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
             "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
+            "terminal_x0_gain_audit_values": list(TERMINAL_X0_GAIN_AUDIT_VALUES),
             "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
             "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
             "deployable_condition_ddim_steps": list(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5))),
@@ -4811,6 +4916,7 @@ def main(prepared):
             "terminal_x0_metrics_summary": terminal_x0_summary,
             "terminal_x0_phase_breakdown": terminal_x0_breakdown,
             "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
+            "terminal_x0_gain_sweep": terminal_x0_gain_sweep,
             "pure_ddm_ddim_step_sweep": ddim_step_sweep,
             "ddim_alpha_context_probe": ddim_alpha_context_probe,
             "ddim_bootstrap_start_probe": ddim_bootstrap_start_probe,
