@@ -8803,3 +8803,57 @@ MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN=1.0 \
 MODEL_B_ROLLOUT_AOA_SAMPLING_MODE=reverse_chain \
 python3 my_code/intermediate_model/model_b_onestep/pipeline.py
 ```
+
+### 21.57 Hybrid AoA Probe Fails; Replace Absolute AoA With Delta AoA
+
+The hybrid evaluation preserves the selected unscaled terminal geometry
+exactly, but its independent reverse-chain AoA is unusable:
+
+| sampler | `xy_rmse` | `close_xy` | `latent_mse` | `close_z` | `AoA_MAE` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `terminal_x0_g1.00` | `0.0059` | `0.91` | `6.9444e-03` | `0.87` | n/a |
+| `terminal_x0_g1.00_revAoA` | `0.0059` | `0.91` | `6.9444e-03` | `0.87` | `8.1794` |
+
+The rejected AoA design learns an absolute next angle through an
+epsilon-parameterized diffusion branch even though trajectory rollout is a
+state transition. The replacement uses the available current angle as state
+and predicts an increment:
+
+```python
+delta_alpha = alpha_next - alpha_curr
+alpha_pred_next = alpha_curr + predicted_delta_alpha
+```
+
+`MODEL_B_AOA_TARGET_MODE=delta_x0` is now the default. It uses separate
+training normalization for `delta_alpha`, gives the UNet normalized
+`alpha_curr` as deployable context, retains AoA supervision on terminal
+training rows, and accumulates predicted increments throughout a generated
+trajectory. Its checkpoint path gains the `_aoadeltax0` suffix so that it
+cannot silently load or overwrite the legacy absolute-AoA checkpoint.
+
+The new mode deliberately uses the already selected `terminal_x0` geometry
+rollout. Reverse-chain AoA and reverse-chain plots remain legacy-only
+diagnostics because their semantics are incompatible with additive
+`delta_alpha`.
+
+Run the new training experiment without `MODEL_B_LOAD_DDM=1`:
+
+```bash
+MODEL_B_AOA_TARGET_MODE=delta_x0 \
+MODEL_B_CONDITION_PRESET=cashen_progress_area_dynamic \
+MODEL_B_RUN_VARIANT_TAG=dynamicarea_pureterminal_noaug_singlefilm_rollcons \
+MODEL_B_PURE_TERMINAL_FRACTION=0.25 \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.0 \
+MODEL_B_PHASE_BALANCED_TRAINING=1 \
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=1.0 \
+MODEL_B_ROLLOUT_CONSISTENCY_FRACTION=0.25 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50,100 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=50 \
+MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=terminal_x0 \
+MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN=1.0 \
+MODEL_B_ROLLOUT_AOA_SAMPLING_MODE=same \
+python3 my_code/intermediate_model/model_b_onestep/pipeline.py
+```
+
+The decision metric is now straightforward: retain the new mode only if it
+preserves terminal geometry and materially lowers full-rollout `AoA_MAE`.

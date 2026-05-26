@@ -210,6 +210,14 @@ ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  # unused in x0 mode; kept at 0 to avoid misleading summaries
 # Prediction mode: "eps" = predict noise (original), "x0" = predict clean delta directly.
 PRED_MODE = "x0"
+# AoA mode: delta_x0 learns the state transition alpha_next - alpha_curr and
+# rolls it forward additively. absolute_eps retains legacy checkpoint behavior.
+AOA_TARGET_MODE = os.environ.get("MODEL_B_AOA_TARGET_MODE", "delta_x0").strip().lower()
+if AOA_TARGET_MODE not in {"absolute_eps", "delta_x0"}:
+    raise ValueError(
+        "MODEL_B_AOA_TARGET_MODE must be one of absolute_eps, delta_x0; "
+        f"got '{AOA_TARGET_MODE}'."
+    )
 # Plain x0-MSE for the next controlled run. Earlier min-SNR weighting set high-noise
 # timesteps (where real sampling starts) to 0.2, while the x0 sprint favored x0 directly.
 SNR_GAMMA = 1.0
@@ -253,7 +261,8 @@ TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple(
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.30)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
 ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
-    "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE", "reverse_chain"
+    "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
+    "terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain",
 ).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
@@ -282,6 +291,11 @@ if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain"}:
     raise ValueError(
         "MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be one of same, reverse_chain; "
         f"got '{ROLLOUT_AOA_SAMPLING_MODE}'."
+    )
+if AOA_TARGET_MODE == "delta_x0" and ROLLOUT_AOA_SAMPLING_MODE != "same":
+    raise ValueError(
+        "MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be same in delta_x0 mode: "
+        "the model predicts a deployable AoA increment at each transition."
     )
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
@@ -489,7 +503,8 @@ def build_variant_tag() -> str:
         if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}"
+    aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -763,6 +778,49 @@ def normalize_alpha(alpha_np, mean, scale):
 def denormalize_alpha(alpha_norm, mean, scale):
     centered = 2.0 * np.asarray(alpha_norm, dtype=np.float32).reshape(-1, 1) - 1.0
     return centered * scale.reshape(1, -1) + mean.reshape(1, -1)
+
+
+def compute_alpha_delta_normalization(alpha_curr_np, alpha_next_np):
+    alpha_delta = (
+        np.asarray(alpha_next_np, dtype=np.float32).reshape(-1, 1)
+        - np.asarray(alpha_curr_np, dtype=np.float32).reshape(-1, 1)
+    )
+    mean = alpha_delta.mean(axis=0).astype(np.float32)
+    scale = np.maximum(
+        np.abs(alpha_delta - mean.reshape(1, -1)).max(axis=0), 1e-6
+    ).astype(np.float32)
+    return mean, scale
+
+
+def normalize_alpha_delta(alpha_curr_np, alpha_next_np, mean, scale):
+    alpha_delta = (
+        np.asarray(alpha_next_np, dtype=np.float32).reshape(-1, 1)
+        - np.asarray(alpha_curr_np, dtype=np.float32).reshape(-1, 1)
+    )
+    centered = (alpha_delta - mean.reshape(1, -1)) / scale.reshape(1, -1)
+    return np.clip(0.5 * (centered + 1.0), 0.0, 1.0)
+
+
+def denormalize_alpha_delta(alpha_delta_norm, mean, scale):
+    centered = 2.0 * np.asarray(alpha_delta_norm, dtype=np.float32).reshape(-1, 1) - 1.0
+    return centered * scale.reshape(1, -1) + mean.reshape(1, -1)
+
+
+def normalize_alpha_tensor(alpha_t, mean_t, scale_t):
+    return torch.clamp(0.5 * (((alpha_t - mean_t) / scale_t) + 1.0), 0.0, 1.0)
+
+
+def normalized_alpha_delta_tensor(alpha_curr_t, alpha_next_t, delta_mean_t, delta_scale_t):
+    return torch.clamp(
+        0.5 * ((((alpha_next_t - alpha_curr_t) - delta_mean_t) / delta_scale_t) + 1.0),
+        0.0,
+        1.0,
+    )
+
+
+def predicted_alpha_delta_to_next(pred_norm_t, alpha_curr_t, delta_mean_t, delta_scale_t):
+    delta_raw = (2.0 * torch.clamp(pred_norm_t, 0.0, 1.0) - 1.0) * delta_scale_t + delta_mean_t
+    return alpha_curr_t + delta_raw
 
 
 def compute_delta_normalization(z_curr_np, z_next_np):
@@ -1054,7 +1112,19 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
     )
 
 
-def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device, max_samples: int = 64, every_epoch: bool = True):
+def _val_sampling_diagnostic(
+    bae_model,
+    unet,
+    sampler,
+    val_loader,
+    delta_mean,
+    delta_scale,
+    alpha_mean,
+    alpha_scale,
+    device,
+    max_samples: int = 64,
+    every_epoch: bool = True,
+):
     """Run the actual diffusion sampling chain on a small val batch — mirrors inference, not one-step recon.
 
     Returns a dict of diagnostics. Returns NaNs (skipping work) when every_epoch=False.
@@ -1088,18 +1158,25 @@ def _val_sampling_diagnostic(bae_model, unet, sampler, val_loader, delta_mean, d
             z_curr = z_curr.to(device).float()
             z_next = z_next.to(device).float()
             c = c_input.to(device).float()
+            alpha_curr = alpha_curr.to(device).float()
             bs = z_curr.shape[0]
             take = min(bs, max_samples - n_done)
             if take < bs:
                 z_curr = z_curr[:take]
                 z_next = z_next[:take]
                 c = c[:take]
+                alpha_curr = alpha_curr[:take]
                 x_next_true = x_next_true[:take]
                 bs = take
 
             noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
-            alpha_noise = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
-            delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            if AOA_TARGET_MODE == "delta_x0":
+                alpha_input = normalize_alpha_tensor(alpha_curr, alpha_mean, alpha_scale)
+                terminal_t = torch.full((bs,), sampler.T - 1, device=device, dtype=torch.long)
+                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
+            else:
+                alpha_input = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
+                delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_input, c, z_curr, T=sampler.T)
             z_pred_next = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
             delta_raw = z_pred_next - z_curr
 
@@ -1186,28 +1263,32 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
             true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
             mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
             n_done = 0
-            for z_curr, z_next, _, _, c_input, _, alpha_next in loader:
+            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next in loader:
                 if n_done >= max_samples:
                     break
                 take = min(int(z_curr.shape[0]), max_samples - n_done)
                 z_curr = z_curr[:take].to(device).float()
                 z_next = z_next[:take].to(device).float()
                 c = c_input[:take].to(device).float()
+                alpha_curr = alpha_curr[:take].to(device).float()
                 alpha_next = alpha_next[:take].to(device).float()
                 delta_raw = z_next - z_curr
                 delta_norm = normalize_delta(delta_raw, delta_mean, delta_scale)
                 t = torch.full((take,), t_value, device=device, dtype=torch.long)
-                alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
                 delta_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
                     delta_norm, t, device=device, noise_std=sampler.noise_std_x
                 )
-                alpha_noisy, _ = sampler.schedule_AoA.forward_diffusion_sample(
-                    alpha_next_norm, t, device=device, noise_std=sampler.noise_std_alpha
-                )
-                model_out, _ = unet(delta_noisy, alpha_noisy.view(take, 1), c, z_curr, t)
+                if AOA_TARGET_MODE == "delta_x0":
+                    alpha_model_input = normalize_alpha_tensor(alpha_curr, alpha_mean, alpha_scale)
+                else:
+                    alpha_next_norm = normalize_alpha_tensor(alpha_next, alpha_mean, alpha_scale)
+                    alpha_model_input, _ = sampler.schedule_AoA.forward_diffusion_sample(
+                        alpha_next_norm, t, device=device, noise_std=sampler.noise_std_alpha
+                    )
+                model_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), c, z_curr, t)
                 pred_norm = model_out if PRED_MODE == "x0" else reconstruct_clean_delta(delta_noisy, model_out, t, sampler.schedule_x)
                 shuffled_c = c[torch.randperm(take, device=device)] if take > 1 else c
-                shuffled_out, _ = unet(delta_noisy, alpha_noisy.view(take, 1), shuffled_c, z_curr, t)
+                shuffled_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), shuffled_c, z_curr, t)
                 shuffled_norm = (
                     shuffled_out
                     if PRED_MODE == "x0"
@@ -1288,7 +1369,11 @@ def print_fixed_t_denoising_audit(audit):
         terminal = rows[-1]
         print(
             "  Terminal check: at near-pure noise, usable direction and positive condition uplift "
-            "are required before a full reverse chain can be trusted."
+            + (
+                "are required for the deployable terminal-x0 transition."
+                if AOA_TARGET_MODE == "delta_x0"
+                else "are required before a full reverse chain can be trusted."
+            )
         )
         if terminal["condition_cos_uplift"] < 0.05:
             print(
@@ -1341,6 +1426,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"ROLLOUT_CONDITION_PRESERVE_WEIGHT={ROLLOUT_CONDITION_PRESERVE_WEIGHT}, "
         f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
+        f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
@@ -1356,6 +1442,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean = torch.from_numpy(norm_stats["alpha_mean"]).to(device).view(1, 1)
     alpha_scale = torch.from_numpy(norm_stats["alpha_scale"]).to(device).view(1, 1)
+    alpha_delta_mean = torch.from_numpy(norm_stats["alpha_delta_mean"]).to(device).view(1, 1)
+    alpha_delta_scale = torch.from_numpy(norm_stats["alpha_delta_scale"]).to(device).view(1, 1)
 
     #history
     history = {
@@ -1417,8 +1505,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 x_curr_true = x_curr_true.to(device).float()
                 x_next_true = x_next_true.to(device).float()
                 c = c_input.to(device).float()
+                alpha_curr = alpha_curr.to(device).float()
                 alpha_next = alpha_next.to(device).float()
-                alpha_next_norm = torch.clamp(0.5 * (((alpha_next - alpha_mean) / alpha_scale) + 1.0), 0.0, 1.0)
+                alpha_curr_norm = normalize_alpha_tensor(alpha_curr, alpha_mean, alpha_scale)
+                alpha_next_norm = normalize_alpha_tensor(alpha_next, alpha_mean, alpha_scale)
+                alpha_delta_norm = normalized_alpha_delta_tensor(
+                    alpha_curr, alpha_next, alpha_delta_mean, alpha_delta_scale
+                )
 
                 bs = z_curr.shape[0]
 
@@ -1455,33 +1548,44 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     noise_std=sampler.noise_std_x,
                 )
 
-                #forward diffusion of alpha
-                alpha_noisy, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(
-                    alpha_next_norm,
-                    t,
-                    device=device,
-                    noise_std=sampler.noise_std_alpha,
-                )
+                if AOA_TARGET_MODE == "delta_x0":
+                    # alpha_curr is available at deployment; predict the increment directly.
+                    alpha_model_input = alpha_curr_norm
+                    alpha_target = alpha_delta_norm
+                    alpha_noise = None
+                else:
+                    alpha_model_input, alpha_noise = sampler.schedule_AoA.forward_diffusion_sample(
+                        alpha_next_norm,
+                        t,
+                        device=device,
+                        noise_std=sampler.noise_std_alpha,
+                    )
+                    alpha_target = None
                 if bool(pure_terminal_mask.any()):
-                    # Match the actual inference start exactly. The AoA prior is
-                    # supplied to the UNet as context, but its epsilon loss is
-                    # undefined for these deliberately non-forward-diffused rows.
                     delta_noisy[pure_terminal_mask] = sampler.noise_std_x * torch.randn_like(
                         delta_noisy[pure_terminal_mask]
                     )
-                    alpha_noisy[pure_terminal_mask] = sampler.noise_std_alpha * torch.randn_like(
-                        alpha_noisy[pure_terminal_mask]
-                    )
+                    if AOA_TARGET_MODE == "absolute_eps":
+                        # The legacy AoA reverse chain starts from an independent prior.
+                        alpha_model_input[pure_terminal_mask] = sampler.noise_std_alpha * torch.randn_like(
+                            alpha_model_input[pure_terminal_mask]
+                        )
 
                 #predict: x0-mode outputs clean delta directly; eps-mode outputs noise
-                model_out, alpha_noise_pred = unet(delta_noisy, alpha_noisy.view(bs, 1), c, z_curr, t)
+                model_out, alpha_model_out = unet(delta_noisy, alpha_model_input.view(bs, 1), c, z_curr, t)
 
                 #compute losses
-                valid_alpha_mask = ~pure_terminal_mask
-                if bool(valid_alpha_mask.any()):
-                    loss_alpha = base_loss(alpha_noise_pred[valid_alpha_mask], alpha_noise.view(bs, 1)[valid_alpha_mask])
+                if AOA_TARGET_MODE == "delta_x0":
+                    loss_alpha = F.mse_loss(alpha_model_out, alpha_target)
                 else:
-                    loss_alpha = alpha_noise_pred.new_tensor(0.0)
+                    valid_alpha_mask = ~pure_terminal_mask
+                    if bool(valid_alpha_mask.any()):
+                        loss_alpha = base_loss(
+                            alpha_model_out[valid_alpha_mask],
+                            alpha_noise.view(bs, 1)[valid_alpha_mask],
+                        )
+                    else:
+                        loss_alpha = alpha_model_out.new_tensor(0.0)
                 if PRED_MODE == "x0":
                     delta_pred = model_out
                     # min-SNR-γ weighted MSE (Hang et al. 2023): clamp SNR(t) to γ so
@@ -1516,15 +1620,17 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         (n_rollout,), sampler.T - 1, device=device, dtype=torch.long
                     )
                     terminal_delta_noise = sampler.noise_std_x * torch.randn_like(delta[rollout_idx])
-                    terminal_alpha_noise = sampler.noise_std_alpha * torch.randn(
-                        (n_rollout, 1), device=device
+                    terminal_alpha_input = (
+                        alpha_curr_norm[rollout_idx]
+                        if AOA_TARGET_MODE == "delta_x0"
+                        else sampler.noise_std_alpha * torch.randn((n_rollout, 1), device=device)
                     )
                     rollout_c = c[rollout_idx]
                     rollout_z_curr = z_curr[rollout_idx]
                     with torch.no_grad():
                         rollout_seed, _ = unet(
                             terminal_delta_noise,
-                            terminal_alpha_noise,
+                            terminal_alpha_input,
                             rollout_c,
                             rollout_z_curr,
                             terminal_t,
@@ -1547,7 +1653,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                             rollout_c_shuf = torch.roll(rollout_c, shifts=1, dims=0)
                             rollout_seed_shuf, _ = unet(
                                 terminal_delta_noise,
-                                terminal_alpha_noise,
+                                terminal_alpha_input,
                                 rollout_c_shuf,
                                 rollout_z_curr,
                                 terminal_t,
@@ -1568,7 +1674,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                             )
                     rollout_pred, _ = unet(
                         rollout_noisy,
-                        terminal_alpha_noise,
+                        terminal_alpha_input,
                         rollout_c,
                         rollout_z_curr,
                         rollout_t,
@@ -1578,7 +1684,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0 and n_rollout > 1:
                         rollout_pred_shuf, _ = unet(
                             rollout_noisy_shuf,
-                            terminal_alpha_noise,
+                            terminal_alpha_input,
                             rollout_c_shuf,
                             rollout_z_curr,
                             rollout_t,
@@ -1693,7 +1799,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             history[key].append(float(value))
 
         smpl = _val_sampling_diagnostic(
-            bae_model, unet, sampler, val_loader, delta_mean, delta_scale, device,
+            bae_model, unet, sampler, val_loader, delta_mean, delta_scale, alpha_mean, alpha_scale, device,
             max_samples=DDM_DIAG_SAMPLE_BATCH,
             every_epoch=epoch % DDM_DIAG_SAMPLE_EVERY == 0 or epoch == 1 or epoch == DDM_TRAIN_EPOCHS,
         )
@@ -1766,6 +1872,11 @@ def rollout_cases(
         raise ValueError(f"geometry_delta_gain must be positive and finite, got {geometry_delta_gain}.")
     if ddim_steps < 1:
         raise ValueError(f"ddim_steps must be positive, got {ddim_steps}.")
+    if AOA_TARGET_MODE == "delta_x0" and geometry_sampling_mode != "terminal_x0":
+        raise ValueError(
+            "delta_x0 AoA rollouts require terminal_x0 geometry sampling; "
+            "reverse/DDIM AoA recurrence is defined only for legacy absolute_eps."
+        )
     rng = torch.Generator(device=device)
     rng.manual_seed(int(seed))
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
@@ -1777,8 +1888,15 @@ def rollout_cases(
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean = norm_stats["alpha_mean"]
     alpha_scale = norm_stats["alpha_scale"]
+    alpha_mean_t = torch.from_numpy(np.asarray(alpha_mean, dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(np.asarray(alpha_scale, dtype=np.float32)).to(device).view(1, 1)
+    alpha_delta_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_delta_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_scale"], dtype=np.float32)).to(device).view(1, 1)
 
     z = torch.from_numpy(z_curr).to(device).float()
+    alpha_state = torch.from_numpy(
+        np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
+    ).to(device).float()
     alpha_pred_all = torch.full((len(z_curr), 1), float("nan"), device=device)
     n_steps_per_case = np.asarray([min(MAX_INFERENCE_STEPS, max(1, len(c_path) - 1)) for c_path in condition_paths],dtype=np.int64,)
     max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
@@ -1815,27 +1933,33 @@ def rollout_cases(
             )
             c = torch.from_numpy(c_batch).to(device).float()
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
-            alpha_noise = sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
+            alpha_active = alpha_state.index_select(0, active_tensor_idx)
+            alpha_input = (
+                normalize_alpha_tensor(alpha_active, alpha_mean_t, alpha_scale_t)
+                if AOA_TARGET_MODE == "delta_x0"
+                else sampler.noise_std_alpha * torch.randn((len(active_idx), 1), generator=rng, device=device)
+            )
             if geometry_sampling_mode == "reverse_chain":
                 delta_norm, geometry_alpha_pred = _sample_reverse(
-                    unet, sampler, noise_delta, alpha_noise, c, z_active, T=sampler.T
+                    unet, sampler, noise_delta, alpha_input, c, z_active, T=sampler.T
                 )
             elif geometry_sampling_mode == "ddim_x0":
                 delta_norm, geometry_alpha_pred = _sample_ddim_x0(
                     unet,
                     sampler,
                     noise_delta,
-                    alpha_noise,
+                    alpha_input,
                     c,
                     z_active,
                     num_steps=int(ddim_steps),
                 )
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_active, terminal_t)
-                geometry_alpha_pred = torch.full_like(alpha_noise, float("nan"))
+                delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t)
+                if AOA_TARGET_MODE != "delta_x0":
+                    geometry_alpha_pred = torch.full_like(alpha_input, float("nan"))
             if aoa_sampling_mode == "reverse_chain" and geometry_sampling_mode != "reverse_chain":
-                alpha_pred = torch.full_like(alpha_noise, float("nan"))
+                alpha_pred = torch.full_like(alpha_input, float("nan"))
                 final_local_idx = np.nonzero(n_steps_per_case[active_idx] == step_idx + 1)[0]
                 if len(final_local_idx):
                     final_local_tensor_idx = torch.as_tensor(final_local_idx, dtype=torch.long, device=device)
@@ -1843,7 +1967,7 @@ def rollout_cases(
                         unet,
                         sampler,
                         noise_delta.index_select(0, final_local_tensor_idx),
-                        alpha_noise.index_select(0, final_local_tensor_idx),
+                        alpha_input.index_select(0, final_local_tensor_idx),
                         c.index_select(0, final_local_tensor_idx),
                         z_active.index_select(0, final_local_tensor_idx),
                         T=sampler.T,
@@ -1854,10 +1978,20 @@ def rollout_cases(
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_next_active = z_active + float(geometry_delta_gain) * (z_next_base - z_active)
             z[active_tensor_idx] = z_next_active
-            alpha_pred_all[active_tensor_idx] = alpha_pred
+            if AOA_TARGET_MODE == "delta_x0":
+                alpha_next_active = predicted_alpha_delta_to_next(
+                    alpha_pred, alpha_active, alpha_delta_mean_t, alpha_delta_scale_t
+                )
+                alpha_state[active_tensor_idx] = alpha_next_active
+                alpha_pred_all[active_tensor_idx] = alpha_next_active
+            else:
+                alpha_pred_all[active_tensor_idx] = alpha_pred
 
     gen_latents = z.detach().cpu().numpy().astype(np.float32)
-    gen_alpha = denormalize_alpha(alpha_pred_all.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
+    if AOA_TARGET_MODE == "delta_x0":
+        gen_alpha = alpha_pred_all.detach().cpu().numpy().astype(np.float32)
+    else:
+        gen_alpha = denormalize_alpha(alpha_pred_all.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)
     gen_xy = decode_latents(bae_model, gen_latents, device=device)
     return gen_xy, gen_latents, gen_alpha
 
@@ -2066,24 +2200,36 @@ def evaluate_rollout_sampler_sweep(
     precomputed_rows_by_sampler: dict | None = None,
 ):
     """Compare candidate geometry samplers over a fully generated multi-step rollout."""
-    sampler_specs = (
-        ("terminal_x0_g1.00", "terminal_x0", 1.0, None, "same"),
-        ("terminal_x0_g1.00_revAoA", "terminal_x0", 1.0, None, "reverse_chain"),
-        (
-            f"terminal_x0_g{ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN:.2f}",
-            "terminal_x0",
-            float(ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN),
-            None,
-            "same",
-        ),
-        (
-            f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}",
-            "ddim_x0",
-            1.0,
-            int(ROLLOUT_DDIM_CANDIDATE_STEPS),
-            "same",
-        ),
-    )
+    if AOA_TARGET_MODE == "delta_x0":
+        sampler_specs = (
+            ("terminal_x0_deltaAoA_g1.00", "terminal_x0", 1.0, None, "same"),
+            (
+                f"terminal_x0_deltaAoA_g{ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN:.2f}",
+                "terminal_x0",
+                float(ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN),
+                None,
+                "same",
+            ),
+        )
+    else:
+        sampler_specs = (
+            ("terminal_x0_g1.00", "terminal_x0", 1.0, None, "same"),
+            ("terminal_x0_g1.00_revAoA", "terminal_x0", 1.0, None, "reverse_chain"),
+            (
+                f"terminal_x0_g{ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN:.2f}",
+                "terminal_x0",
+                float(ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN),
+                None,
+                "same",
+            ),
+            (
+                f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}",
+                "ddim_x0",
+                1.0,
+                int(ROLLOUT_DDIM_CANDIDATE_STEPS),
+                "same",
+            ),
+        )
     precomputed_rows_by_sampler = precomputed_rows_by_sampler or {}
     rows_by_sampler = {}
     for label, sampling_mode, delta_gain, ddim_steps, aoa_sampling_mode in sampler_specs:
@@ -2106,6 +2252,10 @@ def evaluate_rollout_sampler_sweep(
         )
     return {
         "definition": (
+            "Deployable generated-trajectory comparison. terminal_x0_deltaAoA modes apply one "
+            "terminal geometry prediction and one additive predicted delta_alpha per transition."
+            if AOA_TARGET_MODE == "delta_x0"
+            else
             "Deployable generated-trajectory geometry comparison. terminal_x0 modes apply one "
             "terminal x0 geometry prediction per rollout transition; ddim_x0 uses a short DDIM "
             "geometry chain. The terminal_x0_revAoA row preserves terminal geometry while "
@@ -2128,7 +2278,10 @@ def print_rollout_sampler_sweep(audit) -> None:
             f"{stats.get('max_thickness_generated', float('nan')):>9.4f}  "
             f"{stats.get('max_camber_abs_generated', float('nan')):>10.4f}  {aoa_label:>7}"
         )
-    print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
+    if AOA_TARGET_MODE == "delta_x0":
+        print("  AoA_MAE now measures accumulated predicted delta_alpha across the generated trajectory.")
+    else:
+        print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
     print("=== end generated multi-step rollout sampler sweep ===\n")
 
 
@@ -2140,7 +2293,7 @@ def evaluate_pair_indices(
     norm_stats,
     device: str,
     pair_indices,
-    sampling_mode: str = "reverse_chain",
+    sampling_mode: str | None = None,
     ddim_steps: int | None = None,
     ddim_alpha_mode: str = "propagate",
     ddim_start_t: int | None = None,
@@ -2151,11 +2304,21 @@ def evaluate_pair_indices(
         return [], {}
     if not np.isfinite(delta_gain) or delta_gain <= 0.0:
         raise ValueError(f"delta_gain must be positive and finite, got {delta_gain}.")
+    sampling_mode = sampling_mode or ("terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain")
+    if AOA_TARGET_MODE == "delta_x0" and sampling_mode == "reverse_chain":
+        raise ValueError(
+            "A reverse-chain AoA evaluation is not defined in delta_x0 mode; "
+            "use terminal_x0 or a geometry-only DDIM diagnostic."
+        )
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean = norm_stats["alpha_mean"]
     alpha_scale = norm_stats["alpha_scale"]
+    alpha_mean_t = torch.from_numpy(np.asarray(alpha_mean, dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(np.asarray(alpha_scale, dtype=np.float32)).to(device).view(1, 1)
+    alpha_delta_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_delta_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_scale"], dtype=np.float32)).to(device).view(1, 1)
 
     curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
     next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_indices], dtype=np.float32)
@@ -2177,17 +2340,26 @@ def evaluate_pair_indices(
         z_curr = torch.from_numpy(z_curr_np).to(device).float()
         c = torch.from_numpy(c_np).to(device).float()
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
-        alpha_noise = sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
+        alpha_curr = torch.from_numpy(
+            np.asarray(trajectory["pair_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
+        ).to(device).float()
+        alpha_input = (
+            normalize_alpha_tensor(alpha_curr, alpha_mean_t, alpha_scale_t)
+            if AOA_TARGET_MODE == "delta_x0"
+            else sampler.noise_std_alpha * torch.randn((len(pair_indices), 1), device=device)
+        )
         if sampling_mode == "reverse_chain":
-            delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_noise, c, z_curr, T=sampler.T)
+            delta_norm, alpha_pred_norm = _sample_reverse(unet, sampler, noise_delta, alpha_input, c, z_curr, T=sampler.T)
         elif sampling_mode == "terminal_x0":
             if PRED_MODE != "x0":
                 raise ValueError("terminal_x0 sampling is only defined for PRED_MODE='x0'.")
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
-            delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
-            # AoA remains epsilon-parameterized and requires a reverse chain;
-            # this diagnostic intentionally evaluates the one-shot geometry only.
-            alpha_pred_norm = torch.full_like(alpha_noise, float("nan"))
+            delta_norm, alpha_model_out = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
+            alpha_pred_norm = (
+                alpha_model_out
+                if AOA_TARGET_MODE == "delta_x0"
+                else torch.full_like(alpha_input, float("nan"))
+            )
         elif sampling_mode == "ddim_x0":
             if ddim_steps is None:
                 raise ValueError("ddim_steps is required for sampling_mode='ddim_x0'.")
@@ -2195,7 +2367,7 @@ def evaluate_pair_indices(
                 unet,
                 sampler,
                 noise_delta,
-                alpha_noise,
+                alpha_input,
                 c,
                 z_curr,
                 num_steps=int(ddim_steps),
@@ -2207,7 +2379,7 @@ def evaluate_pair_indices(
             if ddim_steps is None or ddim_start_t is None:
                 raise ValueError("ddim_steps and ddim_start_t are required for sampling_mode='bootstrap_ddim_x0'.")
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
-            seed_delta_norm, _ = unet.infer(noise_delta, alpha_noise, c, z_curr, terminal_t)
+            seed_delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
             start_t = torch.full((len(pair_indices),), int(ddim_start_t), device=device, dtype=torch.long)
             bootstrap_delta_t, _ = sampler.schedule_x.forward_diffusion_sample(
                 seed_delta_norm,
@@ -2219,7 +2391,7 @@ def evaluate_pair_indices(
                 unet,
                 sampler,
                 bootstrap_delta_t,
-                alpha_noise,
+                alpha_input,
                 c,
                 z_curr,
                 num_steps=int(ddim_steps),
@@ -2253,7 +2425,7 @@ def evaluate_pair_indices(
                 unet,
                 sampler,
                 teacher_delta_t,
-                teacher_alpha_t,
+                alpha_input if AOA_TARGET_MODE == "delta_x0" else teacher_alpha_t,
                 c,
                 z_curr,
                 num_steps=int(ddim_steps),
@@ -2285,7 +2457,16 @@ def evaluate_pair_indices(
     z_curr_np = np.asarray(z_curr_np[common_idx], dtype=np.float32)
     z_next_np = np.asarray(z_next_np[common_idx], dtype=np.float32)
     gen_latents = np.asarray(gen_latents[common_idx], dtype=np.float32)
-    alpha_pred = np.asarray(denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)[common_idx], dtype=np.float32)
+    if AOA_TARGET_MODE == "delta_x0":
+        alpha_pred_raw = predicted_alpha_delta_to_next(
+            alpha_pred_norm, alpha_curr, alpha_delta_mean_t, alpha_delta_scale_t
+        ).detach().cpu().numpy().astype(np.float32)
+        alpha_pred = np.asarray(alpha_pred_raw[common_idx], dtype=np.float32)
+    else:
+        alpha_pred = np.asarray(
+            denormalize_alpha(alpha_pred_norm.detach().cpu().numpy().astype(np.float32), alpha_mean, alpha_scale)[common_idx],
+            dtype=np.float32,
+        )
     alpha_true = np.asarray(trajectory["pair_next_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)[common_idx]
     pair_indices = np.asarray(pair_indices[common_idx], dtype=np.int64)
 
@@ -3321,19 +3502,22 @@ def run_condition_importance_test(
     device,
     n_samples: int = 64,
     seed: int = 42,
-    sampling_mode: str = "reverse_chain",
+    sampling_mode: str | None = None,
     ddim_steps: int | None = None,
 ):
     """Compare cosine similarity under true vs fully shuffled conditions for one sampler."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
     if n_pairs == 0:
         return {"available": False}
+    sampling_mode = sampling_mode or ("terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain")
     rng = np.random.default_rng(seed)
     take = min(n_samples, n_pairs)
     pair_indices = rng.choice(n_pairs, size=take, replace=False).astype(np.int64)
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
     max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
 
     curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
@@ -3358,17 +3542,24 @@ def run_condition_importance_test(
     c_true = torch.from_numpy(c_true_np).to(device).float()
     c_shuf = torch.from_numpy(c_shuf_np).to(device).float()
     true_delta_raw = z_next - z_curr
+    alpha_curr = torch.from_numpy(
+        np.asarray(trajectory["pair_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
+    ).to(device).float()
 
     def _sample_and_cosine(c_tensor):
         torch.manual_seed(seed)
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
-        alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
+        alpha_input = (
+            normalize_alpha_tensor(alpha_curr, alpha_mean_t, alpha_scale_t)
+            if AOA_TARGET_MODE == "delta_x0"
+            else sampler.noise_std_alpha * torch.randn((take, 1), device=device)
+        )
         with torch.no_grad():
             pred_norm, _ = _sample_condition_probe(
                 unet,
                 sampler,
                 noise,
-                alpha_noise,
+                alpha_input,
                 c_tensor,
                 z_curr,
                 sampling_mode=sampling_mode,
@@ -3406,19 +3597,22 @@ def run_per_condition_importance_test(
     device,
     n_samples: int = 32,
     seed: int = 42,
-    sampling_mode: str = "reverse_chain",
+    sampling_mode: str | None = None,
     ddim_steps: int | None = None,
 ):
     """Shuffle one normalized condition channel at a time and measure cosine drop."""
     n_pairs = int(trajectory.get("num_pairs", len(trajectory["pair_curr_airfoils_np"])))
     if n_pairs == 0:
         return {"available": False}
+    sampling_mode = sampling_mode or ("terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "reverse_chain")
     rng = np.random.default_rng(seed)
     take = min(n_samples, n_pairs)
     pair_indices = rng.choice(n_pairs, size=take, replace=False).astype(np.int64)
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
     max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
 
     curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_indices], dtype=np.float32)
@@ -3439,18 +3633,25 @@ def run_per_condition_importance_test(
     z_curr = torch.from_numpy(z_curr_np).to(device).float()
     z_next = torch.from_numpy(z_next_np).to(device).float()
     true_delta_raw = z_next - z_curr
+    alpha_curr = torch.from_numpy(
+        np.asarray(trajectory["pair_alpha_np"][pair_indices], dtype=np.float32).reshape(-1, 1)
+    ).to(device).float()
 
     def _sample_and_cosine(c_np):
         torch.manual_seed(seed)
         c_tensor = torch.from_numpy(np.asarray(c_np, dtype=np.float32)).to(device).float()
         noise = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
-        alpha_noise = sampler.noise_std_alpha * torch.randn((take, 1), device=device)
+        alpha_input = (
+            normalize_alpha_tensor(alpha_curr, alpha_mean_t, alpha_scale_t)
+            if AOA_TARGET_MODE == "delta_x0"
+            else sampler.noise_std_alpha * torch.randn((take, 1), device=device)
+        )
         with torch.no_grad():
             pred_norm, _ = _sample_condition_probe(
                 unet,
                 sampler,
                 noise,
-                alpha_noise,
+                alpha_input,
                 c_tensor,
                 z_curr,
                 sampling_mode=sampling_mode,
@@ -3518,6 +3719,38 @@ def evaluate_deployable_sampler_condition_importance(
     """Map condition use from the one-shot control through short DDIM budgets."""
     if PRED_MODE != "x0":
         return {"available": False, "reason": "Sampler condition audit requires PRED_MODE='x0'."}
+    if AOA_TARGET_MODE == "delta_x0":
+        terminal_shuffle = run_condition_importance_test(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=trajectory,
+            norm_stats=norm_stats,
+            device=device,
+            n_samples=n_samples,
+            seed=seed,
+            sampling_mode="terminal_x0",
+        )
+        terminal_per_condition = run_per_condition_importance_test(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=trajectory,
+            norm_stats=norm_stats,
+            device=device,
+            n_samples=per_condition_samples,
+            seed=seed,
+            sampling_mode="terminal_x0",
+        )
+        return {
+            "available": True,
+            "definition": (
+                "Deployable condition audit for the terminal x0 plus additive delta_alpha sampler."
+            ),
+            "ddim_step_budgets": [],
+            "full_condition_shuffle_by_sampler": {"terminal_x0_deltaAoA": terminal_shuffle},
+            "ddim_5_per_condition": terminal_per_condition,
+        }
     ddim_step_budgets = tuple(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5)))
     sampler_specs = [("terminal_x0", "terminal_x0", None)]
     sampler_specs.extend((f"ddim_{steps}", "ddim_x0", steps) for steps in ddim_step_budgets)
@@ -3569,17 +3802,21 @@ def print_deployable_sampler_condition_importance(audit) -> None:
     for label, row in audit.get("full_condition_shuffle_by_sampler", {}).items():
         if not row.get("available"):
             continue
-        calls = 1 if label == "terminal_x0" else int(row.get("ddim_steps", 5))
+        calls = 1 if label.startswith("terminal_x0") else int(row.get("ddim_steps", 5))
         print(
             f"  {label:<16} {calls:>5}  {row['n_samples']:>5}  {row['cos_true_mean']:>8.3f}  "
             f"{row['cos_shuf_mean']:>8.3f}  {row['cos_uplift_true_minus_shuf']:>+7.3f}"
         )
     detail = audit.get("ddim_5_per_condition", {})
     if detail.get("available"):
-        print(f"  DDIM-5 per-condition drops (n={detail['n_samples']}):")
+        detail_label = "terminal-x0 delta-AoA" if AOA_TARGET_MODE == "delta_x0" else "DDIM-5"
+        print(f"  {detail_label} per-condition drops (n={detail['n_samples']}):")
         for row in detail.get("by_condition", []):
             print(f"    {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}")
-    print("  Gate: retain DDIM-5 only if its magnitude benefit outweighs the one-shot direction/condition loss.")
+    if AOA_TARGET_MODE == "delta_x0":
+        print("  Gate: require useful condition uplift and a finite low accumulated AoA error.")
+    else:
+        print("  Gate: retain DDIM-5 only if its magnitude benefit outweighs the one-shot direction/condition loss.")
     print("=== end deployable sampler condition importance ===\n")
 
 
@@ -3928,7 +4165,10 @@ def _sample_ddim_x0(
     with torch.no_grad():
         for step_idx, time_value in enumerate(times):
             t = torch.full((bs,), int(time_value), device=device, dtype=torch.long)
-            if alpha_mode == "zero_after_start":
+            if AOA_TARGET_MODE == "delta_x0":
+                # In delta mode AoA is observed current-state context, not a diffused chain state.
+                alpha_input = terminal_alpha
+            elif alpha_mode == "zero_after_start":
                 alpha_input = terminal_alpha if step_idx == 0 else torch.zeros_like(alpha)
             elif alpha_mode == "freeze_terminal":
                 alpha_input = terminal_alpha
@@ -3944,7 +4184,9 @@ def _sample_ddim_x0(
             eps_x = (x - torch.sqrt(abar_t) * x0_pred) / torch.sqrt(torch.clamp(1.0 - abar_t, min=1e-12))
             x = torch.sqrt(abar_next) * x0_pred + torch.sqrt(torch.clamp(1.0 - abar_next, min=0.0)) * eps_x
 
-            if alpha_mode == "propagate":
+            if AOA_TARGET_MODE == "delta_x0":
+                alpha = terminal_alpha
+            elif alpha_mode == "propagate":
                 abar_alpha_t = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, t, alpha.shape)
                 abar_alpha_next = get_index_from_list(sampler.schedule_AoA.alphas_cumprod, next_t, alpha.shape)
                 alpha0_pred = (
@@ -4596,6 +4838,9 @@ def main(prepared):
     #delta normalization
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
+    alpha_delta_mean, alpha_delta_scale = compute_alpha_delta_normalization(
+        train_split["alpha_curr"], train_split["alpha_next"]
+    )
     norm_stats = {
         "condition_mean": condition_mean,
         "condition_std": condition_std,
@@ -4603,6 +4848,8 @@ def main(prepared):
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
         "alpha_scale": alpha_scale,
+        "alpha_delta_mean": alpha_delta_mean,
+        "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
     }
     save_json(
@@ -4618,7 +4865,13 @@ def main(prepared):
             "oracle_only_condition_names": sorted(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES)),
             "area_margin_definition": "(polygon_area(current_airfoil) - area_min) / abs(area_min); recomputed from generated geometry in rollout",
             "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
+            "aoa_target_mode": AOA_TARGET_MODE,
             "pure_terminal_definition": (
+                "Training-only fraction whose t=T-1 delta input is replaced by the same "
+                "Gaussian prior used at inference. In delta_x0 AoA mode, alpha_curr remains "
+                "an observed rollout state and delta_alpha remains supervised on these rows."
+                if AOA_TARGET_MODE == "delta_x0"
+                else
                 "Training-only fraction whose t=T-1 delta and AoA inputs are replaced by the "
                 "same independent Gaussian priors used at inference; alpha loss is excluded "
                 "on those deliberately non-forward-diffused samples."
@@ -4649,6 +4902,8 @@ def main(prepared):
             "delta_scale_mean": float(delta_scale.mean()),
             "alpha_mean": alpha_mean.tolist(),
             "alpha_scale": alpha_scale.tolist(),
+            "alpha_delta_mean": alpha_delta_mean.tolist(),
+            "alpha_delta_scale": alpha_delta_scale.tolist(),
             "max_slice": max_slice,
         },
         output_dir / "metrics" / "bezier_model_b_normalization.json",
@@ -4715,7 +4970,8 @@ def main(prepared):
             f"mode={ROLLOUT_GEOMETRY_SAMPLING_MODE}, "
             f"delta_gain={ROLLOUT_GEOMETRY_DELTA_GAIN:.2f}, "
             f"ddim_steps={ROLLOUT_GEOMETRY_DDIM_STEPS}, "
-            f"aoa_mode={ROLLOUT_AOA_SAMPLING_MODE}"
+            f"aoa_mode={ROLLOUT_AOA_SAMPLING_MODE}, "
+            f"aoa_target={AOA_TARGET_MODE}"
         )
         test_metrics = evaluate_generation(
             bae_model,
@@ -4743,11 +4999,14 @@ def main(prepared):
     if active_conditions_are_deployable() and PRED_MODE == "x0":
         precomputed_rows_by_sampler = {}
         if ROLLOUT_GEOMETRY_SAMPLING_MODE == "terminal_x0" and np.isclose(ROLLOUT_GEOMETRY_DELTA_GAIN, 1.0):
-            selected_label = (
-                "terminal_x0_g1.00_revAoA"
-                if ROLLOUT_AOA_SAMPLING_MODE == "reverse_chain"
-                else "terminal_x0_g1.00"
-            )
+            if AOA_TARGET_MODE == "delta_x0":
+                selected_label = "terminal_x0_deltaAoA_g1.00"
+            else:
+                selected_label = (
+                    "terminal_x0_g1.00_revAoA"
+                    if ROLLOUT_AOA_SAMPLING_MODE == "reverse_chain"
+                    else "terminal_x0_g1.00"
+                )
             precomputed_rows_by_sampler[selected_label] = test_metrics
         rollout_sampler_sweep = evaluate_rollout_sampler_sweep(
             bae_model=bae_model,
@@ -5027,7 +5286,7 @@ def main(prepared):
     # latent denoising diagnostic for backward-compatible output paths.
     chain_plot_path = None
     chain_plot_inference_path = None
-    if selected_chain_specs:
+    if selected_chain_specs and AOA_TARGET_MODE == "absolute_eps":
         first_spec = selected_chain_specs[0]
         chain_step_indices = tuple(first_spec["step_indices"])[:3]
         set_seed(SEED)
@@ -5075,6 +5334,19 @@ def main(prepared):
             },
             plot_dir / "chainplot_status.json",
         )
+    elif selected_chain_specs:
+        save_json(
+            {
+                "status": "unavailable",
+                "run_variant_tag": RUN_VARIANT_TAG,
+                "message": (
+                    "Reverse diffusion chainplots are disabled for delta_x0 AoA mode; "
+                    "generated trajectory and terminal-x0 metrics are the valid deployment path."
+                ),
+            },
+            plot_dir / "chainplot_status.json",
+        )
+        print("Chain plots skipped: delta_x0 AoA uses additive terminal-x0 rollout transitions.")
     else:
         save_json(
             {
@@ -5122,8 +5394,11 @@ def main(prepared):
                 "rollout_consistency_weight is positive, an additional off-policy refinement "
                 "loss trains on lightly noised terminal model samples. If "
                 "rollout_condition_preserve_weight is positive, a relative response-distillation "
-                "loss preserves terminal condition sensitivity during refinement."
+                "loss preserves terminal condition sensitivity during refinement. In delta_x0 "
+                "AoA mode, the AoA head predicts normalized alpha_next - alpha_curr from the "
+                "observed alpha_curr state and rollout accumulates that increment additively."
             ),
+            "aoa_target_mode": AOA_TARGET_MODE,
             "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
             "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
             "raw_closer_loss_weight": RAW_CLOSER_LOSS_WEIGHT,
@@ -5185,6 +5460,9 @@ def main(prepared):
             "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
             "chain_plot_definition": (
+                "Reverse-chain plots are intentionally unavailable for delta_x0 AoA mode."
+                if AOA_TARGET_MODE == "delta_x0"
+                else
                 "chain_plot_inference is the primary random-prior inference plot. "
                 "chain_plot_training is a backward-compatible filename for an AE-latent debug plot "
                 "whose reverse process starts from q(true_delta_z, T-1), not deployable inference."

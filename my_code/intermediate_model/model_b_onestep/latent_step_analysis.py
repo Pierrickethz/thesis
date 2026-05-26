@@ -115,11 +115,16 @@ def build_norm_stats(bae_model, prepared, device: str):
     train_split = model.build_latent_split(bae_model, train_traj_local, device, filter_small_steps=True)
     delta_mean, delta_scale = model.compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = model.compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
+    alpha_delta_mean, alpha_delta_scale = model.compute_alpha_delta_normalization(
+        train_split["alpha_curr"], train_split["alpha_next"]
+    )
     return {
         "delta_mean": delta_mean,
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
         "alpha_scale": alpha_scale,
+        "alpha_delta_mean": alpha_delta_mean,
+        "alpha_delta_scale": alpha_delta_scale,
     }
 
 

@@ -992,6 +992,9 @@ def build_real_debug_prepared(device):
     train_split["c_input"] = c_input
     delta_mean, delta_scale = M.compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = M.compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
+    alpha_delta_mean, alpha_delta_scale = M.compute_alpha_delta_normalization(
+        train_split["alpha_curr"], train_split["alpha_next"]
+    )
     norm_stats = {
         "condition_mean": condition_mean,
         "condition_std": condition_std,
@@ -999,6 +1002,8 @@ def build_real_debug_prepared(device):
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
         "alpha_scale": alpha_scale,
+        "alpha_delta_mean": alpha_delta_mean,
+        "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
     }
 
@@ -1092,9 +1097,23 @@ def run_all_checks(prepared=None, unet=None) -> dict:
         sampler, device, n_samples=N2)
     results["conditioning"]= check_conditioning(
         z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
-    results["round_trip"]  = check_round_trip(
-        z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
-    results["ddpm"]        = check_ddpm_formula_and_bn(sampler, unet, device)
+    if M.AOA_TARGET_MODE == "delta_x0":
+        _hdr("5 · Forward → Reverse Round-Trip")
+        _info("SKIP  delta_x0 predicts additive AoA transitions; the legacy joint reverse-chain check is not applicable.")
+        results["round_trip"] = {
+            "skipped": True,
+            "reason": "Legacy joint reverse-chain check is not defined for delta_x0 AoA."
+        }
+        _hdr("6 · DDPM Formula Verification + Norm/Conditioning Probe")
+        _info("SKIP  The AoA branch is no longer epsilon-parameterized in delta_x0 mode.")
+        results["ddpm"] = {
+            "skipped": True,
+            "reason": "Legacy AoA epsilon/DDPM formula probe is not defined for delta_x0 AoA."
+        }
+    else:
+        results["round_trip"] = check_round_trip(
+            z_curr, z_next, c, delta_mean, delta_scale, sampler, unet, device)
+        results["ddpm"] = check_ddpm_formula_and_bn(sampler, unet, device)
     if unet is not None and prepared is not None and "test" in prepared and "norm_stats" in prepared:
         test_split = prepared["test"]
         test_loader = M.make_loader(
