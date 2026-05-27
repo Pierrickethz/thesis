@@ -2216,7 +2216,7 @@ def evaluate_generation(
         },
     }
     if plot_dir is not None:
-        plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir)
+        plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir, case_nums=case_nums_valid)
     return metrics
 
 

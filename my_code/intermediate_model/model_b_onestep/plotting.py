@@ -857,12 +857,11 @@ def plot_step_chain_direct_jump(
 # Rollout: True vs Generated
 # ---------------------------------------------------------------------------
 
-def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None):
+def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None, case_nums=None):
     import model as M  # lazy: sys.modules-Cache nach erstem Import
     M.ensure_dir(plot_dir)
     if selected_indices is None:
-        # 6 gleichmäßig verteilte Indices über den ganzen Test-Set:
-        # deckt frühe / mittlere / späte Trajektorie ab statt fixer Werte.
+        # 6 gleichmäßig verteilte Cases — deckt frühe/mittlere/späte Trajektorie ab.
         n_avail = len(target_xy)
         n_select = min(6, n_avail)
         step = max(1, n_avail // n_select)
@@ -874,33 +873,33 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
     if len(selected_indices) == 1:
         ax = np.asarray([ax])
     for row, idx in enumerate(selected_indices):
+        case_label = f"case {int(case_nums[idx])}" if case_nums is not None else f"idx {idx}"
         for col, (xy, title, color) in enumerate(
             [
                 (init_xy[idx], "initial", "black"),
-                (target_xy[idx], "target (true)", "black"),
-                (gen_xy[idx], "generated (DDIM-5)", "#9467bd"),
+                (gen_xy[idx], "generated", "#9467bd"),
+                (target_xy[idx], "target", "black"),
             ]
         ):
             axis = ax[row, col]
             axis.plot(xy[0], xy[1], color=color, linewidth=1.2)
-            axis.set_title(title)
+            axis.set_title(f"{title}  [{case_label}]" if col == 0 else title)
             axis.set_aspect("equal", adjustable="box")
             axis.axis("off")
-        ax[row, 2].text(
+        ax[row, 1].text(
             0.02,
             0.95,
             (
-                f"alpha true={float(alpha_true[idx]):.3f}\n"
-                f"alpha gen={float(alpha_pred[idx]):.3f}"
+                f"α true={float(alpha_true[idx]):.2f}  α gen={float(alpha_pred[idx]):.2f}"
                 if np.isfinite(alpha_pred[idx]).all()
-                else f"alpha true={float(alpha_true[idx]):.3f}\nalpha gen=n/a"
+                else f"α true={float(alpha_true[idx]):.2f}  α gen=n/a"
             ),
-            transform=ax[row, 2].transAxes,
+            transform=ax[row, 1].transAxes,
             ha="left",
             va="top",
             fontsize=8,
         )
-    fig.suptitle(f"Full rollout against raw data target | {M.RUN_VARIANT_TAG}", fontsize=10)
+    fig.suptitle(f"Rollout: initial → generated → target | {M.RUN_VARIANT_TAG}", fontsize=10)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     plt.savefig(plot_dir / "true_vs_generated_bezier_model_b.png", dpi=200)
     plt.close(fig)
