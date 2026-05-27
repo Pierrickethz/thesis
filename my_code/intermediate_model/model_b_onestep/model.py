@@ -38,7 +38,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2_clean_rc05")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2_clean_isw")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -279,7 +279,9 @@ PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.0)  # Ex
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
-ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.05)  # Exp.3: RC aktiv
+ISW_ENABLED = _env_bool("MODEL_B_ISW_ENABLED", True)  # Exp.4: ISW aktiv
+ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0, 1.0))  # 2× Gewicht für Phase 0–25%
+ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
@@ -319,7 +321,6 @@ if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"])
     raise ValueError(
         f"MODEL_B_BOOTSTRAP_DDIM_START_T must be in [1, T-1], got {BOOTSTRAP_DDIM_START_T}."
     )
-
 # MOMENTUM: z_prev - z_curr encodes the last step direction.
 USE_Z_PREV_COND = _env_bool("MODEL_B_USE_Z_PREV_COND", True)
 
@@ -382,6 +383,19 @@ def _condition_names_for_preset(preset: str):
 ACTIVE_CONDITION_NAMES = _condition_names_for_preset(CONDITION_PRESET)
 ACTIVE_CONDITION_INDICES = [CONDITION_COLUMN_NAMES_FULL.index(name) for name in ACTIVE_CONDITION_NAMES]
 
+if ISW_ENABLED and len(ISW_PHASE_WEIGHTS) != 4:
+    raise ValueError(
+        "MODEL_B_ISW_PHASE_WEIGHTS must have exactly 4 values (one per phase bin), "
+        f"got {len(ISW_PHASE_WEIGHTS)}."
+    )
+if ISW_ENABLED and any(w <= 0.0 for w in ISW_PHASE_WEIGHTS):
+    raise ValueError("MODEL_B_ISW_PHASE_WEIGHTS entries must be positive.")
+if ISW_ENABLED and "progress" not in ACTIVE_CONDITION_NAMES:
+    raise ValueError(
+        "MODEL_B_ISW_ENABLED requires 'progress' in the active condition preset "
+        f"(current preset: '{CONDITION_PRESET}', active: {ACTIVE_CONDITION_NAMES})."
+    )
+
 
 def active_conditions_are_deployable() -> bool:
     return not bool(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES))
@@ -426,7 +440,12 @@ def build_variant_tag() -> str:
         else ""
     )
     aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}"
+    isw_tag = (
+        f"_isw{'-'.join(f'{w:.0f}' for w in ISW_PHASE_WEIGHTS)}"
+        if ISW_ENABLED
+        else ""
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1463,6 +1482,20 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
                 bs = z_curr.shape[0]
 
+                # ISW: per-sample phase weight from progress condition (training only).
+                # Phase bins: 0=[0,25%), 1=[25,50%), 2=[50,75%), 3=[75,100%].
+                # Weights normalised so sum(w) = bs → total gradient scale is preserved.
+                if training and ISW_ENABLED and "progress" in ACTIVE_CONDITION_NAMES:
+                    _prog_col = ACTIVE_CONDITION_NAMES.index("progress")
+                    _prog_mean = float(CONDITION_NORM_MEAN[_prog_col])
+                    _prog_std = float(CONDITION_NORM_STD[_prog_col])
+                    _prog_raw = (c[:, _prog_col] * _prog_std + _prog_mean).clamp(0.0, 1.0)
+                    _phase_bins = torch.clamp((4.0 * _prog_raw).long(), 0, 3)
+                    _isw_w = torch.tensor(list(ISW_PHASE_WEIGHTS), device=device, dtype=torch.float32)[_phase_bins]
+                    _isw_w = _isw_w * (bs / _isw_w.sum())
+                else:
+                    _isw_w = None
+
                 # Apaza noise augmentation (only during training, not validation):
                 # perturb z_curr with a random vector whose expected norm is
                 # NOISE_AUG_SIGMA_FACTOR * ||z_next - z_curr||.
@@ -1541,7 +1574,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     alphas_cumprod_t = get_index_from_list(sampler.schedule_x.alphas_cumprod, t, delta.shape)
                     snr_t = alphas_cumprod_t / (1.0 - alphas_cumprod_t + 1e-8)
                     snr_weight = torch.clamp(snr_t, min=SNR_MIN_WEIGHT, max=SNR_GAMMA)
-                    loss_noise = (snr_weight * (delta_pred - delta) ** 2).mean()
+                    if _isw_w is not None:
+                        _isw_view = _isw_w.view(bs, *([1] * (delta.ndim - 1)))
+                        loss_noise = (snr_weight * _isw_view * (delta_pred - delta) ** 2).mean()
+                    else:
+                        loss_noise = (snr_weight * (delta_pred - delta) ** 2).mean()
                     loss_delta_clean = loss_noise
                     total = loss_noise + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                 else:
@@ -1556,14 +1593,20 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
-                loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
+                if _isw_w is not None:
+                    loss_direction = (_isw_w * (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1)))).mean()
+                else:
+                    loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
                 # Center the [0,1]-normalized deltas to [-1,1] before computing norms.
                 # Without this, the 0.5 DC offset dominates the L2 (≈7.6 for shape 3×77),
                 # making the ratio ≈1.0 even when raw amplitude is collapsed to ~10%.
                 _pred_l2 = (2.0 * delta_pred - 1.0).flatten(1).norm(dim=1)
                 _true_l2 = (2.0 * delta.detach() - 1.0).flatten(1).norm(dim=1)
-                loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
+                if _isw_w is not None:
+                    loss_log_mag = (_isw_w * (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2)).mean()
+                else:
+                    loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
                 loss_rollout_consistency = total.new_tensor(float("nan"))
                 loss_rollout_condition_preserve = total.new_tensor(float("nan"))
