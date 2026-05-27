@@ -36,7 +36,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_gain130")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_ptf03")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -348,7 +348,7 @@ if NOISE_AUG_SIGMA_FACTOR < 0.0:
 # Fraction of training samples deliberately presented at the exact deployable
 # random-prior terminal state. This isolates the q(delta_true, T-1) leakage
 # hypothesis while leaving the ordinary validation distribution unchanged.
-PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.0)
+PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.3)
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:
     raise ValueError(
         f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}."
