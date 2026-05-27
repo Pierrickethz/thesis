@@ -861,18 +861,24 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
     import model as M  # lazy: sys.modules-Cache nach erstem Import
     M.ensure_dir(plot_dir)
     if selected_indices is None:
-        selected_indices = [idx for idx in [108, 67, 139, 42, 13] if idx < len(target_xy)]
+        # 6 gleichmäßig verteilte Indices über den ganzen Test-Set:
+        # deckt frühe / mittlere / späte Trajektorie ab statt fixer Werte.
+        n_avail = len(target_xy)
+        n_select = min(6, n_avail)
+        step = max(1, n_avail // n_select)
+        selected_indices = [i * step for i in range(n_select)]
+        selected_indices = [i for i in selected_indices if i < n_avail]
         if not selected_indices:
-            selected_indices = list(range(min(5, len(target_xy))))
-    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.4 * len(selected_indices)))
+            selected_indices = list(range(min(6, n_avail)))
+    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.2 * len(selected_indices)))
     if len(selected_indices) == 1:
         ax = np.asarray([ax])
     for row, idx in enumerate(selected_indices):
         for col, (xy, title, color) in enumerate(
             [
-                (init_xy[idx], "initial data", "black"),
-                (target_xy[idx], "target data final", "black"),
-                (gen_xy[idx], "generated final (AE)", "#9467bd"),
+                (init_xy[idx], "initial", "black"),
+                (target_xy[idx], "target (true)", "black"),
+                (gen_xy[idx], "generated (DDIM-5)", "#9467bd"),
             ]
         ):
             axis = ax[row, col]
