@@ -36,7 +36,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_wide")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -235,7 +235,7 @@ CHAIN_CASE_SPECS = [
     {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
 
-DDM_TRAIN_EPOCHS = 300
+DDM_TRAIN_EPOCHS = 500
 DDM_LR = 3e-4
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
@@ -441,9 +441,9 @@ UNET_CFG.update(
         "c_dim": 0,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
-        "down_channels": [32, 64],
-        "middle_channel": 64,
-        "up_channels": [64, 32],
+        "down_channels": [64, 128],
+        "middle_channel": 128,
+        "up_channels": [128, 64],
         # z_prev_channels: same shape as z_curr (latent_channels - 1 = 3 weight+cp channels).
         # Set to 0 when USE_Z_PREV_COND is disabled to preserve the original architecture.
         "z_prev_channels": (4 - 1) if USE_Z_PREV_COND else 0,
