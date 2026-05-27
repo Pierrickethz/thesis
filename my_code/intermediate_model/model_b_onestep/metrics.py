@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import torch
@@ -309,5 +313,132 @@ def test_evaluation_latent_new(
         "test_latent_noise_loss": test_x / n_test,
         "test_aoa_noise_loss": test_alpha / n_test,
         "n_test": int(n_test),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Selected-case step metrics (hier, nicht in model.py, um zirkuläre Imports
+# zu vermeiden: model als lokaler Import innerhalb der Funktion)
+# ---------------------------------------------------------------------------
+
+def collect_selected_case_step_metrics(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    csv_dir: Path,
+    selected_specs,
+):
+    # Lokaler Import, da model.py seinerseits metrics.py importiert
+    import model as _model
+
+    _model.ensure_dir(csv_dir)
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
+
+    def _nanmean(rows_local, key):
+        vals = [float(r[key]) for r in rows_local if key in r and np.isfinite(r[key])]
+        return float(np.mean(vals)) if vals else float("nan")
+
+    rows = []
+    per_case = []
+    for spec in selected_specs:
+        case_num = int(spec["case_num"])
+        case_rows = []
+        for step_idx in spec["step_indices"]:
+            pair_indices = np.where((pair_slice_curr == int(step_idx)) & (pair_case_nums == case_num))[0]
+            if len(pair_indices) == 0:
+                continue
+            pair_idx = int(pair_indices[0])
+            _model.set_seed(_model.SEED + case_num + int(step_idx))
+            step_rows, _ = _model.evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
+            if not step_rows:
+                continue
+            row = dict(step_rows[0])
+            row["requested_step_curr"] = int(step_idx)
+            rows.append(row)
+            case_rows.append(row)
+        if case_rows:
+            per_case.append(
+                {
+                    "case_num": case_num,
+                    "step_indices": [int(r["step_curr"]) for r in case_rows],
+                    "n_steps": int(len(case_rows)),
+                    "xy_mse_mean": float(np.mean([r["xy_mse"] for r in case_rows])),
+                    "xy_mae_mean": float(np.mean([r["xy_mae"] for r in case_rows])),
+                    "latent_mse_mean": float(np.mean([r["latent_mse"] for r in case_rows])),
+                    "delta_cosine_mean": float(np.mean([r["delta_cosine"] for r in case_rows])),
+                    "aoa_abs_error_mean": float(np.mean([r["aoa_abs_error"] for r in case_rows])),
+                    "shape_mse_mean": _nanmean(case_rows, "shape_mse"),
+                    "shape_mae_mean": _nanmean(case_rows, "shape_mae"),
+                    "gen_max_thickness_mean": _nanmean(case_rows, "gen_max_thickness"),
+                    "true_max_thickness_mean": _nanmean(case_rows, "true_max_thickness"),
+                    "gen_mean_thickness_mean": _nanmean(case_rows, "gen_mean_thickness"),
+                    "true_mean_thickness_mean": _nanmean(case_rows, "true_mean_thickness"),
+                    "gen_x_max_thickness_mean": _nanmean(case_rows, "gen_x_max_thickness"),
+                    "true_x_max_thickness_mean": _nanmean(case_rows, "true_x_max_thickness"),
+                    "gen_max_camber_abs_mean": _nanmean(case_rows, "gen_max_camber_abs"),
+                    "true_max_camber_abs_mean": _nanmean(case_rows, "true_max_camber_abs"),
+                    "gen_mean_camber_mean": _nanmean(case_rows, "gen_mean_camber"),
+                    "true_mean_camber_mean": _nanmean(case_rows, "true_mean_camber"),
+                    "gen_le_thickness_mean_mean": _nanmean(case_rows, "gen_le_thickness_mean"),
+                    "true_le_thickness_mean_mean": _nanmean(case_rows, "true_le_thickness_mean"),
+                    "gen_le_thickness_max_mean": _nanmean(case_rows, "gen_le_thickness_max"),
+                    "true_le_thickness_max_mean": _nanmean(case_rows, "true_le_thickness_max"),
+                    "gen_le_camber_mean_mean": _nanmean(case_rows, "gen_le_camber_mean"),
+                    "true_le_camber_mean_mean": _nanmean(case_rows, "true_le_camber_mean"),
+                }
+            )
+
+    csv_path = csv_dir / "selected_case_step_metrics.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+
+    readable_path = csv_dir / "selected_case_step_metrics_readable.md"
+    with open(readable_path, "w", encoding="utf-8") as f:
+        f.write("# Selected One-Step Case Metrics\n\n")
+        for case_summary in per_case:
+            f.write(
+                f"## Case {int(case_summary['case_num'])}\n"
+                f"- Steps: {', '.join(str(int(s)) for s in case_summary['step_indices'])}\n"
+                f"- Mean xy MSE: {case_summary['xy_mse_mean']:.2e}\n"
+                f"- Mean xy MAE: {case_summary['xy_mae_mean']:.2e}\n"
+                f"- Mean latent MSE: {case_summary['latent_mse_mean']:.2e}\n"
+                f"- Mean delta cosine: {case_summary['delta_cosine_mean']:.3f}\n"
+                f"- Mean |AoA error|: {case_summary['aoa_abs_error_mean']:.3f}\n\n"
+                f"- Mean shape MSE: {case_summary['shape_mse_mean']:.2e}\n"
+                f"- Mean shape MAE: {case_summary['shape_mae_mean']:.2e}\n"
+                f"- Mean max thickness: gen={case_summary['gen_max_thickness_mean']:.4f}, true={case_summary['true_max_thickness_mean']:.4f}\n"
+                f"- Mean thickness mean: gen={case_summary['gen_mean_thickness_mean']:.4f}, true={case_summary['true_mean_thickness_mean']:.4f}\n"
+                f"- Mean x(max thickness): gen={case_summary['gen_x_max_thickness_mean']:.4f}, true={case_summary['true_x_max_thickness_mean']:.4f}\n"
+                f"- Mean max |camber|: gen={case_summary['gen_max_camber_abs_mean']:.4f}, true={case_summary['true_max_camber_abs_mean']:.4f}\n"
+                f"- Mean camber mean: gen={case_summary['gen_mean_camber_mean']:.4f}, true={case_summary['true_mean_camber_mean']:.4f}\n"
+                f"- Mean LE thickness mean: gen={case_summary['gen_le_thickness_mean_mean']:.4f}, true={case_summary['true_le_thickness_mean_mean']:.4f}\n"
+                f"- Mean LE thickness max: gen={case_summary['gen_le_thickness_max_mean']:.4f}, true={case_summary['true_le_thickness_max_mean']:.4f}\n"
+                f"- Mean LE camber mean: gen={case_summary['gen_le_camber_mean_mean']:.4f}, true={case_summary['true_le_camber_mean_mean']:.4f}\n\n"
+            )
+            for row in [r for r in rows if int(r["case_num"]) == int(case_summary["case_num"])]:
+                f.write(
+                    f"- slice {int(row['step_curr'])} -> {int(row['step_next'])}: "
+                    f"xy_mse={row['xy_mse']:.2e}, "
+                    f"xy_mae={row['xy_mae']:.2e}, "
+                    f"latent_mse={row['latent_mse']:.2e}, "
+                    f"delta_cosine={row['delta_cosine']:.3f}, "
+                    f"aoa_err={row['aoa_error']:.3f}, "
+                    f"shape_mse={row['shape_mse']:.2e}, "
+                    f"shape_mae={row['shape_mae']:.2e}, "
+                    f"tmax(gen/true)={row['gen_max_thickness']:.4f}/{row['true_max_thickness']:.4f}, "
+                    f"x_tmax(gen/true)={row['gen_x_max_thickness']:.4f}/{row['true_x_max_thickness']:.4f}, "
+                    f"|camber|max(gen/true)={row['gen_max_camber_abs']:.4f}/{row['true_max_camber_abs']:.4f}, "
+                    f"LE_tmax(gen/true)={row['gen_le_thickness_max']:.4f}/{row['true_le_thickness_max']:.4f}\n"
+                )
+            f.write("\n")
+
+    return {
+        "selected_cases": per_case,
+        "csv": f"csv/{csv_path.name}",
+        "readable_md": f"csv/{readable_path.name}",
+        "rows": rows,
     }
 

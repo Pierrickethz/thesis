@@ -7,7 +7,6 @@ import random
 import shutil
 import sys
 from pathlib import Path
-
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -16,35 +15,37 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
-
-# Put this folder on sys.path so plain imports of sibling modules work
-# whether this file is run directly, imported as a package, or loaded via spec.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 from bezier_ae import BAE
 from ddm.samplers import BaselineSampler_AoA, get_index_from_list
 from ddm.unets import UNET
-from metrics import airfoil_statistics, renorm_airfoil, shape_distance
+from metrics import airfoil_statistics, collect_selected_case_step_metrics, renorm_airfoil, shape_distance
+from plotting import (
+    plot_case_step_debug,
+    plot_model_b_loss_history,
+    plot_step_chain,
+    plot_step_chain_direct_jump,
+    plot_step_chain_inference,
+    plot_true_vs_generated,
+)
 
 
 DATA_DIR = None
 OUTPUT_DIR = None
 DEVICE = "auto"
-
 LOADING_AE = True
 LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2")
 
-
+# env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
     value = float(os.environ.get(name, str(default)))
     if not np.isfinite(value):
         raise ValueError(f"{name} must be finite, got {value}.")
     return value
-
 
 def _env_bool(name: str, default: bool = False) -> bool:
     value = os.environ.get(name, "1" if default else "0").strip().lower()
@@ -54,10 +55,8 @@ def _env_bool(name: str, default: bool = False) -> bool:
         return False
     raise ValueError(f"{name} must be a boolean value, got '{value}'.")
 
-
 LOADING_AE = _env_bool("MODEL_B_LOAD_AE", LOADING_AE)
 LOADING_DDM = _env_bool("MODEL_B_LOAD_DDM", LOADING_DDM)
-
 
 def _env_int_tuple(name: str, default) -> tuple[int, ...]:
     raw_value = os.environ.get(name)
@@ -69,7 +68,6 @@ def _env_int_tuple(name: str, default) -> tuple[int, ...]:
         raise ValueError(f"{name} must contain non-negative comma-separated integers, got '{raw_value}'.")
     return values
 
-
 def _env_float_tuple(name: str, default) -> tuple[float, ...]:
     raw_value = os.environ.get(name)
     if raw_value is None:
@@ -79,6 +77,7 @@ def _env_float_tuple(name: str, default) -> tuple[float, ...]:
     if not values or any(not np.isfinite(value) for value in values):
         raise ValueError(f"{name} must contain finite comma-separated floats, got '{raw_value}'.")
     return values
+
 
 AE_N_CONTROL_POINTS = 80
 AE_N_DATA_POINTS = 192
@@ -154,13 +153,11 @@ AE_LOSS_CONFIG = {
     "middle_weight_x_start": 0.2,
     "middle_weight_x_end": 0.8,
 }
+
 AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
-
 STEP_COMPRESSION = 5
 TRAJECTORY_PAIR_MODE = "local_step"
-# NOTE: USE_INITIAL_CONDITIONS_ONLY (below, default True) is the active flag.
-# This older name is kept only for backward-compatible metrics output.
 USE_INITIAL_CASE_CONDITIONS_ONLY = False
 CONDITION_COLUMN_NAMES_FULL = [
     "mach",
@@ -199,42 +196,29 @@ CONDITION_PRESETS = {
 CONDITION_PRESET = os.environ.get("MODEL_B_CONDITION_PRESET", "cashen_progress_area_dynamic")
 ORACLE_ONLY_CONDITION_NAMES = {"cl_con_current", "area_con_current", "cd_val_current"}
 CONDITION_INPUT_MODE = "current"
-# step_compression is always 5 (MULTI_STEP_COMPRESSIONS=[5] only), std=0 → zero information.
-# Set to False to drop it from the condition vector and reduce c_dim by 1.
 APPEND_STEP_COMPRESSION = False
 USE_PROGRESS_CONDITION = False  # progress is selected through the preset, not appended a second time
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
-DELTA_CLEAN_LOSS_WEIGHT = 0.0  # unused in x0 mode; kept at 0 to avoid misleading summaries
-# Prediction mode: "eps" = predict noise (original), "x0" = predict clean delta directly.
+DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
-# AoA mode: delta_x0 learns the state transition alpha_next - alpha_curr and
-# rolls it forward additively. absolute_eps retains legacy checkpoint behavior.
 AOA_TARGET_MODE = os.environ.get("MODEL_B_AOA_TARGET_MODE", "delta_x0").strip().lower()
-if AOA_TARGET_MODE not in {"absolute_eps", "delta_x0"}:
-    raise ValueError(
-        "MODEL_B_AOA_TARGET_MODE must be one of absolute_eps, delta_x0; "
-        f"got '{AOA_TARGET_MODE}'."
-    )
-# Plain x0-MSE for the next controlled run. Earlier min-SNR weighting set high-noise
-# timesteps (where real sampling starts) to 0.2, while the x0 sprint favored x0 directly.
-SNR_GAMMA = 5.0        # standard min-SNR-γ (Hang et al. 2023); emphasises low-noise (refinement) steps
-SNR_MIN_WEIGHT = 0.05  # down-weights high-noise steps so the chain learns to refine, not just denoise noise
+if AOA_TARGET_MODE not in {"absolute_eps", "delta_x0"}:raise ValueError("MODEL_B_AOA_TARGET_MODE must be one of absolute_eps, delta_x0; "f"got '{AOA_TARGET_MODE}'.")
+SNR_GAMMA = 5.0        
+SNR_MIN_WEIGHT = 0.05  
 MIN_TRAIN_STEP_NORM = 0.0
 RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
-LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.1)
-
+LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
     {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
-
 DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
 DDM_LOSS_TYPE = "huber"
@@ -243,13 +227,7 @@ DDM_GRAD_CLIP = 1.0
 DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", "50"))
-if DDM_CHECKPOINT_INTERVAL < 1:
-    raise ValueError(
-        f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}."
-    )
-
-# With T=1000 reverse, each diagnostic sample = 1000 forward passes. Sample every 50 epochs
-# to keep training time reasonable.
+if DDM_CHECKPOINT_INTERVAL < 1:raise ValueError(f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}.")
 DDM_DIAG_SAMPLE_EVERY = 50
 DDM_DIAG_SAMPLE_BATCH = 32
 DDIM_AUDIT_STEPS = (1, 5, 10, 25, 50)
@@ -257,118 +235,53 @@ DDIM_ALPHA_PROBE_STEPS = (5, 50)
 DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
 DDIM_INTERMEDIATE_START_TIMES = (10, 25, 50, 100, 250, 500)
 DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
-TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple(
-    "MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45)
-)
+TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45))
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
-ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
-    "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
-    "terminal_x0",
-).strip().lower()
+ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","terminal_x0",).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "10"))
-# Bootstrap-DDIM: rough estimate via terminal_x0, then forward-noise to start_t, then DDIM chain.
-# start_t controls how much we trust the rough estimate: higher = more DDIM refinement.
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
-DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(
-    os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256")
-)
-DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple(
-    "MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS", (2, 3, 5, 10)
-)
-if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:
-    raise ValueError("Deployable condition audit sample counts must be positive.")
-if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):
-    raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
-if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:
-    raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
-if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_x0", "bootstrap_ddim_x0"}:
-    raise ValueError(
-        "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE must be one of "
-        f"reverse_chain, terminal_x0, ddim_x0, bootstrap_ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'."
-    )
-if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:
-    raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
-if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain"}:
-    raise ValueError(
-        "MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be one of same, reverse_chain; "
-        f"got '{ROLLOUT_AOA_SAMPLING_MODE}'."
-    )
-if AOA_TARGET_MODE == "delta_x0" and ROLLOUT_AOA_SAMPLING_MODE != "same":
-    raise ValueError(
-        "MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be same in delta_x0 mode: "
-        "the model predicts a deployable AoA increment at each transition."
-    )
+DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256"))
+DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS", (2, 3, 5, 10))
+if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:raise ValueError("Deployable condition audit sample counts must be positive.")
+if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
+if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
+if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_x0", "bootstrap_ddim_x0"}:raise ValueError("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE must be one of "f"reverse_chain, terminal_x0, ddim_x0, bootstrap_ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'.")
+if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
+if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain"}:raise ValueError("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be one of same, reverse_chain; "f"got '{ROLLOUT_AOA_SAMPLING_MODE}'.")
+if AOA_TARGET_MODE == "delta_x0" and ROLLOUT_AOA_SAMPLING_MODE != "same":raise ValueError("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be same in delta_x0 mode: ""the model predicts a deployable AoA increment at each transition.")
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
+
 
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-2,          # standard DDPM-strength terminal noise: alpha_bar(T-1) near 0.
+    "end_x": 2.0e-2,         
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
-    "noise_std_x": 1.0,       # standard DDPM unit-Gaussian prior; chain operates at full scale.
+    "noise_std_x": 1.0,       
     "noise_std_alpha": 0.01,
 }
 
 # Diffusion target: always predict the latent delta z_next - z_curr.
-
-# Static design/task fields are read from the initial row. The deployable
-# `area_margin` condition is recomputed from the current geometry; oracle
-# current-aerodynamic fields exist only for labelled one-step ablations.
 USE_INITIAL_CONDITIONS_ONLY = True
-
-# Deterministic sampling: drop per-step Gaussian noise injection in the reverse chain.
-# With T=30 steps, the cumulative jitter from 30 random vectors is the model's noise floor.
-# Filtering it out gives sharper outputs but loses sample diversity (one output per (z_curr, c)).
 DETERMINISTIC_SAMPLING = True
-
-# Step compression(s) used to generate (z_curr, z_next) pairs. Supervisor spec: 5-step only,
-# no multi-step augmentation. The constant step_compression condition is disabled because it
-# carries no information when every pair is exactly +5.
 MULTI_STEP_COMPRESSIONS = [5]
 INFERENCE_AVERAGE_STEPS = False
-
-# Apaza-style input noise augmentation (BA Model B spec): during training, add Gaussian noise
-# to z_curr with expected vector magnitude NOISE_AUG_SIGMA_FACTOR * ||z_next - z_curr||.
-# The target delta is then re-computed as z_next - z_curr_aug so the model learns a correction
-# from a slightly perturbed current state. Disabled if NOISE_AUG_SIGMA_FACTOR <= 0.
 DEFAULT_NOISE_AUG_SIGMA_FACTOR = 1.0 / 3.0
-NOISE_AUG_SIGMA_FACTOR = _env_float(
-    "MODEL_B_NOISE_AUG_SIGMA_FACTOR", DEFAULT_NOISE_AUG_SIGMA_FACTOR
-)
-if NOISE_AUG_SIGMA_FACTOR < 0.0:
-    raise ValueError(
-        f"MODEL_B_NOISE_AUG_SIGMA_FACTOR must be non-negative, got {NOISE_AUG_SIGMA_FACTOR}."
-    )
-# Fraction of training samples deliberately presented at the exact deployable
-# random-prior terminal state. This isolates the q(delta_true, T-1) leakage
-# hypothesis while leaving the ordinary validation distribution unchanged.
+NOISE_AUG_SIGMA_FACTOR = _env_float("MODEL_B_NOISE_AUG_SIGMA_FACTOR", DEFAULT_NOISE_AUG_SIGMA_FACTOR)
+if NOISE_AUG_SIGMA_FACTOR < 0.0:raise ValueError(f"MODEL_B_NOISE_AUG_SIGMA_FACTOR must be non-negative, got {NOISE_AUG_SIGMA_FACTOR}.")
 PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.3)
-if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:
-    raise ValueError(
-        f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}."
-    )
-if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":
-    raise ValueError(
-        "MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; "
-        "a replaced random prior has no supervised epsilon target."
-    )
-# Oversample sparse trajectory phases in the training loader only. Validation
-# and evaluation retain the observed trajectory distribution.
+if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
+if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
-# Optional off-policy auxiliary for the deployable short reverse-chain issue:
-# generate a terminal x0 seed from the model, lightly noise that seed, then
-# supervise a refinement call back to the recorded clean delta target.
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
-ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple(
-    "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100)
-)
+ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
 ROLLOUT_CONDITION_PRESERVE_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT", 0.0)
 if ROLLOUT_CONSISTENCY_WEIGHT < 0.0:
@@ -407,13 +320,10 @@ if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"])
         f"MODEL_B_BOOTSTRAP_DDIM_START_T must be in [1, T-1], got {BOOTSTRAP_DDIM_START_T}."
     )
 
-# Add the latent from the previous trajectory step as an additional spatial UNet input.
-# Gives the model momentum information: z_prev - z_curr encodes the last step direction.
-# First step of each trajectory: z_prev = z_curr (no-momentum / stationary prior).
+# MOMENTUM: z_prev - z_curr encodes the last step direction.
 USE_Z_PREV_COND = _env_bool("MODEL_B_USE_Z_PREV_COND", True)
 
-# UNET defaults — previously inherited from model_a.model.UNET_CFG. Inlined here so this
-# folder is fully self-contained. The overrides below are model_b_onestep-specific.
+# UNET
 UNET_CFG = {
     "N_dim": AE_N_CONTROL_POINTS - 2,
     "latent_channels": 4,
@@ -444,8 +354,6 @@ UNET_CFG.update(
         "down_channels": [32, 64],
         "middle_channel": 64,
         "up_channels": [64, 32],
-        # z_prev_channels: same shape as z_curr (latent_channels - 1 = 3 weight+cp channels).
-        # Set to 0 when USE_Z_PREV_COND is disabled to preserve the original architecture.
         "z_prev_channels": (4 - 1) if USE_Z_PREV_COND else 0,
     }
 )
@@ -456,9 +364,6 @@ SHARED_AE_SOURCE_ALIAS = "model_b_onestep"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
-# Legacy fallback: if the local AE checkpoint is missing, optionally seed from a sibling
-# model_a_newAE folder (this is the only remaining model_a reference, and only used the
-# first time the local checkpoint is empty).
 _LEGACY_AE_FALLBACK_DIR = LOCAL_ROOT.parent / "model_a_newAE" / "checkpoint_ae"
 MODEL_A_AE_STATE_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_state_dict.pt"
 MODEL_A_AE_STATS_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_stats.pt"
@@ -732,9 +637,6 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         parts.append(progress_curr)
 
     if APPEND_STEP_COMPRESSION:
-        # Per-pair step compression, normalized to [0, 1] using the max training compression as denom.
-        # When not provided (e.g. legacy callers), fall back to the canonical STEP_COMPRESSION so the
-        # network still receives a value in the expected range.
         n_rows = c_curr_norm.shape[0]
         if step_compressions_np is None:
             sc_values = np.full((n_rows,), float(STEP_COMPRESSION), dtype=np.float32)
@@ -985,19 +887,16 @@ def train_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str) -
 
 def train_or_load_ae(bae_model, train_np: np.ndarray, val_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
+    #load AE
     if LOADING_AE and AE_STATE_PATH.exists():
         ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False) if AE_STATS_PATH.exists() else {}
         for param in bae_model.parameters():
             param.requires_grad_(False)
         return bae_model, ae_stats, True
 
+    #train AE from scratch
     print("Training Bezier Model B One-Step AE from scratch.")
-    train_ae(
-        bae_model,
-        np.asarray(train_np, dtype=np.float32),
-        np.asarray(val_np, dtype=np.float32),
-        device=device,
-    )
+    train_ae(bae_model,np.asarray(train_np, dtype=np.float32),np.asarray(val_np, dtype=np.float32),device=device,)
     torch.save(bae_model.state_dict(), AE_STATE_PATH)
     internal_stats_path = Path("model_data") / "model_checkpoints" / "model_b_onestep_bezier_autoencoder_stats"
     ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False) if internal_stats_path.exists() else {}
@@ -1059,15 +958,13 @@ def renorm_airfoil_batch(xy_batch: np.ndarray):
         return np.empty((0, 2, 0), dtype=np.float32), np.asarray([], dtype=np.int64)
     return np.asarray(valid_xy, dtype=np.float32), np.asarray(valid_indices, dtype=np.int64)
 
-
+#build latent dict with current and next latent,conditions,airfoils,alpha, (previous latent for momentum if desired)
 def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512, filter_small_steps: bool = False):
     z_curr = encode_airfoils(bae_model, trajectory["pair_curr_airfoils_np"], device=device, batch_size=batch_size)
     z_next = encode_airfoils(bae_model, trajectory["pair_next_airfoils_np"], device=device, batch_size=batch_size)
     c_curr = np.asarray(trajectory["pair_conditions_np"], dtype=np.float32).copy()
     c_next = np.asarray(trajectory["pair_next_conditions_np"], dtype=np.float32).copy()
     if "area_margin" in ACTIVE_CONDITION_NAMES:
-        # Use the same AE-visible geometry at training/evaluation time that is
-        # available after a generated rollout step.
         c_curr = update_deployable_rollout_conditions(c_curr, z_curr, bae_model, device)
         c_next = update_deployable_rollout_conditions(c_next, z_next, bae_model, device)
         trajectory["pair_conditions_np"] = c_curr
@@ -1080,20 +977,15 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         keep = delta_norm >= float(MIN_TRAIN_STEP_NORM)
 
     step_compressions = trajectory.get("pair_step_compressions_np", np.full(len(z_curr), STEP_COMPRESSION, dtype=np.int64))
-
-    # Build z_prev: latent from the preceding trajectory step (same case, slice_curr - step_compression).
-    # First step of each trajectory has no predecessor → z_prev = z_curr (stationary prior / no momentum).
-    pair_case_nums_full = np.asarray(
-        trajectory.get("pair_case_nums_np", np.arange(len(z_curr), dtype=np.int64)), dtype=np.int64
-    )
+    pair_case_nums_full = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(z_curr), dtype=np.int64)), dtype=np.int64)
     pair_slice_curr_full = np.asarray(trajectory["pair_slice_curr_np"], dtype=np.int64)
     step_compressions_full = np.asarray(step_compressions, dtype=np.int64)
-    # Build an O(n) lookup: (case_num, slice_curr) → index into the *full* (pre-keep) z_curr array
-    _zprev_lookup: dict[tuple[int, int], int] = {}
+
+    _zprev_lookup: dict[tuple[int, int], int] = {}#previous from current (Momentum)
     for _i in range(len(z_curr)):
         _key = (int(pair_case_nums_full[_i]), int(pair_slice_curr_full[_i]))
         _zprev_lookup[_key] = _i
-    z_prev = z_curr.copy()  # default: z_prev = z_curr (first-step fallback)
+    z_prev = z_curr.copy()  
     for _i in range(len(z_curr)):
         _prev_slice = int(pair_slice_curr_full[_i]) - int(step_compressions_full[_i])
         _prev_key = (int(pair_case_nums_full[_i]), _prev_slice)
@@ -1666,8 +1558,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
                 loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
-                _pred_l2 = delta_pred.flatten(1).norm(dim=1)
-                _true_l2 = delta.detach().flatten(1).norm(dim=1)
+                # Center the [0,1]-normalized deltas to [-1,1] before computing norms.
+                # Without this, the 0.5 DC offset dominates the L2 (≈7.6 for shape 3×77),
+                # making the ratio ≈1.0 even when raw amplitude is collapsed to ~10%.
+                _pred_l2 = (2.0 * delta_pred - 1.0).flatten(1).norm(dim=1)
+                _true_l2 = (2.0 * delta.detach() - 1.0).flatten(1).norm(dim=1)
                 loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
                 loss_rollout_consistency = total.new_tensor(float("nan"))
@@ -2791,86 +2686,6 @@ def evaluate_pair_indices(
         "geometry_summary": geometry_pair_metrics,
     }
     return rows, arrays
-
-
-def plot_case_step_debug(
-    bae_model,
-    unet,
-    sampler,
-    trajectory,
-    norm_stats,
-    device: str,
-    plot_dir: Path,
-    case_num: int,
-    step_indices=(0, 5, 10, 15),
-    filename: str | None = None,
-):
-    ensure_dir(plot_dir)
-    filename = filename or f"case{int(case_num)}_step_debug.png"
-    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
-    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
-    row_payloads = []
-    for step_idx in step_indices:
-        pair_indices = np.where((pair_slice_curr == int(step_idx)) & (pair_case_nums == int(case_num)))[0]
-        if len(pair_indices) == 0:
-            continue
-        pair_idx = int(pair_indices[0])
-        set_seed(SEED + int(case_num) + int(step_idx))
-        rows, arrays = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
-
-        curr_xy = renorm_airfoil(trajectory["pair_curr_airfoils_np"][pair_idx])
-        target_xy = arrays["target_xy"][0]
-        gen_xy = arrays["gen_xy"][0]
-        true_delta = arrays["delta_true_norm"][0]
-        pred_delta = arrays["delta_pred_norm"][0]
-        delta_error = arrays["delta_error_norm"][0]
-        row_payloads.append((rows[0], curr_xy, target_xy, gen_xy, true_delta, pred_delta, delta_error))
-
-    if not row_payloads:
-        return None
-
-    col_titles = ["current", "target next", "generated next", "true delta", "pred delta", "delta error"]
-    fig, ax = plt.subplots(len(row_payloads), len(col_titles), figsize=(18, 2.7 * len(row_payloads)))
-    if len(row_payloads) == 1:
-        ax = np.asarray([ax])
-
-    for row_idx, (row, curr_xy, target_xy, gen_xy, true_delta, pred_delta, delta_error) in enumerate(row_payloads):
-        row_label = (
-            f"x_{int(row['step_curr'])}->x_{int(row['step_next'])} | "
-            f"xy={row['xy_mse']:.2e}, base={row['xy_baseline_mse']:.2e}, "
-            f"impr={100.0 * row['xy_improvement_ratio']:.1f}%, "
-            f"dcos={row['delta_cosine']:.2f}, dmag={row['delta_norm_l2_ratio']:.2f}, "
-            f"aoa_err={row['aoa_error']:.2f}"
-        )
-        airfoil_items = [
-            (curr_xy, "black"),
-            (target_xy, "black"),
-            (gen_xy, "#9467bd"),
-        ]
-        for col_idx, (xy, color) in enumerate(airfoil_items):
-            _plot_airfoil(ax[row_idx, col_idx], xy, color=color, linewidth=1.6)
-            ax[row_idx, col_idx].set_title(col_titles[col_idx])
-        heatmaps = [true_delta, pred_delta, delta_error]
-        for heat_idx, heat in enumerate(heatmaps, start=3):
-            _plot_latent_heatmap(ax[row_idx, heat_idx], heat, title=col_titles[heat_idx])
-        ax[row_idx, 0].text(
-            -0.02,
-            1.18,
-            row_label,
-            transform=ax[row_idx, 0].transAxes,
-            ha="left",
-            va="bottom",
-            fontsize=9,
-            color="black",
-        )
-
-    plt.tight_layout()
-    out_path = plot_dir / filename
-    plt.savefig(out_path, dpi=220)
-    plt.close(fig)
-    return str(out_path)
-
-
 def evaluate_one_step_transitions(
     bae_model,
     unet,
@@ -3919,7 +3734,7 @@ def print_deployable_sampler_condition_importance(audit) -> None:
         print("  Gate: retain DDIM-5 only if its magnitude benefit outweighs the one-shot direction/condition loss.")
     print("=== end deployable sampler condition importance ===\n")
 
-
+#debuggin the conditions 
 def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: int):
     """Measure whether conditions contain predictive signal beyond z_curr for delta_z."""
 
@@ -3977,6 +3792,7 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
             return float("nan")
         return float(np.corrcoef(a, b)[0, 1])
 
+    #compare ddm with a linear ridge regression using conditions and/or z_curr to predict the normalized delta_z target. 
     y_train = _target_delta_norm(train_split)
     y_test = _target_delta_norm(test_split)
     c_model_train = _condition_input(train_split)
@@ -4055,81 +3871,6 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
     }
 
 
-AIRFOIL_XLIM = (-0.02, 1.02)
-AIRFOIL_YLIM = (-0.18, 0.18)
-
-
-def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
-    pts = np.asarray(xy, dtype=np.float32)
-    if pts.ndim == 2 and pts.shape[1] == 2:
-        pts = pts.T
-    if pts.ndim != 2 or pts.shape[0] != 2:
-        ax.text(0.5, 0.5, "none", transform=ax.transAxes, ha="center", va="center")
-    else:
-        ax.plot(pts[0], pts[1], color=color, linewidth=linewidth)
-    ax.set_xlim(*AIRFOIL_XLIM)
-    ax.set_ylim(*AIRFOIL_YLIM)
-    ax.set_aspect("equal")
-    ax.axis("off")
-
-
-def _airfoil_rmse(xy_a, xy_b) -> float:
-    a = renorm_airfoil(np.asarray(xy_a, dtype=np.float32))
-    b = renorm_airfoil(np.asarray(xy_b, dtype=np.float32))
-    if a is None or b is None or a.shape != b.shape:
-        return float("nan")
-    return float(np.sqrt(np.mean((a - b) ** 2)))
-
-
-def _latent_to_2d(latent):
-    arr = np.asarray(latent, dtype=np.float32)
-    if arr.ndim == 3 and arr.shape[0] == 1:
-        arr = arr[0]
-    elif arr.ndim == 3:
-        arr = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
-    elif arr.ndim == 1:
-        arr = arr[None, :]
-    elif arr.ndim == 0:
-        arr = arr.reshape(1, 1)
-    return arr
-
-
-def _plot_latent_heatmap(ax, latent, title="latent map"):
-    arr = _latent_to_2d(latent)
-    vmax = float(np.max(np.abs(arr))) if arr.size > 0 else 1.0
-    if vmax < 1e-8:
-        vmax = 1.0
-    ax.imshow(arr, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax)
-    ax.set_title(title)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-
-
-def plot_model_b_loss_history(history, plot_dir: Path):
-    ensure_dir(plot_dir)
-    if not history:
-        return
-    n_points = max(len(history.get("train_total", [])), len(history.get("val_total", [])), len(history.get("epoch", [])))
-    if n_points <= 0:
-        return
-    fig, ax = plt.subplots(figsize=(8, 5))
-    epochs = np.asarray(history.get("epoch") or list(range(1, n_points + 1)), dtype=np.float32)
-    if "train_total" in history:
-        ax.plot(epochs, history["train_total"], label="train", color="#1f77b4", linewidth=1.6)
-    if "val_total" in history:
-        ax.plot(epochs, history["val_total"], label="test", color="#d62728", linewidth=1.6)
-    ax.set_title("Bezier Model B Train vs Test Loss")
-    ax.set_xlabel("Epoch")
-    ax.set_ylabel("Loss")
-    ax.grid(True, alpha=0.25)
-    ax.legend()
-    plt.tight_layout()
-    plt.savefig(plot_dir / "train_test_loss_plot_ddm.png", dpi=200)
-    plt.close(fig)
-
-
 def export_case_step_metrics(
     bae_model,
     unet,
@@ -4197,15 +3938,8 @@ def resolve_chain_case_specs(trajectory, preferred_specs=None):
             )
     return resolved
 
-
+#reverse sampling 
 def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
-    """Wraps sampler.sample_airfoil to optionally drop the per-step noise injection.
-
-    When DETERMINISTIC_SAMPLING is True we pass t_mask=0.0 to every sample_timestep call,
-    which zeros out the `sqrt(posterior_variance) * noise_std * randn` term at every step
-    of the reverse chain. This filters out the cumulative mini-noise (30 random vectors
-    over T=30 steps) that becomes the model's noise floor at inference.
-    """
     if not DETERMINISTIC_SAMPLING:
         return sampler.sample_airfoil(model, noise_x, noise_alpha, c, z_curr, T=T, pred_mode=PRED_MODE)
 
@@ -4221,7 +3955,7 @@ def _sample_reverse(model, sampler, noise_x, noise_alpha, c, z_curr, T=None):
             x, alpha = sampler.sample_timestep(model, x, alpha, c, z_curr, t, t_mask=0.0, pred_mode=PRED_MODE)
     return x, alpha
 
-
+#reverse with step jumping
 def _ddim_timestep_schedule(T: int, num_steps: int, start_t: int | None = None) -> list[int]:
     if int(num_steps) < 1:
         raise ValueError("DDIM num_steps must be positive.")
@@ -4246,15 +3980,7 @@ def _sample_ddim_x0(
     start_t: int | None = None,
     return_snapshots: bool = False,
 ):
-    """Deterministic DDIM geometry sample from the supplied delta state.
 
-    The network remains an x0-predicting DDM. With the default start_t this
-    is the pure terminal-prior audit; other start times support deployable
-    intermediate-state probes without introducing a direct/residual model.
-
-    If return_snapshots=True, also returns a dict {timestep: x_tensor} capturing
-    the noisy state x at the start, middle, and later positions of the DDIM chain.
-    """
     if PRED_MODE != "x0":
         raise ValueError("DDIM x0 audit is only defined for PRED_MODE='x0'.")
     if alpha_mode not in DDIM_ALPHA_PROBE_MODES:
@@ -4312,9 +4038,8 @@ def _sample_ddim_x0(
         return x0_pred, torch.full_like(alpha, float("nan")), snapshots
     return x0_pred, torch.full_like(alpha, float("nan"))
 
-
+#intitial noise for reverse chain
 def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, device, generator: torch.Generator | None = None):
-    """Build the starting state for the reverse diffusion chain over normalized deltas."""
     shape = z_curr_t.shape
     if generator is None:
         eps = torch.randn(shape, device=device)
@@ -4322,7 +4047,7 @@ def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, devic
         eps = torch.randn(shape, generator=generator, device=device)
     return sampler.noise_std_x * eps
 
-
+#sample chain snapshots for plots / debuggin
 def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, start_from=None, init_noise_std: float = 0.5):
     requested = {int(s) for s in requested_steps}
     if start_from is not None:
@@ -4342,7 +4067,7 @@ def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, s
         snapshots[0] = {"delta": delta.clone(), "alpha": alpha.clone()}
     return delta, alpha, snapshots
 
-
+#find the trajectory pair index for a given step and optional case number
 def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = None):
     slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
     mask = slice_curr == int(step_idx)
@@ -4355,7 +4080,6 @@ def _find_pair_index_for_step(trajectory, step_idx: int, case_num: int | None = 
     case_msg = "" if case_num is None else f" for case {int(case_num)}"
     raise ValueError(f"No trajectory pair found{case_msg} at current step {int(step_idx)}.")
 
-
 def _resolve_chain_step_list(steps, T: int):
     seen = []
     for s in steps:
@@ -4363,859 +4087,6 @@ def _resolve_chain_step_list(steps, T: int):
         if v not in seen:
             seen.append(v)
     return seen
-
-
-def plot_step_chain(
-    bae_model,
-    unet,
-    sampler,
-    trajectory,
-    norm_stats,
-    device: str,
-    plot_dir: Path,
-    case_num: int | None = None,
-    step_indices=(0, 5, 10),
-    forward_steps=None,
-    reverse_steps=None,
-    filename: str = "chainplot_training.png",
-):
-    """Latent debug chain: AE current | forward t=... | reverse t=... | AE generated | AE target.
-
-    One row per optimizer step in `step_indices` (default first 3). Default forward/reverse
-    timestep lists are auto-scaled to sampler.T. The reverse chain starts from a noised true
-    delta and is therefore a denoising diagnostic, not real inference.
-    """
-    ensure_dir(plot_dir)
-    if len(trajectory["pair_curr_airfoils_np"]) == 0:
-        return None
-
-    step_indices = tuple(step_indices)[:3]
-    if not step_indices:
-        return None
-
-    T = int(sampler.T)
-    if forward_steps is None:
-        forward_steps = (0, T // 3, 2 * T // 3, T - 1)
-    if reverse_steps is None:
-        reverse_steps = (T - 1, 2 * T // 3, T // 3)
-    fwd_list = _resolve_chain_step_list(forward_steps, T)
-    rev_list = _resolve_chain_step_list(reverse_steps, T)
-
-    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
-
-    n_cols = 1 + len(fwd_list) + len(rev_list) + 2
-    n_rows = len(step_indices)
-    fig, ax = plt.subplots(n_rows, n_cols, figsize=(2.4 * n_cols, 2.6 * n_rows))
-    if n_rows == 1:
-        ax = np.asarray(ax).reshape(1, n_cols)
-
-    unet.eval()
-    bae_model.eval()
-    chain_index_rows = []
-    old_auto_batch = getattr(bae_model, "auto_batch", False)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(True)
-    try:
-        for row_idx, step_idx in enumerate(step_indices):
-            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
-            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            sc_arr_cp = trajectory.get("pair_step_compressions_np")
-            sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
-            c_np = build_condition_inputs(
-                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
-                max_slice=max_slice,
-                step_compressions_np=sc_cp,
-            )
-            c = torch.from_numpy(c_np).to(device).float()
-            slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
-            slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
-
-            with torch.no_grad():
-                z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
-                z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-                z_curr = torch.from_numpy(z_curr_np).to(device).float()
-                z_next = torch.from_numpy(z_next_np).to(device).float()
-                reference_xys = decode_latents(
-                    bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device
-                )
-                curr_ae_xy = reference_xys[0]
-                target_ae_xy = reference_xys[1]
-                target_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
-
-                fwd_xys = {}
-                fwd_noisy_targets = {}
-                for t_value in fwd_list:
-                    if int(t_value) == 0:
-                        noisy_target = target_true_norm.detach().clone()
-                    else:
-                        t = torch.tensor([t_value], device=device, dtype=torch.long)
-                        noisy_target, _ = sampler.schedule_x.forward_diffusion_sample(
-                            target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
-                        )
-                    fwd_noisy_targets[int(t_value)] = noisy_target.detach().clone()
-                    z_noisy = predicted_delta_to_z_next(noisy_target, z_curr, delta_mean_t, delta_scale_t)
-                    fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
-
-                # Chain-plot debug mode: start reverse from q(delta_T | true_delta_0), so
-                # fwd t=T-1 and rev t=T-1 show the same noise level and the plot visualizes
-                # denoising of delta_z. Real inference cannot use this true-delta start.
-                start_t = T - 1
-                if start_t not in fwd_noisy_targets:
-                    t = torch.tensor([start_t], device=device, dtype=torch.long)
-                    fwd_noisy_targets[start_t], _ = sampler.schedule_x.forward_diffusion_sample(
-                        target_true_norm, t, device=device, noise_std=sampler.noise_std_x,
-                    )
-                inference_init = fwd_noisy_targets[start_t]
-                pred_norm, _, snapshots = _sample_chain_snapshots(
-                    unet=unet, sampler=sampler, c=c, z_curr=z_curr,
-                    requested_steps=rev_list, device=device,
-                    start_from=inference_init, init_noise_std=0.0,
-                )
-                z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
-                gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
-                delta_true_raw = z_next - z_curr
-                delta_pred_raw = z_gen - z_curr
-                latent_mse = torch.mean((z_gen - z_next) ** 2).item()
-                deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
-                real_start = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
-                real_alpha_start = sampler.noise_std_alpha * torch.randn((1, 1), device=device)
-                real_pred_norm, _ = _sample_reverse(
-                    unet, sampler, real_start, real_alpha_start, c, z_curr, T=sampler.T
-                )
-                real_z_gen = predicted_delta_to_z_next(real_pred_norm, z_curr, delta_mean_t, delta_scale_t)
-                real_delta_pred_raw = real_z_gen - z_curr
-                real_latent_mse = torch.mean((real_z_gen - z_next) ** 2).item()
-                real_deltazmse = torch.mean((real_delta_pred_raw - delta_true_raw) ** 2).item()
-                target_delta_clamp_frac = (
-                    ((target_true_norm <= 0.0) | (target_true_norm >= 1.0)).float().mean().item()
-                )
-                chain_index_rows.append(
-                    {
-                        "row_index": int(row_idx),
-                        "case_num": None if case_num is None else int(case_num),
-                        "pair_index": int(pair_idx),
-                        "step_curr": int(slice_curr_actual),
-                        "step_next": int(slice_next_actual),
-                        "current_plot_source": "AE decode(encode(pair_curr_airfoils_np[pair_index]))",
-                        "generated_plot_source": "AE decode(z_curr + predicted_delta)",
-                        "target_plot_source": "AE decode(encode(pair_next_airfoils_np[pair_index]))",
-                        "generated_label": f"AE generated x_{slice_next_actual}",
-                        "target_label": f"AE target x_{slice_next_actual}",
-                        "raw_current_to_ae_current_rmse": _airfoil_rmse(curr_xy_np[0], curr_ae_xy),
-                        "raw_target_to_ae_target_rmse": _airfoil_rmse(next_xy_np[0], target_ae_xy),
-                        "fwd_t0_to_ae_target_rmse": (
-                            _airfoil_rmse(fwd_xys[0], target_ae_xy) if 0 in fwd_xys else float("nan")
-                        ),
-                        "target_delta_norm_clamp_frac": float(target_delta_clamp_frac),
-                        "visible_chain_start_mode": "debug_forward_noised_true_delta",
-                        "latent_mse": float(latent_mse),
-                        "deltazmse": float(deltazmse),
-                        "real_inference_start_mode": "random_delta_noise",
-                        "real_inference_latent_mse": float(real_latent_mse),
-                        "real_inference_deltazmse": float(real_deltazmse),
-                    }
-                )
-
-                rev_xys = {}
-                for t_value in rev_list:
-                    snap = snapshots.get(int(t_value))
-                    if snap is None:
-                        rev_xys[t_value] = None
-                        continue
-                    z_snap = predicted_delta_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
-                    rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
-
-            columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
-            for t_value in fwd_list:
-                fwd_label = "model target t=0" if int(t_value) == 0 else f"fwd t={t_value}"
-                columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#9467bd"))
-            for t_value in rev_list:
-                xy = rev_xys[t_value]
-                rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
-                columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
-            columns.append((f"AE generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-            columns.append((f"AE target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
-
-            for col_idx, (title, xy, color) in enumerate(columns):
-                axis = ax[row_idx, col_idx]
-                if xy is not None:
-                    axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
-                axis.set_title(title, fontsize=9)
-                axis.set_aspect("equal", adjustable="box")
-                axis.axis("off")
-    finally:
-        if hasattr(bae_model, "change_auto_batch"):
-            bae_model.change_auto_batch(old_auto_batch)
-
-    fig.suptitle(
-        f"Latent debug chain from q(true delta), not inference | {RUN_VARIANT_TAG} | case {case_num}",
-        fontsize=10,
-    )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-    out_path = plot_dir / filename
-    plt.savefig(out_path, dpi=200)
-    plt.close(fig)
-    chain_index_path = plot_dir / "chainplot_index_training.json"
-    save_json(
-        {
-            "metric_definition": (
-                "Per visible chain-plot row. latent_mse and deltazmse measure the plotted debug "
-                "denoising chain, which starts from q(true_delta_z, T-1). real_inference_* uses "
-                "the actual random-delta-noise start used by normal one-step evaluation."
-            ),
-            "run_variant_tag": RUN_VARIANT_TAG,
-            "visible_airfoil_space": (
-                "AE-decoded latent geometry. Current, intermediate, generated, and target panels "
-                "are all decoded from latent values; raw-data reconstruction RMSE is recorded per row."
-            ),
-            "plot": str(out_path.name),
-            "rows": chain_index_rows,
-        },
-        chain_index_path,
-    )
-    return out_path
-
-
-def plot_step_chain_inference(
-    bae_model,
-    unet,
-    sampler,
-    trajectory,
-    norm_stats,
-    device: str,
-    plot_dir: Path,
-    case_num: int | None = None,
-    step_indices=(0, 5, 10),
-    reverse_steps=None,
-    forward_steps=None,
-    ddim_steps=None,
-    filename: str = "chainplot_inference.png",
-):
-    """Real inference chain in AE-decoded latent geometry: random prior -> generated next."""
-    ensure_dir(plot_dir)
-    if len(trajectory["pair_curr_airfoils_np"]) == 0:
-        return None
-
-    step_indices = tuple(step_indices)[:3]
-    if not step_indices:
-        return None
-
-    T = int(sampler.T)
-    if forward_steps is None:
-        forward_steps = (0, T // 4, T // 2, T - 1)
-    fwd_list = _resolve_chain_step_list(forward_steps, T)
-
-    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
-
-    if AOA_TARGET_MODE == "delta_x0":
-        # DDIM iterative chain: initial | fwd... | noise_start | [empty×2] | generated_ddim | target
-        if ddim_steps is None:
-            ddim_steps = ROLLOUT_DDIM_CANDIDATE_STEPS
-        ddim_steps = int(ddim_steps)
-        alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
-        alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
-        # Layout mirrors plot_step_chain:
-        # initial | fwd×4 | rev_start | rev_mid | rev_later | generated | target  (10 cols)
-        n_rev = 3
-        n_cols_d = 1 + len(fwd_list) + n_rev + 2
-        n_rows = len(step_indices)
-        fig, ax = plt.subplots(n_rows, n_cols_d, figsize=(2.4 * n_cols_d, 2.6 * n_rows))
-        if n_rows == 1:
-            ax = np.asarray(ax).reshape(1, n_cols_d)
-        inference_index_rows = []
-        unet.eval()
-        bae_model.eval()
-        old_auto_batch = getattr(bae_model, "auto_batch", False)
-        if hasattr(bae_model, "change_auto_batch"):
-            bae_model.change_auto_batch(True)
-        try:
-            for row_idx, step_idx in enumerate(step_indices):
-                pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
-                curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-                next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-                sc_arr_cp = trajectory.get("pair_step_compressions_np")
-                sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
-                c_np = build_condition_inputs(
-                    trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-                    trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
-                    trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
-                    trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
-                    max_slice=max_slice,
-                    step_compressions_np=sc_cp,
-                )
-                c = torch.from_numpy(c_np).to(device).float()
-                slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
-                slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
-                alpha_curr_raw = torch.from_numpy(
-                    np.asarray(trajectory["pair_alpha_np"][pair_idx:pair_idx + 1], dtype=np.float32).reshape(1, 1)
-                ).to(device)
-                alpha_input_d = normalize_alpha_tensor(alpha_curr_raw, alpha_mean_t, alpha_scale_t)
-                with torch.no_grad():
-                    z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
-                    z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-                    z_curr = torch.from_numpy(z_curr_np).to(device).float()
-                    z_next = torch.from_numpy(z_next_np).to(device).float()
-                    reference_xys = decode_latents(bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device)
-                    curr_ae_xy = reference_xys[0]
-                    target_ae_xy = reference_xys[1]
-                    delta_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
-                    fwd_xys = {}
-                    for t_value in fwd_list:
-                        if int(t_value) == 0:
-                            noisy_delta = delta_true_norm.detach().clone()
-                        else:
-                            t_ten = torch.tensor([t_value], device=device, dtype=torch.long)
-                            noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
-                                delta_true_norm, t_ten, device=device, noise_std=sampler.noise_std_x,
-                            )
-                        z_noisy = predicted_delta_to_z_next(noisy_delta, z_curr, delta_mean_t, delta_scale_t)
-                        fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
-                    noise_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
-                    # Run DDIM and capture intermediate x snapshots (start, 1/3, 2/3 of chain)
-                    ddim_pred_norm, _, ddim_snapshots = _sample_ddim_x0(
-                        unet, sampler, noise_delta, alpha_input_d, c, z_curr,
-                        num_steps=ddim_steps, return_snapshots=True,
-                    )
-                    # Decode snapshots: noisy delta state at those timesteps
-                    rev_t_list = sorted(ddim_snapshots.keys(), reverse=True)  # high t → low t
-                    rev_xys = {}
-                    for t_val in rev_t_list:
-                        snap_x = ddim_snapshots[t_val]
-                        z_snap = predicted_delta_to_z_next(snap_x, z_curr, delta_mean_t, delta_scale_t)
-                        rev_xys[t_val] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
-                    z_gen = predicted_delta_to_z_next(ddim_pred_norm, z_curr, delta_mean_t, delta_scale_t)
-                    gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
-                    delta_true_raw = z_next - z_curr
-                    delta_pred_raw = z_gen - z_curr
-                    latent_mse = torch.mean((z_gen - z_next) ** 2).item()
-                    deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
-                    pred_delta_l2 = torch.linalg.vector_norm(delta_pred_raw.flatten(1), dim=1)
-                    true_delta_l2 = torch.linalg.vector_norm(delta_true_raw.flatten(1), dim=1)
-                    delta_cosine = torch.sum(
-                        delta_pred_raw.flatten(1) * delta_true_raw.flatten(1), dim=1
-                    ) / torch.clamp(pred_delta_l2 * true_delta_l2, min=1e-12)
-                    pred_clamp_frac = ((ddim_pred_norm < 0.0) | (ddim_pred_norm > 1.0)).float().mean().item()
-                    inference_index_rows.append({
-                        "row_index": int(row_idx),
-                        "case_num": None if case_num is None else int(case_num),
-                        "pair_index": int(pair_idx),
-                        "step_curr": int(slice_curr_actual),
-                        "step_next": int(slice_next_actual),
-                        "inference_mode": f"ddim_x0_{ddim_steps}steps",
-                        "rev_snapshot_timesteps": rev_t_list,
-                        "latent_mse": float(latent_mse),
-                        "deltazmse": float(deltazmse),
-                        "true_delta_raw_l2": float(true_delta_l2.item()),
-                        "pred_delta_raw_l2": float(pred_delta_l2.item()),
-                        "delta_raw_l2_ratio": float((pred_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)).item()),
-                        "delta_cosine": float(delta_cosine.item()),
-                        "pred_norm_clamp_frac": float(pred_clamp_frac),
-                    })
-                columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
-                for t_value in fwd_list:
-                    fwd_label = "delta t=0" if int(t_value) == 0 else f"fwd t={t_value}"
-                    columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c"))
-                for t_val in rev_t_list:
-                    rev_label = f"rev start t={t_val}" if t_val == max(rev_t_list) else f"rev t={t_val}"
-                    columns.append((rev_label, renorm_airfoil(rev_xys[t_val]), "#9467bd"))
-                columns.append((f"ddim_{ddim_steps}s x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-                columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
-                for col_idx, (title, xy, color) in enumerate(columns):
-                    axis = ax[row_idx, col_idx]
-                    if xy is not None:
-                        axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
-                    axis.set_title(title, fontsize=9)
-                    axis.set_aspect("equal", adjustable="box")
-                    axis.axis("off")
-        finally:
-            if hasattr(bae_model, "change_auto_batch"):
-                bae_model.change_auto_batch(old_auto_batch)
-        fig.suptitle(f"DDIM reverse diffusion ({ddim_steps} steps) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-        out_path = plot_dir / filename
-        plt.savefig(out_path, dpi=200)
-        plt.close(fig)
-        save_json(
-            {
-                "metric_definition": f"DDIM iterative chain ({ddim_steps} steps). Green=fwd diffusion of true delta; red=DDIM noise start; purple=generated.",
-                "run_variant_tag": RUN_VARIANT_TAG,
-                "ddim_steps": ddim_steps,
-                "plot": str(out_path.name),
-                "rows": inference_index_rows,
-            },
-            plot_dir / "chainplot_inference_index.json",
-        )
-        return out_path
-
-    if reverse_steps is None:
-        reverse_steps = (T - 1, 2 * T // 3, T // 3)
-    rev_list = _resolve_chain_step_list(reverse_steps, T)
-
-    n_cols = 1 + len(rev_list) + 2
-    n_rows = len(step_indices)
-    fig, ax = plt.subplots(n_rows, n_cols, figsize=(2.4 * n_cols, 2.6 * n_rows))
-    if n_rows == 1:
-        ax = np.asarray(ax).reshape(1, n_cols)
-
-    inference_index_rows = []
-    unet.eval()
-    bae_model.eval()
-    old_auto_batch = getattr(bae_model, "auto_batch", False)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(True)
-    try:
-        for row_idx, step_idx in enumerate(step_indices):
-            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
-            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            sc_arr_cp = trajectory.get("pair_step_compressions_np")
-            sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
-            c_np = build_condition_inputs(
-                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
-                max_slice=max_slice,
-                step_compressions_np=sc_cp,
-            )
-            c = torch.from_numpy(c_np).to(device).float()
-            slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
-            slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
-
-            with torch.no_grad():
-                z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
-                z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-                z_curr = torch.from_numpy(z_curr_np).to(device).float()
-                z_next = torch.from_numpy(z_next_np).to(device).float()
-                reference_xys = decode_latents(
-                    bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device
-                )
-                curr_ae_xy = reference_xys[0]
-                target_ae_xy = reference_xys[1]
-                start_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
-                pred_norm, _, snapshots = _sample_chain_snapshots(
-                    unet=unet,
-                    sampler=sampler,
-                    c=c,
-                    z_curr=z_curr,
-                    requested_steps=rev_list,
-                    device=device,
-                    start_from=start_delta,
-                    init_noise_std=0.0,
-                )
-                z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
-                gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
-                delta_true_raw = z_next - z_curr
-                delta_pred_raw = z_gen - z_curr
-                true_delta_l2 = torch.linalg.vector_norm(delta_true_raw.flatten(1), dim=1)
-                pred_delta_l2 = torch.linalg.vector_norm(delta_pred_raw.flatten(1), dim=1)
-                delta_raw_l2_ratio = pred_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)
-                delta_cosine = torch.sum(
-                    delta_pred_raw.flatten(1) * delta_true_raw.flatten(1), dim=1
-                ) / torch.clamp(pred_delta_l2 * true_delta_l2, min=1e-12)
-                latent_mse = torch.mean((z_gen - z_next) ** 2).item()
-                deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
-                pred_clamp_frac = ((pred_norm < 0.0) | (pred_norm > 1.0)).float().mean().item()
-
-                rev_xys = {}
-                for t_value in rev_list:
-                    snap = snapshots.get(int(t_value))
-                    if snap is None:
-                        rev_xys[t_value] = None
-                        continue
-                    z_snap = predicted_delta_to_z_next(snap["delta"], z_curr, delta_mean_t, delta_scale_t)
-                    rev_xys[t_value] = decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
-
-                inference_index_rows.append(
-                    {
-                        "row_index": int(row_idx),
-                        "case_num": None if case_num is None else int(case_num),
-                        "pair_index": int(pair_idx),
-                        "step_curr": int(slice_curr_actual),
-                        "step_next": int(slice_next_actual),
-                        "current_plot_source": "AE decode(encode(pair_curr_airfoils_np[pair_index]))",
-                        "generated_plot_source": "AE decode(z_curr + predicted_delta)",
-                        "target_plot_source": "AE decode(encode(pair_next_airfoils_np[pair_index]))",
-                        "raw_current_to_ae_current_rmse": _airfoil_rmse(curr_xy_np[0], curr_ae_xy),
-                        "raw_target_to_ae_target_rmse": _airfoil_rmse(next_xy_np[0], target_ae_xy),
-                        "start_mode": f"{sampler.noise_std_x} * N(0,1)",
-                        "latent_mse": float(latent_mse),
-                        "deltazmse": float(deltazmse),
-                        "true_delta_raw_l2": float(true_delta_l2.item()),
-                        "pred_delta_raw_l2": float(pred_delta_l2.item()),
-                        "delta_raw_l2_ratio": float(delta_raw_l2_ratio.item()),
-                        "delta_cosine": float(delta_cosine.item()),
-                        "pred_norm_clamp_frac": float(pred_clamp_frac),
-                    }
-                )
-
-            columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
-            for t_value in rev_list:
-                xy = rev_xys[t_value]
-                rev_label = f"rev start t={t_value}" if int(t_value) == sampler.T - 1 else f"rev t={t_value}"
-                columns.append((rev_label, renorm_airfoil(xy) if xy is not None else None, "#9467bd"))
-            columns.append((f"AE generated x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-            columns.append((f"AE target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
-
-            for col_idx, (title, xy, color) in enumerate(columns):
-                axis = ax[row_idx, col_idx]
-                if xy is not None:
-                    axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
-                axis.set_title(title, fontsize=9)
-                axis.set_aspect("equal", adjustable="box")
-                axis.axis("off")
-    finally:
-        if hasattr(bae_model, "change_auto_batch"):
-            bae_model.change_auto_batch(old_auto_batch)
-
-    fig.suptitle(f"Real inference chain | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-    out_path = plot_dir / filename
-    plt.savefig(out_path, dpi=200)
-    plt.close(fig)
-    save_json(
-        {
-            "metric_definition": "Real inference chain plot: reverse starts from random delta prior, not noised true delta.",
-            "run_variant_tag": RUN_VARIANT_TAG,
-            "visible_airfoil_space": (
-                "AE-decoded latent geometry. Current, generated, and target panels are decoded "
-                "from latent values; raw-data reconstruction RMSE is recorded per row."
-            ),
-            "plot": str(out_path.name),
-            "rows": inference_index_rows,
-        },
-        plot_dir / "chainplot_inference_index.json",
-    )
-    return out_path
-
-
-def plot_step_chain_direct_jump(
-    bae_model,
-    unet,
-    sampler,
-    trajectory,
-    norm_stats,
-    device: str,
-    plot_dir: Path,
-    case_num: int | None = None,
-    step_indices=(0, 5, 10),
-    forward_steps=None,
-    filename: str = "chainplot_direct_jump.png",
-):
-    """Direct-jump inference: initial | fwd... | [empty×3] | generated | target.
-
-    Single terminal x0 call (no reverse diffusion). Only defined for delta_x0 mode.
-    """
-    if AOA_TARGET_MODE != "delta_x0":
-        return None
-    ensure_dir(plot_dir)
-    if len(trajectory["pair_curr_airfoils_np"]) == 0:
-        return None
-    step_indices = tuple(step_indices)[:3]
-    if not step_indices:
-        return None
-
-    T = int(sampler.T)
-    if forward_steps is None:
-        forward_steps = (0, T // 4, T // 2, T - 1)
-    fwd_list = _resolve_chain_step_list(forward_steps, T)
-
-    delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
-    alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
-    max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
-
-    n_empty = 3
-    n_cols = 1 + len(fwd_list) + n_empty + 2
-    n_rows = len(step_indices)
-    fig, ax = plt.subplots(n_rows, n_cols, figsize=(2.4 * n_cols, 2.6 * n_rows))
-    if n_rows == 1:
-        ax = np.asarray(ax).reshape(1, n_cols)
-
-    index_rows = []
-    unet.eval()
-    bae_model.eval()
-    old_auto_batch = getattr(bae_model, "auto_batch", False)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(True)
-    try:
-        for row_idx, step_idx in enumerate(step_indices):
-            pair_idx = _find_pair_index_for_step(trajectory, step_idx, case_num=case_num)
-            curr_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            next_xy_np = np.asarray(trajectory["pair_next_airfoils_np"][pair_idx:pair_idx + 1], dtype=np.float32)
-            sc_arr_cp = trajectory.get("pair_step_compressions_np")
-            sc_cp = None if sc_arr_cp is None else np.asarray(sc_arr_cp)[pair_idx:pair_idx + 1]
-            c_np = build_condition_inputs(
-                trajectory["pair_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_next_conditions_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_curr_np"][pair_idx:pair_idx + 1],
-                trajectory["pair_slice_next_np"][pair_idx:pair_idx + 1],
-                max_slice=max_slice,
-                step_compressions_np=sc_cp,
-            )
-            c = torch.from_numpy(c_np).to(device).float()
-            slice_curr_actual = int(np.asarray(trajectory["pair_slice_curr_np"])[pair_idx])
-            slice_next_actual = int(np.asarray(trajectory["pair_slice_next_np"])[pair_idx])
-            alpha_curr_raw = torch.from_numpy(
-                np.asarray(trajectory["pair_alpha_np"][pair_idx:pair_idx + 1], dtype=np.float32).reshape(1, 1)
-            ).to(device)
-            alpha_input = normalize_alpha_tensor(alpha_curr_raw, alpha_mean_t, alpha_scale_t)
-            with torch.no_grad():
-                z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
-                z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
-                z_curr = torch.from_numpy(z_curr_np).to(device).float()
-                z_next = torch.from_numpy(z_next_np).to(device).float()
-                reference_xys = decode_latents(bae_model, np.concatenate([z_curr_np, z_next_np], axis=0), device=device)
-                curr_ae_xy = reference_xys[0]
-                target_ae_xy = reference_xys[1]
-                delta_true_norm = normalize_delta(true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
-                fwd_xys = {}
-                for t_value in fwd_list:
-                    if int(t_value) == 0:
-                        noisy_delta = delta_true_norm.detach().clone()
-                    else:
-                        t_ten = torch.tensor([t_value], device=device, dtype=torch.long)
-                        noisy_delta, _ = sampler.schedule_x.forward_diffusion_sample(
-                            delta_true_norm, t_ten, device=device, noise_std=sampler.noise_std_x,
-                        )
-                    z_noisy = predicted_delta_to_z_next(noisy_delta, z_curr, delta_mean_t, delta_scale_t)
-                    fwd_xys[t_value] = decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
-                noise_delta = _build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
-                terminal_t = torch.full((1,), sampler.T - 1, device=device, dtype=torch.long)
-                pred_norm, _ = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
-                z_gen = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean_t, delta_scale_t)
-                gen_xy = decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
-                delta_true_raw = z_next - z_curr
-                delta_pred_raw = z_gen - z_curr
-                latent_mse = torch.mean((z_gen - z_next) ** 2).item()
-                deltazmse = torch.mean((delta_pred_raw - delta_true_raw) ** 2).item()
-                pred_delta_l2 = torch.linalg.vector_norm(delta_pred_raw.flatten(1), dim=1)
-                true_delta_l2 = torch.linalg.vector_norm(delta_true_raw.flatten(1), dim=1)
-                delta_cosine = torch.sum(
-                    delta_pred_raw.flatten(1) * delta_true_raw.flatten(1), dim=1
-                ) / torch.clamp(pred_delta_l2 * true_delta_l2, min=1e-12)
-                pred_clamp_frac = ((pred_norm < 0.0) | (pred_norm > 1.0)).float().mean().item()
-                index_rows.append({
-                    "row_index": int(row_idx),
-                    "case_num": None if case_num is None else int(case_num),
-                    "pair_index": int(pair_idx),
-                    "step_curr": int(slice_curr_actual),
-                    "step_next": int(slice_next_actual),
-                    "inference_mode": "terminal_x0_direct_jump",
-                    "latent_mse": float(latent_mse),
-                    "deltazmse": float(deltazmse),
-                    "true_delta_raw_l2": float(true_delta_l2.item()),
-                    "pred_delta_raw_l2": float(pred_delta_l2.item()),
-                    "delta_raw_l2_ratio": float((pred_delta_l2 / torch.clamp(true_delta_l2, min=1e-12)).item()),
-                    "delta_cosine": float(delta_cosine.item()),
-                    "pred_norm_clamp_frac": float(pred_clamp_frac),
-                })
-            columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
-            for t_value in fwd_list:
-                fwd_label = "delta t=0" if int(t_value) == 0 else f"fwd t={t_value}"
-                columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c"))
-            for _ in range(n_empty):
-                columns.append(("", None, "black"))
-            columns.append((f"direct x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-            columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
-            for col_idx, (title, xy, color) in enumerate(columns):
-                axis = ax[row_idx, col_idx]
-                if xy is not None:
-                    axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
-                axis.set_title(title, fontsize=9)
-                axis.set_aspect("equal", adjustable="box")
-                axis.axis("off")
-    finally:
-        if hasattr(bae_model, "change_auto_batch"):
-            bae_model.change_auto_batch(old_auto_batch)
-
-    fig.suptitle(f"Direct-jump inference (terminal x0) | {RUN_VARIANT_TAG} | case {case_num}", fontsize=10)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-    out_path = plot_dir / filename
-    plt.savefig(out_path, dpi=200)
-    plt.close(fig)
-    save_json(
-        {
-            "metric_definition": "Terminal x0 direct-jump. Green=fwd diffusion of true delta; empty=no reverse chain; purple=generated (single pass at t=T-1).",
-            "run_variant_tag": RUN_VARIANT_TAG,
-            "plot": str(out_path.name),
-            "rows": index_rows,
-        },
-        plot_dir / "chainplot_direct_jump_index.json",
-    )
-    return out_path
-
-
-def collect_selected_case_step_metrics(
-    bae_model,
-    unet,
-    sampler,
-    trajectory,
-    norm_stats,
-    device: str,
-    csv_dir: Path,
-    selected_specs,
-):
-    ensure_dir(csv_dir)
-    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
-    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
-
-    def _nanmean(rows_local, key):
-        vals = [float(r[key]) for r in rows_local if key in r and np.isfinite(r[key])]
-        return float(np.mean(vals)) if vals else float("nan")
-
-    rows = []
-    per_case = []
-    for spec in selected_specs:
-        case_num = int(spec["case_num"])
-        case_rows = []
-        for step_idx in spec["step_indices"]:
-            pair_indices = np.where((pair_slice_curr == int(step_idx)) & (pair_case_nums == case_num))[0]
-            if len(pair_indices) == 0:
-                continue
-            pair_idx = int(pair_indices[0])
-            set_seed(SEED + case_num + int(step_idx))
-            step_rows, _ = evaluate_pair_indices(bae_model, unet, sampler, trajectory, norm_stats, device, [pair_idx])
-            if not step_rows:
-                continue
-            row = dict(step_rows[0])
-            row["requested_step_curr"] = int(step_idx)
-            rows.append(row)
-            case_rows.append(row)
-        if case_rows:
-            per_case.append(
-                {
-                    "case_num": case_num,
-                    "step_indices": [int(r["step_curr"]) for r in case_rows],
-                    "n_steps": int(len(case_rows)),
-                    "xy_mse_mean": float(np.mean([r["xy_mse"] for r in case_rows])),
-                    "xy_mae_mean": float(np.mean([r["xy_mae"] for r in case_rows])),
-                    "latent_mse_mean": float(np.mean([r["latent_mse"] for r in case_rows])),
-                    "delta_cosine_mean": float(np.mean([r["delta_cosine"] for r in case_rows])),
-                    "aoa_abs_error_mean": float(np.mean([r["aoa_abs_error"] for r in case_rows])),
-                    "shape_mse_mean": _nanmean(case_rows, "shape_mse"),
-                    "shape_mae_mean": _nanmean(case_rows, "shape_mae"),
-                    "gen_max_thickness_mean": _nanmean(case_rows, "gen_max_thickness"),
-                    "true_max_thickness_mean": _nanmean(case_rows, "true_max_thickness"),
-                    "gen_mean_thickness_mean": _nanmean(case_rows, "gen_mean_thickness"),
-                    "true_mean_thickness_mean": _nanmean(case_rows, "true_mean_thickness"),
-                    "gen_x_max_thickness_mean": _nanmean(case_rows, "gen_x_max_thickness"),
-                    "true_x_max_thickness_mean": _nanmean(case_rows, "true_x_max_thickness"),
-                    "gen_max_camber_abs_mean": _nanmean(case_rows, "gen_max_camber_abs"),
-                    "true_max_camber_abs_mean": _nanmean(case_rows, "true_max_camber_abs"),
-                    "gen_mean_camber_mean": _nanmean(case_rows, "gen_mean_camber"),
-                    "true_mean_camber_mean": _nanmean(case_rows, "true_mean_camber"),
-                    "gen_le_thickness_mean_mean": _nanmean(case_rows, "gen_le_thickness_mean"),
-                    "true_le_thickness_mean_mean": _nanmean(case_rows, "true_le_thickness_mean"),
-                    "gen_le_thickness_max_mean": _nanmean(case_rows, "gen_le_thickness_max"),
-                    "true_le_thickness_max_mean": _nanmean(case_rows, "true_le_thickness_max"),
-                    "gen_le_camber_mean_mean": _nanmean(case_rows, "gen_le_camber_mean"),
-                    "true_le_camber_mean_mean": _nanmean(case_rows, "true_le_camber_mean"),
-                }
-            )
-
-    csv_path = csv_dir / "selected_case_step_metrics.csv"
-    pd.DataFrame(rows).to_csv(csv_path, index=False)
-
-    readable_path = csv_dir / "selected_case_step_metrics_readable.md"
-    with open(readable_path, "w", encoding="utf-8") as f:
-        f.write("# Selected One-Step Case Metrics\n\n")
-        for case_summary in per_case:
-            f.write(
-                f"## Case {int(case_summary['case_num'])}\n"
-                f"- Steps: {', '.join(str(int(s)) for s in case_summary['step_indices'])}\n"
-                f"- Mean xy MSE: {case_summary['xy_mse_mean']:.2e}\n"
-                f"- Mean xy MAE: {case_summary['xy_mae_mean']:.2e}\n"
-                f"- Mean latent MSE: {case_summary['latent_mse_mean']:.2e}\n"
-                f"- Mean delta cosine: {case_summary['delta_cosine_mean']:.3f}\n"
-                f"- Mean |AoA error|: {case_summary['aoa_abs_error_mean']:.3f}\n\n"
-                f"- Mean shape MSE: {case_summary['shape_mse_mean']:.2e}\n"
-                f"- Mean shape MAE: {case_summary['shape_mae_mean']:.2e}\n"
-                f"- Mean max thickness: gen={case_summary['gen_max_thickness_mean']:.4f}, true={case_summary['true_max_thickness_mean']:.4f}\n"
-                f"- Mean thickness mean: gen={case_summary['gen_mean_thickness_mean']:.4f}, true={case_summary['true_mean_thickness_mean']:.4f}\n"
-                f"- Mean x(max thickness): gen={case_summary['gen_x_max_thickness_mean']:.4f}, true={case_summary['true_x_max_thickness_mean']:.4f}\n"
-                f"- Mean max |camber|: gen={case_summary['gen_max_camber_abs_mean']:.4f}, true={case_summary['true_max_camber_abs_mean']:.4f}\n"
-                f"- Mean camber mean: gen={case_summary['gen_mean_camber_mean']:.4f}, true={case_summary['true_mean_camber_mean']:.4f}\n"
-                f"- Mean LE thickness mean: gen={case_summary['gen_le_thickness_mean_mean']:.4f}, true={case_summary['true_le_thickness_mean_mean']:.4f}\n"
-                f"- Mean LE thickness max: gen={case_summary['gen_le_thickness_max_mean']:.4f}, true={case_summary['true_le_thickness_max_mean']:.4f}\n"
-                f"- Mean LE camber mean: gen={case_summary['gen_le_camber_mean_mean']:.4f}, true={case_summary['true_le_camber_mean_mean']:.4f}\n\n"
-            )
-            for row in [r for r in rows if int(r["case_num"]) == int(case_summary["case_num"])]:
-                f.write(
-                    f"- slice {int(row['step_curr'])} -> {int(row['step_next'])}: "
-                    f"xy_mse={row['xy_mse']:.2e}, "
-                    f"xy_mae={row['xy_mae']:.2e}, "
-                    f"latent_mse={row['latent_mse']:.2e}, "
-                    f"delta_cosine={row['delta_cosine']:.3f}, "
-                    f"aoa_err={row['aoa_error']:.3f}, "
-                    f"shape_mse={row['shape_mse']:.2e}, "
-                    f"shape_mae={row['shape_mae']:.2e}, "
-                    f"tmax(gen/true)={row['gen_max_thickness']:.4f}/{row['true_max_thickness']:.4f}, "
-                    f"x_tmax(gen/true)={row['gen_x_max_thickness']:.4f}/{row['true_x_max_thickness']:.4f}, "
-                    f"|camber|max(gen/true)={row['gen_max_camber_abs']:.4f}/{row['true_max_camber_abs']:.4f}, "
-                    f"LE_tmax(gen/true)={row['gen_le_thickness_max']:.4f}/{row['true_le_thickness_max']:.4f}\n"
-                )
-            f.write("\n")
-
-    return {
-        "selected_cases": per_case,
-        "csv": f"csv/{csv_path.name}",
-        "readable_md": f"csv/{readable_path.name}",
-        "rows": rows,
-    }
-
-
-def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None):
-    ensure_dir(plot_dir)
-    if selected_indices is None:
-        selected_indices = [idx for idx in [108, 67, 139, 42, 13] if idx < len(target_xy)]
-        if not selected_indices:
-            selected_indices = list(range(min(5, len(target_xy))))
-    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.4 * len(selected_indices)))
-    if len(selected_indices) == 1:
-        ax = np.asarray([ax])
-    for row, idx in enumerate(selected_indices):
-        for col, (xy, title, color) in enumerate(
-            [
-                (init_xy[idx], "initial data", "black"),
-                (target_xy[idx], "target data final", "black"),
-                (gen_xy[idx], "generated final (AE)", "#9467bd"),
-            ]
-        ):
-            axis = ax[row, col]
-            axis.plot(xy[0], xy[1], color=color, linewidth=1.2)
-            axis.set_title(title)
-            axis.set_aspect("equal", adjustable="box")
-            axis.axis("off")
-        ax[row, 2].text(
-            0.02,
-            0.95,
-            (
-                f"alpha true={float(alpha_true[idx]):.3f}\n"
-                f"alpha gen={float(alpha_pred[idx]):.3f}"
-                if np.isfinite(alpha_pred[idx]).all()
-                else f"alpha true={float(alpha_true[idx]):.3f}\nalpha gen=n/a"
-            ),
-            transform=ax[row, 2].transAxes,
-            ha="left",
-            va="top",
-            fontsize=8,
-        )
-    fig.suptitle(f"Full rollout against raw data target | {RUN_VARIANT_TAG}", fontsize=10)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-    plt.savefig(plot_dir / "true_vs_generated_bezier_model_b.png", dpi=200)
-    plt.close(fig)
-
-
 def main(prepared):
     set_seed(SEED)
     device = resolve_device()
@@ -5235,6 +4106,7 @@ def main(prepared):
     bae_model = build_ae(device)
     bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(bae_model, train_airfoils, val_airfoils, device)
 
+    #train with only the fraction (Data Efficiency)
     n_train = max(1, int(len(train_traj["pair_curr_airfoils_np"]) * float(TRAIN_FRACTION) / 100.0))
     for key in list(train_traj.keys()):
         if key.startswith("pair_") and hasattr(train_traj[key], "__len__") and len(train_traj[key]) == len(train_traj["pair_curr_airfoils_np"]):
@@ -5253,9 +4125,7 @@ def main(prepared):
     #delta normalization
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
-    alpha_delta_mean, alpha_delta_scale = compute_alpha_delta_normalization(
-        train_split["alpha_curr"], train_split["alpha_next"]
-    )
+    alpha_delta_mean, alpha_delta_scale = compute_alpha_delta_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
         "condition_mean": condition_mean,
         "condition_std": condition_std,
@@ -5290,13 +4160,7 @@ def main(prepared):
     batch_train = resolve_loader_batch_size(DDM_BATCH_TRAIN, BATCH_SIZE, len(train_split["z_curr"]))
     batch_val = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(val_split["z_curr"]))
     batch_test = resolve_loader_batch_size(DDM_BATCH_TEST, BATCH_SIZE, len(test_split["z_curr"]))
-    train_loader = make_loader(
-        train_split,
-        shuffle=True,
-        batch_size=batch_train,
-        max_slice=max_slice,
-        phase_balanced=PHASE_BALANCED_TRAINING,
-    )
+    train_loader = make_loader(train_split,shuffle=True,batch_size=batch_train,max_slice=max_slice,phase_balanced=PHASE_BALANCED_TRAINING,)
     val_loader = make_loader(val_split, shuffle=False, batch_size=batch_val, max_slice=max_slice)
     test_loader = make_loader(test_split, shuffle=False, batch_size=batch_test, max_slice=max_slice)
 
@@ -5319,8 +4183,6 @@ def main(prepared):
     print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
 
-    # A full free rollout cannot legitimately consume current solver values
-    # unless a solver/surrogate is actually called after every generated step.
     if active_conditions_are_deployable():
         print(
             "Generated-trajectory geometry sampler: "
@@ -5626,9 +4488,6 @@ def main(prepared):
             }
         )
 
-    # Chain plots use the same selected one-step pairs. The inference plot is the
-    # primary result; the training-named plot is retained as a teacher-forced
-    # latent denoising diagnostic for backward-compatible output paths.
     chain_plot_path = None
     chain_plot_inference_path = None
     chain_plot_direct_jump_path = None
