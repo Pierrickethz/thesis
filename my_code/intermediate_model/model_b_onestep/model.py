@@ -36,7 +36,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_wide")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -227,7 +227,7 @@ RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
-LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.0)
+LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.1)
 
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
@@ -235,7 +235,7 @@ CHAIN_CASE_SPECS = [
     {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
 
-DDM_TRAIN_EPOCHS = 500
+DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
@@ -260,13 +260,13 @@ DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple(
     "MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45)
 )
-ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.30)
+ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
 ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
     "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
     "terminal_x0",
 ).strip().lower()
-ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.30)
+ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "10"))
 # Bootstrap-DDIM: rough estimate via terminal_x0, then forward-noise to start_t, then DDIM chain.
 # start_t controls how much we trust the rough estimate: higher = more DDIM refinement.
@@ -441,9 +441,9 @@ UNET_CFG.update(
         "c_dim": 0,
         "latent_channels": 4,
         "N_dim": AE_N_CONTROL_POINTS if (AE_UNRESTRICTED or AE_TIP_STRATEGY == "hard") else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
-        "down_channels": [64, 128],
-        "middle_channel": 128,
-        "up_channels": [128, 64],
+        "down_channels": [32, 64],
+        "middle_channel": 64,
+        "up_channels": [64, 32],
         # z_prev_channels: same shape as z_curr (latent_channels - 1 = 3 weight+cp channels).
         # Set to 0 when USE_Z_PREV_COND is disabled to preserve the original architecture.
         "z_prev_channels": (4 - 1) if USE_Z_PREV_COND else 0,
