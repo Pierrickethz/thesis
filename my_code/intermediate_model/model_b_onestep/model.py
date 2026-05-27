@@ -238,9 +238,9 @@ DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45))
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
-ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","terminal_x0",).strip().lower()
+ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","ddim_x0",).strip().lower()   # Exp.4: DDIM-5 ist jetzt Standard-Deployment
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
-ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "10"))
+ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))   # 5 Schritte = bestes Rollout-Ergebnis (0.0059)
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
@@ -576,6 +576,7 @@ def begin_chainplot_run(plot_dir: Path) -> None:
     for name in (
         "chainplot_training.png",
         "chainplot_inference.png",
+        "chainplot_direct_jump.png",
         "chainplot_index_training.json",
         "chainplot_inference_index.json",
     ):
@@ -4270,6 +4271,17 @@ def main(prepared):
                     if ROLLOUT_AOA_SAMPLING_MODE == "reverse_chain"
                     else "terminal_x0_g1.00"
                 )
+            precomputed_rows_by_sampler[selected_label] = test_metrics
+        elif (
+            ROLLOUT_GEOMETRY_SAMPLING_MODE == "ddim_x0"
+            and ROLLOUT_GEOMETRY_DDIM_STEPS == ROLLOUT_DDIM_CANDIDATE_STEPS
+            and np.isclose(ROLLOUT_GEOMETRY_DELTA_GAIN, 1.0)
+        ):
+            # Cache DDIM-N result → sweep reuses it without a second evaluate_generation() call.
+            if AOA_TARGET_MODE == "delta_x0":
+                selected_label = f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}_deltaAoA"
+            else:
+                selected_label = f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}"
             precomputed_rows_by_sampler[selected_label] = test_metrics
         rollout_sampler_sweep = evaluate_rollout_sampler_sweep(
             bae_model=bae_model,

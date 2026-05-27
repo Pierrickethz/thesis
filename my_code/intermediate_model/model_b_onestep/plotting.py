@@ -404,7 +404,7 @@ def plot_step_chain_inference(
 
     T = int(sampler.T)
     if forward_steps is None:
-        forward_steps = (0, T // 4, T // 2, T - 1)
+        forward_steps = (0, 100, 350, 500, 750)   # t=100 leicht verrauscht; t=750 ≈ DDIM-Startpunkt
     fwd_list = M._resolve_chain_step_list(forward_steps, T)
 
     delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -723,7 +723,7 @@ def plot_step_chain_direct_jump(
 
     T = int(sampler.T)
     if forward_steps is None:
-        forward_steps = (0, T // 4, T // 2, T - 1)
+        forward_steps = (0, 100, 350, 500, 750)   # t=100 leicht verrauscht; t=750 ≈ DDIM-Startpunkt
     fwd_list = M._resolve_chain_step_list(forward_steps, T)
 
     delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)

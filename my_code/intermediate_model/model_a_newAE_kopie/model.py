@@ -41,7 +41,7 @@ except Exception:
     _PARENT = _THIS_DIR.parent
     if str(_PARENT) not in sys.path:
         sys.path.insert(0, str(_PARENT))
-    from model_a_newAE.bezier_ae import BAE, loss_reg_fn
+    from bezier_ae import BAE, loss_reg_fn          # local kopie version (model_a_newAE_kopie/bezier_ae.py)
     from model_a_newAE.ddm.ddms import DDM
     from model_a_newAE.ddm.samplers import BaselineSampler_AoA
     from model_a_newAE.ddm.unets import UNET
@@ -86,6 +86,16 @@ AE_REG_FAC = 0.0002
 AE_LR_INIT = 1e-3
 AE_W_MIN = 0.1
 AE_W_MULTIPLIER = 2
+AE_FREE_W_MULTIPLIER = AE_W_MULTIPLIER
+AE_UNRESTRICTED = False
+AE_TIP_STRATEGY = "soft"          # "soft" → restricted_free_cp=3; "hard" → 6
+AE_DECODER_MODE = "global"
+AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
+AE_USE_SCHEDULER = True
+AE_SCHED_T_MAX = AE_EPOCHS
+AE_STAT_INTERVAL = 10
+AE_MODEL_SAVE_INTERVAL = 100
+AE_LOSS_CONFIG = None
 AE_X_SCALER = [0.0, 1.0]
 AE_Y_SCALER = [0.0, 1.0]
 
@@ -128,7 +138,7 @@ DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
 
 #UNET hyperparameters
 UNET_CFG = {
-    "N_dim": AE_N_CONTROL_POINTS,
+    "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     "latent_channels": 4,
     "down_channels": [32, 64],
     "middle_channel": 64,
@@ -710,7 +720,11 @@ def build_ae() -> BAE:
         batch_size=AE_BATCH_SIZE,
         auto_batch=True,
         w_multiplier=AE_W_MULTIPLIER,
+        free_w_multiplier=AE_FREE_W_MULTIPLIER,
         w_min=AE_W_MIN,
+        unrestricted=AE_UNRESTRICTED,
+        tip_structure=AE_TIP_STRATEGY,
+        decoder_mode=AE_DECODER_MODE,
         x_scaler=AE_X_SCALER,
         y_scaler=AE_Y_SCALER,
     )
@@ -750,69 +764,33 @@ def encode_airfoils(bae_model: BAE, x_np: np.ndarray, device: str, batch_size: i
             pass
     return np.concatenate(encoded, axis=0) if encoded else np.empty((0,), dtype=np.float32)
 
-#train the AE when not loading.
+#train the AE when not loading — delegates to Anna's train_bae() 1:1.
 def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str) -> dict:
-    from torch.utils.data import TensorDataset, DataLoader
-
-    train_tensor = torch.tensor(normalize_xy(train_np), dtype=torch.float32)
-    test_tensor = torch.tensor(normalize_xy(test_np), dtype=torch.float32)
-
-    train_loader = DataLoader(
-        TensorDataset(train_tensor), batch_size=AE_BATCH_SIZE, shuffle=True
+    ensure_dir(Path("model_data") / "model_checkpoints")
+    bezier_train = torch.tensor(normalize_xy(train_np), dtype=torch.float32)
+    bezier_test = torch.tensor(normalize_xy(test_np), dtype=torch.float32)
+    ae_stats = bae_model.train_bae(
+        bezier_train,
+        bezier_test,
+        device,
+        bae_stats=None,
+        save_autoencoder=True,
+        n_epochs=AE_EPOCHS,
+        batch_size=AE_BATCH_SIZE,
+        lr_init=AE_LR_INIT,
+        reg_fac=AE_REG_FAC,
+        use_scheduler=AE_USE_SCHEDULER,
+        T_max=AE_SCHED_T_MAX,
+        model_save_interval=AE_MODEL_SAVE_INTERVAL,
+        stat_interval=AE_STAT_INTERVAL,
+        animate_bezier=False,
+        bezier_save_name="kopie_bezier_autoencoder",
+        bae_stats_save_name="kopie_bezier_autoencoder_stats",
+        use_fourier_features=False,
+        loss_config=AE_LOSS_CONFIG,
     )
-    test_loader = DataLoader(
-        TensorDataset(test_tensor), batch_size=AE_BATCH_SIZE, shuffle=False
-    )
-
-    bae_model.to(device)
-    optimizer = torch.optim.Adam(bae_model.parameters(), lr=AE_LR_INIT)
-
-    best_val_loss = float("inf")
-    best_state = None
-    train_losses = []
-    val_losses = []
-
-    # one epoch helpers (mirror train_bezier_ae.py exactly)
-    def _train_one_epoch():
-        bae_model.train()
-        total = 0.0
-        for (x,) in train_loader:
-            x = x.to(device)
-            optimizer.zero_grad()
-            y, pv, intvls, cp, w = bae_model(x)
-            loss = loss_reg_fn(y, x, cp, w, reg_fac=AE_REG_FAC)
-            loss.backward()
-            optimizer.step()
-            total += loss.item() * x.size(0)
-        return total / len(train_loader.dataset)
-
-    @torch.no_grad()
-    def _eval_loss():
-        bae_model.eval()
-        total = 0.0
-        for (x,) in test_loader:
-            x = x.to(device)
-            y, pv, intvls, cp, w = bae_model(x)
-            loss = loss_reg_fn(y, x, cp, w, reg_fac=AE_REG_FAC)
-            total += loss.item() * x.size(0)
-        return total / len(test_loader.dataset)
-
-    for epoch in range(AE_EPOCHS):
-        tr = _train_one_epoch()
-        va = _eval_loss()
-        train_losses.append(tr)
-        val_losses.append(va)
-        print(f"AE Epoch {epoch+1:04d}/{AE_EPOCHS} | train={tr:.6f} | val={va:.6f}")
-        if va < best_val_loss:
-            best_val_loss = va
-            best_state = {k: v.cpu().clone() for k, v in bae_model.state_dict().items()}
-
-    # restore best checkpoint
-    if best_state is not None:
-        bae_model.load_state_dict(best_state)
     bae_model.eval()
-
-    return {"train_loss": train_losses, "test_loss": val_losses, "test_loss_mse": val_losses}
+    return ae_stats
 
 #train / load AE 
 def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str):
