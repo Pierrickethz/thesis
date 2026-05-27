@@ -38,7 +38,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2_clean")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -272,10 +272,10 @@ USE_INITIAL_CONDITIONS_ONLY = True
 DETERMINISTIC_SAMPLING = True
 MULTI_STEP_COMPRESSIONS = [5]
 INFERENCE_AVERAGE_STEPS = False
-DEFAULT_NOISE_AUG_SIGMA_FACTOR = 1.0 / 3.0
+DEFAULT_NOISE_AUG_SIGMA_FACTOR = 0.0  # Exp.1 clean: NoiseAug deaktiviert
 NOISE_AUG_SIGMA_FACTOR = _env_float("MODEL_B_NOISE_AUG_SIGMA_FACTOR", DEFAULT_NOISE_AUG_SIGMA_FACTOR)
 if NOISE_AUG_SIGMA_FACTOR < 0.0:raise ValueError(f"MODEL_B_NOISE_AUG_SIGMA_FACTOR must be non-negative, got {NOISE_AUG_SIGMA_FACTOR}.")
-PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.3)
+PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.0)  # Exp.1 clean: PTF deaktiviert
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
