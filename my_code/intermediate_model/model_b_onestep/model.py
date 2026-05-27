@@ -38,7 +38,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2_clean")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2_clean_rc05")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -279,7 +279,7 @@ PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.0)  # Ex
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
-ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)
+ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.05)  # Exp.3: RC aktiv
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
