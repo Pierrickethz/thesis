@@ -232,6 +232,7 @@ class UNET(nn.Module):
         block_norms=[False, False, False],
         embed_c=True,
         conditioning_mode="add",
+        z_prev_channels=0,
     ):
         super().__init__()
         if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
@@ -248,6 +249,7 @@ class UNET(nn.Module):
         self.conditioning_mode = conditioning_mode
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
+        self.z_prev_channels = int(z_prev_channels)
 
         self.cond_net = nn.ModuleList()
         self.cond_net.append(nn.Sequential(nn.Linear(c_dim, c_net_hidden_layers[0]), cond_act))
@@ -265,10 +267,15 @@ class UNET(nn.Module):
         )
 
         pad_mode = padding_mode
-        self.input_proj = nn.Conv1d(latent_channels + c_dim_latent + self.extra_x_channels, down_channels[0], kernel_size=3, padding=1, padding_mode=pad_mode)
+        _input_proj_in = latent_channels + c_dim_latent + self.extra_x_channels + self.z_prev_channels
+        self.input_proj = nn.Conv1d(_input_proj_in, down_channels[0], kernel_size=3, padding=1, padding_mode=pad_mode)
         self.input_pad = nn.ConstantPad1d(1, 1)
         self.input_upsample = nn.Upsample(scale_factor=upsampling_factor, mode="nearest")
         self.x0_proj = nn.Conv1d(self.extra_x_channels, self.extra_x_channels, kernel_size=1)
+        if self.z_prev_channels > 0:
+            self.z_prev_proj = nn.Conv1d(self.z_prev_channels, self.z_prev_channels, kernel_size=1)
+        else:
+            self.z_prev_proj = None
 
         self.down_blocks = nn.ModuleList()
         for idx in range(len(down_channels) - 1):
@@ -322,9 +329,9 @@ class UNET(nn.Module):
         self.out_head = nn.Conv1d(up_channels[-1], latent_channels, kernel_size=1)
         self.out_pool = nn.MaxPool1d(kernel_size=2, stride=2)
 
-    def infer(self, x, alpha, c, x0, t):
+    def infer(self, x, alpha, c, x0, t, z_prev=None):
         with torch.no_grad():
-            return self.forward(x, alpha, c, x0, t)
+            return self.forward(x, alpha, c, x0, t, z_prev=z_prev)
 
     def _encode_condition(self, c: torch.Tensor) -> torch.Tensor:
         for layer in self.cond_net:
@@ -337,12 +344,18 @@ class UNET(nn.Module):
         x[:, 2, 0] = 0
         return x
 
-    def forward(self, x, alpha, c, x0, t):
+    def forward(self, x, alpha, c, x0, t, z_prev=None):
 
         x = self._pad_airfoil_like(x)
-        x0 = self._pad_airfoil_like(x0)
-        x0 = self.x0_proj(x0)
-        x = torch.cat((x, x0), dim=1)
+        x0_padded = self._pad_airfoil_like(x0)
+        x0_out = self.x0_proj(x0_padded)
+        if self.z_prev_channels > 0:
+            # z_prev=None → fall back to z_curr (no-momentum / first-step behaviour)
+            zp = x0_padded if z_prev is None else self._pad_airfoil_like(z_prev)
+            zp_out = self.z_prev_proj(zp)
+            x = torch.cat((x, x0_out, zp_out), dim=1)
+        else:
+            x = torch.cat((x, x0_out), dim=1)
 
         if self.upsampling:
             x = self.input_upsample(x)
