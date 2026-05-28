@@ -2034,6 +2034,253 @@ def rollout_cases(
     return gen_xy, gen_latents, gen_alpha
 
 
+def analyze_rollout_drops(
+    bae_model,
+    unet,
+    sampler,
+    trajectory,
+    norm_stats,
+    device: str,
+    geometry_sampling_mode: str = "ddim_x0",
+    ddim_steps: int = 5,
+    plot_dir: Path | None = None,
+    output_dir: Path | None = None,
+    seed: int = 42,
+) -> dict:
+    """Per-Schritt Dropout-Analyse für den DDIM-Rollout.
+
+    Führt den Rollout identisch zu rollout_cases durch, prüft aber nach JEDEM
+    Schritt wie viele Cases noch valide sind und woher das Versagen kommt:
+      - NaN direkt in z (explodierende Latents)
+      - NaN erst nach BAE-Decode (Decoder reagiert auf out-of-distribution z)
+      - Geometrisch ungültig aber finite (chord ≈ 0 o.ä.)
+
+    Gibt pro Schritt zurück: n_active, n_valid, n_nan_z, n_nan_decode,
+    n_geom_invalid, z_drift_mean, z_norm_mean.
+    Speichert JSON + Survival-Plot wenn plot_dir / output_dir angegeben.
+    """
+    if not active_conditions_are_deployable():
+        return {"available": False, "reason": "oracle conditions not deployable"}
+    if geometry_sampling_mode not in {"terminal_x0", "ddim_x0"}:
+        return {"available": False, "reason": f"unsupported mode '{geometry_sampling_mode}' for drop analysis"}
+
+    rng = torch.Generator(device=device)
+    rng.manual_seed(int(seed))
+
+    z_curr_np = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
+    condition_paths = [np.asarray(c, dtype=np.float32) for c in trajectory["case_rollout_conditions_list"]]
+    slice_paths = [np.asarray(s, dtype=np.int64) for s in trajectory["case_rollout_slices_list"]]
+    max_slice = int(norm_stats.get("max_slice", 1))
+
+    delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+
+    z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
+    z = torch.from_numpy(z_curr_np).to(device).float()
+    z_prev_state = z.clone()
+    alpha_state = torch.from_numpy(
+        np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
+    ).to(device).float()
+
+    n_steps_per_case = np.asarray(
+        [min(MAX_INFERENCE_STEPS, max(1, len(c) - 1)) for c in condition_paths], dtype=np.int64
+    )
+    max_steps = int(n_steps_per_case.max()) if len(n_steps_per_case) else 0
+    N = len(z_curr_np)
+
+    # Validity check helper
+    def _check_validity(z_np):
+        """Returns (nan_z_mask, nan_decode_mask, geom_invalid_mask) — alle shape (N,)."""
+        nan_z = ~np.all(np.isfinite(z_np.reshape(N, -1)), axis=1)
+        xy = decode_latents(bae_model, z_np, device=device)
+        nan_decode = ~np.all(np.isfinite(xy.reshape(N, -1)), axis=1) & ~nan_z
+        geom_invalid = np.zeros(N, dtype=bool)
+        for i in range(N):
+            if nan_z[i] or nan_decode[i]:
+                continue
+            if renorm_airfoil(xy[i]) is None:
+                geom_invalid[i] = True
+        return nan_z, nan_decode, geom_invalid
+
+    step_records = []
+
+    # Schritt 0 — Initialzustand
+    nan_z0, nan_d0, gi0 = _check_validity(z_curr_np)
+    step_records.append({
+        "step": 0,
+        "n_active": int(N),
+        "n_valid": int(N - np.sum(nan_z0 | nan_d0 | gi0)),
+        "n_nan_z": int(np.sum(nan_z0)),
+        "n_nan_decode": int(np.sum(nan_d0)),
+        "n_geom_invalid": int(np.sum(gi0)),
+        "z_drift_mean": 0.0,
+        "z_norm_mean": float(np.mean(np.linalg.norm(z0_flat, axis=1))),
+    })
+
+    unet.eval()
+    with torch.no_grad():
+        for step_idx in range(max_steps):
+            active_idx = np.nonzero(n_steps_per_case > step_idx)[0]
+            if len(active_idx) == 0:
+                break
+            active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
+            z_active = z.index_select(0, active_tensor_idx)
+            z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+
+            raw_curr = np.concatenate(
+                [condition_paths[int(i)][step_idx:step_idx + 1] for i in active_idx], axis=0
+            )
+            raw_curr = update_deployable_rollout_conditions(raw_curr, z_active, bae_model, device)
+            raw_next = np.concatenate(
+                [condition_paths[int(i)][step_idx + 1:step_idx + 2] for i in active_idx], axis=0
+            )
+            c_batch = np.concatenate(
+                [
+                    build_condition_inputs(
+                        raw_curr[li:li + 1], raw_next[li:li + 1],
+                        slice_paths[int(i)][step_idx:step_idx + 1],
+                        slice_paths[int(i)][step_idx + 1:step_idx + 2],
+                        max_slice=max_slice,
+                    )
+                    for li, i in enumerate(active_idx)
+                ],
+                axis=0,
+            )
+            c = torch.from_numpy(c_batch).to(device).float()
+            noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
+            alpha_active = alpha_state.index_select(0, active_tensor_idx)
+            alpha_input = normalize_alpha_tensor(alpha_active, alpha_mean_t, alpha_scale_t)
+
+            if geometry_sampling_mode == "ddim_x0":
+                delta_norm, _ = _sample_ddim_x0(
+                    unet, sampler, noise_delta, alpha_input, c, z_active, num_steps=int(ddim_steps)
+                )
+            else:  # terminal_x0
+                terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
+                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+
+            z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            z_prev_state[active_tensor_idx] = z_active
+            z[active_tensor_idx] = z_next_base
+
+            if AOA_TARGET_MODE == "delta_x0":
+                alpha_delta_mean_t = torch.from_numpy(
+                    np.asarray(norm_stats["alpha_delta_mean"], dtype=np.float32)
+                ).to(device).view(1, 1)
+                alpha_delta_scale_t = torch.from_numpy(
+                    np.asarray(norm_stats["alpha_delta_scale"], dtype=np.float32)
+                ).to(device).view(1, 1)
+                alpha_next = predicted_alpha_delta_to_next(
+                    torch.full_like(alpha_active, float("nan")), alpha_active,
+                    alpha_delta_mean_t, alpha_delta_scale_t
+                )
+                alpha_state[active_tensor_idx] = alpha_next
+
+            # Validity check nach diesem Schritt (nur active cases)
+            z_np_all = z.detach().cpu().numpy().astype(np.float32)
+            nan_z, nan_d, gi = _check_validity(z_np_all)
+            z_flat = z_np_all.reshape(N, -1)
+            drift = np.linalg.norm(z_flat - z0_flat, axis=1)
+
+            n_active = int(np.sum(n_steps_per_case > step_idx + 1))
+            step_records.append({
+                "step": step_idx + 1,
+                "n_active": int(len(active_idx)),
+                "n_valid": int(N - np.sum(nan_z | nan_d | gi)),
+                "n_nan_z": int(np.sum(nan_z)),
+                "n_nan_decode": int(np.sum(nan_d)),
+                "n_geom_invalid": int(np.sum(gi)),
+                "z_drift_mean": float(np.mean(drift)),
+                "z_norm_mean": float(np.mean(np.linalg.norm(z_flat, axis=1))),
+            })
+
+    result = {
+        "geometry_sampling_mode": geometry_sampling_mode,
+        "ddim_steps": ddim_steps if geometry_sampling_mode == "ddim_x0" else None,
+        "n_cases_total": int(N),
+        "n_valid_final": step_records[-1]["n_valid"] if step_records else 0,
+        "n_dropped_final": int(N) - (step_records[-1]["n_valid"] if step_records else 0),
+        "drop_fraction_final": float((int(N) - (step_records[-1]["n_valid"] if step_records else 0)) / max(N, 1)),
+        "per_step": step_records,
+    }
+
+    # JSON speichern
+    if output_dir is not None:
+        ensure_dir(Path(output_dir))
+        save_json(result, Path(output_dir) / f"rollout_drop_analysis_{geometry_sampling_mode}.json")
+
+    # Survival-Plot
+    if plot_dir is not None:
+        ensure_dir(Path(plot_dir))
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        steps = [r["step"] for r in step_records]
+        n_valid = [r["n_valid"] for r in step_records]
+        nan_z_counts = [r["n_nan_z"] for r in step_records]
+        nan_d_counts = [r["n_nan_decode"] for r in step_records]
+        gi_counts = [r["n_geom_invalid"] for r in step_records]
+        drift = [r["z_drift_mean"] for r in step_records]
+
+        fig, axes = plt.subplots(2, 1, figsize=(9, 7))
+
+        # Panel 1: Survival-Kurve mit Dropout-Ursachen
+        ax = axes[0]
+        ax.plot(steps, n_valid, color="#2ca02c", linewidth=2, marker="o", ms=4, label="valid")
+        ax.stackplot(
+            steps,
+            [nan_z_counts, nan_d_counts, gi_counts],
+            labels=["NaN in z (z explodiert)", "NaN in BAE-Decode", "geom. ungültig (finite)"],
+            colors=["#d62728", "#ff7f0e", "#9467bd"],
+            alpha=0.5,
+        )
+        ax.axhline(N, color="gray", linestyle="--", linewidth=1, label=f"total N={N}")
+        ax.set_xlabel("Rollout-Schritt")
+        ax.set_ylabel("Anzahl Cases")
+        ax.set_title(f"Rollout Dropout — {geometry_sampling_mode} (ddim_steps={ddim_steps}) | {RUN_VARIANT_TAG}")
+        ax.legend(fontsize=8)
+        ax.grid(True, alpha=0.25)
+
+        # Panel 2: z-Drift
+        ax2 = axes[1]
+        ax2.plot(steps, drift, color="#1f77b4", linewidth=2, marker="o", ms=4)
+        ax2.set_xlabel("Rollout-Schritt")
+        ax2.set_ylabel("Ø ||z_k − z_0||")
+        ax2.set_title("z-Drift vom Startlatent")
+        ax2.grid(True, alpha=0.25)
+
+        fig.tight_layout()
+        out_path = Path(plot_dir) / f"rollout_drop_analysis_{geometry_sampling_mode}.png"
+        plt.savefig(out_path, dpi=200)
+        plt.close(fig)
+        print(f"Rollout drop analysis plot: {out_path}")
+
+    # Konsolenausgabe
+    print(f"\n=== Rollout Dropout Analysis ({geometry_sampling_mode}, ddim_steps={ddim_steps}) ===")
+    print(f"  Total cases: {N}")
+    print(f"  {'Step':>5}  {'Active':>6}  {'Valid':>6}  {'NaN-z':>6}  {'NaN-dec':>7}  {'GeomInv':>7}  {'z-Drift':>8}")
+    for r in step_records:
+        print(
+            f"  {r['step']:>5}  {r['n_active']:>6}  {r['n_valid']:>6}  "
+            f"{r['n_nan_z']:>6}  {r['n_nan_decode']:>7}  {r['n_geom_invalid']:>7}  "
+            f"{r['z_drift_mean']:>8.4f}"
+        )
+    final = step_records[-1]
+    print(f"  → Dropped: {result['n_dropped_final']}/{N} ({100*result['drop_fraction_final']:.1f}%)")
+    print(f"  → Hauptursache: ", end="")
+    causes = []
+    if final["n_nan_z"] > 0: causes.append(f"NaN-z={final['n_nan_z']}")
+    if final["n_nan_decode"] > 0: causes.append(f"NaN-decode={final['n_nan_decode']}")
+    if final["n_geom_invalid"] > 0: causes.append(f"geom-invalid={final['n_geom_invalid']}")
+    print(", ".join(causes) if causes else "keine Drops")
+    print("=== end Rollout Dropout Analysis ===\n")
+
+    return result
+
+
 def mean_stat_dicts(dict_list, key):
     vals = [float(d[key]) for d in dict_list if d is not None and key in d and np.isfinite(d[key])]
     return float(np.mean(vals)) if vals else float("nan")
@@ -2226,19 +2473,39 @@ def evaluate_generation(
         },
     }
     if plot_dir is not None:
-        # Rohe (ungefilterte) Arrays übergeben — plot zeigt immer 6 Cases,
-        # ungültige generierte Airfoils werden als "invalid" markiert statt weggelassen.
+        all_case_nums = np.asarray(
+            trajectory.get("case_nums_np", np.arange(len(gen_xy), dtype=np.int64)),
+            dtype=np.int64,
+        )
+        all_alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
+        # Wähle 6 Indices bevorzugt aus common_idx (valide generierte Airfoils).
+        # Nur wenn keine validen Cases vorhanden → Fallback auf rohe Arrays (zeigt "invalid").
+        n_want = 6
+        if len(common_idx) >= n_want:
+            step = max(1, len(common_idx) // n_want)
+            sel = [int(common_idx[i * step]) for i in range(n_want) if i * step < len(common_idx)][:n_want]
+        elif len(common_idx) > 0:
+            # Weniger als 6 valide Cases: alle validen + Auffüllung mit ungültigen
+            valid_set = set(int(i) for i in common_idx)
+            n_total = len(gen_xy)
+            step_raw = max(1, n_total // n_want)
+            extra = [i for i in range(0, n_total, step_raw) if i not in valid_set]
+            sel = list(int(i) for i in common_idx) + extra
+            sel = sel[:n_want]
+        else:
+            # Keine validen Cases → gleichmäßig aus allen (zeigt "invalid" in allen Rows)
+            n_total = len(gen_xy)
+            step_raw = max(1, n_total // n_want)
+            sel = list(range(0, n_total, step_raw))[:n_want]
         plot_true_vs_generated(
             init_xy,
             target_xy,
             gen_xy,
-            np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1),
+            all_alpha_true,
             gen_alpha,
             plot_dir,
-            case_nums=np.asarray(
-                trajectory.get("case_nums_np", np.arange(len(gen_xy), dtype=np.int64)),
-                dtype=np.int64,
-            ),
+            selected_indices=sel,
+            case_nums=all_case_nums,
         )
     return metrics
 
@@ -4272,6 +4539,21 @@ def main(prepared):
             ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
             ddim_start_t=BOOTSTRAP_DDIM_START_T,
             aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
+        )
+        # Dropout-Analyse: warum und wann werden Cases invalid?
+        set_seed(SEED)
+        analyze_rollout_drops(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
+            ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
+            plot_dir=plot_dir,
+            output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
+            seed=SEED,
         )
     else:
         test_metrics = {
