@@ -1366,7 +1366,17 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     ensure_dir(DDM_CHECKPOINT_DIR)
 
     #Load if existing checkpoint and set to True
-    if LOADING_DDM and DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
+    if LOADING_DDM:
+        if not DDM_STATE_PATH.exists() or not DDM_STATS_PATH.exists():
+            raise FileNotFoundError(
+                f"\n\n[LOADING_DDM=True] Checkpoint-Dateien nicht gefunden!\n"
+                f"  state : {DDM_STATE_PATH}\n"
+                f"  stats : {DDM_STATS_PATH}\n\n"
+                f"Kopiere die beiden .pt-Dateien vom Cluster in das lokale Verzeichnis:\n"
+                f"  {DDM_CHECKPOINT_DIR}/\n\n"
+                f"Beispiel:\n"
+                f"  scp cluster:/path/to/checkpoint_ddm/*.pt {DDM_CHECKPOINT_DIR}/\n"
+            )
         print(f"Loading Bezier Model B One-Step DDM checkpoint: {DDM_STATE_PATH}")
         unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
         stats = torch.load(DDM_STATS_PATH, map_location=device)
