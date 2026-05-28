@@ -5161,7 +5161,8 @@ def main(prepared):
     ae_test_metrics = evaluate_bezier_autoencoder_b(bae_model, test_airfoils, device)
 
     # AE plateau — from test_loss curve stored in ae_stats (one entry per epoch)
-    if ae_stats and ae_stats.get("test_loss"):
+    _ae_tl = ae_stats.get("test_loss") if ae_stats else None
+    if _ae_tl is not None and len(_ae_tl) > 0:
         _ae_test_loss = ae_stats["test_loss"]          # list[float], len = epochs+1
         _ae_epochs    = list(range(len(_ae_test_loss)))
         ae_plateau = plateau_summary(_ae_epochs, _ae_test_loss, smooth_window=200, future_window=200)
