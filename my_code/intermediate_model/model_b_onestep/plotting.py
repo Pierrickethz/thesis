@@ -858,47 +858,67 @@ def plot_step_chain_direct_jump(
 # ---------------------------------------------------------------------------
 
 def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None, case_nums=None):
+    """Plot initial | generated | target für 6 gleichmäßig verteilte Cases.
+
+    Arbeitet auf rohen (ungefilterten) Arrays — init und target werden immer
+    geplottet; gen_xy wird per renorm_airfoil geprüft und als 'invalid' markiert
+    wenn es NaN/Inf enthält oder geometrisch ungültig ist. So erscheinen immer
+    6 Rows unabhängig davon ob das Modell gute Ergebnisse liefert.
+    """
     import model as M  # lazy: sys.modules-Cache nach erstem Import
     M.ensure_dir(plot_dir)
+    n_avail = len(target_xy)
+    if n_avail == 0:
+        return
     if selected_indices is None:
-        # 6 gleichmäßig verteilte Cases — deckt frühe/mittlere/späte Trajektorie ab.
-        n_avail = len(target_xy)
         n_select = min(6, n_avail)
         step = max(1, n_avail // n_select)
         selected_indices = [i * step for i in range(n_select)]
         selected_indices = [i for i in selected_indices if i < n_avail]
         if not selected_indices:
             selected_indices = list(range(min(6, n_avail)))
+
     fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.2 * len(selected_indices)))
     if len(selected_indices) == 1:
         ax = np.asarray([ax])
+
     for row, idx in enumerate(selected_indices):
         case_label = f"case {int(case_nums[idx])}" if case_nums is not None else f"idx {idx}"
-        for col, (xy, title, color) in enumerate(
-            [
-                (init_xy[idx], "initial", "black"),
-                (gen_xy[idx], "generated", "#9467bd"),
-                (target_xy[idx], "target", "black"),
-            ]
-        ):
-            axis = ax[row, col]
-            axis.plot(xy[0], xy[1], color=color, linewidth=1.2)
-            axis.set_title(f"{title}  [{case_label}]" if col == 0 else title)
-            axis.set_aspect("equal", adjustable="box")
-            axis.axis("off")
-        ax[row, 1].text(
-            0.02,
-            0.95,
-            (
-                f"α true={float(alpha_true[idx]):.2f}  α gen={float(alpha_pred[idx]):.2f}"
-                if np.isfinite(alpha_pred[idx]).all()
-                else f"α true={float(alpha_true[idx]):.2f}  α gen=n/a"
-            ),
-            transform=ax[row, 1].transAxes,
-            ha="left",
-            va="top",
-            fontsize=8,
-        )
+
+        # init — immer gültig (kommt direkt aus den Trainingsdaten)
+        _plot_airfoil(ax[row, 0], init_xy[idx], color="black", linewidth=1.2)
+        ax[row, 0].set_title(f"initial  [{case_label}]")
+
+        # generated — kann NaN/Inf sein wenn z explodiert; dann "invalid" anzeigen
+        gen_raw = np.asarray(gen_xy[idx], dtype=np.float32)
+        gen_r = renorm_airfoil(gen_raw) if np.all(np.isfinite(gen_raw)) else None
+        _plot_airfoil(ax[row, 1], gen_r, color="#9467bd", linewidth=1.2)
+        if gen_r is None:
+            ax[row, 1].text(0.5, 0.5, "invalid", transform=ax[row, 1].transAxes,
+                            ha="center", va="center", fontsize=9, color="#d62728")
+        ax[row, 1].set_title("generated")
+
+        # target — immer gültig
+        _plot_airfoil(ax[row, 2], target_xy[idx], color="black", linewidth=1.2)
+        ax[row, 2].set_title("target")
+
+        # alpha-Text auf dem generierten Panel
+        try:
+            a_true_val = float(np.asarray(alpha_true).flat[idx])
+        except Exception:
+            a_true_val = float("nan")
+        try:
+            a_pred_val = np.asarray(alpha_pred).flat[idx]
+            alpha_txt = (
+                f"α true={a_true_val:.2f}  α gen={float(a_pred_val):.2f}"
+                if np.isfinite(float(a_pred_val))
+                else f"α true={a_true_val:.2f}  α gen=n/a"
+            )
+        except Exception:
+            alpha_txt = f"α true={a_true_val:.2f}  α gen=n/a"
+        ax[row, 1].text(0.02, 0.95, alpha_txt,
+                        transform=ax[row, 1].transAxes, ha="left", va="top", fontsize=8)
+
     fig.suptitle(f"Rollout: initial → generated → target | {M.RUN_VARIANT_TAG}", fontsize=10)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     plt.savefig(plot_dir / "true_vs_generated_bezier_model_b.png", dpi=200)

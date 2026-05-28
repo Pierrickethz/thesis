@@ -2226,7 +2226,20 @@ def evaluate_generation(
         },
     }
     if plot_dir is not None:
-        plot_true_vs_generated(init_xy_r, target_xy_r, gen_xy_r, alpha_true, gen_alpha_valid, plot_dir, case_nums=case_nums_valid)
+        # Rohe (ungefilterte) Arrays übergeben — plot zeigt immer 6 Cases,
+        # ungültige generierte Airfoils werden als "invalid" markiert statt weggelassen.
+        plot_true_vs_generated(
+            init_xy,
+            target_xy,
+            gen_xy,
+            np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1),
+            gen_alpha,
+            plot_dir,
+            case_nums=np.asarray(
+                trajectory.get("case_nums_np", np.arange(len(gen_xy), dtype=np.int64)),
+                dtype=np.int64,
+            ),
+        )
     return metrics
 
 
