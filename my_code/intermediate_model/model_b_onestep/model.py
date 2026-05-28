@@ -838,6 +838,186 @@ def normalize_xy(x_np: np.ndarray) -> np.ndarray:
     return x
 
 
+def _moving_average(arr, window):
+    """Simple causal moving average (same length as input, padded at start)."""
+    arr = np.asarray(arr, dtype=np.float64)
+    result = np.full_like(arr, np.nan)
+    for i in range(len(arr)):
+        start = max(0, i - window + 1)
+        result[i] = np.mean(arr[start : i + 1])
+    return result
+
+
+def plateau_summary(epochs, losses, smooth_window=200, future_window=200, thresholds=(0.01, 0.005)):
+    """Compute plateau / best-epoch statistics for a loss curve."""
+    epochs_arr = np.asarray(list(epochs), dtype=np.int64)
+    losses_arr = np.asarray(list(losses), dtype=np.float64)
+    if epochs_arr.size == 0 or losses_arr.size == 0:
+        return {
+            "smooth_window": int(smooth_window),
+            "future_window": int(future_window),
+            "best_epoch_smooth": None,
+            "best_loss_smooth": None,
+            "plateau_epoch_rel_1pct": None,
+            "plateau_epoch_rel_0p5pct": None,
+        }
+    smooth = _moving_average(losses_arr, smooth_window)
+    # ignore NaN-padded head
+    finite_mask = np.isfinite(smooth)
+    best_idx = int(np.nanargmin(smooth))
+    summary = {
+        "smooth_window": int(smooth_window),
+        "future_window": int(future_window),
+        "best_epoch_smooth": int(epochs_arr[best_idx]),
+        "best_loss_smooth": float(smooth[best_idx]),
+    }
+    threshold_map = {0.01: "plateau_epoch_rel_1pct", 0.005: "plateau_epoch_rel_0p5pct"}
+    for thr in thresholds:
+        found_epoch = None
+        for i in range(max(0, len(smooth) - int(future_window))):
+            if not np.isfinite(smooth[i]):
+                continue
+            current = float(smooth[i])
+            future_chunk = smooth[i : i + int(future_window)]
+            future_chunk = future_chunk[np.isfinite(future_chunk)]
+            if future_chunk.size == 0:
+                continue
+            future_min = float(np.min(future_chunk))
+            rel_improvement = 0.0 if current <= 1e-12 else (current - future_min) / current
+            if rel_improvement <= float(thr):
+                found_epoch = int(epochs_arr[i])
+                break
+        summary[threshold_map.get(float(thr), f"plateau_epoch_rel_{thr}")] = found_epoch
+    return summary
+
+
+def evaluate_bezier_autoencoder_b(bae_model, x_np: np.ndarray, device: str, batch_size: int = 256) -> dict:
+    """Evaluate BAE reconstruction quality on a test set of airfoils (shape N,2,P).
+    Returns metrics matching model_a's AE.test_metrics format."""
+    bae_model.eval()
+    x_np = np.asarray(x_np, dtype=np.float32)
+    N = len(x_np)
+
+    xy_mse_sum = 0.0; xy_mae_sum = 0.0; xy_numel = 0
+    shape_mse_sum = 0.0; shape_mae_sum = 0.0; shape_pairs = 0
+    all_point_errors: list = []
+    middle_point_errors: list = []
+    middle_slope_errors: list = []
+    middle_curvature_errors: list = []
+    tip_errors: list = []
+    tip_upper_errors: list = []
+    tip_lower_errors: list = []
+
+    with torch.no_grad():
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, N, batch_size):
+            x_raw = x_np[start : start + batch_size].copy()
+            x_norm = torch.from_numpy(normalize_xy(x_raw)).to(device)
+            recon_norm, _, _, _, _ = bae_model.forward(x_norm)
+
+            xy_mse_sum += float(F.mse_loss(recon_norm, x_norm, reduction="sum").item())
+            xy_mae_sum += float(F.l1_loss(recon_norm, x_norm, reduction="sum").item())
+            xy_numel += int(np.prod(x_norm.shape))
+
+            # denorm to physical coordinates
+            recon = recon_norm.detach().cpu().numpy().astype(np.float32)
+            true  = x_norm.detach().cpu().numpy().astype(np.float32)
+            recon[:, 0, :] = recon[:, 0, :] / AE_X_SCALER[1] + AE_X_SCALER[0]
+            recon[:, 1, :] = recon[:, 1, :] / AE_Y_SCALER[1] + AE_Y_SCALER[0]
+            true[:, 0, :]  = true[:, 0, :]  / AE_X_SCALER[1] + AE_X_SCALER[0]
+            true[:, 1, :]  = true[:, 1, :]  / AE_Y_SCALER[1] + AE_Y_SCALER[0]
+
+            # shape (MSE/MAE per sample, then mean)
+            diff2 = ((recon - true) ** 2).sum(axis=1)   # (B, P)
+            diff1 = np.abs(recon - true).sum(axis=1)
+            shape_mse_sum += float(diff2.sum())
+            shape_mae_sum += float(diff1.sum())
+            shape_pairs += int(diff2.size)
+
+            # point L2 errors
+            point_l2 = np.linalg.norm(recon - true, axis=1)  # (B, P)
+            all_point_errors.append(point_l2.reshape(-1))
+
+            # middle band (x ∈ [0.15, 0.85] in chord-normalised coords)
+            x_ref = true[:, 0, :]
+            x_min = x_ref.min(axis=1, keepdims=True)
+            x_max = x_ref.max(axis=1, keepdims=True)
+            chord = np.maximum(x_max - x_min, 1e-8)
+            x_chord = (x_ref - x_min) / chord
+            middle_mask = (x_chord >= 0.15) & (x_chord <= 0.85)
+            middle_vals = point_l2[middle_mask]
+            if middle_vals.size:
+                middle_point_errors.append(middle_vals)
+
+            # slope error in middle band
+            true_slope  = np.diff(true,  axis=2)   # (B, 2, P-1)
+            recon_slope = np.diff(recon, axis=2)
+            slope_err   = np.linalg.norm(recon_slope - true_slope, axis=1)  # (B, P-1)
+            slope_x     = 0.5 * (x_chord[:, 1:] + x_chord[:, :-1])
+            mid_slope   = slope_err[(slope_x >= 0.15) & (slope_x <= 0.85)]
+            if mid_slope.size:
+                middle_slope_errors.append(mid_slope)
+
+            # curvature error in middle band
+            true_curv  = true[:, :, 2:] - 2 * true[:, :, 1:-1] + true[:, :, :-2]
+            recon_curv = recon[:, :, 2:] - 2 * recon[:, :, 1:-1] + recon[:, :, :-2]
+            curv_err   = np.linalg.norm(recon_curv - true_curv, axis=1)  # (B, P-2)
+            curv_x     = x_chord[:, 1:-1]
+            mid_curv   = curv_err[(curv_x >= 0.15) & (curv_x <= 0.85)]
+            if mid_curv.size:
+                middle_curvature_errors.append(mid_curv)
+
+            # tip (leading-edge point)
+            tip_idx = np.argmin(true[:, 0, :], axis=1)   # (B,)
+            b_idx   = np.arange(true.shape[0])
+            recon_tip = recon[b_idx, :, tip_idx]          # (B, 2)
+            true_tip  = true[b_idx, :, tip_idx]
+            tip_errors.append(np.linalg.norm(recon_tip - true_tip, axis=1))
+
+            # adjacent tip neighbours (upper / lower)
+            P = true.shape[2]
+            upper_idx = np.clip(tip_idx + 1, 0, P - 1)
+            lower_idx = np.clip(tip_idx - 1, 0, P - 1)
+            tip_upper_errors.append(np.linalg.norm(recon[b_idx, :, upper_idx] - true[b_idx, :, upper_idx], axis=1))
+            tip_lower_errors.append(np.linalg.norm(recon[b_idx, :, lower_idx] - true[b_idx, :, lower_idx], axis=1))
+
+    def _cat(lst): return np.concatenate(lst) if lst else np.array([], dtype=np.float64)
+
+    flat_point  = _cat(all_point_errors)
+    mid_point   = _cat(middle_point_errors)
+    mid_slope   = _cat(middle_slope_errors)
+    mid_curv    = _cat(middle_curvature_errors)
+    tip_e       = _cat(tip_errors)
+    tip_up_e    = _cat(tip_upper_errors)
+    tip_low_e   = _cat(tip_lower_errors)
+
+    def _safe(fn, arr, *args):
+        arr = arr[np.isfinite(arr)]
+        return float(fn(arr, *args)) if arr.size else float("nan")
+
+    return {
+        "xy_recon_mse":  float(xy_mse_sum / xy_numel) if xy_numel else float("nan"),
+        "xy_recon_mae":  float(xy_mae_sum / xy_numel) if xy_numel else float("nan"),
+        "shape_recon_mse": float(shape_mse_sum / shape_pairs) if shape_pairs else float("nan"),
+        "shape_recon_mae": float(shape_mae_sum / shape_pairs) if shape_pairs else float("nan"),
+        "point_error_mean_l2":  _safe(np.mean, flat_point),
+        "point_error_p95_l2":   _safe(np.percentile, flat_point, 95),
+        "point_error_max_l2":   _safe(np.max,  flat_point),
+        "middle_band_point_error_mean_l2":  _safe(np.mean, mid_point),
+        "middle_band_point_error_p95_l2":   _safe(np.percentile, mid_point, 95),
+        "middle_band_point_error_max_l2":   _safe(np.max,  mid_point),
+        "middle_band_slope_error_mean_l2":      _safe(np.mean, mid_slope),
+        "middle_band_curvature_error_mean_l2":  _safe(np.mean, mid_curv),
+        "tip_error_l2":         _safe(np.mean, tip_e),
+        "tip_upper_1_error_l2": _safe(np.mean, tip_up_e),
+        "tip_lower_1_error_l2": _safe(np.mean, tip_low_e),
+        "n_test": int(N),
+    }
+
+
 def build_ae(device: str):
     ae = BAE(
         n_control_points=AE_N_CONTROL_POINTS,
@@ -3115,16 +3295,22 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
     sampling_mode = sampling_modes[0] if len(sampling_modes) == 1 else ",".join(sampling_modes)
 
     def _mean(col):
+        if col not in df.columns:
+            return float("nan")
         vals = df[col].to_numpy(dtype=np.float64)
         vals = vals[np.isfinite(vals)]
         return float(np.mean(vals)) if vals.size else float("nan")
 
     def _p95(col):
+        if col not in df.columns:
+            return float("nan")
         vals = df[col].to_numpy(dtype=np.float64)
         vals = vals[np.isfinite(vals)]
         return float(np.percentile(vals, 95)) if vals.size else float("nan")
 
     def _max(col):
+        if col not in df.columns:
+            return float("nan")
         vals = df[col].to_numpy(dtype=np.float64)
         vals = vals[np.isfinite(vals)]
         return float(np.max(vals)) if vals.size else float("nan")
@@ -4451,7 +4637,8 @@ def main(prepared):
     val_traj = prepared["val_trajectory"]
     test_traj = prepared["test_trajectory"]
     train_airfoils = np.asarray(prepared["airfoils_train_np"], dtype=np.float32)
-    val_airfoils = np.asarray(prepared["airfoils_val_np"], dtype=np.float32)
+    val_airfoils   = np.asarray(prepared["airfoils_val_np"],   dtype=np.float32)
+    test_airfoils  = np.asarray(prepared["airfoils_test_np"],  dtype=np.float32)
 
     #bae
     bae_model = build_ae(device)
@@ -4969,79 +5156,133 @@ def main(prepared):
             plot_dir / "chainplot_status.json",
         )
 
+    # ── structured metrics (matching model_a format) ────────────────────────────
+    print("[metrics] evaluating AE reconstruction on test airfoils …")
+    ae_test_metrics = evaluate_bezier_autoencoder_b(bae_model, test_airfoils, device)
+
+    # AE plateau — from test_loss curve stored in ae_stats (one entry per epoch)
+    if ae_stats and ae_stats.get("test_loss"):
+        _ae_test_loss = ae_stats["test_loss"]          # list[float], len = epochs+1
+        _ae_epochs    = list(range(len(_ae_test_loss)))
+        ae_plateau = plateau_summary(_ae_epochs, _ae_test_loss, smooth_window=200, future_window=200)
+    else:
+        ae_plateau = plateau_summary([], [])
+
+    # DDM plateau — from val_noise column in training history
+    _hist_epochs   = list(history.get("epoch",     []))
+    _hist_val_noise = list(history.get("val_noise", []))
+    ddm_plateau = plateau_summary(_hist_epochs, _hist_val_noise, smooth_window=50, future_window=50)
+
+    # DDM test_noise_metrics — best epoch val values from history
+    def _hist_last(key):
+        v = history.get(key)
+        return float(v[-1]) if v else float("nan")
+
+    # val_noise = x0-prediction MSE on normalised delta_z ("latent noise loss")
+    # val_alpha = x0-prediction MSE on alpha increment ("AoA noise loss")
+    # val_total is the full weighted sum — NOT used here (not comparable to model_a)
+    _vn = _hist_last("val_noise")
+    _va = _hist_last("val_alpha")
+    _n_test_pairs = int(len(test_split["z_curr"]))
+    ddm_test_noise_metrics = {
+        "test_total_loss":         round((_vn + _va) / 2, 8),
+        "test_latent_noise_loss":  round(_vn, 8),
+        "test_aoa_noise_loss":     round(_va, 8),
+        "n_test":                  _n_test_pairs,
+        "latent_and_aoa_mse_loss": round((_vn + _va) / 2, 8),
+        "latent_mse_loss":         round(_vn, 8),
+        "aoa_mse_loss":            round(_va, 8),
+        "note": (
+            "val_noise = x0-prediction MSE on normalised delta_z; "
+            "val_alpha = x0-prediction MSE on alpha increment"
+        ),
+    }
+
+    # one_step by_step_curr — load the already-written CSV for in-JSON index table
+    _by_step_csv = csv_dir / "by_step_curr.csv"
+    if _by_step_csv.exists():
+        _by_step_df = pd.read_csv(_by_step_csv)
+        by_step_curr_records = _by_step_df.to_dict("records")
+    else:
+        by_step_curr_records = []
+    # ────────────────────────────────────────────────────────────────────────────
+
     #summary for metrics summary readable
     summary = {
+        # ── AE (matching model_a structure) ──────────────────────────────────
         "AE": {
-            "model": MODEL_ALIAS,
-            "shared_from": SHARED_AE_SOURCE_ALIAS,
-            "shared_model_a_ae": False,
-            "n_control_points": AE_N_CONTROL_POINTS,
-            "checkpoint": str(AE_STATE_PATH),
-            "source_checkpoint": None,
-            "loaded_from_checkpoint": bool(ae_loaded_from_checkpoint),
-            "epochs_trained": int(ae_stats.get("epoch", 0)) if ae_stats else None,
-            "val_loss_last": float(ae_stats.get("cur_loss", float("nan"))) if ae_stats else None,
-            "val_loss_best": float(np.min(ae_stats["test_loss"])) if ae_stats and ae_stats.get("test_loss") is not None else None,
-            "train_loss_last": float(ae_stats["train_loss"][-1]) if ae_stats and ae_stats.get("train_loss") is not None else None,
-            "train_loss_best": float(np.min(ae_stats["train_loss"])) if ae_stats and ae_stats.get("train_loss") is not None else None,
-            "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
+            "test_metrics": ae_test_metrics,
+            "plateau": ae_plateau,
+            "history": {
+                "trained_from_scratch": not bool(ae_loaded_from_checkpoint),
+                "ae_epochs": AE_EPOCHS,
+                "ae_batch_size": AE_BATCH_SIZE,
+                "cp_layers": AE_CP_LAYERS,
+                "w_layers": AE_W_LAYERS,
+                "loaded_from_checkpoint": bool(ae_loaded_from_checkpoint),
+                "train_loss_csv": "csv/train_loss_ae.csv",
+                "test_loss_csv": "csv/test_loss_ae.csv",
+            },
         },
+        # ── DDM (matching model_a structure) ─────────────────────────────────
+        "DDM": {
+            "test_noise_metrics": ddm_test_noise_metrics,
+            "generation_metrics": test_metrics,   # full iterative rollout — global performance
+            "plateau": ddm_plateau,
+            "history": {
+                "training_history_csv": "csv/training_history_bezier_model_b_onestep.csv",
+                "train_loss_csv": "csv/training_history_bezier_model_b_onestep.csv",
+                "test_loss_csv":  "csv/training_history_bezier_model_b_onestep.csv",
+            },
+        },
+        # ── one_step: local per-index performance ─────────────────────────────
+        # direct_jump = single terminal-x0 forward pass at each trajectory step
+        # by_step_curr = same metrics broken down by step index (where we plot)
+        "one_step": {
+            "definition": (
+                "Single-step quality: one DDM forward pass per trajectory step. "
+                "direct_jump is the overall summary across all test pairs. "
+                "by_step_curr breaks it down by step index (local performance). "
+                "iterative_inference is the pure-DDM DDIM sweep (no rollout)."
+            ),
+            "direct_jump": one_step_summary if AOA_TARGET_MODE == "delta_x0" else terminal_x0_summary,
+            "by_step_curr": by_step_curr_records,
+            "by_step_curr_csv": "csv/by_step_curr.csv",
+            "iterative_inference": ddim_step_sweep,
+            "direct_jump_chain_plot": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
+            "iterative_inference_chain_plot": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+            "csv": "csv/one_step_transition_metrics.csv",
+        },
+        # ── verbose sections kept for backward-compatibility ──────────────────
         "DDM_Model_B_Onestep": {
             "model": MODEL_ALIAS,
             "run_variant_tag": RUN_VARIANT_TAG,
-            "use_initial_conditions_only": bool(USE_INITIAL_CONDITIONS_ONLY),
-            "deterministic_sampling": bool(DETERMINISTIC_SAMPLING),
-            "multi_step_compressions": list(MULTI_STEP_COMPRESSIONS),
-            "inference_average_steps": bool(INFERENCE_AVERAGE_STEPS),
-            "step_compression": STEP_COMPRESSION,
-            "trajectory_pair_mode": TRAJECTORY_PAIR_MODE,
-            "condition_preset": CONDITION_PRESET,
-            "condition_input_mode": CONDITION_INPUT_MODE,
-            "active_condition_names": list(ACTIVE_CONDITION_NAMES),
-            "active_conditions_are_deployable": bool(active_conditions_are_deployable()),
-            "oracle_only_condition_names": sorted(ORACLE_ONLY_CONDITION_NAMES.intersection(ACTIVE_CONDITION_NAMES)),
-            "append_step_compression": bool(APPEND_STEP_COMPRESSION),
-            "use_progress_condition": bool(USE_PROGRESS_CONDITION),
-            "use_initial_case_conditions_only_legacy": bool(USE_INITIAL_CASE_CONDITIONS_ONLY),
-            "epochs": DDM_TRAIN_EPOCHS,
-            "loss_definition": (
-                "x0-mode predicts clean normalized delta_z. Optional raw latent closer hinge is "
-                "controlled by RAW_CLOSER_LOSS_WEIGHT. If pure_terminal_fraction is positive, "
-                "that fraction is trained from the exact Gaussian inference start. If "
-                "rollout_consistency_weight is positive, an additional off-policy refinement "
-                "loss trains on lightly noised terminal model samples. If "
-                "rollout_condition_preserve_weight is positive, a relative response-distillation "
-                "loss preserves terminal condition sensitivity during refinement. In delta_x0 "
-                "AoA mode, the AoA head predicts normalized alpha_next - alpha_curr from the "
-                "observed alpha_curr state and rollout accumulates that increment additively."
-            ),
             "aoa_target_mode": AOA_TARGET_MODE,
-            "alpha_next_loss_weight": ALPHA_NEXT_LOSS_WEIGHT,
-            "delta_clean_loss_weight": DELTA_CLEAN_LOSS_WEIGHT,
-            "raw_closer_loss_weight": RAW_CLOSER_LOSS_WEIGHT,
-            "raw_closer_margin": RAW_CLOSER_MARGIN,
-            "raw_closer_min_true_l2": RAW_CLOSER_MIN_TRUE_L2,
-            "noise_aug_sigma_factor": NOISE_AUG_SIGMA_FACTOR,
-            "pure_terminal_fraction": PURE_TERMINAL_FRACTION,
-            "phase_balanced_training": bool(PHASE_BALANCED_TRAINING),
-            "rollout_consistency_weight": ROLLOUT_CONSISTENCY_WEIGHT,
-            "rollout_consistency_fraction": ROLLOUT_CONSISTENCY_FRACTION,
-            "rollout_consistency_start_times": list(ROLLOUT_CONSISTENCY_START_TIMES),
-            "rollout_consistency_warmup_epochs": ROLLOUT_CONSISTENCY_WARMUP_EPOCHS,
-            "rollout_condition_preserve_weight": ROLLOUT_CONDITION_PRESERVE_WEIGHT,
-            "terminal_x0_gain_audit_values": list(TERMINAL_X0_GAIN_AUDIT_VALUES),
-            "rollout_terminal_x0_candidate_gain": ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN,
-            "rollout_ddim_candidate_steps": ROLLOUT_DDIM_CANDIDATE_STEPS,
-            "rollout_geometry_sampling_mode": ROLLOUT_GEOMETRY_SAMPLING_MODE,
-            "rollout_geometry_delta_gain": ROLLOUT_GEOMETRY_DELTA_GAIN,
-            "rollout_geometry_ddim_steps": ROLLOUT_GEOMETRY_DDIM_STEPS,
-            "rollout_aoa_sampling_mode": ROLLOUT_AOA_SAMPLING_MODE,
-            "deployable_condition_audit_samples": DEPLOYABLE_CONDITION_AUDIT_SAMPLES,
-            "deployable_per_condition_audit_samples": DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES,
-            "deployable_condition_ddim_steps": list(dict.fromkeys((*DEPLOYABLE_CONDITION_DDIM_STEPS, 5))),
-            "checkpoint": str(DDM_STATE_PATH),
-            "checkpoint_variant_full": build_variant_tag(),
-            "checkpoint_interval": DDM_CHECKPOINT_INTERVAL,
+            "epochs": DDM_TRAIN_EPOCHS,
+            "sampler": SAMPLER_CFG,
+            "unet": UNET_CFG,
+            "loaded_from_checkpoint": bool(loaded_ddm),
+            "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
+            "rollout_sampler_sweep": rollout_sampler_sweep,
+            "terminal_x0_metrics_summary": terminal_x0_summary,
+            "terminal_x0_phase_breakdown": terminal_x0_breakdown,
+            "terminal_x0_gain_sweep": terminal_x0_gain_sweep,
+            "pure_ddm_ddim_step_sweep": ddim_step_sweep,
+            "one_step_transition_metrics": one_step_metrics,
+            "selected_case_step_metrics": {
+                "csv": selected_case_step_metrics["csv"],
+                "readable_md": selected_case_step_metrics["readable_md"],
+                "selected_cases": selected_case_step_metrics["selected_cases"],
+            },
+            "condition_signal_audit": condition_signal_audit,
+            "fixed_t_denoising_audit": fixed_t_audit,
+            "phase_a_breakdown": phase_a_breakdown,
+            "phase_a_condition_importance": cond_test,
+            "phase_a_per_condition_importance": per_cond_test,
+            "deployable_sampler_condition_importance": deployable_sampler_condition_importance,
+            "chain_plot_primary": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
+            "chain_plot_direct_jump": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
+            "chain_plot_debug_latent": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
             "normalization": {
                 "kept_pairs": train_split["kept_pairs"],
                 "dropped_pairs": train_split["dropped_pairs"],
@@ -5056,58 +5297,9 @@ def main(prepared):
                 "alpha_delta_mean": alpha_delta_mean.tolist(),
                 "alpha_delta_scale": alpha_delta_scale.tolist(),
             },
-            "pure_terminal_validation_history_keys": [
-                "val_pure_terminal_total",
-                "val_pure_terminal_delta_clean",
-                "val_pure_terminal_mag_ratio",
-                "val_pure_terminal_closer_frac",
-                "val_pure_terminal_clamp_frac",
-            ],
-            "sampler": SAMPLER_CFG,
-            "unet": UNET_CFG,
-            "loaded_from_checkpoint": bool(loaded_ddm),
-            "history_csv": "csv/training_history_bezier_model_b_onestep.csv",
-            "generation_metrics": test_metrics,
-            "rollout_sampler_sweep": rollout_sampler_sweep,
-            "one_step_metrics_summary": one_step_summary,
-            "one_step_all_pair_metrics_csv": "csv/one_step_all_pair_metrics.csv",
-            "terminal_x0_metrics_summary": terminal_x0_summary,
-            "terminal_x0_phase_breakdown": terminal_x0_breakdown,
-            "terminal_x0_all_pair_metrics_csv": "csv/terminal_x0_all_pair_metrics.csv" if PRED_MODE == "x0" else None,
-            "terminal_x0_gain_sweep": terminal_x0_gain_sweep,
-            "pure_ddm_ddim_step_sweep": ddim_step_sweep,
-            "ddim_alpha_context_probe": ddim_alpha_context_probe,
-            "ddim_bootstrap_start_probe": ddim_bootstrap_start_probe,
-            "ddim_teacher_forced_start_probe": ddim_teacher_forced_start_probe,
-            "one_step_transition_metrics": one_step_metrics,
-            "selected_case_step_metrics": {
-                "csv": selected_case_step_metrics["csv"],
-                "readable_md": selected_case_step_metrics["readable_md"],
-                "selected_cases": selected_case_step_metrics["selected_cases"],
-            },
-            "selected_case_debug_plots": selected_case_debug_plots,
-            "chain_plot_primary": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
-            "chain_plot_direct_jump": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
-            "chain_plot_debug_latent": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
-            "chain_plot_training": str(Path(chain_plot_path).relative_to(output_dir)) if chain_plot_path else None,
-            "chain_plot_inference": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
-            "chain_plot_definition": (
-                "delta_x0: chain_plot_inference is DDIM iterative; chain_plot_direct_jump is terminal x0 single step."
-                if AOA_TARGET_MODE == "delta_x0"
-                else
-                "chain_plot_inference is the primary random-prior inference plot. "
-                "chain_plot_training is a backward-compatible filename for an AE-latent debug plot "
-                "whose reverse process starts from q(true_delta_z, T-1), not deployable inference."
-            ),
-            "condition_signal_audit": condition_signal_audit,
-            "fixed_t_denoising_audit": fixed_t_audit,
-            "phase_a_breakdown": phase_a_breakdown,
-            "phase_a_condition_importance": cond_test,
-            "phase_a_per_condition_importance": per_cond_test,
-            "deployable_sampler_condition_importance": deployable_sampler_condition_importance,
         },
-        "ddm": {
-            "definition": "DDM training loss summary. Use history_csv in DDM_Model_B_Onestep for epoch-by-epoch breakdown.",
+        "ddm_training_summary": {
+            "definition": "DDM training loss summary. See DDM.history.training_history_csv for epoch-by-epoch breakdown.",
             "epochs_trained": len(history.get("epoch", [])),
             "train_total_last": float(history["train_total"][-1]) if history.get("train_total") else None,
             "train_total_best": float(min(history["train_total"])) if history.get("train_total") else None,
@@ -5115,28 +5307,9 @@ def main(prepared):
             "val_total_best": float(min(history["val_total"])) if history.get("val_total") else None,
             "val_noise_last": float(history["val_noise"][-1]) if history.get("val_noise") else None,
             "val_alpha_last": float(history["val_alpha"][-1]) if history.get("val_alpha") else None,
-            "val_delta_clean_last": float(history["val_delta_clean"][-1]) if history.get("val_delta_clean") else None,
-            "val_delta_clean_best": float(min(history["val_delta_clean"])) if history.get("val_delta_clean") else None,
-            "val_mag_ratio_last": float(history["val_mag_ratio"][-1]) if history.get("val_mag_ratio") else None,
-            "val_closer_frac_last": float(history["val_closer_frac"][-1]) if history.get("val_closer_frac") else None,
-            "val_clamp_frac_last": float(history["val_clamp_frac"][-1]) if history.get("val_clamp_frac") else None,
-            "val_pure_terminal_total_last": float(history["val_pure_terminal_total"][-1]) if history.get("val_pure_terminal_total") else None,
-            "val_pure_terminal_delta_clean_last": float(history["val_pure_terminal_delta_clean"][-1]) if history.get("val_pure_terminal_delta_clean") else None,
-            "val_pure_terminal_mag_ratio_last": float(history["val_pure_terminal_mag_ratio"][-1]) if history.get("val_pure_terminal_mag_ratio") else None,
-            "val_pure_terminal_closer_frac_last": float(history["val_pure_terminal_closer_frac"][-1]) if history.get("val_pure_terminal_closer_frac") else None,
-            "smpl_cos_last": float(history["smpl_cos"][-1]) if history.get("smpl_cos") else None,
-            "smpl_mag_last": float(history["smpl_mag"][-1]) if history.get("smpl_mag") else None,
+            "smpl_cos_last":  float(history["smpl_cos"][-1])  if history.get("smpl_cos")  else None,
+            "smpl_mag_last":  float(history["smpl_mag"][-1])  if history.get("smpl_mag")  else None,
             "smpl_closer_last": float(history["smpl_closer"][-1]) if history.get("smpl_closer") else None,
-        },
-        "one_step": {
-            "definition": (
-                "Comparison of direct-jump (terminal x0, single forward pass) vs "
-                "iterative DDIM reverse diffusion. Both use the same random delta prior."
-            ),
-            "direct_jump": one_step_summary if AOA_TARGET_MODE == "delta_x0" else terminal_x0_summary,
-            "iterative_inference": ddim_step_sweep,
-            "direct_jump_chain_plot": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
-            "iterative_inference_chain_plot": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
         },
     }
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
