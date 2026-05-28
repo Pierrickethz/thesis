@@ -4329,6 +4329,7 @@ def _sample_ddim_x0(
     snap_indices = {0, total // 3, 2 * total // 3} if return_snapshots else set()
     snapshots = {}
     x0_pred = None
+    alpha_eps = torch.full_like(alpha, 0.5)  # fallback: neutral alpha delta (only used if loop runs 0 times)
     with torch.no_grad():
         for step_idx, time_value in enumerate(times):
             if step_idx in snap_indices:
@@ -4349,6 +4350,11 @@ def _sample_ddim_x0(
             #   OOD z_curr → extreme UNet-Ausgabe → x wird extrem → nächster UNet-Call → NaN
             x0_pred = torch.nan_to_num(x0_pred, nan=0.5, posinf=1.0, neginf=0.0)
             x0_pred = torch.clamp(x0_pred, 0.0, 1.0)
+            # In delta_x0 mode alpha_eps IS the predicted alpha delta (normalized ∈ [0,1]).
+            # Guard it the same way so NaN alpha_input (from a previous broken rollout step)
+            # does not cascade through alpha_state into the next rollout step.
+            alpha_eps = torch.nan_to_num(alpha_eps, nan=0.5, posinf=1.0, neginf=0.0)
+            alpha_eps = torch.clamp(alpha_eps, 0.0, 1.0)
             if step_idx == len(times) - 1:
                 break
             next_time = int(times[step_idx + 1])
@@ -4373,9 +4379,15 @@ def _sample_ddim_x0(
                 alpha = terminal_alpha
             else:
                 alpha = torch.zeros_like(alpha)
+    # Return the last alpha_eps as the alpha prediction.
+    # In delta_x0 mode: alpha_eps = predicted alpha delta (normalized), used by
+    #   predicted_alpha_delta_to_next() in the rollout loop.
+    # In absolute_eps / propagate mode: returning alpha_eps here is also correct —
+    #   the final denoised alpha0 = (alpha - sqrt(1-abar)*alpha_eps)/sqrt(abar) which
+    #   the caller can reconstruct; passing alpha_eps is consistent with _sample_reverse.
     if return_snapshots:
-        return x0_pred, torch.full_like(alpha, float("nan")), snapshots
-    return x0_pred, torch.full_like(alpha, float("nan"))
+        return x0_pred, alpha_eps, snapshots
+    return x0_pred, alpha_eps
 
 #intitial noise for reverse chain
 def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, device, generator: torch.Generator | None = None):
