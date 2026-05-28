@@ -4344,6 +4344,11 @@ def _sample_ddim_x0(
             else:
                 alpha_input = alpha
             x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t)
+            # x0_pred repräsentiert normalisiertes delta ∈ [0,1].
+            # Clampen + NaN-Guard verhindert die Kaskade:
+            #   OOD z_curr → extreme UNet-Ausgabe → x wird extrem → nächster UNet-Call → NaN
+            x0_pred = torch.nan_to_num(x0_pred, nan=0.5, posinf=1.0, neginf=0.0)
+            x0_pred = torch.clamp(x0_pred, 0.0, 1.0)
             if step_idx == len(times) - 1:
                 break
             next_time = int(times[step_idx + 1])

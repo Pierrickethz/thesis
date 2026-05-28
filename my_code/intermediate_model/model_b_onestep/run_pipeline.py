@@ -13,7 +13,7 @@ import pipeline
 LOAD_AE  = True   # True  → AE-Checkpoint laden
                   # False → AE neu trainieren
 
-LOAD_DDM = False  # True  → DDM-Checkpoint laden  (nur evaluieren / weiter-loggen)
+LOAD_DDM = True   # True  → DDM-Checkpoint laden  (nur evaluieren / weiter-loggen)
                   # False → DDM neu trainieren von Null
 
 # ═══════════════════════════════════════════════════════════════
