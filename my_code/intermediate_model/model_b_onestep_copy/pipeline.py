@@ -239,9 +239,9 @@ def prepare_data_b(step: int = 5):
 def main(fraction: int = FRACTION, output_dir: str | None = None):
 
     #prepared data
-    prepared_b = prepare_data_b(step=2)
+    prepared_b = prepare_data_b(step=5)
     fraction = 100
-    print(f"\nRunning model_b_onestep_copy fraction {fraction}% [step=2]")
+    print(f"\nRunning model_b_onestep_copy fraction {fraction}% [step=5 + DAgger]")
 
     #setup and run model
     model.DATA_DIR = str(data_dir_b)
