@@ -7,8 +7,13 @@ import model
 import pipeline
 
 
-LOAD_AE  = True   
-LOAD_DDM = True   
+LOAD_AE  = True
+LOAD_DDM = False
+
+# Offline DAgger: every 50 epochs, roll out the model on training data.
+# Both original + rollout pairs are used every epoch (ConcatDataset → 2× pairs/epoch).
+model.MULTISTEP_AUGMENT          = True
+model.MULTISTEP_AUGMENT_INTERVAL = 50    # regenerate rollout pairs every 50 epochs
 
 
 def main():

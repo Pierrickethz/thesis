@@ -286,6 +286,17 @@ ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION"
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
 ROLLOUT_CONDITION_PRESERVE_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT", 0.0)
+
+# ── Offline DAgger / Multi-step augmentation ──────────────────────────────
+# Every MULTISTEP_AUGMENT_INTERVAL epochs, roll out the model on training cases
+# and add pairs (z_k_predicted, z_{k+1}_true) to the training set.
+# Teaches the model to correct from its own distribution shift.
+MULTISTEP_AUGMENT          = _env_bool("MODEL_B_MULTISTEP_AUGMENT", False)
+MULTISTEP_AUGMENT_INTERVAL = int(os.environ.get("MODEL_B_MULTISTEP_AUGMENT_INTERVAL", "50"))
+MULTISTEP_AUGMENT_FRACTION = _env_float("MODEL_B_MULTISTEP_AUGMENT_FRACTION", 0.3)
+if MULTISTEP_AUGMENT_FRACTION <= 0.0 or MULTISTEP_AUGMENT_FRACTION > 1.0:
+    raise ValueError(f"MODEL_B_MULTISTEP_AUGMENT_FRACTION must be in (0,1], got {MULTISTEP_AUGMENT_FRACTION}.")
+
 if ROLLOUT_CONSISTENCY_WEIGHT < 0.0:
     raise ValueError(
         f"MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT must be non-negative, got {ROLLOUT_CONSISTENCY_WEIGHT}."
@@ -1250,6 +1261,138 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
     )
 
 
+def generate_multistep_pairs(bae_model, unet, sampler, train_split, norm_stats, device):
+    """Offline DAgger: roll out the model on training trajectories.
+
+    For each case, runs the model sequentially:
+      z_0_pred = z_0_true  (start from ground truth)
+      z_1_pred = model(z_0_pred, c_0) + z_0_pred
+      z_2_pred = model(z_1_pred, c_1) + z_1_pred   ...
+
+    Returns a split dict with pairs (z_k_pred, z_{k+1}_true).
+    The delta target becomes z_{k+1}_true - z_k_pred, teaching the model
+    to recover from its own prediction errors.
+    """
+    unet.eval()
+    bae_model.eval()
+
+    delta_mean_t  = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    alpha_mean_t  = torch.from_numpy(norm_stats["alpha_mean"]).to(device).view(1, 1)
+    alpha_scale_t = torch.from_numpy(norm_stats["alpha_scale"]).to(device).view(1, 1)
+    alpha_delta_mean_t  = torch.from_numpy(norm_stats["alpha_delta_mean"]).to(device).view(1, 1)
+    alpha_delta_scale_t = torch.from_numpy(norm_stats["alpha_delta_scale"]).to(device).view(1, 1)
+
+    case_nums    = train_split["case_nums"]
+    slice_curr   = train_split["slice_curr"]
+    slice_next   = train_split["slice_next"]
+    z_curr_np    = train_split["z_curr"]
+    z_next_np    = train_split["z_next"]
+    x_curr_np    = train_split["x_curr"]
+    x_next_np    = train_split["x_next"]
+    c_curr_np    = train_split["c_curr"]
+    c_next_np    = train_split["c_next"]
+    alpha_curr_np = train_split["alpha_curr"].reshape(-1)
+    alpha_next_np = train_split["alpha_next"].reshape(-1)
+    step_comp_np = train_split.get("step_compressions",
+                                   np.full(len(z_curr_np), STEP_COMPRESSION, dtype=np.int64))
+    max_slice    = int(slice_curr.max())
+
+    # Pre-build all condition inputs (same logic as make_loader)
+    c_input_all = build_condition_inputs(
+        c_curr_np, c_next_np, slice_curr, slice_next, max_slice,
+        step_compressions_np=step_comp_np,
+    )
+
+    lists = {k: [] for k in ("z_curr", "z_next", "z_prev", "c_input",
+                              "x_curr", "x_next", "alpha_curr", "alpha_next",
+                              "slice_curr", "slice_next", "case_nums", "step_comp")}
+
+    with torch.no_grad():
+        for case_num in np.unique(case_nums):
+            mask = case_nums == int(case_num)
+            idx  = np.where(mask)[0]
+            idx  = idx[np.argsort(slice_curr[idx])]  # sort by slice
+
+            if len(idx) < 2:
+                continue
+
+            # Initialise from ground-truth first state
+            z_curr_t  = torch.from_numpy(z_curr_np[idx[0]]).unsqueeze(0).to(device)
+            z_prev_t  = z_curr_t.clone()
+            alpha_t   = torch.tensor([[float(alpha_curr_np[idx[0]])]], device=device)
+
+            for step, i in enumerate(idx):
+                c_t = torch.from_numpy(c_input_all[i:i+1]).to(device)
+                alpha_norm = normalize_alpha_tensor(alpha_t, alpha_mean_t, alpha_scale_t)
+
+                # One-shot terminal-x0 prediction (1 DDIM step = fast)
+                noise_x     = sampler.noise_std_x * torch.randn_like(z_curr_t)
+                noise_alpha = sampler.noise_std_alpha * torch.randn(1, 1, device=device)
+                x0_pred, alpha_eps = _sample_ddim_x0(
+                    unet, sampler, noise_x, noise_alpha, c_t, z_curr_t, num_steps=1,
+                )
+                delta_pred  = denormalize_delta(x0_pred, delta_mean_t, delta_scale_t)
+                z_next_pred = (z_curr_t + delta_pred).detach()
+
+                # Augmented pair: predicted current → true next
+                lists["z_curr"].append(z_curr_t.squeeze(0).cpu().numpy())
+                lists["z_next"].append(z_next_np[i])
+                lists["z_prev"].append(z_prev_t.squeeze(0).cpu().numpy())
+                lists["c_input"].append(c_input_all[i])
+                lists["x_curr"].append(x_curr_np[i])
+                lists["x_next"].append(x_next_np[i])
+                lists["alpha_curr"].append(float(alpha_curr_np[i]))
+                lists["alpha_next"].append(float(alpha_next_np[i]))
+                lists["slice_curr"].append(int(slice_curr[i]))
+                lists["slice_next"].append(int(slice_next[i]))
+                lists["case_nums"].append(int(case_num))
+                lists["step_comp"].append(int(step_comp_np[i]))
+
+                # Advance: use model's prediction as next current state
+                z_prev_t = z_curr_t.clone()
+                z_curr_t = z_next_pred
+                if AOA_TARGET_MODE == "delta_x0":
+                    alpha_t = predicted_alpha_delta_to_next(
+                        alpha_eps, alpha_t, alpha_delta_mean_t, alpha_delta_scale_t
+                    )
+
+    if not lists["z_curr"]:
+        return None
+
+    n = len(lists["z_curr"])
+    print(f"  [multistep_augment] generated {n} rollout pairs from {len(np.unique(case_nums))} cases")
+    return {
+        "z_curr":    np.stack(lists["z_curr"]).astype(np.float32),
+        "z_next":    np.stack(lists["z_next"]).astype(np.float32),
+        "z_prev":    np.stack(lists["z_prev"]).astype(np.float32),
+        "c_input":   np.stack(lists["c_input"]).astype(np.float32),   # prebuilt
+        "x_curr":    np.stack(lists["x_curr"]).astype(np.float32),
+        "x_next":    np.stack(lists["x_next"]).astype(np.float32),
+        "alpha_curr": np.array(lists["alpha_curr"], dtype=np.float32),
+        "alpha_next": np.array(lists["alpha_next"], dtype=np.float32),
+        "slice_curr": np.array(lists["slice_curr"], dtype=np.int64),
+        "slice_next": np.array(lists["slice_next"], dtype=np.int64),
+        "case_nums":  np.array(lists["case_nums"],  dtype=np.int64),
+        "step_comp":  np.array(lists["step_comp"],  dtype=np.int64),
+    }
+
+
+def make_augmented_loader(aug_split, batch_size: int):
+    """Build a DataLoader directly from a prebuilt augmented split (c_input already computed)."""
+    dataset = BezierStepLatentDataset(
+        aug_split["z_curr"],
+        aug_split["z_next"],
+        aug_split["x_curr"],
+        aug_split["x_next"],
+        aug_split["c_input"],      # prebuilt — no rebuild needed
+        aug_split["alpha_curr"],
+        aug_split["alpha_next"],
+        z_prev=aug_split["z_prev"],
+    )
+    return DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
+
+
 def _val_sampling_diagnostic(
     bae_model,
     unet,
@@ -1585,8 +1728,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
         f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}, "
-        f"deployable_conditions={active_conditions_are_deployable()}."
+        f"deployable_conditions={active_conditions_are_deployable()}, "
+        f"MULTISTEP_AUGMENT={MULTISTEP_AUGMENT}, "
+        f"MULTISTEP_AUGMENT_INTERVAL={MULTISTEP_AUGMENT_INTERVAL}, "
+        f"MULTISTEP_AUGMENT_FRACTION={MULTISTEP_AUGMENT_FRACTION}."
     )
+
+    # Augmented loader (rebuilt every MULTISTEP_AUGMENT_INTERVAL epochs)
+    aug_loader = None
 
     #adam optimizer
     opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
@@ -1948,11 +2097,35 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     #validation
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
+
+        # ── Offline DAgger augmentation ───────────────────────────────────
+        if MULTISTEP_AUGMENT and (epoch == 1 or epoch % MULTISTEP_AUGMENT_INTERVAL == 0):
+            print(f"  [multistep_augment] epoch {epoch}: generating rollout pairs …")
+            aug_split = generate_multistep_pairs(
+                bae_model, unet, sampler, norm_stats["train_split"], norm_stats, device
+            )
+            if aug_split is not None:
+                aug_loader = make_augmented_loader(aug_split, DDM_BATCH_TRAIN)
+
         rollout_consistency_active = (
             ROLLOUT_CONSISTENCY_WEIGHT > 0.0 and epoch > ROLLOUT_CONSISTENCY_WARMUP_EPOCHS
         )
+
+        # ConcatDataset: merge original + augmented pairs every epoch (2× data)
+        if MULTISTEP_AUGMENT and aug_loader is not None:
+            from torch.utils.data import ConcatDataset
+            combined_dataset = ConcatDataset([train_loader.dataset, aug_loader.dataset])
+            active_loader = DataLoader(
+                combined_dataset,
+                batch_size=DDM_BATCH_TRAIN,
+                shuffle=True,
+                drop_last=False,
+            )
+        else:
+            active_loader = train_loader
+
         train_vals = run_epoch(
-            train_loader,
+            active_loader,
             training=True,
             pure_terminal_fraction=PURE_TERMINAL_FRACTION,
             enable_rollout_consistency=rollout_consistency_active,
@@ -4664,6 +4837,7 @@ def main(prepared):
         "alpha_delta_mean": alpha_delta_mean,
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
+        "train_split": train_split,   # needed by generate_multistep_pairs
     }
     condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
     audit_models = condition_signal_audit.get("models", {})

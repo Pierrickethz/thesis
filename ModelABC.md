@@ -8906,3 +8906,170 @@ python3 my_code/intermediate_model/model_b_onestep/pipeline.py
 DDIM and reverse-chain AoA probes are skipped in `delta_x0` evaluation:
 they model the abandoned recurrent absolute-AoA semantics, not the deployed
 additive terminal-`x0` transition.
+
+### 21.59 Supervisor Feedback: Intermediate Rollout States Not Well Captured
+
+After the ISW DDIM-5 baseline (xy_rmse=0.00611, 0/140 dropped) the supervisor
+confirmed the rollout result looks good overall but noted that individual
+intermediate states are not well hit. Concretely: the model predicts
+`delta_z` for `0 → 5` reasonably, but intermediate slice predictions during
+rollout deviate significantly from ground truth.
+
+The working hypothesis is that the per-step delta learning is the bottleneck
+rather than the rollout mechanics. A dedicated delta-learning debug was run
+to characterise the root cause before any architectural change.
+
+### 21.60 Delta Learning Debug: Five Analyses on Training Data
+
+**Script**: `model_b_onestep/debug_delta_learning.py`
+**Output**: `outputs/frac100/debug/` (plots + summary.md)
+
+The analyses operate on the raw training pairs (not model predictions) to
+separate data-side ambiguity from model-side limitations.
+
+#### Analysis 1 — Linear predictability (Ridge regression)
+
+A Ridge regressor was trained from the 6-dimensional condition vector to the
+first 32 PCA components of `delta_z`. The held-out R² was:
+
+| statistic | value |
+| --- | ---: |
+| mean R² | **0.013** |
+| median R² | 0.002 |
+| fraction of PCA dims with R² > 0 | 62.5 % |
+
+**Verdict**: the condition vector carries near-zero linear signal for the
+latent delta direction. Similar conditions lead to very different deltas
+(data ambiguity), not merely a nonlinearity problem.
+
+#### Analysis 2 — K-NN delta coherence (k=20)
+
+For each training pair, the 20 nearest neighbours in condition space were
+found and the average cosine similarity between their true `delta_z` vectors
+was computed.
+
+| statistic | value |
+| --- | ---: |
+| mean K-NN cosine coherence | **0.096** |
+| median | 0.075 |
+| fraction with coherence < 0.1 | 55.4 % |
+
+**Verdict**: even condition-nearest neighbours point in near-random latent
+directions. The task is fundamentally under-specified by the current
+conditioning set.
+
+#### Analysis 3 — Delta magnitude vs diffusion noise floor
+
+True delta L2 norms in the 231-dimensional latent space were compared against
+the diffusion noise floor `σ_T × √latent_dim`.
+
+| statistic | value |
+| --- | ---: |
+| mean ‖delta_z‖ | 0.322 |
+| effective SNR (‖delta‖ / noise floor) | **0.02** |
+| fraction with SNR < 1 | **100 %** |
+
+Note: the SNR is measured in raw (unnormalised) latent units. The diffusion
+model operates in normalised space so this does not directly indicate training
+failure, but it confirms that individual delta dimensions are tiny relative to
+the full-noise regime at `t = T`.
+
+#### Analysis 4 — Condition–delta PCA correlation heatmap
+
+Pearson r between each condition feature and each of the top-10 PCA
+components of `delta_z`:
+
+| statistic | value |
+| --- | ---: |
+| max ‖r‖ | **0.350** (area_margin) |
+| mean ‖r‖ | 0.031 |
+| conditions with max ‖r‖ < 0.05 | reynolds, cl_target, cl_con, area_con |
+
+`area_margin` is the single condition with meaningful linear correlation. The
+remaining conditions carry almost no linear signal for any latent direction.
+
+#### Analysis 5 — Latent trajectory smoothness (ROOT CAUSE)
+
+For a sample of training cases, the cosine similarity between consecutive
+step-1-level latent deltas was computed:
+
+| statistic | value |
+| --- | ---: |
+| mean cosine(delta_t, delta_{t+1}) | **−0.477** |
+| fraction of consecutive steps with cos < 0 | **76.5 %** |
+| step-to-step L2 coefficient of variation | 0.64 |
+
+**Verdict and root cause**: the BAE was trained for reconstruction quality,
+not trajectory continuity. As a result, the SLSQP optimisation path maps to
+a **zigzag** in latent space: each step tends to point in roughly the
+opposite direction of the previous one. This makes per-step delta prediction
+fundamentally hard irrespective of conditioning quality. The momentum input
+(`USE_Z_PREV_COND=True`, already active) partially mitigates this but cannot
+overcome a −0.477 mean anti-correlation.
+
+#### Existing model metrics (test set, step=5 baseline)
+
+| metric | value |
+| --- | ---: |
+| Wrong direction (cos < 0) | 14.5 % |
+| Weak direction (cos < 0.3) | 53.7 % |
+| Median magnitude ratio pred/true | 0.444 |
+
+The direction problem and magnitude underprediction are therefore consistent
+with the data-ambiguity and zigzag findings above.
+
+### 21.61 Step-Compression Experiment: step=2 vs step=5
+
+**Motivation**: smaller steps produce smaller `delta_z` per prediction.
+Based on the zigzag finding, step=2 was expected to reduce per-step ambiguity
+because the anti-correlation (cos ≈ −0.477 at the step-1 level) gives more
+predictive information to the momentum input at finer granularity.
+
+**Setup**:
+- `model_b_onestep/` — frozen step=5 baseline (DDIM-5 xy_rmse=0.00611)
+- `model_b_onestep_copy/` — fresh training run, step=2, 300 epochs, same
+  architecture, AE checkpoint reused (no AE retraining)
+
+**Data volume** (overlapping pairs):
+
+| split | step=5 | step=2 | ratio |
+| --- | ---: | ---: | ---: |
+| train | 14 346 | 15 829 | 1.10× |
+| val | 793 | 894 | 1.13× |
+| test | 2 286 | 2 557 | 1.12× |
+
+The modest ratio (1.1× overall) follows from the overlapping-window
+construction: with `n` slices per case, both step sizes produce approximately
+`n − k` pairs. Only small cases (≤10 slices) show a meaningful 1.5× uplift.
+
+**Results at epoch 300**:
+
+| metric | step=5 baseline | step=2 copy | winner |
+| --- | ---: | ---: | --- |
+| train loss | 1.09e-02 | **8.71e-03** | step=2 |
+| SAMPLE cos | **0.552** | 0.480 | step=5 |
+| SAMPLE xy_rmse | 0.007 | **0.006** | step=2 |
+| **rollout xy_rmse (DDIM-5)** | **0.0070** | 0.0328 | **step=5** |
+| rollout close_xy | **0.82** | 0.48 | step=5 |
+| phase-macro cos_z | **0.426** | 0.395 | step=5 |
+| z-drift per rollout step | 1.66 | **0.65** | step=2 |
+
+**Conclusion**: step=2 achieves marginally better one-step xy_rmse (0.006
+vs 0.007) and lower per-step latent drift (0.65 vs 1.66), but the rollout
+performance is dramatically worse (0.0328 vs 0.0070). The cause is error
+accumulation: step=2 requires approximately 2.5× more rollout steps to cover
+the same trajectory, and the accumulated error far outweighs the per-step
+improvement. **step=5 remains the best setup.**
+
+### 21.62 New Directory Structure (2026-05-29)
+
+| directory | content |
+| --- | --- |
+| `model_b_onestep/` | frozen best run — step=5, ISW, DDIM-5, xy_rmse=0.00611 |
+| `model_b_onestep_copy/` | step=2 experiment, ep300, rollout worse |
+| `model_b_step_sweep/` | sweep infrastructure for step=1..10 + multi-step (prepared, not yet run) |
+
+The `model_b_step_sweep/` folder has `STEP_COMPRESSION`, `MULTI_STEP_COMPRESSIONS`,
+`APPEND_STEP_COMPRESSION`, and `DDM_TRAIN_EPOCHS` all driven by environment
+variables, and a `sweep.sh` that runs 10 uniform-step models plus one
+multi-step model (all steps mixed with step size as condition).
