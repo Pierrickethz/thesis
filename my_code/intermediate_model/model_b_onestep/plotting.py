@@ -857,52 +857,41 @@ def plot_step_chain_direct_jump(
 # Rollout: True vs Generated
 # ---------------------------------------------------------------------------
 
-def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None, case_nums=None):
-    """Plot initial | generated | target für 6 gleichmäßig verteilte Cases.
-
-    Arbeitet auf rohen (ungefilterten) Arrays — init und target werden immer
-    geplottet; gen_xy wird per renorm_airfoil geprüft und als 'invalid' markiert
-    wenn es NaN/Inf enthält oder geometrisch ungültig ist. So erscheinen immer
-    6 Rows unabhängig davon ob das Modell gute Ergebnisse liefert.
-    """
+def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, plot_dir: Path, selected_indices=None, case_nums=None, seed=42):
     import model as M  # lazy: sys.modules-Cache nach erstem Import
     M.ensure_dir(plot_dir)
     n_avail = len(target_xy)
     if n_avail == 0:
         return
     if selected_indices is None:
-        n_select = min(6, n_avail)
-        step = max(1, n_avail // n_select)
-        selected_indices = [i * step for i in range(n_select)]
-        selected_indices = [i for i in selected_indices if i < n_avail]
-        if not selected_indices:
-            selected_indices = list(range(min(6, n_avail)))
+        rng = np.random.default_rng(seed)
+        n_select = min(5, n_avail)
+        selected_indices = rng.choice(n_avail, size=n_select, replace=False).tolist()
+    selected_indices = [int(i) for i in selected_indices if 0 <= int(i) < n_avail]
+    if not selected_indices:
+        return
 
-    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.2 * len(selected_indices)))
+    fig, ax = plt.subplots(len(selected_indices), 3, figsize=(12, 2.5 * len(selected_indices)))
     if len(selected_indices) == 1:
         ax = np.asarray([ax])
 
     for row, idx in enumerate(selected_indices):
         case_label = f"case {int(case_nums[idx])}" if case_nums is not None else f"idx {idx}"
 
-        # init — immer gültig (kommt direkt aus den Trainingsdaten)
         _plot_airfoil(ax[row, 0], init_xy[idx], color="black", linewidth=1.2)
         ax[row, 0].set_title(f"initial  [{case_label}]")
 
-        # generated — kann NaN/Inf sein wenn z explodiert; dann "invalid" anzeigen
+        _plot_airfoil(ax[row, 1], target_xy[idx], color="black", linewidth=1.2)
+        ax[row, 1].set_title("target final")
+
         gen_raw = np.asarray(gen_xy[idx], dtype=np.float32)
         gen_r = renorm_airfoil(gen_raw) if np.all(np.isfinite(gen_raw)) else None
-        _plot_airfoil(ax[row, 1], gen_r, color="#9467bd", linewidth=1.2)
+        _plot_airfoil(ax[row, 2], gen_r, color="#9467bd", linewidth=1.2)
         if gen_r is None:
-            ax[row, 1].text(0.5, 0.5, "invalid", transform=ax[row, 1].transAxes,
+            ax[row, 2].text(0.5, 0.5, "invalid", transform=ax[row, 2].transAxes,
                             ha="center", va="center", fontsize=9, color="#d62728")
-        ax[row, 1].set_title("generated")
+        ax[row, 2].set_title("generated final")
 
-        # target — immer gültig
-        _plot_airfoil(ax[row, 2], target_xy[idx], color="black", linewidth=1.2)
-        ax[row, 2].set_title("target")
-
-        # alpha-Text auf dem generierten Panel
         try:
             a_true_val = float(np.asarray(alpha_true).flat[idx])
         except Exception:
@@ -910,16 +899,15 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
         try:
             a_pred_val = np.asarray(alpha_pred).flat[idx]
             alpha_txt = (
-                f"α true={a_true_val:.2f}  α gen={float(a_pred_val):.2f}"
+                f"alpha true={a_true_val:.3f}\nalpha gen={float(a_pred_val):.3f}"
                 if np.isfinite(float(a_pred_val))
-                else f"α true={a_true_val:.2f}  α gen=n/a"
+                else f"alpha true={a_true_val:.3f}\nalpha gen=n/a"
             )
         except Exception:
-            alpha_txt = f"α true={a_true_val:.2f}  α gen=n/a"
-        ax[row, 1].text(0.02, 0.95, alpha_txt,
-                        transform=ax[row, 1].transAxes, ha="left", va="top", fontsize=8)
+            alpha_txt = f"alpha true={a_true_val:.3f}\nalpha gen=n/a"
+        ax[row, 2].text(0.02, 0.95, alpha_txt,
+                        transform=ax[row, 2].transAxes, ha="left", va="top", fontsize=8)
 
-    fig.suptitle(f"Rollout: initial → generated → target | {M.RUN_VARIANT_TAG}", fontsize=10)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    plt.tight_layout()
     plt.savefig(plot_dir / "true_vs_generated_bezier_model_b.png", dpi=200)
     plt.close(fig)

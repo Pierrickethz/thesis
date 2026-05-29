@@ -2658,25 +2658,17 @@ def evaluate_generation(
             dtype=np.int64,
         )
         all_alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
-        # Wähle 6 Indices bevorzugt aus common_idx (valide generierte Airfoils).
-        # Nur wenn keine validen Cases vorhanden → Fallback auf rohe Arrays (zeigt "invalid").
-        n_want = 6
+        n_want = 5
+        _rng_sel = np.random.default_rng(42)
         if len(common_idx) >= n_want:
-            step = max(1, len(common_idx) // n_want)
-            sel = [int(common_idx[i * step]) for i in range(n_want) if i * step < len(common_idx)][:n_want]
+            sel = _rng_sel.choice(common_idx, size=n_want, replace=False).tolist()
+            sel = [int(i) for i in sel]
         elif len(common_idx) > 0:
-            # Weniger als 6 valide Cases: alle validen + Auffüllung mit ungültigen
-            valid_set = set(int(i) for i in common_idx)
-            n_total = len(gen_xy)
-            step_raw = max(1, n_total // n_want)
-            extra = [i for i in range(0, n_total, step_raw) if i not in valid_set]
-            sel = list(int(i) for i in common_idx) + extra
-            sel = sel[:n_want]
+            sel = [int(i) for i in common_idx]
         else:
-            # Keine validen Cases → gleichmäßig aus allen (zeigt "invalid" in allen Rows)
             n_total = len(gen_xy)
-            step_raw = max(1, n_total // n_want)
-            sel = list(range(0, n_total, step_raw))[:n_want]
+            sel = _rng_sel.choice(n_total, size=min(n_want, n_total), replace=False).tolist()
+            sel = [int(i) for i in sel]
         plot_true_vs_generated(
             init_xy,
             target_xy,
@@ -5208,7 +5200,7 @@ def main(prepared):
         by_step_curr_records = []
     # ────────────────────────────────────────────────────────────────────────────
 
-    # ── chainplot inference metrics for case 84 ───────────────────────────────
+    # ── chainplot inference metrics for case 84 (one row per trajectory step) ─
     _chain_inf_json = plot_dir / "chainplot_inference_index.json"
     _chain_case84_section = None
     if _chain_inf_json.exists():
@@ -5217,54 +5209,53 @@ def main(prepared):
         _case84_rows = [r for r in _chain_inf_data.get("rows", []) if r.get("case_num") == 84]
         if _case84_rows:
             _chain_case84_section = {
-                "_doc": {
-                    "latent_mse": "MSE between predicted z_next and true z_next in latent space",
-                    "deltazmse": "MSE between predicted latent delta and true latent delta",
-                    "delta_cosine": "cosine similarity between predicted and true latent delta (1=perfect direction)",
-                    "pred_delta_raw_l2": "L2 norm of the predicted latent delta vector",
-                    "true_delta_raw_l2": "L2 norm of the true latent delta vector",
-                    "delta_raw_l2_ratio": "pred_delta_l2 / true_delta_l2 — magnitude ratio (1=correct size)",
-                    "pred_norm_clamp_frac": "fraction of normalized delta values outside [0,1]",
-                    "raw_current_to_ae_current_rmse": "RMSE between raw current airfoil and its AE reconstruction",
-                    "raw_target_to_ae_target_rmse": "RMSE between raw target airfoil and its AE reconstruction",
-                    "step_curr": "trajectory step index of the current airfoil (input to one-step inference)",
-                    "step_next": "trajectory step index of the target airfoil (one-step prediction target)",
-                },
                 "case_num": 84,
                 "n_steps": len(_case84_rows),
                 "metric_definition": (
                     "Per-trajectory-step one-shot inference: reverse diffusion from random noise prior, "
-                    "decoded with AE. Each entry corresponds to one row of the chain plot."
+                    "decoded with AE. Each entry is one row of the chain plot inference."
                 ),
                 "steps": _case84_rows,
             }
     # ─────────────────────────────────────────────────────────────────────────
 
+    _tm = test_metrics if isinstance(test_metrics, dict) and test_metrics.get("available", True) else {}
+    _gen_metrics = {
+        "metric_definition": "model b — full iterative rollout",
+        "generated_samples":      _tm.get("generated_cases"),
+        "dropped_invalid_samples": _tm.get("dropped_invalid_cases"),
+        "xy_mse_rollout":         _tm.get("xy_mse"),
+        "xy_mae_rollout":         _tm.get("xy_mae"),
+        "xy_rmse_rollout":        _tm.get("xy_rmse"),
+        "xy_mse_sample_mean":     _tm.get("xy_mse_sample_mean"),
+        "xy_mse_sample_median":   _tm.get("xy_mse_sample_median"),
+        "xy_mse_sample_p90":      _tm.get("xy_mse_sample_p90"),
+        "xy_mse_sample_p95":      _tm.get("xy_mse_sample_p95"),
+        "xy_mse_sample_max":      _tm.get("xy_mse_sample_max"),
+        "xy_mae_sample_mean":     _tm.get("xy_mae_sample_mean"),
+        "xy_mae_sample_median":   _tm.get("xy_mae_sample_median"),
+        "xy_worst_sample_index":  _tm.get("xy_worst_sample_index"),
+        "xy_worst_case_num":      _tm.get("xy_worst_case_num"),
+        "shape_mse":              _tm.get("shape_mse"),
+        "shape_mae":              _tm.get("shape_mae"),
+        "tip_error_l2":           _tm.get("tip_error_l2"),
+        "tip_upper_1_error_l2":   _tm.get("tip_upper_1_error_l2"),
+        "tip_lower_1_error_l2":   _tm.get("tip_lower_1_error_l2"),
+        "latent_mse":             _tm.get("latent_mse"),
+        "aoa_mae":                _tm.get("aoa_mae"),
+        "aoa_rmse":               _tm.get("aoa_rmse"),
+        "aoa_bias":               _tm.get("aoa_bias"),
+        "contour_extraction_success_rate": _tm.get("contour_extraction_success_rate"),
+        "airfoil_statistics_generated_vs_true": _tm.get("airfoil_statistics_generated_vs_true"),
+    }
+
+    _noise_metrics = {k: v for k, v in ddm_test_noise_metrics.items() if k != "note"}
+
     #summary for metrics summary readable
     summary = {
         # ── AE (matching model_a structure) ──────────────────────────────────
         "AE": {
-            "test_metrics": {
-                "_doc": {
-                    "xy_recon_mse": "MSE of AE-reconstructed (x,y) coords vs raw input (all test airfoils)",
-                    "xy_recon_mae": "MAE of AE-reconstructed (x,y) coords vs raw input",
-                    "shape_recon_mse": "MSE of shape reconstruction (chord-normalised coordinates)",
-                    "shape_recon_mae": "MAE of shape reconstruction",
-                    "point_error_mean_l2": "mean per-point L2 distance between AE reconstruction and raw input",
-                    "point_error_p95_l2": "95th percentile of per-point L2 reconstruction error",
-                    "point_error_max_l2": "worst-case per-point L2 reconstruction error",
-                    "middle_band_point_error_mean_l2": "mean L2 error for mid-chord points (0.05 < x < 0.95)",
-                    "middle_band_point_error_p95_l2": "95th percentile L2 error in the mid-chord band",
-                    "middle_band_point_error_max_l2": "max L2 error in the mid-chord band",
-                    "middle_band_slope_error_mean_l2": "mean L2 slope error in the mid-chord band",
-                    "middle_band_curvature_error_mean_l2": "mean L2 curvature error in the mid-chord band",
-                    "tip_error_l2": "L2 error at the trailing-edge tip point",
-                    "tip_upper_1_error_l2": "L2 error at upper trailing-edge neighbour (point 1)",
-                    "tip_lower_1_error_l2": "L2 error at lower trailing-edge neighbour (point 1)",
-                    "n_test": "number of test airfoils used for AE evaluation",
-                },
-                **ae_test_metrics,
-            },
+            "test_metrics": ae_test_metrics,
             "plateau": ae_plateau,
             "history": {
                 "trained_from_scratch": not bool(ae_loaded_from_checkpoint),
@@ -5277,45 +5268,10 @@ def main(prepared):
                 "test_loss_csv": "csv/test_loss_ae.csv",
             },
         },
-        # ── DDM (matching model_a structure) ─────────────────────────────────
+        # ── DDM (matching model_a structure, xy_mse/mae/rmse renamed _rollout) ─
         "DDM": {
-            "test_noise_metrics": {
-                "_doc": {
-                    "test_total_loss": "mean DDM denoising loss on test pairs (average of latent + AoA MSE)",
-                    "test_latent_noise_loss": "x0-prediction MSE on normalised latent delta vectors",
-                    "test_aoa_noise_loss": "x0-prediction MSE on normalised AoA increments",
-                    "n_test": "number of test trajectory pairs used for DDM noise evaluation",
-                    "latent_and_aoa_mse_loss": "identical to test_total_loss",
-                    "latent_mse_loss": "identical to test_latent_noise_loss",
-                    "aoa_mse_loss": "identical to test_aoa_noise_loss",
-                },
-                **ddm_test_noise_metrics,
-            },
-            "generation_metrics": {
-                "_doc": {
-                    "xy_rmse": "RMSE between generated and target (x,y) coords — primary shape quality metric",
-                    "xy_mse": "MSE between generated and target (x,y) coords (mean over all points and samples)",
-                    "xy_mae": "MAE between generated and target (x,y) coords",
-                    "generated_samples": "number of successfully generated airfoil samples",
-                    "dropped_invalid_samples": "samples dropped due to NaN or invalid contour extraction",
-                    "xy_mse_sample_mean": "per-sample MSE averaged over all generated samples",
-                    "xy_mse_sample_median": "median per-sample MSE",
-                    "xy_mse_sample_p90": "90th percentile of per-sample MSE",
-                    "xy_mse_sample_p95": "95th percentile of per-sample MSE",
-                    "xy_mse_sample_max": "worst-case per-sample MSE",
-                    "shape_mse": "MSE of the shape metric on generated samples",
-                    "shape_mae": "MAE of the shape metric on generated samples",
-                    "tip_error_l2": "L2 error at the trailing-edge tip on generated airfoils",
-                    "tip_upper_1_error_l2": "L2 error at upper trailing-edge neighbour",
-                    "tip_lower_1_error_l2": "L2 error at lower trailing-edge neighbour",
-                    "latent_mse": "MSE between generated z_next and true z_next in latent space",
-                    "aoa_mae": "MAE of predicted angle-of-attack vs target (degrees)",
-                    "aoa_rmse": "RMSE of predicted angle-of-attack vs target (degrees)",
-                    "aoa_bias": "systematic offset of generated AoA vs true AoA",
-                    "aoa_corr": "Pearson correlation of generated vs true AoA across samples",
-                },
-                **test_metrics,
-            },
+            "test_noise_metrics": _noise_metrics,
+            "generation_metrics": _gen_metrics,
             "plateau": ddm_plateau,
             "history": {
                 "training_history_csv": "csv/training_history_bezier_model_b_onestep.csv",
@@ -5400,6 +5356,11 @@ def main(prepared):
             "smpl_closer_last": float(history["smpl_closer"][-1]) if history.get("smpl_closer") else None,
         },
     }
+    summary["chain_plot_inference_case84"] = _chain_case84_section
     save_json(summary, output_dir / "metrics" / "metrics_summary.json")
+    save_json(
+        format_metrics_for_readability(summary),
+        output_dir / "metrics" / "metrics_summary_readable.json",
+    )
     print(f"Bezier Model B metrics: {output_dir / 'metrics' / 'metrics_summary.json'}")
     return summary
