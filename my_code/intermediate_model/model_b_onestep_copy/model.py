@@ -1216,6 +1216,7 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
+        "case_nums": pair_case_nums_full[keep],
         "kept_pairs": int(keep.sum()),
         "dropped_pairs": int((~keep).sum()),
     }
@@ -1294,8 +1295,8 @@ def generate_multistep_pairs(bae_model, unet, sampler, train_split, norm_stats, 
     c_next_np    = train_split["c_next"]
     alpha_curr_np = train_split["alpha_curr"].reshape(-1)
     alpha_next_np = train_split["alpha_next"].reshape(-1)
-    step_comp_np = train_split.get("step_compressions",
-                                   np.full(len(z_curr_np), STEP_COMPRESSION, dtype=np.int64))
+    step_comp_np = np.asarray(train_split.get("step_compressions",
+                              np.full(len(z_curr_np), STEP_COMPRESSION, dtype=np.int64)), dtype=np.int64)
     max_slice    = int(slice_curr.max())
 
     # Pre-build all condition inputs (same logic as make_loader)
@@ -1306,7 +1307,7 @@ def generate_multistep_pairs(bae_model, unet, sampler, train_split, norm_stats, 
 
     lists = {k: [] for k in ("z_curr", "z_next", "z_prev", "c_input",
                               "x_curr", "x_next", "alpha_curr", "alpha_next",
-                              "slice_curr", "slice_next", "case_nums", "step_comp")}
+                              "slice_curr", "slice_next", "case_nums", "step_compressions")}
 
     with torch.no_grad():
         for case_num in np.unique(case_nums):
@@ -1347,7 +1348,7 @@ def generate_multistep_pairs(bae_model, unet, sampler, train_split, norm_stats, 
                 lists["slice_curr"].append(int(slice_curr[i]))
                 lists["slice_next"].append(int(slice_next[i]))
                 lists["case_nums"].append(int(case_num))
-                lists["step_comp"].append(int(step_comp_np[i]))
+                lists["step_compressions"].append(int(step_comp_np[i]))
 
                 # Advance: use model's prediction as next current state
                 z_prev_t = z_curr_t.clone()
@@ -1373,8 +1374,8 @@ def generate_multistep_pairs(bae_model, unet, sampler, train_split, norm_stats, 
         "alpha_next": np.array(lists["alpha_next"], dtype=np.float32),
         "slice_curr": np.array(lists["slice_curr"], dtype=np.int64),
         "slice_next": np.array(lists["slice_next"], dtype=np.int64),
-        "case_nums":  np.array(lists["case_nums"],  dtype=np.int64),
-        "step_comp":  np.array(lists["step_comp"],  dtype=np.int64),
+        "case_nums":       np.array(lists["case_nums"],        dtype=np.int64),
+        "step_compressions": np.array(lists["step_compressions"], dtype=np.int64),
     }
 
 
