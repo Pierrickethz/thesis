@@ -1501,6 +1501,10 @@ def main(prepared):
                 seed=SEED,
                 selected_indices=[108, 67, 119, 42, 12],
             )
+            _common_sel = np.random.default_rng(42).choice(
+                len(generation_case_indices), size=min(5, len(generation_case_indices)), replace=False
+            ).tolist()
+            _plot_indices = [int(generation_case_indices[i]) for i in _common_sel]
             plot_true_vs_generated_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
                 target_airfoils_xy=target_airfoils_test_np,
@@ -1514,7 +1518,7 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
-                selected_indices=[108, 67, 139, 119, 42],
+                selected_indices=_plot_indices,
             )
             plot_tip_diagnostic_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,

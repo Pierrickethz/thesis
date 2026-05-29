@@ -2662,6 +2662,36 @@ def evaluate_generation(
     return metrics
 
 
+def make_final_target_traj(trajectory: dict) -> dict:
+    """Shallow-copy trajectory replacing each pair's 'next' arrays with the case-final values.
+    Used to evaluate one-step global optimization quality: given curr state, how close does
+    one DDM step get to the trajectory's final target?"""
+    traj = dict(trajectory)
+    case_nums = np.asarray(traj["case_nums_np"], dtype=np.int64)
+    pair_case_nums = np.asarray(traj["pair_case_nums_np"], dtype=np.int64)
+    case_num_to_idx = {int(cn): i for i, cn in enumerate(case_nums)}
+    pair_case_idxs = np.asarray([case_num_to_idx[int(cn)] for cn in pair_case_nums], dtype=np.int64)
+
+    traj["pair_next_airfoils_np"] = np.asarray(traj["case_final_airfoils_np"], dtype=np.float32)[pair_case_idxs]
+    traj["pair_next_alpha_np"] = np.asarray(traj["case_final_alpha_np"], dtype=np.float32).reshape(-1)[pair_case_idxs]
+
+    if "pair_next_conditions_np" in traj:
+        pair_slice_next = np.asarray(
+            traj.get("pair_slice_next_np", np.zeros(len(pair_case_nums), dtype=np.int64)), dtype=np.int64
+        )
+        next_cond = np.asarray(traj["pair_next_conditions_np"], dtype=np.float32)
+        n_cases = len(case_nums)
+        n_cond_cols = next_cond.shape[1] if next_cond.ndim > 1 else 1
+        case_final_cond = np.zeros((n_cases, n_cond_cols), dtype=np.float32)
+        case_max_slice = np.full(n_cases, -1, dtype=np.int64)
+        for pi, (ci, sn) in enumerate(zip(pair_case_idxs, pair_slice_next)):
+            if sn > case_max_slice[ci]:
+                case_max_slice[ci] = sn
+                case_final_cond[ci] = next_cond[pi]
+        traj["pair_next_conditions_np"] = case_final_cond[pair_case_idxs]
+    return traj
+
+
 def evaluate_rollout_sampler_sweep(
     bae_model,
     unet,
@@ -4778,6 +4808,27 @@ def main(prepared):
     one_step_summary = summarize_one_step_metrics(all_one_step_rows, total_requested_pairs=len(all_test_pair_indices))
     pd.DataFrame(all_one_step_rows).to_csv(csv_dir / "one_step_all_pair_metrics.csv", index=False)
 
+    # One-step evaluation with FINAL airfoil as target: for each of the 2481 test pairs,
+    # run one DDM forward pass and compare the prediction to the trajectory final target.
+    # This measures global optimization quality (how close to the end-goal in one step).
+    set_seed(SEED)
+    _final_traj = make_final_target_traj(test_traj)
+    _final_one_step_rows, _ = evaluate_pair_indices(
+        bae_model=bae_model,
+        unet=unet,
+        sampler=sampler,
+        trajectory=_final_traj,
+        norm_stats=norm_stats,
+        device=device,
+        pair_indices=all_test_pair_indices,
+    )
+    one_step_final_summary = summarize_one_step_metrics(
+        _final_one_step_rows, total_requested_pairs=len(all_test_pair_indices)
+    )
+    one_step_final_summary["metric_definition"] = (
+        "one-step prediction from curr vs trajectory final target — global optimization quality"
+    )
+
     print("\n=== Phase A diagnostics ===")
     phase_a_breakdown = compute_phase_a_breakdown(all_one_step_rows)
     if "by_slice_bucket" in phase_a_breakdown:
@@ -5248,16 +5299,16 @@ def main(prepared):
             },
         },
         # ── one_step: local per-index performance ─────────────────────────────
-        # direct_jump = single terminal-x0 forward pass at each trajectory step
-        # by_step_curr = same metrics broken down by step index (where we plot)
+        # direct_jump = one DDM step from curr, compared to trajectory FINAL target
+        # by_step_curr = curr→next breakdown by step index (local step quality)
         "one_step": {
             "definition": (
-                "Single-step quality: one DDM forward pass per trajectory step. "
-                "direct_jump is the overall summary across all test pairs. "
-                "by_step_curr breaks it down by step index (local performance). "
-                "iterative_inference is the pure-DDM DDIM sweep (no rollout)."
+                "Single-step global optimization quality: one DDM forward pass from each curr state, "
+                "compared to the trajectory FINAL target (not the immediate next step). "
+                "direct_jump summarises all 2481 test pairs. "
+                "by_step_curr breaks down local curr→next quality by step index."
             ),
-            "direct_jump": one_step_summary if AOA_TARGET_MODE == "delta_x0" else terminal_x0_summary,
+            "direct_jump": one_step_final_summary,
             "by_step_curr": by_step_curr_records,
             "by_step_curr_csv": "csv/by_step_curr.csv",
             "iterative_inference": ddim_step_sweep,
