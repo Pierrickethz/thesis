@@ -513,24 +513,12 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         "aoa_corr": float(np.corrcoef(alpha_true_valid.reshape(-1), alpha_pred_valid.reshape(-1))[0, 1]) if len(alpha_true_valid) > 1 else float("nan"),
         "contour_extraction_success_rate": float(contour_ok / len(gen_xy_r)) if len(gen_xy_r) else float("nan"),
         "airfoil_statistics_generated_vs_true": {
-            "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
-            "max_thickness_true": mean_stat(geom_true_list, "max_thickness"),
-            "mean_thickness_generated": mean_stat(geom_gen_list, "mean_thickness"),
-            "mean_thickness_true": mean_stat(geom_true_list, "mean_thickness"),
-            "x_max_thickness_generated": mean_stat(geom_gen_list, "x_max_thickness"),
-            "x_max_thickness_true": mean_stat(geom_true_list, "x_max_thickness"),
-            "max_camber_abs_generated": mean_stat(geom_gen_list, "max_camber_abs"),
-            "max_camber_abs_true": mean_stat(geom_true_list, "max_camber_abs"),
-            "mean_camber_generated": mean_stat(geom_gen_list, "mean_camber"),
-            "mean_camber_true": mean_stat(geom_true_list, "mean_camber"),
-            "x_max_camber_abs_generated": mean_stat(geom_gen_list, "x_max_camber_abs"),
-            "x_max_camber_abs_true": mean_stat(geom_true_list, "x_max_camber_abs"),
-            "le_thickness_mean_generated": mean_stat(geom_gen_list, "le_thickness_mean"),
-            "le_thickness_mean_true": mean_stat(geom_true_list, "le_thickness_mean"),
-            "le_thickness_max_generated": mean_stat(geom_gen_list, "le_thickness_max"),
-            "le_thickness_max_true": mean_stat(geom_true_list, "le_thickness_max"),
-            "le_camber_mean_generated": mean_stat(geom_gen_list, "le_camber_mean"),
-            "le_camber_mean_true": mean_stat(geom_true_list, "le_camber_mean"),
+            k + "_error": float(mean_stat(geom_gen_list, k) - mean_stat(geom_true_list, k))
+            for k in [
+                "max_thickness", "mean_thickness", "x_max_thickness",
+                "max_camber_abs", "mean_camber", "x_max_camber_abs",
+                "le_thickness_mean", "le_thickness_max", "le_camber_mean",
+            ]
         },
     }
     if dropped_indices:

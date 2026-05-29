@@ -878,10 +878,12 @@ def plot_true_vs_generated(init_xy, target_xy, gen_xy, alpha_true, alpha_pred, p
     for row, idx in enumerate(selected_indices):
         case_label = f"case {int(case_nums[idx])}" if case_nums is not None else f"idx {idx}"
 
-        _plot_airfoil(ax[row, 0], init_xy[idx], color="black", linewidth=1.2)
+        init_r = renorm_airfoil(np.asarray(init_xy[idx], dtype=np.float32))
+        _plot_airfoil(ax[row, 0], init_r, color="black", linewidth=1.2)
         ax[row, 0].set_title(f"initial  [{case_label}]")
 
-        _plot_airfoil(ax[row, 1], target_xy[idx], color="black", linewidth=1.2)
+        tgt_r = renorm_airfoil(np.asarray(target_xy[idx], dtype=np.float32))
+        _plot_airfoil(ax[row, 1], tgt_r, color="black", linewidth=1.2)
         ax[row, 1].set_title("target final")
 
         gen_raw = np.asarray(gen_xy[idx], dtype=np.float32)

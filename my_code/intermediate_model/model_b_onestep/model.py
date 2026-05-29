@@ -2632,24 +2632,12 @@ def evaluate_generation(
         "tip_lower_1_error_l2": geometry_metrics["tip_lower_1_error_l2"],
         "contour_extraction_success_rate": 1.0,
         "airfoil_statistics_generated_vs_true": {
-            "max_thickness_generated": mean_stat_dicts(gen_stats, "max_thickness"),
-            "max_thickness_true": mean_stat_dicts(true_stats, "max_thickness"),
-            "mean_thickness_generated": mean_stat_dicts(gen_stats, "mean_thickness"),
-            "mean_thickness_true": mean_stat_dicts(true_stats, "mean_thickness"),
-            "x_max_thickness_generated": mean_stat_dicts(gen_stats, "x_max_thickness"),
-            "x_max_thickness_true": mean_stat_dicts(true_stats, "x_max_thickness"),
-            "max_camber_abs_generated": mean_stat_dicts(gen_stats, "max_camber_abs"),
-            "max_camber_abs_true": mean_stat_dicts(true_stats, "max_camber_abs"),
-            "mean_camber_generated": mean_stat_dicts(gen_stats, "mean_camber"),
-            "mean_camber_true": mean_stat_dicts(true_stats, "mean_camber"),
-            "x_max_camber_abs_generated": mean_stat_dicts(gen_stats, "x_max_camber_abs"),
-            "x_max_camber_abs_true": mean_stat_dicts(true_stats, "x_max_camber_abs"),
-            "le_thickness_mean_generated": mean_stat_dicts(gen_stats, "le_thickness_mean"),
-            "le_thickness_mean_true": mean_stat_dicts(true_stats, "le_thickness_mean"),
-            "le_thickness_max_generated": mean_stat_dicts(gen_stats, "le_thickness_max"),
-            "le_thickness_max_true": mean_stat_dicts(true_stats, "le_thickness_max"),
-            "le_camber_mean_generated": mean_stat_dicts(gen_stats, "le_camber_mean"),
-            "le_camber_mean_true": mean_stat_dicts(true_stats, "le_camber_mean"),
+            k + "_error": float(mean_stat_dicts(gen_stats, k) - mean_stat_dicts(true_stats, k))
+            for k in [
+                "max_thickness", "mean_thickness", "x_max_thickness",
+                "max_camber_abs", "mean_camber", "x_max_camber_abs",
+                "le_thickness_mean", "le_thickness_max", "le_camber_mean",
+            ]
         },
     }
     if plot_dir is not None:
@@ -2658,17 +2646,9 @@ def evaluate_generation(
             dtype=np.int64,
         )
         all_alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
-        n_want = 5
-        _rng_sel = np.random.default_rng(42)
-        if len(common_idx) >= n_want:
-            sel = _rng_sel.choice(common_idx, size=n_want, replace=False).tolist()
-            sel = [int(i) for i in sel]
-        elif len(common_idx) > 0:
-            sel = [int(i) for i in common_idx]
-        else:
-            n_total = len(gen_xy)
-            sel = _rng_sel.choice(n_total, size=min(n_want, n_total), replace=False).tolist()
-            sel = [int(i) for i in sel]
+        n_total = len(target_xy)
+        sel = np.random.default_rng(42).choice(n_total, size=min(5, n_total), replace=False).tolist()
+        sel = [int(i) for i in sel]
         plot_true_vs_generated(
             init_xy,
             target_xy,
@@ -2768,7 +2748,7 @@ def evaluate_rollout_sampler_sweep(
 
 def print_rollout_sampler_sweep(audit) -> None:
     print("\n=== Generated multi-step rollout sampler sweep (deployable geometry) ===")
-    print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_gen  camber_gen  AoA_MAE")
+    print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_err  camber_err  AoA_MAE")
     print("  ------------------------------------------------------------------------------------------------")
     for label, metrics in audit.get("rows_by_sampler", {}).items():
         stats = metrics.get("airfoil_statistics_generated_vs_true", {})
@@ -2776,8 +2756,8 @@ def print_rollout_sampler_sweep(audit) -> None:
         print(
             f"  {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
             f"{metrics['latent_mse']:>10.4e}  {metrics['latent_closer_frac']:>7.2f}  "
-            f"{stats.get('max_thickness_generated', float('nan')):>9.4f}  "
-            f"{stats.get('max_camber_abs_generated', float('nan')):>10.4f}  {aoa_label:>7}"
+            f"{stats.get('max_thickness_error', float('nan')):>9.4f}  "
+            f"{stats.get('max_camber_abs_error', float('nan')):>10.4f}  {aoa_label:>7}"
         )
     if AOA_TARGET_MODE == "delta_x0":
         print("  AoA_MAE measures accumulated predicted delta_alpha; DDIM keeps observed alpha_curr as context.")
@@ -3348,24 +3328,12 @@ def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
         "area_feasible_frac": _mean("area_feasible"),
         "area_shortfall_rel": _mean("area_shortfall_rel"),
         "airfoil_statistics_generated_vs_true": {
-            "max_thickness_generated": _mean("gen_max_thickness"),
-            "max_thickness_true": _mean("true_max_thickness"),
-            "mean_thickness_generated": _mean("gen_mean_thickness"),
-            "mean_thickness_true": _mean("true_mean_thickness"),
-            "x_max_thickness_generated": _mean("gen_x_max_thickness"),
-            "x_max_thickness_true": _mean("true_x_max_thickness"),
-            "max_camber_abs_generated": _mean("gen_max_camber_abs"),
-            "max_camber_abs_true": _mean("true_max_camber_abs"),
-            "mean_camber_generated": _mean("gen_mean_camber"),
-            "mean_camber_true": _mean("true_mean_camber"),
-            "x_max_camber_abs_generated": _mean("gen_x_max_camber_abs"),
-            "x_max_camber_abs_true": _mean("true_x_max_camber_abs"),
-            "le_thickness_mean_generated": _mean("gen_le_thickness_mean"),
-            "le_thickness_mean_true": _mean("true_le_thickness_mean"),
-            "le_thickness_max_generated": _mean("gen_le_thickness_max"),
-            "le_thickness_max_true": _mean("true_le_thickness_max"),
-            "le_camber_mean_generated": _mean("gen_le_camber_mean"),
-            "le_camber_mean_true": _mean("true_le_camber_mean"),
+            k + "_error": float(_mean("gen_" + k) - _mean("true_" + k))
+            for k in [
+                "max_thickness", "mean_thickness", "x_max_thickness",
+                "max_camber_abs", "mean_camber", "x_max_camber_abs",
+                "le_thickness_mean", "le_thickness_max", "le_camber_mean",
+            ]
         },
     }
     return metrics
