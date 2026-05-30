@@ -1496,7 +1496,8 @@ def make_augmented_loader(aug_split, batch_size: int):
         aug_split["c_input"],      # prebuilt — no rebuild needed
         aug_split["alpha_curr"],
         aug_split["alpha_next"],
-        z_prev=aug_split["z_prev"],
+        z_prev=aug_split.get("z_prev"),
+        z_final=aug_split.get("z_final"),
     )
     return DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
 
@@ -2369,17 +2370,19 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             _p_cos  = {l: [] for l in _phase_labels}
             unet.eval()
             with torch.no_grad():
-                for _z_c, _z_n, _, _, _c_in, _a_c, _, _z_pr in val_loader:
+                for _z_c, _z_n, _, _, _c_in, _a_c, _, _z_pr, _z_fin in val_loader:
                     _z_c  = _z_c.to(device).float()
                     _z_n  = _z_n.to(device).float()
                     _c_in = _c_in.to(device).float()
                     _z_pr = _z_pr.to(device).float()
+                    _z_fin= _z_fin.to(device).float()
                     _a_c  = _a_c.to(device).float()
                     _bs   = _z_c.shape[0]
                     _dlt  = normalize_delta(_z_n - _z_c, _dm_t0, _ds_t0)
                     _t0   = torch.zeros(_bs, device=device, dtype=torch.long)
                     _ain  = normalize_alpha_tensor(_a_c, alpha_mean, alpha_scale)
-                    _out, _ = unet(_dlt, _ain.view(_bs, 1), _c_in, _z_c, _t0, z_prev=_z_pr)
+                    _zt_step = (_z_fin - _z_c).detach() if USE_Z_TARGET_COND else None
+                    _out, _ = unet(_dlt, _ain.view(_bs, 1), _c_in, _z_c, _t0, z_prev=_z_pr, z_target=_zt_step)
                     # Finde progress-Condition (Index)
                     _prog_col = ACTIVE_CONDITION_NAMES.index("progress") if "progress" in ACTIVE_CONDITION_NAMES else -1
                     if _prog_col >= 0:
