@@ -1296,16 +1296,11 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         if _prev_key in _zprev_lookup:
             z_prev[_i] = z_curr[_zprev_lookup[_prev_key]]
 
-    # ── Goal conditioning: z_final = letztes z_next jeder Trajektorie ────────
-    # Für jedes Pair: z_final = z_next des Pairs mit dem höchsten slice_next
-    # im selben Case. Das ist das endgültig optimierte Airfoil.
-    pair_slice_next_full = np.asarray(trajectory["pair_slice_next_np"], dtype=np.int64)
-    case_final_idx: dict[int, int] = {}
-    for _i in range(len(z_next)):
-        _cn = int(pair_case_nums_full[_i])
-        if _cn not in case_final_idx or pair_slice_next_full[_i] > pair_slice_next_full[case_final_idx[_cn]]:
-            case_final_idx[_cn] = _i
-    z_final = np.stack([z_next[case_final_idx[int(cn)]] for cn in pair_case_nums_full])
+    # ── Goal conditioning: z_final = z_next (unmittelbarer nächster Schritt) ──
+    # z_next ist das direkte, lokale Trainingsziel für dieses Pair.
+    # Vorteil gegenüber letztem Slice: Conditions bleiben relevant
+    # (z_next kodiert nicht das gesamte Optimierungsziel, nur den nächsten Schritt).
+    z_final = z_next.copy()
     # ── end goal conditioning ─────────────────────────────────────────────────
 
     return {
@@ -2466,13 +2461,12 @@ def rollout_cases(
     # z_prev tracks the latent from the previous rollout step (trajectory momentum).
     # Initialised to z_init so the first step sees "no prior movement" (z_prev == z_curr).
     z_prev_state = z.clone()
-    # Goal conditioning: z_final = last optimised airfoil per case (constant over rollout).
-    # At training time: from dataset. At deployment: use Model A prediction (not implemented here).
-    if USE_Z_TARGET_COND and "case_final_airfoils_np" in trajectory:
-        _z_final_np = encode_airfoils(bae_model, trajectory["case_final_airfoils_np"], device=device)
-        z_final_state = torch.from_numpy(_z_final_np).to(device).float()
-    else:
-        z_final_state = None
+    # Goal conditioning (z_next-Modus): z_target = vorhergesagtes z_next aus letztem Schritt.
+    # Erster Schritt: kein vorheriger Output → z_target = None (Nullvektor-Fallback im UNet).
+    # Ab Schritt 2: z_target = z_next_pred aus dem letzten Rollout-Schritt (Self-Conditioning).
+    # Das Modell wurde mit z_next als Ziel trainiert, also ist der eigene vorherige
+    # Output die natürliche Inference-Annäherung.
+    z_final_state = None  # wird unten nach jedem Schritt auf z_next_pred gesetzt
     alpha_state = torch.from_numpy(
         np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
     ).to(device).float()
@@ -2576,6 +2570,13 @@ def rollout_cases(
             # Update z_prev_state to current z_active *before* the move (trajectory momentum)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_active
+            # Self-Conditioning: z_next_pred aus diesem Schritt wird z_target des nächsten Schritts
+            # Das Modell wurde mit z_next als Ziel trainiert → eigener Output ist natürlicher Schätzer
+            if USE_Z_TARGET_COND:
+                if z_final_state is None:
+                    z_final_state = z.clone()
+                else:
+                    z_final_state[active_tensor_idx] = z_next_active.detach()
             if AOA_TARGET_MODE == "delta_x0":
                 alpha_next_active = predicted_alpha_delta_to_next(
                     alpha_pred, alpha_active, alpha_delta_mean_t, alpha_delta_scale_t
@@ -2640,12 +2641,9 @@ def analyze_rollout_drops(
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
     z_prev_state = z.clone()
-    # Goal conditioning: encode final airfoils for each case
-    if USE_Z_TARGET_COND and "case_final_airfoils_np" in trajectory:
-        _z_final_np2 = encode_airfoils(bae_model, trajectory["case_final_airfoils_np"], device=device)
-        z_final_state2 = torch.from_numpy(_z_final_np2).to(device).float()
-    else:
-        z_final_state2 = None
+    # Goal conditioning (Self-Conditioning): z_target startet als None,
+    # wird nach jedem Schritt auf z_next_pred gesetzt (wie während Training: z_next)
+    z_final_state2 = None  # wird unten nach jedem Schritt aktualisiert
     alpha_state = torch.from_numpy(
         np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
     ).to(device).float()
@@ -2737,6 +2735,12 @@ def analyze_rollout_drops(
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
+            # Self-Conditioning: z_next_pred → z_target des nächsten Schritts
+            if USE_Z_TARGET_COND:
+                if z_final_state2 is None:
+                    z_final_state2 = z.clone()
+                else:
+                    z_final_state2[active_tensor_idx] = z_next_base.detach()
 
             if AOA_TARGET_MODE == "delta_x0":
                 alpha_delta_mean_t = torch.from_numpy(
