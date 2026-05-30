@@ -528,8 +528,14 @@ unet.eval()
 slice_curr_all = val_split["slice_curr"]        # (N,) int
 z_c_all   = val_split["z_curr"]                 # (N, C, H)
 z_n_all   = val_split["z_next"]
-c_all     = val_split["c_input"]                # (N, cond_dim) — normierte conditions
-z_prev_all= val_split["z_prev"]
+z_prev_all= val_split.get("z_prev", val_split["z_curr"])  # fallback: z_curr (erster Schritt)
+# c_input wird in make_loader on-the-fly gebaut — hier manuell rekonstruieren
+c_all     = model.build_condition_inputs(
+    val_split["c_curr"], val_split["c_next"],
+    val_split["slice_curr"], val_split["slice_next"],
+    max_slice,
+    step_compressions_np=val_split.get("step_compressions"),
+)
 
 N_val = len(slice_curr_all)
 mse_per_sample   = np.zeros(N_val, dtype=np.float32)

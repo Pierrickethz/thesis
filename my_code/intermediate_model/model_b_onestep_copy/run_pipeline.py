@@ -18,22 +18,16 @@ LOAD_DDM = False
 #   t=999 → ~0     (near-zero, noisy signal)
 # × ISW: 2× weight for early trajectory phase (0-25%) same as main noise loss
 # ── Training-Schedule ─────────────────────────────────────────────────────
-# Supervisor-Feedback: DDMs brauchen sehr lange Training.
-# 300 Epochen (15min) → 1500 Epochen (~75min) + Cosine-Annealing LR-Schedule
-model.DDM_TRAIN_EPOCHS  = 1500          # war 300
+# Experiment: ISW-Baseline + CosineAnnealing, sonst NICHTS geändert.
+# Einzige Variable: LR-Schedule (war kein Schedule, jetzt Cosine 3e-4→3e-6)
+# Epochen: 600 (2× Baseline) — genug für LR-Schedule-Effekt ohne zu viel Overfit
+model.DDM_TRAIN_EPOCHS  = 600           # war 300 (Baseline) → 600
 model.DDM_LR            = 3e-4          # Startwert (unverändert)
 model.DDM_LR_MIN_FACTOR = 0.01          # eta_min = 3e-4 × 0.01 = 3e-6 am Ende
 
-# ── Hebel 1: direction_loss senken ────────────────────────────────────────
-# Diagnose: direction_loss ist 52.8% von val_total (7.28e-03 bei w=1.0)
-# Senken auf 0.1 → erwartet val_total von 1.38e-02 auf ~6e-03
-model.DIRECTION_LOSS_WEIGHT = 0.1       # war 1.0
-
-# ── Surface alignment loss ─────────────────────────────────────────────────
-model.CURVE_LOSS_WEIGHT       = 0.1
-model.CURVE_LOSS_T_MAX        = 700   # linear decay: w(0)=0.1, w(700)=0.0 → ~70% active
-model.CURVE_LOSS_UPPER_WEIGHT = 1.0
-model.CURVE_LOSS_LOWER_WEIGHT = 1.0
+# ── Regularisierung: NICHTS ändern (Baseline-Werte) ───────────────────────
+model.DIRECTION_LOSS_WEIGHT = 1.0       # Baseline: 1.0 (implizite Regularisierung!)
+model.CURVE_LOSS_WEIGHT     = 0.0       # deaktiviert (bringt nichts, s. Experimente)
 
 
 def main():
