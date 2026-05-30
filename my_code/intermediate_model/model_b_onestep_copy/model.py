@@ -221,6 +221,7 @@ CHAIN_CASE_SPECS = [
 ]
 DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
+DDM_LR_MIN_FACTOR = 0.01   # eta_min = DDM_LR × factor (CosineAnnealing Endwert)
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
@@ -1819,8 +1820,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     # Augmented loader (rebuilt every MULTISTEP_AUGMENT_INTERVAL epochs)
     aug_loader = None
 
-    #adam optimizer
+    #adam optimizer + cosine annealing schedule
+    # CosineAnnealingLR: LR fällt von DDM_LR auf DDM_LR_MIN über DDM_TRAIN_EPOCHS.
+    # Erlaubt große Schritte früh, präzises Feintuning in späten Epochen.
     opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=DDM_TRAIN_EPOCHS, eta_min=DDM_LR * DDM_LR_MIN_FACTOR
+    )
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -2148,8 +2154,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 if training:
                     opt.zero_grad()
                     total.backward()
-                    torch.nn.utils.clip_grad_norm_(unet.parameters(), DDM_GRAD_CLIP)
+                    _grad_norm_val = torch.nn.utils.clip_grad_norm_(unet.parameters(), DDM_GRAD_CLIP).item()
                     opt.step()
+                    _recent_grad_norms.append(_grad_norm_val)
 
                 with torch.no_grad():
                     _dp_raw = delta_pred.detach()
@@ -2198,6 +2205,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         return result
 
     #validation
+    _recent_grad_norms: list[float] = []  # pro Batch gesammelt, jedes SAMPLE-Interval gedruckt
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
 
         rollout_consistency_active = (
@@ -2257,12 +2265,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         )
         for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
             history[key].append(float(smpl.get(key, float("nan"))))
+        scheduler.step()
+        _current_lr = scheduler.get_last_lr()[0]
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, hinge={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
-            f"logmag={val_vals[11]:.3f}, surf={train_vals[12]:.2e}"
+            f"logmag={val_vals[11]:.3f}, surf={train_vals[12]:.2e}, lr={_current_lr:.2e}"
         )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
@@ -2291,6 +2301,24 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"gen_thick={smpl['smpl_decoded_thick']:.3f}(true={smpl.get('smpl_true_thick', float('nan')):.3f}), "
                 f"gen_camber={smpl['smpl_decoded_camber']:.3f}(true={smpl.get('smpl_true_camber', float('nan')):.3f})"
             )
+            # ── t-Bin-Diagnostic: zeigt in welchem t-Regime der Fehler konzentriert ist ──
+            _tbin = evaluate_fixed_t_denoising(
+                unet, sampler, val_loader, norm_stats, device,
+                timesteps=[0, 50, 200, 500, 999],
+                max_samples=64,
+            )
+            _trows = {r["t"]: r for r in _tbin["rows"]}
+            _tparts = []
+            for _tv in [0, 50, 200, 500, 999]:
+                if _tv in _trows:
+                    _r = _trows[_tv]
+                    _tparts.append(
+                        f"t={_tv:3d}:mse={_r['mse_normalized_delta']:.2e},cos={_r['cos_true_mean']:.3f},up={_r['condition_cos_uplift']:+.3f}"
+                    )
+            _gn_str = f"  grad_norm={np.mean(_recent_grad_norms):.3f}(mean)" if _recent_grad_norms else ""
+            print(f"  TBIN[{epoch}] " + "  |  ".join(_tparts) + _gn_str)
+            _recent_grad_norms.clear()
+            # ── end t-Bin-Diagnostic ──────────────────────────────────────────────────
         if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
             _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
             print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")

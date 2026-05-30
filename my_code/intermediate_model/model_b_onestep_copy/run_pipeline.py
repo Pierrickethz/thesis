@@ -17,8 +17,16 @@ LOAD_DDM = False
 #   t=200 → ~0.008
 #   t=999 → ~0     (near-zero, noisy signal)
 # × ISW: 2× weight for early trajectory phase (0-25%) same as main noise loss
+# ── Training-Schedule ─────────────────────────────────────────────────────
+# Supervisor-Feedback: DDMs brauchen sehr lange Training.
+# 300 Epochen (15min) → 1500 Epochen (~75min) + Cosine-Annealing LR-Schedule
+model.DDM_TRAIN_EPOCHS  = 1500          # war 300
+model.DDM_LR            = 3e-4          # Startwert (unverändert)
+model.DDM_LR_MIN_FACTOR = 0.01          # eta_min = 3e-4 × 0.01 = 3e-6 am Ende
+
+# ── Surface alignment loss ─────────────────────────────────────────────────
 model.CURVE_LOSS_WEIGHT       = 0.1
-model.CURVE_LOSS_T_MAX        = 700   # linear decay: w(0)=0.1, w(700)=0.0 → ~70% of samples active
+model.CURVE_LOSS_T_MAX        = 700   # linear decay: w(0)=0.1, w(700)=0.0 → ~70% active
 model.CURVE_LOSS_UPPER_WEIGHT = 1.0
 model.CURVE_LOSS_LOWER_WEIGHT = 1.0
 
