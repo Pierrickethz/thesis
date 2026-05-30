@@ -818,11 +818,11 @@ def surface_alignment_loss(bae_model, delta_pred_norm, z_curr_t, x_next_true,
                            delta_mean_t, delta_scale_t, t_batch, isw_w, device):
     """Upper/lower Bezier surface alignment loss.
 
-    Per-sample weight = exp_decay(t) × isw_w
+    Per-sample weight = linear_decay(t) × isw_w
 
-    exp_decay(t) = CURVE_LOSS_WEIGHT × exp(-k × t)
-      calibrated: w(0) = CURVE_LOSS_WEIGHT (0.3),  w(CURVE_LOSS_T_MAX=100) = 0.05
-      → k = ln(W / 0.05) / T_MAX
+    linear_decay(t) = CURVE_LOSS_WEIGHT × max(0, 1 - t / CURVE_LOSS_T_MAX)
+      w(0) = CURVE_LOSS_WEIGHT, w(T_MAX) = 0, w(t > T_MAX) = 0.
+      With T_MAX=700 and uniform t~[0,999], ~70% of samples are active.
 
     isw_w: same ISW phase weights as the main noise loss (2× for phase 0-25%).
 
@@ -832,14 +832,14 @@ def surface_alignment_loss(bae_model, delta_pred_norm, z_curr_t, x_next_true,
     if CURVE_LOSS_WEIGHT <= 0.0:
         return delta_pred_norm.new_tensor(0.0)
 
-    import math
-    _k    = math.log(max(CURVE_LOSS_WEIGHT / 0.05, 1.001)) / float(max(CURVE_LOSS_T_MAX, 1))
-    exp_w = CURVE_LOSS_WEIGHT * torch.exp(-_k * t_batch.float())  # (B,)
+    linear_w = CURVE_LOSS_WEIGHT * torch.clamp(
+        1.0 - t_batch.float() / float(max(CURVE_LOSS_T_MAX, 1)), min=0.0
+    )  # (B,)
 
     if isw_w is not None:
-        sample_w = exp_w * isw_w
+        sample_w = linear_w * isw_w
     else:
-        sample_w = exp_w
+        sample_w = linear_w
 
     # Skip negligible samples (saves decoder calls at high t)
     active = sample_w > (sample_w.max() * 0.01 + 1e-8)
@@ -1844,6 +1844,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_rollout_condition_preserve_loss": [],
         "train_direction_loss": [],
         "train_log_mag_loss": [],
+        "train_surface_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1882,8 +1883,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
         #           closer_frac, clamp_frac, rollout_consistency_loss,
-        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss]
-        totals = np.zeros(12, dtype=np.float64)
+        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss,
+        #           surface_loss]
+        totals = np.zeros(13, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -2032,8 +2034,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
 
                 # ── Surface alignment loss (upper/lower Bezier curve fitting) ──
-                # Weighted by snr_weight × isw_w — same as main noise loss:
-                # high weight at low t (clean signal) + early trajectory phase.
+                # Linear decay w(t)=W*(1-t/T_MAX): ~70% of samples active with T_MAX=700.
+                loss_surface_val = 0.0
                 if training and CURVE_LOSS_WEIGHT > 0.0:
                     _isw_flat = None if _isw_w is None else _isw_w.view(bs)
                     loss_surface = surface_alignment_loss(
@@ -2044,6 +2046,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         device=device,
                     )
                     total = total + loss_surface   # weight already baked into loss_surface
+                    loss_surface_val = loss_surface.item()
                 # ── end surface loss ───────────────────────────────────────────
 
                 loss_rollout_consistency = total.new_tensor(float("nan"))
@@ -2180,6 +2183,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         ),
                         loss_direction.item(),
                         loss_log_mag.item(),
+                        loss_surface_val,
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -2223,6 +2227,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_rollout_condition_preserve_loss"].append(float(train_vals[9]))
         history["train_direction_loss"].append(float(train_vals[10]))
         history["train_log_mag_loss"].append(float(train_vals[11]))
+        history["train_surface_loss"].append(float(train_vals[12]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -2255,8 +2260,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
-            f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
-            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, logmag={val_vals[11]:.3f}"
+            f"delta={val_vals[3]:.2e}, hinge={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
+            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
+            f"logmag={val_vals[11]:.3f}, surf={train_vals[12]:.2e}"
         )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
