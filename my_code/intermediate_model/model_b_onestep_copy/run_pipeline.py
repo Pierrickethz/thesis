@@ -24,7 +24,15 @@ LOAD_DDM = False
 model.DDM_TRAIN_EPOCHS  = 600
 model.DDM_LR            = 3e-4
 model.DDM_LR_MIN_FACTOR = 0.01          # CosineAnnealing: 3e-4 → 3e-6
-model.DDM_WEIGHT_DECAY  = 1e-4          # AdamW weight decay (Hebel 2)
+model.DDM_WEIGHT_DECAY  = 0.0           # kein weight decay für diesen Test
+
+# ── Goal-Conditioning (Idee 1) ─────────────────────────────────────────────
+# Model B bekommt z_final (finales optimiertes Airfoil) als extra Input.
+# Training: echtes z_final aus Dataset.
+# Inference: z_final kommt von Model A (oder Fallback = z_curr).
+model.USE_Z_TARGET_COND = True
+# UNET_CFG wird beim Import berechnet → nach Flag-Setzen manuell updaten
+model.UNET_CFG["z_target_channels"] = (4 - 1)  # latent_channels - 1 = 3
 
 # ── Regularisierung: NICHTS ändern (Baseline-Werte) ───────────────────────
 model.DIRECTION_LOSS_WEIGHT = 1.0       # Baseline: 1.0 (implizite Regularisierung!)
