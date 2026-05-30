@@ -851,9 +851,15 @@ def surface_alignment_loss(bae_model, delta_pred_norm, z_curr_t, x_next_true,
     z_next_pred = z_curr_t[active] + delta_raw            # (B', latent_ch, N_dim)
 
     # Decode predicted shape (gradient flows through here to UNet)
+    # change_auto_batch(True) rebuilds cp_tip_point_batch for actual batch size
+    # (same as decode_latents does — needed for _augment_restricted_cp to work)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(True)
     xy_pred, _, _ = bae_model.decode_z(
         z_next_pred, z_ae_mode=True, normalized_data=False, denormalize_output=True
     )  # (B', 2, 192)
+    if hasattr(bae_model, "change_auto_batch"):
+        bae_model.change_auto_batch(False)
 
     xy_true  = x_next_true[active]                        # (B', 2, 192)
     w_active = sample_w[active]                           # (B',)
