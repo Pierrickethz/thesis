@@ -510,3 +510,133 @@ print(f"""
 
 print(f"\n  Alle Plots gespeichert: {OUT_DIR}/")
 print("=" * 70)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# G — Per-Step Delta_z Prediction Error
+# ══════════════════════════════════════════════════════════════════════════════
+print("\n" + "="*70)
+print("SECTION G — Per-Step Delta_z Prediction Error (t=0, clean signal)")
+print("="*70)
+print("  Zeigt: wie gut prediziert das Modell δz am echten SLSQP-Schritt k?")
+print("  t=0: kein Rauschen → sauberste Messung der Prediction-Qualität.\n")
+
+model.set_seed(SEED)
+unet.eval()
+
+# Alle Val-Samples mit step (slice_curr) zusammensammeln
+slice_curr_all = val_split["slice_curr"]        # (N,) int
+z_c_all   = val_split["z_curr"]                 # (N, C, H)
+z_n_all   = val_split["z_next"]
+c_all     = val_split["c_input"]                # (N, cond_dim) — normierte conditions
+z_prev_all= val_split["z_prev"]
+
+N_val = len(slice_curr_all)
+mse_per_sample   = np.zeros(N_val, dtype=np.float32)
+cos_per_sample   = np.zeros(N_val, dtype=np.float32)
+mag_per_sample   = np.zeros(N_val, dtype=np.float32)
+
+BS = 64
+with torch.no_grad():
+    for start in range(0, N_val, BS):
+        end  = min(start + BS, N_val)
+        bs   = end - start
+        z_c  = torch.from_numpy(z_c_all[start:end]).to(device).float()
+        z_n  = torch.from_numpy(z_n_all[start:end]).to(device).float()
+        c_in = torch.from_numpy(c_all[start:end]).to(device).float()
+        z_pr = torch.from_numpy(z_prev_all[start:end]).to(device).float()
+
+        delta_raw  = z_n - z_c
+        delta_norm = model.normalize_delta(delta_raw, _dm, _ds)
+
+        # t=0: keine Noise-Hinzufügung → sauberster Test
+        t_zero = torch.zeros(bs, device=device, dtype=torch.long)
+        # alpha_input: bei delta_x0-Modus = normierter alpha_curr
+        # Näherung: aus progress-Condition können wir alpha nicht rekonstruieren,
+        # also nehmen wir Nullvektor (konservativ)
+        alpha_in_zero = torch.zeros(bs, 1, device=device)
+
+        out, _ = unet(delta_norm, alpha_in_zero, c_in, z_c, t_zero, z_prev=z_pr)
+        pred_norm = out  # x0-Modus
+
+        # MSE im normierten Raum
+        mse_s = ((pred_norm - delta_norm)**2).flatten(1).mean(dim=1).cpu().numpy()
+
+        # Cosine auf zentriertem Signal (DC entfernen)
+        pred_ac = (pred_norm - 0.5).flatten(1)
+        true_ac = (delta_norm - 0.5).flatten(1)
+        cos_s = F.cosine_similarity(pred_ac, true_ac, dim=1, eps=1e-8).cpu().numpy()
+
+        # Magnitude-Ratio (roh)
+        pred_raw = model.denormalize_delta(pred_norm, _dm, _ds)
+        true_raw = delta_raw
+        pred_l2  = pred_raw.flatten(1).norm(dim=1).cpu().numpy()
+        true_l2  = true_raw.flatten(1).norm(dim=1).cpu().numpy()
+        mag_s    = pred_l2 / np.clip(true_l2, 1e-6, None)
+
+        mse_per_sample[start:end] = mse_s
+        cos_per_sample[start:end] = cos_s
+        mag_per_sample[start:end] = mag_s
+
+# ── Analyse nach slice_curr ──────────────────────────────────────────────
+unique_slices = np.unique(slice_curr_all)
+max_s = int(unique_slices.max())
+
+# Bins: 0,5,10,15,20,25,30,35,40,45,50+ (oder weniger wenn kurze Trajectories)
+bin_edges = list(range(0, max_s + 1, 5)) + [max_s + 1]
+bin_labels = [f"{bin_edges[i]}-{bin_edges[i+1]-1}" for i in range(len(bin_edges)-1)]
+
+print(f"  {'Schritt':>12}  {'n':>5}  {'mse(t=0)':>10}  {'cos(AC)':>8}  {'mag':>6}  {'besser>0.5?':>11}")
+print("  " + "-"*58)
+
+bin_mse, bin_cos, bin_mag, bin_n = [], [], [], []
+for i, (lo, hi) in enumerate(zip(bin_edges[:-1], bin_edges[1:])):
+    mask = (slice_curr_all >= lo) & (slice_curr_all < hi)
+    if mask.sum() == 0:
+        continue
+    n    = int(mask.sum())
+    mse  = float(mse_per_sample[mask].mean())
+    cos  = float(cos_per_sample[mask].mean())
+    mag  = float(np.median(mag_per_sample[mask]))
+    frac_ok = float((cos_per_sample[mask] > 0.5).mean())
+    bar  = "▓" * int(frac_ok * 10)
+    print(f"  {bin_labels[i]:>12}  {n:>5}  {mse:10.4e}  {cos:8.4f}  {mag:6.3f}  {frac_ok:6.1%}  {bar}")
+    bin_mse.append(mse); bin_cos.append(cos); bin_mag.append(mag); bin_n.append(n)
+
+slices_used = [bin_edges[i] for i in range(len(bin_edges)-1)
+               if (slice_curr_all >= bin_edges[i]).sum() > 0
+               and (slice_curr_all < bin_edges[i+1]).sum() > 0][:len(bin_mse)]
+
+# Härtest vs. einfachsten Schritt
+if bin_mse:
+    hardest  = bin_labels[[i for i in range(len(bin_mse)) if (slice_curr_all >= bin_edges[i]).sum() > 0][np.argmax(bin_mse)]]
+    easiest  = bin_labels[[i for i in range(len(bin_mse)) if (slice_curr_all >= bin_edges[i]).sum() > 0][np.argmin(bin_mse)]]
+    print(f"\n  Härtester Schritt  (höchstes MSE): {hardest}")
+    print(f"  Einfachster Schritt (niedrigstes MSE): {easiest}")
+    print(f"  MSE-Faktor easy→hard: {max(bin_mse)/min(bin_mse):.1f}×")
+    print(f"\n  cos > 0.5 bedeutet: Modell zeigt in die richtige Richtung")
+    print(f"  cos < 0.0 bedeutet: Modell zeigt FALSCH (Zickzack-Problem!)")
+    n_negative = int((cos_per_sample < 0.0).sum())
+    print(f"  Negative cos (falsche Richtung): {n_negative}/{N_val} = {n_negative/N_val:.1%}")
+
+# Scatterplot: slice_curr vs. cos
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+axes[0].scatter(slice_curr_all, cos_per_sample, alpha=0.15, s=4, c="steelblue")
+axes[0].axhline(0.5, color="green", ls="--", lw=1, label="cos=0.5")
+axes[0].axhline(0.0, color="red",   ls="--", lw=1, label="cos=0")
+axes[0].set_xlabel("slice_curr (SLSQP-Schritt)"); axes[0].set_ylabel("cos(δz_pred, δz_true) [AC]")
+axes[0].set_title("Cos-Similarity per Step (t=0)"); axes[0].legend()
+
+axes[1].scatter(slice_curr_all, mse_per_sample, alpha=0.15, s=4, c="darkorange")
+axes[1].set_xlabel("slice_curr"); axes[1].set_ylabel("MSE (normiert)")
+axes[1].set_title("MSE per Step (t=0)"); axes[1].set_yscale("log")
+
+axes[2].scatter(slice_curr_all, np.clip(mag_per_sample, 0, 5), alpha=0.15, s=4, c="purple")
+axes[2].axhline(1.0, color="black", ls="--", lw=1, label="mag=1 (perfekt)")
+axes[2].set_xlabel("slice_curr"); axes[2].set_ylabel("mag_ratio (pred/true)")
+axes[2].set_title("Magnitude-Ratio per Step"); axes[2].legend()
+
+plt.tight_layout(); save_fig("G_per_step_delta_error.png")
+
+print(f"\n  → G_per_step_delta_error.png")
+print("=" * 70)

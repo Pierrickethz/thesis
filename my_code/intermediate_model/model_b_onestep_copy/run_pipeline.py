@@ -24,6 +24,11 @@ model.DDM_TRAIN_EPOCHS  = 1500          # war 300
 model.DDM_LR            = 3e-4          # Startwert (unverändert)
 model.DDM_LR_MIN_FACTOR = 0.01          # eta_min = 3e-4 × 0.01 = 3e-6 am Ende
 
+# ── Hebel 1: direction_loss senken ────────────────────────────────────────
+# Diagnose: direction_loss ist 52.8% von val_total (7.28e-03 bei w=1.0)
+# Senken auf 0.1 → erwartet val_total von 1.38e-02 auf ~6e-03
+model.DIRECTION_LOSS_WEIGHT = 0.1       # war 1.0
+
 # ── Surface alignment loss ─────────────────────────────────────────────────
 model.CURVE_LOSS_WEIGHT       = 0.1
 model.CURVE_LOSS_T_MAX        = 700   # linear decay: w(0)=0.1, w(700)=0.0 → ~70% active

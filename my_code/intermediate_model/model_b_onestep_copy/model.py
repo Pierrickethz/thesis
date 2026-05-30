@@ -2318,7 +2318,54 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             _gn_str = f"  grad_norm={np.mean(_recent_grad_norms):.3f}(mean)" if _recent_grad_norms else ""
             print(f"  TBIN[{epoch}] " + "  |  ".join(_tparts) + _gn_str)
             _recent_grad_norms.clear()
-            # ── end t-Bin-Diagnostic ──────────────────────────────────────────────────
+
+            # ── Per-Step Delta_z Error (t=0, phase-bins über slice_curr) ──────────
+            # Zeigt: bei welchem SLSQP-Schritt k ist die Prediction am schlechtesten?
+            _val_split_ref = norm_stats.get("train_split")  # Proxy — echte val_split nicht direkt verfügbar
+            # Nutze val_loader mit progress-Condition als Proxy für Phase-Bins
+            # Detaillierter Scatterplot via debug_val_loss.py (Section G)
+            # Hier: kompakte Phase-Auflösung (4 Bins aus Phase A re-computed bei t=0)
+            _dm_t0  = delta_mean
+            _ds_t0  = delta_scale
+            _phase_bins   = [0.0, 0.25, 0.50, 0.75, 1.01]
+            _phase_labels = ["step_0-25%", "step_25-50%", "step_50-75%", "step_75-100%"]
+            _p_mse  = {l: [] for l in _phase_labels}
+            _p_cos  = {l: [] for l in _phase_labels}
+            unet.eval()
+            with torch.no_grad():
+                for _z_c, _z_n, _, _, _c_in, _a_c, _, _z_pr in val_loader:
+                    _z_c  = _z_c.to(device).float()
+                    _z_n  = _z_n.to(device).float()
+                    _c_in = _c_in.to(device).float()
+                    _z_pr = _z_pr.to(device).float()
+                    _a_c  = _a_c.to(device).float()
+                    _bs   = _z_c.shape[0]
+                    _dlt  = normalize_delta(_z_n - _z_c, _dm_t0, _ds_t0)
+                    _t0   = torch.zeros(_bs, device=device, dtype=torch.long)
+                    _ain  = normalize_alpha_tensor(_a_c, alpha_mean, alpha_scale)
+                    _out, _ = unet(_dlt, _ain.view(_bs, 1), _c_in, _z_c, _t0, z_prev=_z_pr)
+                    # Finde progress-Condition (Index)
+                    _prog_col = ACTIVE_CONDITION_NAMES.index("progress") if "progress" in ACTIVE_CONDITION_NAMES else -1
+                    if _prog_col >= 0:
+                        _prog_raw = (_c_in[:, _prog_col] * float(CONDITION_NORM_STD[_prog_col]) + float(CONDITION_NORM_MEAN[_prog_col])).clamp(0.0, 1.0)
+                    else:
+                        _prog_raw = torch.full((_bs,), 0.5, device=device)
+                    _mse_s = ((_out - _dlt)**2).flatten(1).mean(dim=1)
+                    _cos_s = F.cosine_similarity((_out - 0.5).flatten(1), (_dlt - 0.5).flatten(1), dim=1, eps=1e-8)
+                    for _li, (_lo, _hi) in enumerate(zip(_phase_bins[:-1], _phase_bins[1:])):
+                        _mask = (_prog_raw >= _lo) & (_prog_raw < _hi)
+                        if _mask.any():
+                            _p_mse[_phase_labels[_li]].extend(_mse_s[_mask].cpu().tolist())
+                            _p_cos[_phase_labels[_li]].extend(_cos_s[_mask].cpu().tolist())
+            _step_parts = []
+            for _lbl in _phase_labels:
+                if _p_mse[_lbl]:
+                    _step_parts.append(
+                        f"{_lbl}: mse={np.mean(_p_mse[_lbl]):.2e} cos={np.mean(_p_cos[_lbl]):.3f}"
+                    )
+            if _step_parts:
+                print(f"  STEP[{epoch}] " + "  |  ".join(_step_parts))
+            # ── end Per-Step Delta_z Error ────────────────────────────────────────
         if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
             _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
             print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")
