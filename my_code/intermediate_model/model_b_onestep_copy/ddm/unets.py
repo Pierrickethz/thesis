@@ -337,9 +337,9 @@ class UNET(nn.Module):
         self.out_head = nn.Conv1d(up_channels[-1], latent_channels, kernel_size=1)
         self.out_pool = nn.MaxPool1d(kernel_size=2, stride=2)
 
-    def infer(self, x, alpha, c, x0, t, z_prev=None):
+    def infer(self, x, alpha, c, x0, t, z_prev=None, z_target=None):
         with torch.no_grad():
-            return self.forward(x, alpha, c, x0, t, z_prev=z_prev)
+            return self.forward(x, alpha, c, x0, t, z_prev=z_prev, z_target=z_target)
 
     def _encode_condition(self, c: torch.Tensor) -> torch.Tensor:
         for layer in self.cond_net:

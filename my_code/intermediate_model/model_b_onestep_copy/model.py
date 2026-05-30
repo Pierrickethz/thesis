@@ -2466,6 +2466,13 @@ def rollout_cases(
     # z_prev tracks the latent from the previous rollout step (trajectory momentum).
     # Initialised to z_init so the first step sees "no prior movement" (z_prev == z_curr).
     z_prev_state = z.clone()
+    # Goal conditioning: z_final = last optimised airfoil per case (constant over rollout).
+    # At training time: from dataset. At deployment: use Model A prediction (not implemented here).
+    if USE_Z_TARGET_COND and "case_final_airfoils_np" in trajectory:
+        _z_final_np = encode_airfoils(bae_model, trajectory["case_final_airfoils_np"], device=device)
+        z_final_state = torch.from_numpy(_z_final_np).to(device).float()
+    else:
+        z_final_state = None
     alpha_state = torch.from_numpy(
         np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
     ).to(device).float()
@@ -2482,6 +2489,12 @@ def rollout_cases(
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+            # Goal residual: z_final - z_active (direction to target, shrinks as we approach)
+            if z_final_state is not None:
+                _z_final_active = z_final_state.index_select(0, active_tensor_idx)
+                z_target_active = (_z_final_active - z_active).detach()
+            else:
+                z_target_active = None
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx : step_idx + 1] for i in active_idx],
                 axis=0,
@@ -2518,18 +2531,14 @@ def rollout_cases(
                 )
             elif geometry_sampling_mode == "ddim_x0":
                 delta_norm, geometry_alpha_pred = _sample_ddim_x0(
-                    unet,
-                    sampler,
-                    noise_delta,
-                    alpha_input,
-                    c,
-                    z_active,
-                    num_steps=int(ddim_steps),
+                    unet, sampler, noise_delta, alpha_input, c, z_active,
+                    num_steps=int(ddim_steps), z_target=z_target_active,
                 )
             elif geometry_sampling_mode == "bootstrap_ddim_x0":
                 # Phase 1: rough estimate via single forward pass at t=T-1
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                seed_delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                seed_delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t,
+                                                                   z_prev=z_prev_active, z_target=z_target_active)
                 # Phase 2: re-noise to ddim_start_t, then refine with DDIM chain
                 start_t_tensor = torch.full((len(active_idx),), int(ddim_start_t), device=device, dtype=torch.long)
                 bootstrap_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
@@ -2537,11 +2546,12 @@ def rollout_cases(
                 )
                 delta_norm, geometry_alpha_pred = _sample_ddim_x0(
                     unet, sampler, bootstrap_noisy, alpha_input, c, z_active,
-                    num_steps=int(ddim_steps), start_t=int(ddim_start_t),
+                    num_steps=int(ddim_steps), start_t=int(ddim_start_t), z_target=z_target_active,
                 )
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t,
+                                                             z_prev=z_prev_active, z_target=z_target_active)
                 if AOA_TARGET_MODE != "delta_x0":
                     geometry_alpha_pred = torch.full_like(alpha_input, float("nan"))
             if aoa_sampling_mode == "reverse_chain" and geometry_sampling_mode != "reverse_chain":
@@ -2630,6 +2640,12 @@ def analyze_rollout_drops(
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
     z_prev_state = z.clone()
+    # Goal conditioning: encode final airfoils for each case
+    if USE_Z_TARGET_COND and "case_final_airfoils_np" in trajectory:
+        _z_final_np2 = encode_airfoils(bae_model, trajectory["case_final_airfoils_np"], device=device)
+        z_final_state2 = torch.from_numpy(_z_final_np2).to(device).float()
+    else:
+        z_final_state2 = None
     alpha_state = torch.from_numpy(
         np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
     ).to(device).float()
@@ -2678,6 +2694,11 @@ def analyze_rollout_drops(
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+            if z_final_state2 is not None:
+                _zf2 = z_final_state2.index_select(0, active_tensor_idx)
+                z_target_active2 = (_zf2 - z_active).detach()
+            else:
+                z_target_active2 = None
 
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx:step_idx + 1] for i in active_idx], axis=0
@@ -2705,11 +2726,13 @@ def analyze_rollout_drops(
 
             if geometry_sampling_mode == "ddim_x0":
                 delta_norm, _ = _sample_ddim_x0(
-                    unet, sampler, noise_delta, alpha_input, c, z_active, num_steps=int(ddim_steps)
+                    unet, sampler, noise_delta, alpha_input, c, z_active,
+                    num_steps=int(ddim_steps), z_target=z_target_active2,
                 )
             else:  # terminal_x0
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t,
+                                           z_prev=z_prev_active, z_target=z_target_active2)
 
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_prev_state[active_tensor_idx] = z_active
@@ -4859,6 +4882,7 @@ def _sample_ddim_x0(
     alpha_mode: str = "propagate",
     start_t: int | None = None,
     return_snapshots: bool = False,
+    z_target=None,
 ):
 
     if PRED_MODE != "x0":
@@ -4890,7 +4914,7 @@ def _sample_ddim_x0(
                 alpha_input = terminal_alpha
             else:
                 alpha_input = alpha
-            x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t)
+            x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t, z_target=z_target)
             # x0_pred repräsentiert normalisiertes delta ∈ [0,1].
             # Clampen + NaN-Guard verhindert die Kaskade:
             #   OOD z_curr → extreme UNet-Ausgabe → x wird extrem → nächster UNet-Call → NaN
