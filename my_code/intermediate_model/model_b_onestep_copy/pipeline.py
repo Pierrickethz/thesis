@@ -241,7 +241,7 @@ def main(fraction: int = FRACTION, output_dir: str | None = None):
     #prepared data
     prepared_b = prepare_data_b(step=5)
     fraction = 100
-    print(f"\nRunning model_b_onestep_copy fraction {fraction}% [step=5 + DAgger]")
+    print(f"\nRunning model_b_onestep_copy fraction {fraction}% [step=5 + curve_loss]")
 
     #setup and run model
     model.DATA_DIR = str(data_dir_b)

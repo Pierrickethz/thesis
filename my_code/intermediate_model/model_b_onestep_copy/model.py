@@ -287,6 +287,15 @@ ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_ST
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
 ROLLOUT_CONDITION_PRESERVE_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT", 0.0)
 
+# ── Surface-Alignment Loss (upper/lower Bezier curve fitting) ─────────────
+# Decodes z_next_pred → xy, splits at leading-edge tip, penalises upper/lower
+# surface misalignment. Only applied at low diffusion timesteps (t < T_MAX)
+# where the decoded geometry is still meaningful.
+CURVE_LOSS_WEIGHT        = _env_float("MODEL_B_CURVE_LOSS_WEIGHT", 0.0)
+CURVE_LOSS_T_MAX         = int(os.environ.get("MODEL_B_CURVE_LOSS_T_MAX", "100"))
+CURVE_LOSS_UPPER_WEIGHT  = _env_float("MODEL_B_CURVE_LOSS_UPPER_WEIGHT", 1.0)
+CURVE_LOSS_LOWER_WEIGHT  = _env_float("MODEL_B_CURVE_LOSS_LOWER_WEIGHT", 1.0)
+
 # ── Offline DAgger / Multi-step augmentation ──────────────────────────────
 # Every MULTISTEP_AUGMENT_INTERVAL epochs, roll out the model on training cases
 # and add pairs (z_k_predicted, z_{k+1}_true) to the training set.
@@ -803,6 +812,71 @@ def normalize_delta(delta_raw, mean, scale):
 def denormalize_delta(delta_norm, mean, scale):
     centered = 2.0 * delta_norm - 1.0
     return centered * scale + mean
+
+
+def surface_alignment_loss(bae_model, delta_pred_norm, z_curr_t, x_next_true,
+                           delta_mean_t, delta_scale_t, t_batch, isw_w, device):
+    """Upper/lower Bezier surface alignment loss.
+
+    Per-sample weight = exp_decay(t) × isw_w
+
+    exp_decay(t) = CURVE_LOSS_WEIGHT × exp(-k × t)
+      calibrated: w(0) = CURVE_LOSS_WEIGHT (0.3),  w(CURVE_LOSS_T_MAX=100) = 0.05
+      → k = ln(W / 0.05) / T_MAX
+
+    isw_w: same ISW phase weights as the main noise loss (2× for phase 0-25%).
+
+    Gradient flows through bae.decode_z back to delta_pred_norm → UNet.
+    BAE weights are frozen; only the computation path is used.
+    """
+    if CURVE_LOSS_WEIGHT <= 0.0:
+        return delta_pred_norm.new_tensor(0.0)
+
+    import math
+    _k    = math.log(max(CURVE_LOSS_WEIGHT / 0.05, 1.001)) / float(max(CURVE_LOSS_T_MAX, 1))
+    exp_w = CURVE_LOSS_WEIGHT * torch.exp(-_k * t_batch.float())  # (B,)
+
+    if isw_w is not None:
+        sample_w = exp_w * isw_w
+    else:
+        sample_w = exp_w
+
+    # Skip negligible samples (saves decoder calls at high t)
+    active = sample_w > (sample_w.max() * 0.01 + 1e-8)
+    if not active.any():
+        return delta_pred_norm.new_tensor(0.0)
+
+    # Predicted z_next for active samples (gradient path preserved)
+    delta_raw   = denormalize_delta(delta_pred_norm[active], delta_mean_t, delta_scale_t)
+    z_next_pred = z_curr_t[active] + delta_raw            # (B', latent_ch, N_dim)
+
+    # Decode predicted shape (gradient flows through here to UNet)
+    xy_pred, _, _ = bae_model.decode_z(
+        z_next_pred, z_ae_mode=True, normalized_data=False, denormalize_output=True
+    )  # (B', 2, 192)
+
+    xy_true  = x_next_true[active]                        # (B', 2, 192)
+    w_active = sample_w[active]                           # (B',)
+    total_w  = w_active.sum().clamp(min=1e-8)
+
+    # Leading-edge tip: argmin(x) on ground-truth (stable, no grad needed)
+    with torch.no_grad():
+        tip_idx = xy_true[:, 0, :].argmin(dim=1)         # (B',)
+
+    # Per-sample weighted surface MSE (upper + lower)
+    total_loss = z_next_pred.new_tensor(0.0)
+    for b in range(z_next_pred.shape[0]):
+        tip = int(tip_idx[b].item())
+        if tip < 2 or tip > xy_true.shape[2] - 2:
+            tip = xy_true.shape[2] // 2
+
+        loss_b = (CURVE_LOSS_UPPER_WEIGHT * F.mse_loss(xy_pred[b:b+1, :, :tip],
+                                                        xy_true[b:b+1, :, :tip])
+                + CURVE_LOSS_LOWER_WEIGHT * F.mse_loss(xy_pred[b:b+1, :, tip:],
+                                                        xy_true[b:b+1, :, tip:]))
+        total_loss = total_loss + w_active[b] * loss_b
+
+    return total_loss / total_w
 
 
 def raw_closer_hinge_loss(delta_pred_norm, z_curr_t, z_next_t, delta_mean_t, delta_scale_t):
@@ -1732,7 +1806,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"deployable_conditions={active_conditions_are_deployable()}, "
         f"MULTISTEP_AUGMENT={MULTISTEP_AUGMENT}, "
         f"MULTISTEP_AUGMENT_INTERVAL={MULTISTEP_AUGMENT_INTERVAL}, "
-        f"MULTISTEP_AUGMENT_FRACTION={MULTISTEP_AUGMENT_FRACTION}."
+        f"MULTISTEP_AUGMENT_FRACTION={MULTISTEP_AUGMENT_FRACTION}, "
+        f"CURVE_LOSS_WEIGHT={CURVE_LOSS_WEIGHT}, CURVE_LOSS_T_MAX={CURVE_LOSS_T_MAX}."
     )
 
     # Augmented loader (rebuilt every MULTISTEP_AUGMENT_INTERVAL epochs)
@@ -1949,6 +2024,22 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
+
+                # ── Surface alignment loss (upper/lower Bezier curve fitting) ──
+                # Weighted by snr_weight × isw_w — same as main noise loss:
+                # high weight at low t (clean signal) + early trajectory phase.
+                if training and CURVE_LOSS_WEIGHT > 0.0:
+                    _isw_flat = None if _isw_w is None else _isw_w.view(bs)
+                    loss_surface = surface_alignment_loss(
+                        bae_model, delta_pred, z_curr, x_next_true,
+                        delta_mean, delta_scale,
+                        t_batch=t,
+                        isw_w=_isw_flat,
+                        device=device,
+                    )
+                    total = total + loss_surface   # weight already baked into loss_surface
+                # ── end surface loss ───────────────────────────────────────────
+
                 loss_rollout_consistency = total.new_tensor(float("nan"))
                 loss_rollout_condition_preserve = total.new_tensor(float("nan"))
                 if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
@@ -2099,31 +2190,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     #validation
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
 
-        # ── Offline DAgger augmentation ───────────────────────────────────
-        if MULTISTEP_AUGMENT and (epoch == 1 or epoch % MULTISTEP_AUGMENT_INTERVAL == 0):
-            print(f"  [multistep_augment] epoch {epoch}: generating rollout pairs …")
-            aug_split = generate_multistep_pairs(
-                bae_model, unet, sampler, norm_stats["train_split"], norm_stats, device
-            )
-            if aug_split is not None:
-                aug_loader = make_augmented_loader(aug_split, DDM_BATCH_TRAIN)
-
         rollout_consistency_active = (
             ROLLOUT_CONSISTENCY_WEIGHT > 0.0 and epoch > ROLLOUT_CONSISTENCY_WARMUP_EPOCHS
         )
-
-        # ConcatDataset: merge original + augmented pairs every epoch (2× data)
-        if MULTISTEP_AUGMENT and aug_loader is not None:
-            from torch.utils.data import ConcatDataset
-            combined_dataset = ConcatDataset([train_loader.dataset, aug_loader.dataset])
-            active_loader = DataLoader(
-                combined_dataset,
-                batch_size=DDM_BATCH_TRAIN,
-                shuffle=True,
-                drop_last=False,
-            )
-        else:
-            active_loader = train_loader
+        active_loader = train_loader
 
         train_vals = run_epoch(
             active_loader,

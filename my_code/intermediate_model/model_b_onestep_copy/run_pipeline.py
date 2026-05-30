@@ -10,10 +10,17 @@ import pipeline
 LOAD_AE  = True
 LOAD_DDM = False
 
-# Offline DAgger: every 50 epochs, roll out the model on training data.
-# Both original + rollout pairs are used every epoch (ConcatDataset → 2× pairs/epoch).
-model.MULTISTEP_AUGMENT          = True
-model.MULTISTEP_AUGMENT_INTERVAL = 50    # regenerate rollout pairs every 50 epochs
+# ── Surface alignment loss (upper/lower Bezier curve fitting) ─────────────
+# Weight: exp(-k*t) × ISW   calibrated: W=0.3 at t=0,  0.05 at t=100
+#   t=0   → 0.300  (full, clean signal)
+#   t=100 → 0.050
+#   t=200 → ~0.008
+#   t=999 → ~0     (near-zero, noisy signal)
+# × ISW: 2× weight for early trajectory phase (0-25%) same as main noise loss
+model.CURVE_LOSS_WEIGHT       = 0.3
+model.CURVE_LOSS_T_MAX        = 100   # calibration point: w(T_MAX) = 0.05
+model.CURVE_LOSS_UPPER_WEIGHT = 1.0
+model.CURVE_LOSS_LOWER_WEIGHT = 1.0
 
 
 def main():
