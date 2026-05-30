@@ -21,9 +21,10 @@ LOAD_DDM = False
 # Experiment: ISW-Baseline + CosineAnnealing, sonst NICHTS geändert.
 # Einzige Variable: LR-Schedule (war kein Schedule, jetzt Cosine 3e-4→3e-6)
 # Epochen: 600 (2× Baseline) — genug für LR-Schedule-Effekt ohne zu viel Overfit
-model.DDM_TRAIN_EPOCHS  = 600           # war 300 (Baseline) → 600
-model.DDM_LR            = 3e-4          # Startwert (unverändert)
-model.DDM_LR_MIN_FACTOR = 0.01          # eta_min = 3e-4 × 0.01 = 3e-6 am Ende
+model.DDM_TRAIN_EPOCHS  = 600
+model.DDM_LR            = 3e-4
+model.DDM_LR_MIN_FACTOR = 0.01          # CosineAnnealing: 3e-4 → 3e-6
+model.DDM_WEIGHT_DECAY  = 1e-4          # AdamW weight decay (Hebel 2)
 
 # ── Regularisierung: NICHTS ändern (Baseline-Werte) ───────────────────────
 model.DIRECTION_LOSS_WEIGHT = 1.0       # Baseline: 1.0 (implizite Regularisierung!)

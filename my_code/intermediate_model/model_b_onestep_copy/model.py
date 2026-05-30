@@ -221,7 +221,8 @@ CHAIN_CASE_SPECS = [
 ]
 DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
-DDM_LR_MIN_FACTOR = 0.01   # eta_min = DDM_LR × factor (CosineAnnealing Endwert)
+DDM_LR_MIN_FACTOR  = 0.01   # eta_min = DDM_LR × factor (CosineAnnealing Endwert)
+DDM_WEIGHT_DECAY   = 0.0    # AdamW weight decay (0 = Adam-Verhalten)
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
@@ -1823,7 +1824,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     #adam optimizer + cosine annealing schedule
     # CosineAnnealingLR: LR fällt von DDM_LR auf DDM_LR_MIN über DDM_TRAIN_EPOCHS.
     # Erlaubt große Schritte früh, präzises Feintuning in späten Epochen.
-    opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
+    opt = torch.optim.AdamW(unet.parameters(), lr=DDM_LR, weight_decay=DDM_WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=DDM_TRAIN_EPOCHS, eta_min=DDM_LR * DDM_LR_MIN_FACTOR
     )
