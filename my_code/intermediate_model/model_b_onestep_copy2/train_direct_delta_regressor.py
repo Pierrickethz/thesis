@@ -42,15 +42,26 @@ DEPTH = int(os.environ.get("MODEL_B_DIRECT_DEPTH", "3"))
 DROPOUT = float(os.environ.get("MODEL_B_DIRECT_DROPOUT", "0.05"))
 TARGET_NORM = os.environ.get("MODEL_B_DIRECT_TARGET_NORM", "zscore").strip().lower()
 FEATURE_MODE = os.environ.get("MODEL_B_DIRECT_FEATURE_MODE", "zcurr_zprevdelta_c_alpha").strip().lower()
-OUT_DIR = Path(__file__).resolve().parent / "outputs" / "frac100" / "metrics" / "direct_delta_regressor"
+RUN_TAG = os.environ.get("MODEL_B_DIRECT_RUN_TAG", "").strip()
+OUT_ROOT = Path(__file__).resolve().parent / "outputs" / "frac100" / "metrics" / "direct_delta_regressor"
+OUT_DIR = OUT_ROOT / RUN_TAG if RUN_TAG else OUT_ROOT
 CSV_DIR = OUT_DIR / "csv"
 
 if TARGET_NORM not in {"zscore", "global"}:
     raise ValueError("MODEL_B_DIRECT_TARGET_NORM must be 'zscore' or 'global'.")
-if FEATURE_MODE not in {"zcurr_zprevdelta_c_alpha", "zcurr_zprevabs_c_alpha", "zcurr_c_alpha"}:
+if FEATURE_MODE not in {
+    "c_alpha",
+    "zcurr_alpha",
+    "zcurr_c_alpha",
+    "zcurr_zprevdelta_alpha",
+    "zcurr_zprevdelta_c_alpha",
+    "zcurr_zprevabs_alpha",
+    "zcurr_zprevabs_c_alpha",
+}:
     raise ValueError(
         "MODEL_B_DIRECT_FEATURE_MODE must be one of: "
-        "zcurr_zprevdelta_c_alpha, zcurr_zprevabs_c_alpha, zcurr_c_alpha."
+        "c_alpha, zcurr_alpha, zcurr_c_alpha, zcurr_zprevdelta_alpha, "
+        "zcurr_zprevdelta_c_alpha, zcurr_zprevabs_alpha, zcurr_zprevabs_c_alpha."
     )
 
 
@@ -102,12 +113,16 @@ def make_features(split: dict, max_slice: int) -> np.ndarray:
         current_airfoils_np=split.get("x_curr"),
     ).astype(np.float32)
     alpha_curr = np.asarray(split["alpha_curr"], dtype=np.float32).reshape(len(z_curr), 1)
-    parts = [z_curr.reshape(len(z_curr), -1)]
-    if FEATURE_MODE == "zcurr_zprevdelta_c_alpha":
+    parts = []
+    if FEATURE_MODE.startswith("zcurr"):
+        parts.append(z_curr.reshape(len(z_curr), -1))
+    if "zprevdelta" in FEATURE_MODE:
         parts.append((z_curr - z_prev).reshape(len(z_curr), -1))
-    elif FEATURE_MODE == "zcurr_zprevabs_c_alpha":
+    elif "zprevabs" in FEATURE_MODE:
         parts.append(z_prev.reshape(len(z_curr), -1))
-    parts.extend([c_input, alpha_curr])
+    if "_c_" in FEATURE_MODE or FEATURE_MODE.startswith("c_"):
+        parts.append(c_input)
+    parts.append(alpha_curr)
     return np.concatenate(parts, axis=1).astype(np.float32)
 
 
@@ -367,6 +382,7 @@ def train() -> None:
                 "dropout": DROPOUT,
                 "input_dim": int(x["train"].shape[1]),
                 "output_dim": int(y["train"].shape[1]),
+                "run_tag": RUN_TAG,
                 "step_compression": int(model.STEP_COMPRESSION),
                 "pair_stride": int(model.TRAJECTORY_PAIR_STRIDE),
             },
@@ -391,6 +407,7 @@ def train() -> None:
             "depth": DEPTH,
             "dropout": DROPOUT,
             "feature_mode": FEATURE_MODE,
+            "run_tag": RUN_TAG,
             "target_norm": TARGET_NORM,
             "step_compression": int(model.STEP_COMPRESSION),
             "pair_stride": int(model.TRAJECTORY_PAIR_STRIDE),
@@ -439,6 +456,7 @@ def summarize_existing_outputs() -> None:
             "depth": DEPTH,
             "dropout": DROPOUT,
             "feature_mode": FEATURE_MODE,
+            "run_tag": RUN_TAG,
             "target_norm": TARGET_NORM,
             "step_compression": int(model.STEP_COMPRESSION),
             "pair_stride": int(model.TRAJECTORY_PAIR_STRIDE),
