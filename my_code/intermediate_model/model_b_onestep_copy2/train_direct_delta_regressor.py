@@ -261,7 +261,21 @@ def train() -> None:
         "val": model.build_latent_split(bae_model, prepared["val_trajectory"], DEVICE),
         "test": model.build_latent_split(bae_model, prepared["test_trajectory"], DEVICE),
     }
-    max_slice = int(max(np.max(s["slice_curr"]) for s in splits.values()))
+    max_slice = int(
+        max(
+            max(np.max(s["slice_curr"]) for s in splits.values()),
+            max(np.max(s["slice_next"]) for s in splits.values()),
+        )
+    )
+
+    condition_mean, condition_std = model.compute_condition_normalization(
+        splits["train"]["c_curr"], splits["train"]["c_next"]
+    )
+    model.set_condition_norm_stats(condition_mean, condition_std)
+    geom_feature_mean, geom_feature_std = model.compute_geometry_feature_normalization(
+        splits["train"]["x_curr"]
+    )
+    model.set_geometry_feature_norm_stats(geom_feature_mean, geom_feature_std)
 
     x_raw = {name: make_features(split, max_slice) for name, split in splits.items()}
     y_raw = {name: make_targets(split) for name, split in splits.items()}
