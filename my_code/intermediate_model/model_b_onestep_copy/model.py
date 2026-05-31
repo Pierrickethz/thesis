@@ -436,9 +436,10 @@ def update_condition_dim() -> None:
         base_dim += 1
     if APPEND_STEP_COMPRESSION:
         base_dim += 1
-    # c_next als zusätzliche Conditions: verdoppelt den Condition-Anteil aus ACTIVE_CONDITION_INDICES
+    # Nur variable Conditions als Delta: progress + area_margin (+2 dims)
     if USE_C_NEXT_COND:
-        base_dim += len(ACTIVE_CONDITION_INDICES)
+        _VARIABLE_COND = {"progress", "area_margin"}
+        base_dim += sum(1 for n in ACTIVE_CONDITION_NAMES if n in _VARIABLE_COND)
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -706,12 +707,15 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
         parts.append(sc_norm)
 
-    # c_next als Ziel-Konditionierung: kein Data Leakage (Conditions ≠ latenter Shape).
-    # Im Rollout: c_next = condition_paths[step+1], ist immer verfügbar.
-    # Gibt dem Modell Zielinformation: "wohin soll sich die Aerodynamik entwickeln?"
+    # Nur Delta der VARIABLEN Conditions: progress und area_margin.
+    # mach/reynolds/cl_target/area_min ändern sich nicht → delta=0 → nutzlos.
+    # Nur die 2 wirklich variierenden Dims beibehalten → saubereres Signal.
     if USE_C_NEXT_COND and c_next_np is not None:
-        c_next_norm = normalize_conditions(c_next_np)
-        parts.append(c_next_norm)
+        _VARIABLE_COND = {"progress", "area_margin"}
+        _var_mask = np.array([n in _VARIABLE_COND for n in ACTIVE_CONDITION_NAMES], dtype=bool)
+        if _var_mask.any():
+            delta_c_full = normalize_conditions(c_next_np) - c_curr_norm
+            parts.append(delta_c_full[:, _var_mask])
 
     return np.concatenate(parts, axis=1).astype(np.float32)
 
