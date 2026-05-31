@@ -291,6 +291,7 @@ if SAMPLER_CFG["start_alpha"] <= 0.0 or SAMPLER_CFG["end_alpha"] <= 0.0:
     raise ValueError("MODEL_B_DDM_START_ALPHA and MODEL_B_DDM_END_ALPHA must be positive.")
 if SAMPLER_CFG["noise_std_x"] <= 0.0 or SAMPLER_CFG["noise_std_alpha"] <= 0.0:
     raise ValueError("MODEL_B_DDM_NOISE_STD_X and MODEL_B_DDM_NOISE_STD_ALPHA must be positive.")
+MATCH_TERMINAL_PRIOR = _env_bool("MODEL_B_MATCH_TERMINAL_PRIOR", True)
 
 # Diffusion target: always predict the latent delta z_next - z_curr.
 USE_INITIAL_CONDITIONS_ONLY = True
@@ -534,7 +535,8 @@ def build_variant_tag() -> str:
             f"_nsx{SAMPLER_CFG['noise_std_x']:.2g}_nsa{SAMPLER_CFG['noise_std_alpha']:.2g}"
         )
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}{zprev_tag}{schedule_tag}"
+    prior_tag = "" if MATCH_TERMINAL_PRIOR else "_rawprior"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}{zprev_tag}{schedule_tag}{prior_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1989,9 +1991,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                     alpha_target = None
                 if bool(pure_terminal_mask.any()):
-                    delta_noisy[pure_terminal_mask] = sampler.noise_std_x * torch.randn_like(
-                        delta_noisy[pure_terminal_mask]
-                    )
+                    terminal_prior = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
+                    delta_noisy[pure_terminal_mask] = terminal_prior[pure_terminal_mask]
                     if AOA_TARGET_MODE == "absolute_eps":
                         # The legacy AoA reverse chain starts from an independent prior.
                         alpha_model_input[pure_terminal_mask] = sampler.noise_std_alpha * torch.randn_like(
@@ -2068,7 +2069,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     terminal_t = torch.full(
                         (n_rollout,), sampler.T - 1, device=device, dtype=torch.long
                     )
-                    terminal_delta_noise = sampler.noise_std_x * torch.randn_like(delta[rollout_idx])
+                    terminal_delta_noise = _build_initial_noise(
+                        sampler,
+                        z_curr.detach()[rollout_idx],
+                        delta_mean,
+                        delta_scale,
+                        device,
+                    )
                     terminal_alpha_input = (
                         alpha_curr_norm[rollout_idx]
                         if AOA_TARGET_MODE == "delta_x0"
@@ -2606,12 +2613,14 @@ def analyze_rollout_drops(
             alpha_input = normalize_alpha_tensor(alpha_active, alpha_mean_t, alpha_scale_t)
 
             if geometry_sampling_mode == "ddim_x0":
-                delta_norm, _ = _sample_ddim_x0(
+                delta_norm, alpha_pred_norm = _sample_ddim_x0(
                     unet, sampler, noise_delta, alpha_input, c, z_active, num_steps=int(ddim_steps)
                 )
             else:  # terminal_x0
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                delta_norm, alpha_pred_norm = unet.infer(
+                    noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active
+                )
 
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_prev_state[active_tensor_idx] = z_active
@@ -2625,7 +2634,8 @@ def analyze_rollout_drops(
                     np.asarray(norm_stats["alpha_delta_scale"], dtype=np.float32)
                 ).to(device).view(1, 1)
                 alpha_next = predicted_alpha_delta_to_next(
-                    torch.full_like(alpha_active, float("nan")), alpha_active,
+                    alpha_pred_norm,
+                    alpha_active,
                     alpha_delta_mean_t, alpha_delta_scale_t
                 )
                 alpha_state[active_tensor_idx] = alpha_next
@@ -4927,7 +4937,19 @@ def _build_initial_noise(sampler, z_curr_t, target_mean_t, target_scale_t, devic
         eps = torch.randn(shape, device=device)
     else:
         eps = torch.randn(shape, generator=generator, device=device)
-    return sampler.noise_std_x * eps
+    noise = sampler.noise_std_x * eps
+    if not MATCH_TERMINAL_PRIOR:
+        return noise
+
+    # Inference should start from the same terminal marginal that training sees:
+    # x_T = sqrt(alpha_bar_T) * x_0 + sqrt(1-alpha_bar_T) * eps.
+    # The normalized delta target is centered around 0.5 by construction, so use
+    # that as the deployable prior mean when x_0 is unknown at sampling time.
+    terminal_t = torch.full((shape[0],), sampler.T - 1, device=device, dtype=torch.long)
+    sqrt_alpha = get_index_from_list(sampler.schedule_x.sqrt_alphas_cumprod, terminal_t, shape)
+    sqrt_one_minus = get_index_from_list(sampler.schedule_x.sqrt_one_minus_alphas_cumprod, terminal_t, shape)
+    prior_mean = torch.full(shape, 0.5, device=device, dtype=z_curr_t.dtype)
+    return sqrt_alpha * prior_mean + sqrt_one_minus * noise
 
 #sample chain snapshots for plots / debuggin
 def _sample_chain_snapshots(unet, sampler, c, z_curr, requested_steps, device, start_from=None, init_noise_std: float = 0.5):
