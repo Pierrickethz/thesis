@@ -9963,3 +9963,111 @@ Rationale: `zprevdelta` already improves rollout stability; small state noise
 tests whether the remaining rollout error is exposure bias from generated
 states. Success should be judged primarily by DDIM-5 `xy_rmse`, `close_xy`,
 `latent_mse`, `AoA_MAE`, and rollout z-drift, not by one-step overlap cosine.
+
+#### Result: `zprevdelta` plus state noise augmentation
+
+The follow-up run used:
+
+```bash
+MODEL_B_Z_PREV_COND_MODE=delta \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.05 \
+MODEL_B_LOAD_DDM=0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This is a negative result. The lower rollout z-drift is misleading: the model
+is not moving more correctly toward the final state, it is staying much closer
+to the current state.
+
+##### Main metrics
+
+| metric | clean `zprevdelta` | `zprevdelta` + noise aug 0.05 | interpretation |
+| --- | ---: | ---: | --- |
+| fixed-t `t=999` cosine | 0.484 | 0.249 | direction collapses |
+| fixed-t `t=999` condition uplift | +0.044 | +0.005 | condition use effectively disappears |
+| fixed-t `t=999` closer_z | 0.559 | 0.348 | worse terminal denoising |
+| Phase-A macro cosine | 0.424 | 0.053 | no useful one-step direction |
+| Phase-A macro `|log(mag)|` | 0.117 | 0.534 | magnitude calibration breaks |
+| rollout final z-drift | 1.69 | 0.637 | lower because motion is damped |
+| DDIM-5 xy_rmse | 0.0068 | 0.0079 | worse geometry rollout |
+| DDIM-5 close_xy | 0.91 | 0.71 | worse geometry closeness |
+| DDIM-5 latent_mse | 9.90e-03 | 1.34e-02 | worse latent rollout |
+| DDIM-5 close_z | 0.71 | 0.65 | slightly worse |
+| DDIM-5 AoA_MAE | 0.4137 | 0.7556 | much worse AoA rollout |
+
+The one-shot terminal sampler also fails badly: `close_z=0.00`,
+`latent_mse=1.6069e-01`, and `xy_rmse=0.0152`. The DDIM chain partially
+recovers geometry, but only by making very small effective moves: the pure
+DDIM step sweep reaches reasonable `close_z` with `mag_filt` around `0.15` to
+`0.18`, which is another sign of current-state anchoring.
+
+##### Overlap analysis
+
+| group | clean `zprevdelta` cosine | noise aug cosine | clean weak frac | noise aug weak frac | clean latent closer | noise aug latent closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 0.3677 | 0.0321 | 0.4511 | 0.9207 | 0.4587 | 0.0902 |
+| odd | 0.5517 | 0.0971 | 0.2664 | 0.8227 | 0.6609 | 0.1882 |
+| `x0 -> x5` | 0.3123 | 0.0086 | 0.4453 | 0.9531 | 0.4766 | 0.0781 |
+
+This confirms the rollout interpretation: the model is no longer learning the
+recorded transition direction. It predicts something much closer to a
+current-state-preserving update.
+
+##### Interpretation
+
+With `z_prev_cond_mode=delta`, the previous-step input is used as a latent
+momentum feature: `z_curr - z_prev`. Adding independent noise to `z_curr`
+without applying the same perturbation to `z_prev` corrupts this momentum
+feature. The U-Net then sees an artificial noisy momentum signal that is not
+the real optimizer motion. The model appears to respond by ignoring the
+condition and shrinking effective movement.
+
+Conclusion: do not use `MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.05` with the current
+implementation. If noise augmentation is tested again, it should first be made
+momentum-consistent for `zprevdelta`, for example by perturbing `z_curr` and
+`z_prev` with the same latent offset in the conditioning path so
+`z_curr - z_prev` remains meaningful. A much smaller noise factor such as
+`0.01` is only worth testing after that consistency issue is fixed.
+
+#### Return to the original diagnostic plan: direct delta regressor
+
+After the parity, waviness, hard-weighting, `zprevdelta`, and noise-augmentation
+tests, the correct next step is to return to the original supervisor-oriented
+plan:
+
+1. keep the `step=5, pair_stride=1` overlapping baseline fixed,
+2. keep the per-transition `Delta_z` diagnostics,
+3. test whether diffusion itself is too noisy for this small-delta task.
+
+The new diagnostic script is:
+
+```bash
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/train_direct_delta_regressor.py
+```
+
+It trains a deterministic regressor:
+
+```text
+z_curr, z_prev/current momentum, c_current, alpha_curr -> z_next - z_curr
+```
+
+using the same overlapping pairs as the DDM model. It writes:
+
+```text
+outputs/frac100/metrics/direct_delta_regressor/summary.md
+outputs/frac100/metrics/direct_delta_regressor/summary.json
+outputs/frac100/metrics/direct_delta_regressor/csv/test_pair_metrics.csv
+outputs/frac100/metrics/direct_delta_regressor/csv/test_by_step.csv
+outputs/frac100/metrics/direct_delta_regressor/csv/test_by_parity.csv
+outputs/frac100/metrics/direct_delta_regressor/csv/test_by_phase.csv
+```
+
+The first run should use the default feature mode
+`zcurr_zprevdelta_c_alpha` and target normalization `zscore`. The decision
+gate is simple:
+
+| outcome | interpretation |
+| --- | --- |
+| direct regressor has much better direction/magnitude than DDM | diffusion/noise target is likely ballast for local `Delta_z` |
+| direct regressor is similar or worse | the bottleneck is target ambiguity/path geometry, not diffusion |
+| direct regressor helps only `x0->x5` or only odd/even rows | proceed to phase/head/target-path experiments, not broad rollout tuning |
