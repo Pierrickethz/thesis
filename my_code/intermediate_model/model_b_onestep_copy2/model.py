@@ -221,8 +221,6 @@ CHAIN_CASE_SPECS = [
 ]
 DDM_TRAIN_EPOCHS = 300
 DDM_LR = 3e-4
-DDM_LR_MIN_FACTOR  = 0.01   # eta_min = DDM_LR × factor (CosineAnnealing Endwert)
-DDM_WEIGHT_DECAY   = 0.0    # AdamW weight decay (0 = Adam-Verhalten)
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
 DDM_GRAD_CLIP = 1.0
@@ -288,26 +286,6 @@ ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION"
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
 ROLLOUT_CONSISTENCY_WARMUP_EPOCHS = int(os.environ.get("MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS", "50"))
 ROLLOUT_CONDITION_PRESERVE_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONDITION_PRESERVE_WEIGHT", 0.0)
-
-# ── Surface-Alignment Loss (upper/lower Bezier curve fitting) ─────────────
-# Decodes z_next_pred → xy, splits at leading-edge tip, penalises upper/lower
-# surface misalignment. Only applied at low diffusion timesteps (t < T_MAX)
-# where the decoded geometry is still meaningful.
-CURVE_LOSS_WEIGHT        = _env_float("MODEL_B_CURVE_LOSS_WEIGHT", 0.0)
-CURVE_LOSS_T_MAX         = int(os.environ.get("MODEL_B_CURVE_LOSS_T_MAX", "100"))
-CURVE_LOSS_UPPER_WEIGHT  = _env_float("MODEL_B_CURVE_LOSS_UPPER_WEIGHT", 1.0)
-CURVE_LOSS_LOWER_WEIGHT  = _env_float("MODEL_B_CURVE_LOSS_LOWER_WEIGHT", 1.0)
-
-# ── Offline DAgger / Multi-step augmentation ──────────────────────────────
-# Every MULTISTEP_AUGMENT_INTERVAL epochs, roll out the model on training cases
-# and add pairs (z_k_predicted, z_{k+1}_true) to the training set.
-# Teaches the model to correct from its own distribution shift.
-MULTISTEP_AUGMENT          = _env_bool("MODEL_B_MULTISTEP_AUGMENT", False)
-MULTISTEP_AUGMENT_INTERVAL = int(os.environ.get("MODEL_B_MULTISTEP_AUGMENT_INTERVAL", "50"))
-MULTISTEP_AUGMENT_FRACTION = _env_float("MODEL_B_MULTISTEP_AUGMENT_FRACTION", 0.3)
-if MULTISTEP_AUGMENT_FRACTION <= 0.0 or MULTISTEP_AUGMENT_FRACTION > 1.0:
-    raise ValueError(f"MODEL_B_MULTISTEP_AUGMENT_FRACTION must be in (0,1], got {MULTISTEP_AUGMENT_FRACTION}.")
-
 if ROLLOUT_CONSISTENCY_WEIGHT < 0.0:
     raise ValueError(
         f"MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT must be non-negative, got {ROLLOUT_CONSISTENCY_WEIGHT}."
@@ -345,10 +323,6 @@ if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"])
     )
 # MOMENTUM: z_prev - z_curr encodes the last step direction.
 USE_Z_PREV_COND = _env_bool("MODEL_B_USE_Z_PREV_COND", True)
-# GOAL: z_final (final optimised airfoil) as extra input → goal-conditioned Model B
-USE_Z_TARGET_COND = _env_bool("MODEL_B_USE_Z_TARGET_COND", False)
-# GOAL (valid): c_next als zusätzliche Conditions — kein Leakage, im Rollout verfügbar
-USE_C_NEXT_COND = _env_bool("MODEL_B_USE_C_NEXT_COND", False)
 
 # UNET
 UNET_CFG = {
@@ -381,8 +355,7 @@ UNET_CFG.update(
         "down_channels": [32, 64],
         "middle_channel": 64,
         "up_channels": [64, 32],
-        "z_prev_channels":   (4 - 1) if USE_Z_PREV_COND   else 0,
-        "z_target_channels": (4 - 1) if USE_Z_TARGET_COND else 0,
+        "z_prev_channels": (4 - 1) if USE_Z_PREV_COND else 0,
     }
 )
 
@@ -436,10 +409,6 @@ def update_condition_dim() -> None:
         base_dim += 1
     if APPEND_STEP_COMPRESSION:
         base_dim += 1
-    # Nur variable Conditions als Delta: progress + area_margin (+2 dims)
-    if USE_C_NEXT_COND:
-        _VARIABLE_COND = {"progress", "area_margin"}
-        base_dim += sum(1 for n in ACTIVE_CONDITION_NAMES if n in _VARIABLE_COND)
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -542,8 +511,7 @@ refresh_checkpoint_paths()
 
 
 class BezierStepLatentDataset(Dataset):
-    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next,
-                 z_prev=None, z_final=None):
+    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
         self.z_next = np.asarray(z_next, dtype=np.float32)
         self.x_curr = np.asarray(x_curr, dtype=np.float32)
@@ -557,12 +525,6 @@ class BezierStepLatentDataset(Dataset):
             self.z_prev = self.z_curr.copy()
         else:
             self.z_prev = np.asarray(z_prev, dtype=np.float32)
-        # z_final: final optimised latent for this case (goal conditioning).
-        # Fallback: z_curr (= no goal information, safe default).
-        if z_final is None:
-            self.z_final = self.z_curr.copy()
-        else:
-            self.z_final = np.asarray(z_final, dtype=np.float32)
 
     def __len__(self):
         return int(self.z_curr.shape[0])
@@ -577,7 +539,6 @@ class BezierStepLatentDataset(Dataset):
             torch.from_numpy(self.alpha_curr[idx].copy()),
             torch.from_numpy(self.alpha_next[idx].copy()),
             torch.from_numpy(self.z_prev[idx].copy()),
-            torch.from_numpy(self.z_final[idx].copy()),
         )
 
 
@@ -707,16 +668,6 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
         parts.append(sc_norm)
 
-    # Nur Delta der VARIABLEN Conditions: progress und area_margin.
-    # mach/reynolds/cl_target/area_min ändern sich nicht → delta=0 → nutzlos.
-    # Nur die 2 wirklich variierenden Dims beibehalten → saubereres Signal.
-    if USE_C_NEXT_COND and c_next_np is not None:
-        _VARIABLE_COND = {"progress", "area_margin"}
-        _var_mask = np.array([n in _VARIABLE_COND for n in ACTIVE_CONDITION_NAMES], dtype=bool)
-        if _var_mask.any():
-            delta_c_full = normalize_conditions(c_next_np) - c_curr_norm
-            parts.append(delta_c_full[:, _var_mask])
-
     return np.concatenate(parts, axis=1).astype(np.float32)
 
 
@@ -841,77 +792,6 @@ def normalize_delta(delta_raw, mean, scale):
 def denormalize_delta(delta_norm, mean, scale):
     centered = 2.0 * delta_norm - 1.0
     return centered * scale + mean
-
-
-def surface_alignment_loss(bae_model, delta_pred_norm, z_curr_t, x_next_true,
-                           delta_mean_t, delta_scale_t, t_batch, isw_w, device):
-    """Upper/lower Bezier surface alignment loss.
-
-    Per-sample weight = linear_decay(t) × isw_w
-
-    linear_decay(t) = CURVE_LOSS_WEIGHT × max(0, 1 - t / CURVE_LOSS_T_MAX)
-      w(0) = CURVE_LOSS_WEIGHT, w(T_MAX) = 0, w(t > T_MAX) = 0.
-      With T_MAX=700 and uniform t~[0,999], ~70% of samples are active.
-
-    isw_w: same ISW phase weights as the main noise loss (2× for phase 0-25%).
-
-    Gradient flows through bae.decode_z back to delta_pred_norm → UNet.
-    BAE weights are frozen; only the computation path is used.
-    """
-    if CURVE_LOSS_WEIGHT <= 0.0:
-        return delta_pred_norm.new_tensor(0.0)
-
-    linear_w = CURVE_LOSS_WEIGHT * torch.clamp(
-        1.0 - t_batch.float() / float(max(CURVE_LOSS_T_MAX, 1)), min=0.0
-    )  # (B,)
-
-    if isw_w is not None:
-        sample_w = linear_w * isw_w
-    else:
-        sample_w = linear_w
-
-    # Skip negligible samples (saves decoder calls at high t)
-    active = sample_w > (sample_w.max() * 0.01 + 1e-8)
-    if not active.any():
-        return delta_pred_norm.new_tensor(0.0)
-
-    # Predicted z_next for active samples (gradient path preserved)
-    delta_raw   = denormalize_delta(delta_pred_norm[active], delta_mean_t, delta_scale_t)
-    z_next_pred = z_curr_t[active] + delta_raw            # (B', latent_ch, N_dim)
-
-    # Decode predicted shape (gradient flows through here to UNet)
-    # change_auto_batch(True) rebuilds cp_tip_point_batch for actual batch size
-    # (same as decode_latents does — needed for _augment_restricted_cp to work)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(True)
-    xy_pred, _, _ = bae_model.decode_z(
-        z_next_pred, z_ae_mode=True, normalized_data=False, denormalize_output=True
-    )  # (B', 2, 192)
-    if hasattr(bae_model, "change_auto_batch"):
-        bae_model.change_auto_batch(False)
-
-    xy_true  = x_next_true[active]                        # (B', 2, 192)
-    w_active = sample_w[active]                           # (B',)
-    total_w  = w_active.sum().clamp(min=1e-8)
-
-    # Leading-edge tip: argmin(x) on ground-truth (stable, no grad needed)
-    with torch.no_grad():
-        tip_idx = xy_true[:, 0, :].argmin(dim=1)         # (B',)
-
-    # Per-sample weighted surface MSE (upper + lower)
-    total_loss = z_next_pred.new_tensor(0.0)
-    for b in range(z_next_pred.shape[0]):
-        tip = int(tip_idx[b].item())
-        if tip < 2 or tip > xy_true.shape[2] - 2:
-            tip = xy_true.shape[2] // 2
-
-        loss_b = (CURVE_LOSS_UPPER_WEIGHT * F.mse_loss(xy_pred[b:b+1, :, :tip],
-                                                        xy_true[b:b+1, :, :tip])
-                + CURVE_LOSS_LOWER_WEIGHT * F.mse_loss(xy_pred[b:b+1, :, tip:],
-                                                        xy_true[b:b+1, :, tip:]))
-        total_loss = total_loss + w_active[b] * loss_b
-
-    return total_loss / total_w
 
 
 def raw_closer_hinge_loss(delta_pred_norm, z_curr_t, z_next_t, delta_mean_t, delta_scale_t):
@@ -1312,18 +1192,10 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         if _prev_key in _zprev_lookup:
             z_prev[_i] = z_curr[_zprev_lookup[_prev_key]]
 
-    # ── Goal conditioning: z_final = z_next (unmittelbarer nächster Schritt) ──
-    # z_next ist das direkte, lokale Trainingsziel für dieses Pair.
-    # Vorteil gegenüber letztem Slice: Conditions bleiben relevant
-    # (z_next kodiert nicht das gesamte Optimierungsziel, nur den nächsten Schritt).
-    z_final = z_next.copy()
-    # ── end goal conditioning ─────────────────────────────────────────────────
-
     return {
         "z_curr": z_curr[keep],
         "z_next": z_next[keep],
         "z_prev": z_prev[keep],
-        "z_final": z_final[keep],
         "x_curr": np.asarray(trajectory["pair_curr_airfoils_np"][keep], dtype=np.float32),
         "x_next": np.asarray(trajectory["pair_next_airfoils_np"][keep], dtype=np.float32),
         "c_curr": c_curr[keep],
@@ -1333,7 +1205,6 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
-        "case_nums": pair_case_nums_full[keep],
         "kept_pairs": int(keep.sum()),
         "dropped_pairs": int((~keep).sum()),
     }
@@ -1354,8 +1225,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice, step_compressions_np=split.get("step_compressions")),
         split["alpha_curr"],
         split["alpha_next"],
-        z_prev=split.get("z_prev"),    # None → dataset falls back to z_curr (first-step behaviour)
-        z_final=split.get("z_final"),  # None → dataset falls back to z_curr (no goal conditioning)
+        z_prev=split.get("z_prev"),  # None → dataset falls back to z_curr (first-step behaviour)
     )
     sampler = None
     if phase_balanced:
@@ -1378,139 +1248,6 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         sampler=sampler,
         drop_last=False,
     )
-
-
-def generate_multistep_pairs(bae_model, unet, sampler, train_split, norm_stats, device):
-    """Offline DAgger: roll out the model on training trajectories.
-
-    For each case, runs the model sequentially:
-      z_0_pred = z_0_true  (start from ground truth)
-      z_1_pred = model(z_0_pred, c_0) + z_0_pred
-      z_2_pred = model(z_1_pred, c_1) + z_1_pred   ...
-
-    Returns a split dict with pairs (z_k_pred, z_{k+1}_true).
-    The delta target becomes z_{k+1}_true - z_k_pred, teaching the model
-    to recover from its own prediction errors.
-    """
-    unet.eval()
-    bae_model.eval()
-
-    delta_mean_t  = torch.from_numpy(norm_stats["delta_mean"]).to(device)
-    delta_scale_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    alpha_mean_t  = torch.from_numpy(norm_stats["alpha_mean"]).to(device).view(1, 1)
-    alpha_scale_t = torch.from_numpy(norm_stats["alpha_scale"]).to(device).view(1, 1)
-    alpha_delta_mean_t  = torch.from_numpy(norm_stats["alpha_delta_mean"]).to(device).view(1, 1)
-    alpha_delta_scale_t = torch.from_numpy(norm_stats["alpha_delta_scale"]).to(device).view(1, 1)
-
-    case_nums    = train_split["case_nums"]
-    slice_curr   = train_split["slice_curr"]
-    slice_next   = train_split["slice_next"]
-    z_curr_np    = train_split["z_curr"]
-    z_next_np    = train_split["z_next"]
-    x_curr_np    = train_split["x_curr"]
-    x_next_np    = train_split["x_next"]
-    c_curr_np    = train_split["c_curr"]
-    c_next_np    = train_split["c_next"]
-    alpha_curr_np = train_split["alpha_curr"].reshape(-1)
-    alpha_next_np = train_split["alpha_next"].reshape(-1)
-    step_comp_np = np.asarray(train_split.get("step_compressions",
-                              np.full(len(z_curr_np), STEP_COMPRESSION, dtype=np.int64)), dtype=np.int64)
-    max_slice    = int(slice_curr.max())
-
-    # Pre-build all condition inputs (same logic as make_loader)
-    c_input_all = build_condition_inputs(
-        c_curr_np, c_next_np, slice_curr, slice_next, max_slice,
-        step_compressions_np=step_comp_np,
-    )
-
-    lists = {k: [] for k in ("z_curr", "z_next", "z_prev", "c_input",
-                              "x_curr", "x_next", "alpha_curr", "alpha_next",
-                              "slice_curr", "slice_next", "case_nums", "step_compressions")}
-
-    with torch.no_grad():
-        for case_num in np.unique(case_nums):
-            mask = case_nums == int(case_num)
-            idx  = np.where(mask)[0]
-            idx  = idx[np.argsort(slice_curr[idx])]  # sort by slice
-
-            if len(idx) < 2:
-                continue
-
-            # Initialise from ground-truth first state
-            z_curr_t  = torch.from_numpy(z_curr_np[idx[0]]).unsqueeze(0).to(device)
-            z_prev_t  = z_curr_t.clone()
-            alpha_t   = torch.tensor([[float(alpha_curr_np[idx[0]])]], device=device)
-
-            for step, i in enumerate(idx):
-                c_t = torch.from_numpy(c_input_all[i:i+1]).to(device)
-                alpha_norm = normalize_alpha_tensor(alpha_t, alpha_mean_t, alpha_scale_t)
-
-                # One-shot terminal-x0 prediction (1 DDIM step = fast)
-                noise_x     = sampler.noise_std_x * torch.randn_like(z_curr_t)
-                noise_alpha = sampler.noise_std_alpha * torch.randn(1, 1, device=device)
-                x0_pred, alpha_eps = _sample_ddim_x0(
-                    unet, sampler, noise_x, noise_alpha, c_t, z_curr_t, num_steps=1,
-                )
-                delta_pred  = denormalize_delta(x0_pred, delta_mean_t, delta_scale_t)
-                z_next_pred = (z_curr_t + delta_pred).detach()
-
-                # Augmented pair: predicted current → true next
-                lists["z_curr"].append(z_curr_t.squeeze(0).cpu().numpy())
-                lists["z_next"].append(z_next_np[i])
-                lists["z_prev"].append(z_prev_t.squeeze(0).cpu().numpy())
-                lists["c_input"].append(c_input_all[i])
-                lists["x_curr"].append(x_curr_np[i])
-                lists["x_next"].append(x_next_np[i])
-                lists["alpha_curr"].append(float(alpha_curr_np[i]))
-                lists["alpha_next"].append(float(alpha_next_np[i]))
-                lists["slice_curr"].append(int(slice_curr[i]))
-                lists["slice_next"].append(int(slice_next[i]))
-                lists["case_nums"].append(int(case_num))
-                lists["step_compressions"].append(int(step_comp_np[i]))
-
-                # Advance: use model's prediction as next current state
-                z_prev_t = z_curr_t.clone()
-                z_curr_t = z_next_pred
-                if AOA_TARGET_MODE == "delta_x0":
-                    alpha_t = predicted_alpha_delta_to_next(
-                        alpha_eps, alpha_t, alpha_delta_mean_t, alpha_delta_scale_t
-                    )
-
-    if not lists["z_curr"]:
-        return None
-
-    n = len(lists["z_curr"])
-    print(f"  [multistep_augment] generated {n} rollout pairs from {len(np.unique(case_nums))} cases")
-    return {
-        "z_curr":    np.stack(lists["z_curr"]).astype(np.float32),
-        "z_next":    np.stack(lists["z_next"]).astype(np.float32),
-        "z_prev":    np.stack(lists["z_prev"]).astype(np.float32),
-        "c_input":   np.stack(lists["c_input"]).astype(np.float32),   # prebuilt
-        "x_curr":    np.stack(lists["x_curr"]).astype(np.float32),
-        "x_next":    np.stack(lists["x_next"]).astype(np.float32),
-        "alpha_curr": np.array(lists["alpha_curr"], dtype=np.float32),
-        "alpha_next": np.array(lists["alpha_next"], dtype=np.float32),
-        "slice_curr": np.array(lists["slice_curr"], dtype=np.int64),
-        "slice_next": np.array(lists["slice_next"], dtype=np.int64),
-        "case_nums":       np.array(lists["case_nums"],        dtype=np.int64),
-        "step_compressions": np.array(lists["step_compressions"], dtype=np.int64),
-    }
-
-
-def make_augmented_loader(aug_split, batch_size: int):
-    """Build a DataLoader directly from a prebuilt augmented split (c_input already computed)."""
-    dataset = BezierStepLatentDataset(
-        aug_split["z_curr"],
-        aug_split["z_next"],
-        aug_split["x_curr"],
-        aug_split["x_next"],
-        aug_split["c_input"],      # prebuilt — no rebuild needed
-        aug_split["alpha_curr"],
-        aug_split["alpha_next"],
-        z_prev=aug_split.get("z_prev"),
-        z_final=aug_split.get("z_final"),
-    )
-    return DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
 
 
 def _val_sampling_diagnostic(
@@ -1553,13 +1290,12 @@ def _val_sampling_diagnostic(
     n_done = 0
 
     with torch.no_grad():
-        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, z_final_batch in val_loader:
+        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in val_loader:
             if n_done >= max_samples:
                 break
             z_curr = z_curr.to(device).float()
             z_next = z_next.to(device).float()
-            z_prev_batch  = z_prev_batch.to(device).float()
-            z_final_batch = z_final_batch.to(device).float()
+            z_prev_batch = z_prev_batch.to(device).float()
             c = c_input.to(device).float()
             alpha_curr = alpha_curr.to(device).float()
             bs = z_curr.shape[0]
@@ -1567,8 +1303,7 @@ def _val_sampling_diagnostic(
             if take < bs:
                 z_curr = z_curr[:take]
                 z_next = z_next[:take]
-                z_prev_batch  = z_prev_batch[:take]
-                z_final_batch = z_final_batch[:take]
+                z_prev_batch = z_prev_batch[:take]
                 c = c[:take]
                 alpha_curr = alpha_curr[:take]
                 x_next_true = x_next_true[:take]
@@ -1668,14 +1403,13 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
             true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
             mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
             n_done = 0
-            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch, z_final_batch in loader:
+            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
                 if n_done >= max_samples:
                     break
                 take = min(int(z_curr.shape[0]), max_samples - n_done)
                 z_curr = z_curr[:take].to(device).float()
                 z_next = z_next[:take].to(device).float()
-                z_prev_batch  = z_prev_batch[:take].to(device).float()
-                z_final_batch = z_final_batch[:take].to(device).float()
+                z_prev_batch = z_prev_batch[:take].to(device).float()
                 c = c_input[:take].to(device).float()
                 alpha_curr = alpha_curr[:take].to(device).float()
                 alpha_next = alpha_next[:take].to(device).float()
@@ -1692,13 +1426,10 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
                     alpha_model_input, _ = sampler.schedule_AoA.forward_diffusion_sample(
                         alpha_next_norm, t, device=device, noise_std=sampler.noise_std_alpha
                     )
-                _zt_eval = (z_final_batch - z_curr).detach() if USE_Z_TARGET_COND else None
-                model_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), c, z_curr, t,
-                                    z_prev=z_prev_batch, z_target=_zt_eval)
+                model_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), c, z_curr, t, z_prev=z_prev_batch)
                 pred_norm = model_out if PRED_MODE == "x0" else reconstruct_clean_delta(delta_noisy, model_out, t, sampler.schedule_x)
                 shuffled_c = c[torch.randperm(take, device=device)] if take > 1 else c
-                shuffled_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), shuffled_c, z_curr, t,
-                                       z_prev=z_prev_batch, z_target=_zt_eval)
+                shuffled_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), shuffled_c, z_curr, t, z_prev=z_prev_batch)
                 shuffled_norm = (
                     shuffled_out
                     if PRED_MODE == "x0"
@@ -1854,23 +1585,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
         f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}, "
-        f"deployable_conditions={active_conditions_are_deployable()}, "
-        f"MULTISTEP_AUGMENT={MULTISTEP_AUGMENT}, "
-        f"MULTISTEP_AUGMENT_INTERVAL={MULTISTEP_AUGMENT_INTERVAL}, "
-        f"MULTISTEP_AUGMENT_FRACTION={MULTISTEP_AUGMENT_FRACTION}, "
-        f"CURVE_LOSS_WEIGHT={CURVE_LOSS_WEIGHT}, CURVE_LOSS_T_MAX={CURVE_LOSS_T_MAX}."
+        f"deployable_conditions={active_conditions_are_deployable()}."
     )
 
-    # Augmented loader (rebuilt every MULTISTEP_AUGMENT_INTERVAL epochs)
-    aug_loader = None
-
-    #adam optimizer + cosine annealing schedule
-    # CosineAnnealingLR: LR fällt von DDM_LR auf DDM_LR_MIN über DDM_TRAIN_EPOCHS.
-    # Erlaubt große Schritte früh, präzises Feintuning in späten Epochen.
-    opt = torch.optim.AdamW(unet.parameters(), lr=DDM_LR, weight_decay=DDM_WEIGHT_DECAY)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=DDM_TRAIN_EPOCHS, eta_min=DDM_LR * DDM_LR_MIN_FACTOR
-    )
+    #adam optimizer
+    opt = torch.optim.Adam(unet.parameters(), lr=DDM_LR)
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
@@ -1894,7 +1613,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_rollout_condition_preserve_loss": [],
         "train_direction_loss": [],
         "train_log_mag_loss": [],
-        "train_surface_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1933,17 +1651,15 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
         #           closer_frac, clamp_frac, rollout_consistency_loss,
-        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss,
-        #           surface_loss]
-        totals = np.zeros(13, dtype=np.float64)
+        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss]
+        totals = np.zeros(12, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
-            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, z_final_batch in loader:
+            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
-                z_prev_batch  = z_prev_batch.to(device).float()
-                z_final_batch = z_final_batch.to(device).float()
+                z_prev_batch = z_prev_batch.to(device).float()
                 x_curr_true = x_curr_true.to(device).float()
                 x_next_true = x_next_true.to(device).float()
                 c = c_input.to(device).float()
@@ -2028,10 +1744,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         )
 
                 #predict: x0-mode outputs clean delta directly; eps-mode outputs noise
-                # z_target: goal residual (z_final - z_curr) → UNet sieht Richtung zum Ziel
-                _z_target = (z_final_batch - z_curr).detach() if USE_Z_TARGET_COND else None
-                model_out, alpha_model_out = unet(delta_noisy, alpha_model_input.view(bs, 1), c, z_curr, t,
-                                                  z_prev=z_prev_batch, z_target=_z_target)
+                model_out, alpha_model_out = unet(delta_noisy, alpha_model_input.view(bs, 1), c, z_curr, t, z_prev=z_prev_batch)
 
                 #compute losses
                 if AOA_TARGET_MODE == "delta_x0":
@@ -2086,23 +1799,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
-
-                # ── Surface alignment loss (upper/lower Bezier curve fitting) ──
-                # Linear decay w(t)=W*(1-t/T_MAX): ~70% of samples active with T_MAX=700.
-                loss_surface_val = 0.0
-                if training and CURVE_LOSS_WEIGHT > 0.0:
-                    _isw_flat = None if _isw_w is None else _isw_w.view(bs)
-                    loss_surface = surface_alignment_loss(
-                        bae_model, delta_pred, z_curr, x_next_true,
-                        delta_mean, delta_scale,
-                        t_batch=t,
-                        isw_w=_isw_flat,
-                        device=device,
-                    )
-                    total = total + loss_surface   # weight already baked into loss_surface
-                    loss_surface_val = loss_surface.item()
-                # ── end surface loss ───────────────────────────────────────────
-
                 loss_rollout_consistency = total.new_tensor(float("nan"))
                 loss_rollout_condition_preserve = total.new_tensor(float("nan"))
                 if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
@@ -2202,9 +1898,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 if training:
                     opt.zero_grad()
                     total.backward()
-                    _grad_norm_val = torch.nn.utils.clip_grad_norm_(unet.parameters(), DDM_GRAD_CLIP).item()
+                    torch.nn.utils.clip_grad_norm_(unet.parameters(), DDM_GRAD_CLIP)
                     opt.step()
-                    _recent_grad_norms.append(_grad_norm_val)
 
                 with torch.no_grad():
                     _dp_raw = delta_pred.detach()
@@ -2238,7 +1933,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         ),
                         loss_direction.item(),
                         loss_log_mag.item(),
-                        loss_surface_val,
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -2253,16 +1947,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         return result
 
     #validation
-    _recent_grad_norms: list[float] = []  # pro Batch gesammelt, jedes SAMPLE-Interval gedruckt
     for epoch in range(1, DDM_TRAIN_EPOCHS + 1):
-
         rollout_consistency_active = (
             ROLLOUT_CONSISTENCY_WEIGHT > 0.0 and epoch > ROLLOUT_CONSISTENCY_WARMUP_EPOCHS
         )
-        active_loader = train_loader
-
         train_vals = run_epoch(
-            active_loader,
+            train_loader,
             training=True,
             pure_terminal_fraction=PURE_TERMINAL_FRACTION,
             enable_rollout_consistency=rollout_consistency_active,
@@ -2283,7 +1973,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_rollout_condition_preserve_loss"].append(float(train_vals[9]))
         history["train_direction_loss"].append(float(train_vals[10]))
         history["train_log_mag_loss"].append(float(train_vals[11]))
-        history["train_surface_loss"].append(float(train_vals[12]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -2313,14 +2002,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         )
         for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
             history[key].append(float(smpl.get(key, float("nan"))))
-        scheduler.step()
-        _current_lr = scheduler.get_last_lr()[0]
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
-            f"delta={val_vals[3]:.2e}, hinge={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
-            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
-            f"logmag={val_vals[11]:.3f}, surf={train_vals[12]:.2e}, lr={_current_lr:.2e}"
+            f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
+            f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, logmag={val_vals[11]:.3f}"
         )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
@@ -2349,73 +2035,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"gen_thick={smpl['smpl_decoded_thick']:.3f}(true={smpl.get('smpl_true_thick', float('nan')):.3f}), "
                 f"gen_camber={smpl['smpl_decoded_camber']:.3f}(true={smpl.get('smpl_true_camber', float('nan')):.3f})"
             )
-            # ── t-Bin-Diagnostic: zeigt in welchem t-Regime der Fehler konzentriert ist ──
-            _tbin = evaluate_fixed_t_denoising(
-                unet, sampler, val_loader, norm_stats, device,
-                timesteps=[0, 50, 200, 500, 999],
-                max_samples=64,
-            )
-            _trows = {r["t"]: r for r in _tbin["rows"]}
-            _tparts = []
-            for _tv in [0, 50, 200, 500, 999]:
-                if _tv in _trows:
-                    _r = _trows[_tv]
-                    _tparts.append(
-                        f"t={_tv:3d}:mse={_r['mse_normalized_delta']:.2e},cos={_r['cos_true_mean']:.3f},up={_r['condition_cos_uplift']:+.3f}"
-                    )
-            _gn_str = f"  grad_norm={np.mean(_recent_grad_norms):.3f}(mean)" if _recent_grad_norms else ""
-            print(f"  TBIN[{epoch}] " + "  |  ".join(_tparts) + _gn_str)
-            _recent_grad_norms.clear()
-
-            # ── Per-Step Delta_z Error (t=0, phase-bins über slice_curr) ──────────
-            # Zeigt: bei welchem SLSQP-Schritt k ist die Prediction am schlechtesten?
-            _val_split_ref = norm_stats.get("train_split")  # Proxy — echte val_split nicht direkt verfügbar
-            # Nutze val_loader mit progress-Condition als Proxy für Phase-Bins
-            # Detaillierter Scatterplot via debug_val_loss.py (Section G)
-            # Hier: kompakte Phase-Auflösung (4 Bins aus Phase A re-computed bei t=0)
-            _dm_t0  = delta_mean
-            _ds_t0  = delta_scale
-            _phase_bins   = [0.0, 0.25, 0.50, 0.75, 1.01]
-            _phase_labels = ["step_0-25%", "step_25-50%", "step_50-75%", "step_75-100%"]
-            _p_mse  = {l: [] for l in _phase_labels}
-            _p_cos  = {l: [] for l in _phase_labels}
-            unet.eval()
-            with torch.no_grad():
-                for _z_c, _z_n, _, _, _c_in, _a_c, _, _z_pr, _z_fin in val_loader:
-                    _z_c  = _z_c.to(device).float()
-                    _z_n  = _z_n.to(device).float()
-                    _c_in = _c_in.to(device).float()
-                    _z_pr = _z_pr.to(device).float()
-                    _z_fin= _z_fin.to(device).float()
-                    _a_c  = _a_c.to(device).float()
-                    _bs   = _z_c.shape[0]
-                    _dlt  = normalize_delta(_z_n - _z_c, _dm_t0, _ds_t0)
-                    _t0   = torch.zeros(_bs, device=device, dtype=torch.long)
-                    _ain  = normalize_alpha_tensor(_a_c, alpha_mean, alpha_scale)
-                    _zt_step = (_z_fin - _z_c).detach() if USE_Z_TARGET_COND else None
-                    _out, _ = unet(_dlt, _ain.view(_bs, 1), _c_in, _z_c, _t0, z_prev=_z_pr, z_target=_zt_step)
-                    # Finde progress-Condition (Index)
-                    _prog_col = ACTIVE_CONDITION_NAMES.index("progress") if "progress" in ACTIVE_CONDITION_NAMES else -1
-                    if _prog_col >= 0:
-                        _prog_raw = (_c_in[:, _prog_col] * float(CONDITION_NORM_STD[_prog_col]) + float(CONDITION_NORM_MEAN[_prog_col])).clamp(0.0, 1.0)
-                    else:
-                        _prog_raw = torch.full((_bs,), 0.5, device=device)
-                    _mse_s = ((_out - _dlt)**2).flatten(1).mean(dim=1)
-                    _cos_s = F.cosine_similarity((_out - 0.5).flatten(1), (_dlt - 0.5).flatten(1), dim=1, eps=1e-8)
-                    for _li, (_lo, _hi) in enumerate(zip(_phase_bins[:-1], _phase_bins[1:])):
-                        _mask = (_prog_raw >= _lo) & (_prog_raw < _hi)
-                        if _mask.any():
-                            _p_mse[_phase_labels[_li]].extend(_mse_s[_mask].cpu().tolist())
-                            _p_cos[_phase_labels[_li]].extend(_cos_s[_mask].cpu().tolist())
-            _step_parts = []
-            for _lbl in _phase_labels:
-                if _p_mse[_lbl]:
-                    _step_parts.append(
-                        f"{_lbl}: mse={np.mean(_p_mse[_lbl]):.2e} cos={np.mean(_p_cos[_lbl]):.3f}"
-                    )
-            if _step_parts:
-                print(f"  STEP[{epoch}] " + "  |  ".join(_step_parts))
-            # ── end Per-Step Delta_z Error ────────────────────────────────────────
         if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
             _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
             print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")
@@ -2477,12 +2096,6 @@ def rollout_cases(
     # z_prev tracks the latent from the previous rollout step (trajectory momentum).
     # Initialised to z_init so the first step sees "no prior movement" (z_prev == z_curr).
     z_prev_state = z.clone()
-    # Goal conditioning (z_next-Modus): z_target = vorhergesagtes z_next aus letztem Schritt.
-    # Erster Schritt: kein vorheriger Output → z_target = None (Nullvektor-Fallback im UNet).
-    # Ab Schritt 2: z_target = z_next_pred aus dem letzten Rollout-Schritt (Self-Conditioning).
-    # Das Modell wurde mit z_next als Ziel trainiert, also ist der eigene vorherige
-    # Output die natürliche Inference-Annäherung.
-    z_final_state = None  # wird unten nach jedem Schritt auf z_next_pred gesetzt
     alpha_state = torch.from_numpy(
         np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
     ).to(device).float()
@@ -2499,12 +2112,6 @@ def rollout_cases(
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
-            # Goal residual: z_final - z_active (direction to target, shrinks as we approach)
-            if z_final_state is not None:
-                _z_final_active = z_final_state.index_select(0, active_tensor_idx)
-                z_target_active = (_z_final_active - z_active).detach()
-            else:
-                z_target_active = None
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx : step_idx + 1] for i in active_idx],
                 axis=0,
@@ -2541,14 +2148,18 @@ def rollout_cases(
                 )
             elif geometry_sampling_mode == "ddim_x0":
                 delta_norm, geometry_alpha_pred = _sample_ddim_x0(
-                    unet, sampler, noise_delta, alpha_input, c, z_active,
-                    num_steps=int(ddim_steps), z_target=z_target_active,
+                    unet,
+                    sampler,
+                    noise_delta,
+                    alpha_input,
+                    c,
+                    z_active,
+                    num_steps=int(ddim_steps),
                 )
             elif geometry_sampling_mode == "bootstrap_ddim_x0":
                 # Phase 1: rough estimate via single forward pass at t=T-1
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                seed_delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t,
-                                                                   z_prev=z_prev_active, z_target=z_target_active)
+                seed_delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
                 # Phase 2: re-noise to ddim_start_t, then refine with DDIM chain
                 start_t_tensor = torch.full((len(active_idx),), int(ddim_start_t), device=device, dtype=torch.long)
                 bootstrap_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
@@ -2556,12 +2167,11 @@ def rollout_cases(
                 )
                 delta_norm, geometry_alpha_pred = _sample_ddim_x0(
                     unet, sampler, bootstrap_noisy, alpha_input, c, z_active,
-                    num_steps=int(ddim_steps), start_t=int(ddim_start_t), z_target=z_target_active,
+                    num_steps=int(ddim_steps), start_t=int(ddim_start_t),
                 )
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t,
-                                                             z_prev=z_prev_active, z_target=z_target_active)
+                delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
                 if AOA_TARGET_MODE != "delta_x0":
                     geometry_alpha_pred = torch.full_like(alpha_input, float("nan"))
             if aoa_sampling_mode == "reverse_chain" and geometry_sampling_mode != "reverse_chain":
@@ -2586,13 +2196,6 @@ def rollout_cases(
             # Update z_prev_state to current z_active *before* the move (trajectory momentum)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_active
-            # Self-Conditioning: z_next_pred aus diesem Schritt wird z_target des nächsten Schritts
-            # Das Modell wurde mit z_next als Ziel trainiert → eigener Output ist natürlicher Schätzer
-            if USE_Z_TARGET_COND:
-                if z_final_state is None:
-                    z_final_state = z.clone()
-                else:
-                    z_final_state[active_tensor_idx] = z_next_active.detach()
             if AOA_TARGET_MODE == "delta_x0":
                 alpha_next_active = predicted_alpha_delta_to_next(
                     alpha_pred, alpha_active, alpha_delta_mean_t, alpha_delta_scale_t
@@ -2657,9 +2260,6 @@ def analyze_rollout_drops(
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
     z_prev_state = z.clone()
-    # Goal conditioning (Self-Conditioning): z_target startet als None,
-    # wird nach jedem Schritt auf z_next_pred gesetzt (wie während Training: z_next)
-    z_final_state2 = None  # wird unten nach jedem Schritt aktualisiert
     alpha_state = torch.from_numpy(
         np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1, 1)
     ).to(device).float()
@@ -2708,11 +2308,6 @@ def analyze_rollout_drops(
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
             z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
-            if z_final_state2 is not None:
-                _zf2 = z_final_state2.index_select(0, active_tensor_idx)
-                z_target_active2 = (_zf2 - z_active).detach()
-            else:
-                z_target_active2 = None
 
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx:step_idx + 1] for i in active_idx], axis=0
@@ -2740,23 +2335,15 @@ def analyze_rollout_drops(
 
             if geometry_sampling_mode == "ddim_x0":
                 delta_norm, _ = _sample_ddim_x0(
-                    unet, sampler, noise_delta, alpha_input, c, z_active,
-                    num_steps=int(ddim_steps), z_target=z_target_active2,
+                    unet, sampler, noise_delta, alpha_input, c, z_active, num_steps=int(ddim_steps)
                 )
             else:  # terminal_x0
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t,
-                                           z_prev=z_prev_active, z_target=z_target_active2)
+                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
 
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
-            # Self-Conditioning: z_next_pred → z_target des nächsten Schritts
-            if USE_Z_TARGET_COND:
-                if z_final_state2 is None:
-                    z_final_state2 = z.clone()
-                else:
-                    z_final_state2[active_tensor_idx] = z_next_base.detach()
 
             if AOA_TARGET_MODE == "delta_x0":
                 alpha_delta_mean_t = torch.from_numpy(
@@ -4902,7 +4489,6 @@ def _sample_ddim_x0(
     alpha_mode: str = "propagate",
     start_t: int | None = None,
     return_snapshots: bool = False,
-    z_target=None,
 ):
 
     if PRED_MODE != "x0":
@@ -4934,7 +4520,7 @@ def _sample_ddim_x0(
                 alpha_input = terminal_alpha
             else:
                 alpha_input = alpha
-            x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t, z_target=z_target)
+            x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t)
             # x0_pred repräsentiert normalisiertes delta ∈ [0,1].
             # Clampen + NaN-Guard verhindert die Kaskade:
             #   OOD z_curr → extreme UNet-Ausgabe → x wird extrem → nächster UNet-Call → NaN
@@ -5078,7 +4664,6 @@ def main(prepared):
         "alpha_delta_mean": alpha_delta_mean,
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
-        "train_split": train_split,   # needed by generate_multistep_pairs
     }
     condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
     audit_models = condition_signal_audit.get("models", {})
