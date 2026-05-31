@@ -7,8 +7,8 @@ import model
 import pipeline
 
 
-LOAD_AE  = True   
-LOAD_DDM = True   
+LOAD_AE = model.LOADING_AE
+LOAD_DDM = model.LOADING_DDM
 
 
 def main():

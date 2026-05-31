@@ -227,13 +227,19 @@ CHAIN_CASE_SPECS = [
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
     {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
-DDM_TRAIN_EPOCHS = 300
-DDM_LR = 3e-4
+DDM_TRAIN_EPOCHS = int(os.environ.get("MODEL_B_DDM_TRAIN_EPOCHS", "300"))
+if DDM_TRAIN_EPOCHS < 1:
+    raise ValueError(f"MODEL_B_DDM_TRAIN_EPOCHS must be positive, got {DDM_TRAIN_EPOCHS}.")
+DDM_LR = _env_float("MODEL_B_DDM_LR", 3e-4)
+if DDM_LR <= 0.0:
+    raise ValueError(f"MODEL_B_DDM_LR must be positive, got {DDM_LR}.")
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5
-DDM_GRAD_CLIP = 1.0
-DDM_BATCH_TRAIN = 64
-DDM_BATCH_TEST = 64
+DDM_GRAD_CLIP = _env_float("MODEL_B_DDM_GRAD_CLIP", 1.0)
+DDM_BATCH_TRAIN = int(os.environ.get("MODEL_B_DDM_BATCH_TRAIN", "64"))
+DDM_BATCH_TEST = int(os.environ.get("MODEL_B_DDM_BATCH_TEST", "64"))
+if DDM_BATCH_TRAIN < 1 or DDM_BATCH_TEST < 1:
+    raise ValueError("MODEL_B_DDM_BATCH_TRAIN and MODEL_B_DDM_BATCH_TEST must be positive.")
 DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", "50"))
 if DDM_CHECKPOINT_INTERVAL < 1:raise ValueError(f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}.")
 DDM_DIAG_SAMPLE_EVERY = 50
