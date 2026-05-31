@@ -98,8 +98,11 @@ def _conditions_for_rows(df_split, row_indices, initial_row_by_case, airfoils_np
     ).astype(np.float32)
 
 
-def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, split_name: str):
+def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, split_name: str, pair_stride: int = 1):
     step = int(step)#step (using 5)
+    pair_stride = int(pair_stride)
+    if pair_stride < 1:
+        raise ValueError(f"pair_stride must be >= 1, got {pair_stride}.")
     df_split = df_split.reset_index(drop=True).copy()#dataframe 
     airfoils_np = np.asarray(airfoils_split, dtype=np.float32) #airfoils
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64) #sort by casenum and slicenum
@@ -139,6 +142,8 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, sp
             continue
 
         for slice_curr in slices:
+            if (slice_curr - start_slice) % pair_stride != 0:
+                continue
             slice_next = slice_curr + step
             if slice_next not in slice_to_row:
                 continue
@@ -204,11 +209,13 @@ def build_bezier_model_b_trajectory_data(df_split, airfoils_split, step: int, sp
         "case_nums_np": np.asarray(case_nums, dtype=np.int64),
         "num_pairs": int(len(pair_curr_idx)),
         "num_cases": int(len(case_nums)),
-        "pair_mode": f"current_plus_{step}",
+        "pair_mode": f"sliding_window_current_plus_{step}_stride_{pair_stride}",
+        "step_compression": int(step),
+        "pair_stride": int(pair_stride),
     }
 
 
-def prepare_data_b(step: int = 5):
+def prepare_data_b(step: int = 5, pair_stride: int = 1):
     global _CD_P01, _CD_P99
 
     model.set_seed(seed)
@@ -222,9 +229,15 @@ def prepare_data_b(step: int = 5):
     _CD_P99 = float(np.percentile(df_train["cd_val"].to_numpy(dtype=np.float32), 99))
     print(f"cd_val winsorization: [{_CD_P01:.4f}, {_CD_P99:.4f}]")
 
-    train_trajectory = build_bezier_model_b_trajectory_data(df_train, airfoils_train, step, "train")
-    val_trajectory = build_bezier_model_b_trajectory_data(df_val, airfoils_val, step, "val")
-    test_trajectory = build_bezier_model_b_trajectory_data(df_test, airfoils_test, step, "test")
+    train_trajectory = build_bezier_model_b_trajectory_data(df_train, airfoils_train, step, "train", pair_stride=pair_stride)
+    val_trajectory = build_bezier_model_b_trajectory_data(df_val, airfoils_val, step, "val", pair_stride=pair_stride)
+    test_trajectory = build_bezier_model_b_trajectory_data(df_test, airfoils_test, step, "test", pair_stride=pair_stride)
+    print(
+        "trajectory pair policy: "
+        f"step_compression={int(step)}, pair_stride={int(pair_stride)} "
+        f"(train_pairs={train_trajectory['num_pairs']}, "
+        f"val_pairs={val_trajectory['num_pairs']}, test_pairs={test_trajectory['num_pairs']})"
+    )
 
     return {
         "airfoils_train_np": np.asarray(airfoils_train, dtype=np.float32),
@@ -239,7 +252,7 @@ def prepare_data_b(step: int = 5):
 def main(fraction: int = FRACTION, output_dir: str | None = None):
 
     #prepared data 
-    prepared_b = prepare_data_b(step=5)
+    prepared_b = prepare_data_b(step=model.STEP_COMPRESSION, pair_stride=model.TRAJECTORY_PAIR_STRIDE)
     fraction = 100
     print(f"\nRunning model_b_onestep fraction {fraction}%")
 

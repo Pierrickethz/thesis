@@ -157,6 +157,9 @@ AE_LOSS_CONFIG = {
 AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 STEP_COMPRESSION = 5
+TRAJECTORY_PAIR_STRIDE = int(os.environ.get("MODEL_B_PAIR_STRIDE", "1"))
+if TRAJECTORY_PAIR_STRIDE < 1:
+    raise ValueError(f"MODEL_B_PAIR_STRIDE must be >= 1, got {TRAJECTORY_PAIR_STRIDE}.")
 TRAJECTORY_PAIR_MODE = "local_step"
 USE_INITIAL_CASE_CONDITIONS_ONLY = False
 CONDITION_COLUMN_NAMES_FULL = [
@@ -415,6 +418,7 @@ def update_condition_dim() -> None:
 def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
     step_tag = "stepcond" if APPEND_STEP_COMPRESSION else "nostepcond"
+    pair_tag = f"step{STEP_COMPRESSION}_stride{TRAJECTORY_PAIR_STRIDE}"
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
     closer_tag = f"closer{RAW_CLOSER_LOSS_WEIGHT:.2f}" if RAW_CLOSER_LOSS_WEIGHT > 0 else "nocloser"
@@ -445,7 +449,7 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -3278,6 +3282,76 @@ def evaluate_one_step_transitions(
     return {"steps": summaries, "csv": f"csv/{csv_path.name}"}
 
 
+def summarize_overlapping_step_metrics(rows, csv_dir: Path) -> dict:
+    """Summarize all sliding-window x_i -> x_{i+STEP_COMPRESSION} pairs by i."""
+    ensure_dir(csv_dir)
+    df = pd.DataFrame(rows)
+    by_step_path = csv_dir / "overlapping_step_curr_metrics.csv"
+    pair_csv_path = csv_dir / "overlapping_one_step_all_pair_metrics.csv"
+    if df.empty:
+        pd.DataFrame().to_csv(by_step_path, index=False)
+        pd.DataFrame().to_csv(pair_csv_path, index=False)
+        return {
+            "available": False,
+            "reason": "No valid one-step rows were available.",
+            "pair_csv": f"csv/{pair_csv_path.name}",
+            "by_step_curr_csv": f"csv/{by_step_path.name}",
+        }
+
+    df.to_csv(pair_csv_path, index=False)
+    rows_out = []
+    for step_curr, sub in df.groupby("step_curr", sort=True):
+        sub = sub.copy()
+        true_delta = pd.to_numeric(sub["true_delta_raw_l2"], errors="coerce").to_numpy(dtype=np.float64)
+        non_tiny_mask = np.isfinite(true_delta) & (true_delta >= np.nanpercentile(true_delta[np.isfinite(true_delta)], 10) if np.isfinite(true_delta).any() else False)
+        raw_ratio = pd.to_numeric(sub["delta_raw_l2_ratio"], errors="coerce").to_numpy(dtype=np.float64)
+        rows_out.append(
+            {
+                "step_curr": int(step_curr),
+                "step_next": int(pd.to_numeric(sub["step_next"], errors="coerce").mode().iloc[0]),
+                "n": int(len(sub)),
+                "delta_cosine_mean": float(pd.to_numeric(sub["delta_cosine"], errors="coerce").mean()),
+                "delta_cosine_median": float(pd.to_numeric(sub["delta_cosine"], errors="coerce").median()),
+                "wrong_direction_frac": float((pd.to_numeric(sub["delta_cosine"], errors="coerce") < 0.0).mean()),
+                "weak_direction_frac": float((pd.to_numeric(sub["delta_cosine"], errors="coerce") < 0.3).mean()),
+                "delta_norm_mse_mean": float(pd.to_numeric(sub["delta_norm_mse"], errors="coerce").mean()),
+                "delta_raw_l2_ratio_median": float(np.nanmedian(raw_ratio)),
+                "delta_raw_l2_ratio_filtered_mean": float(np.nanmean(raw_ratio[non_tiny_mask])) if np.any(non_tiny_mask) else float("nan"),
+                "latent_mse_mean": float(pd.to_numeric(sub["latent_mse"], errors="coerce").mean()),
+                "latent_closer_frac": float((pd.to_numeric(sub["latent_improvement"], errors="coerce") > 0.0).mean()),
+                "xy_mse_mean": float(pd.to_numeric(sub["xy_mse"], errors="coerce").mean()),
+                "xy_closer_frac_raw_data": float((pd.to_numeric(sub["xy_improvement"], errors="coerce") > 0.0).mean()),
+                "xy_closer_frac_ae_space": float((pd.to_numeric(sub["xy_ae_improvement"], errors="coerce") > 0.0).mean()),
+                "aoa_abs_error_mean": float(pd.to_numeric(sub["aoa_abs_error"], errors="coerce").mean()),
+                "true_delta_raw_l2_mean": float(np.nanmean(true_delta)),
+                "true_delta_raw_l2_median": float(np.nanmedian(true_delta)),
+            }
+        )
+
+    by_step_df = pd.DataFrame(rows_out)
+    by_step_df.to_csv(by_step_path, index=False)
+    return {
+        "available": True,
+        "definition": (
+            "Sliding-window local transition metrics over all held-out pairs: "
+            f"x_i -> x_(i+{STEP_COMPRESSION}), with pair_stride={TRAJECTORY_PAIR_STRIDE}."
+        ),
+        "pair_csv": f"csv/{pair_csv_path.name}",
+        "by_step_curr_csv": f"csv/{by_step_path.name}",
+        "n_pairs": int(len(df)),
+        "n_step_curr": int(by_step_df["step_curr"].nunique()) if not by_step_df.empty else 0,
+        "overall": {
+            "delta_cosine_mean": float(pd.to_numeric(df["delta_cosine"], errors="coerce").mean()),
+            "wrong_direction_frac": float((pd.to_numeric(df["delta_cosine"], errors="coerce") < 0.0).mean()),
+            "weak_direction_frac": float((pd.to_numeric(df["delta_cosine"], errors="coerce") < 0.3).mean()),
+            "delta_raw_l2_ratio_median": float(pd.to_numeric(df["delta_raw_l2_ratio"], errors="coerce").median()),
+            "latent_mse_mean": float(pd.to_numeric(df["latent_mse"], errors="coerce").mean()),
+            "xy_mse_mean": float(pd.to_numeric(df["xy_mse"], errors="coerce").mean()),
+            "xy_closer_frac_raw_data": float((pd.to_numeric(df["xy_improvement"], errors="coerce") > 0.0).mean()),
+        },
+    }
+
+
 def summarize_one_step_metrics(rows, total_requested_pairs: int) -> dict:
     df = pd.DataFrame(rows)
     if df.empty:
@@ -4803,6 +4877,7 @@ def main(prepared):
         device=device,
         pair_indices=all_test_pair_indices,
     )
+    overlapping_step_summary = summarize_overlapping_step_metrics(all_one_step_rows, csv_dir)
 
     #metrics summary and diagnostics
     one_step_summary = summarize_one_step_metrics(all_one_step_rows, total_requested_pairs=len(all_test_pair_indices))
@@ -5211,7 +5286,7 @@ def main(prepared):
     }
 
     # one_step by_step_curr — load the already-written CSV for in-JSON index table
-    _by_step_csv = csv_dir / "by_step_curr.csv"
+    _by_step_csv = csv_dir / "overlapping_step_curr_metrics.csv"
     if _by_step_csv.exists():
         _by_step_df = pd.read_csv(_by_step_csv)
         by_step_curr_records = _by_step_df.to_dict("records")
@@ -5303,18 +5378,19 @@ def main(prepared):
         # by_step_curr = curr→next breakdown by step index (local step quality)
         "one_step": {
             "definition": (
-                "Single-step global optimization quality: one DDM forward pass from each curr state, "
-                "compared to the trajectory FINAL target (not the immediate next step). "
-                "direct_jump summarises all 2481 test pairs. "
-                "by_step_curr breaks down local curr→next quality by step index."
+                "One-step diagnostics. overlapping_local_step evaluates every sliding-window "
+                f"x_i -> x_(i+{STEP_COMPRESSION}) pair with pair_stride={TRAJECTORY_PAIR_STRIDE}; "
+                "direct_jump evaluates the same current states against the trajectory final target."
             ),
             "direct_jump": one_step_final_summary,
+            "overlapping_local_step": overlapping_step_summary,
             "by_step_curr": by_step_curr_records,
-            "by_step_curr_csv": "csv/by_step_curr.csv",
+            "by_step_curr_csv": overlapping_step_summary.get("by_step_curr_csv", "csv/overlapping_step_curr_metrics.csv"),
             "iterative_inference": ddim_step_sweep,
             "direct_jump_chain_plot": str(Path(chain_plot_direct_jump_path).relative_to(output_dir)) if chain_plot_direct_jump_path else None,
             "iterative_inference_chain_plot": str(Path(chain_plot_inference_path).relative_to(output_dir)) if chain_plot_inference_path else None,
-            "csv": "csv/one_step_transition_metrics.csv",
+            "csv": overlapping_step_summary.get("pair_csv", "csv/overlapping_one_step_all_pair_metrics.csv"),
+            "selected_steps_csv": "csv/one_step_transition_metrics.csv",
         },
         # ── verbose sections kept for backward-compatibility ──────────────────
         "DDM_Model_B_Onestep": {
@@ -5350,6 +5426,9 @@ def main(prepared):
                 "kept_pairs": train_split["kept_pairs"],
                 "dropped_pairs": train_split["dropped_pairs"],
                 "max_slice": max_slice,
+                "step_compression": int(STEP_COMPRESSION),
+                "trajectory_pair_stride": int(TRAJECTORY_PAIR_STRIDE),
+                "trajectory_pair_mode": str(train_traj.get("pair_mode", TRAJECTORY_PAIR_MODE)),
                 "condition_mean": condition_mean.tolist(),
                 "condition_std": condition_std.tolist(),
                 "delta_scale_min": float(delta_scale.min()),
