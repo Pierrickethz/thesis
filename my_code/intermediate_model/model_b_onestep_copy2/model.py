@@ -201,9 +201,13 @@ ORACLE_ONLY_CONDITION_NAMES = {"cl_con_current", "area_con_current", "cd_val_cur
 CONDITION_INPUT_MODE = "current"
 APPEND_STEP_COMPRESSION = False
 APPEND_STEP_PARITY = _env_bool("MODEL_B_APPEND_STEP_PARITY", False)
+APPEND_GEOMETRY_WAVINESS = _env_bool("MODEL_B_APPEND_GEOM_WAVINESS", False)
+APPEND_FIRST_STEP = _env_bool("MODEL_B_APPEND_FIRST_STEP", False)
 USE_PROGRESS_CONDITION = False  # progress is selected through the preset, not appended a second time
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
+GEOM_FEATURE_NORM_MEAN = None
+GEOM_FEATURE_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
@@ -415,6 +419,10 @@ def update_condition_dim() -> None:
         base_dim += 1
     if APPEND_STEP_PARITY:
         base_dim += 1
+    if APPEND_GEOMETRY_WAVINESS:
+        base_dim += 2
+    if APPEND_FIRST_STEP:
+        base_dim += 1
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -422,6 +430,8 @@ def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
     step_tag = "stepcond" if APPEND_STEP_COMPRESSION else "nostepcond"
     parity_tag = "paritycond" if APPEND_STEP_PARITY else "noparity"
+    geom_tag = "geomwav" if APPEND_GEOMETRY_WAVINESS else "nogeomwav"
+    first_tag = "firststep" if APPEND_FIRST_STEP else "nofirststep"
     pair_tag = f"step{STEP_COMPRESSION}_stride{TRAJECTORY_PAIR_STRIDE}"
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
@@ -453,7 +463,7 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -652,12 +662,72 @@ def set_condition_norm_stats(mean, std) -> None:
     CONDITION_NORM_STD = np.maximum(np.asarray(std, dtype=np.float32), 1e-6).copy()
 
 
+def condition_feature_names() -> list[str]:
+    names = list(ACTIVE_CONDITION_NAMES)
+    if APPEND_STEP_COMPRESSION:
+        names.append("step_compression")
+    if APPEND_STEP_PARITY:
+        names.append("step_parity")
+    if APPEND_GEOMETRY_WAVINESS:
+        names.extend(["current_curvature_l2", "current_slope_tv"])
+    if APPEND_FIRST_STEP:
+        names.append("is_first_step")
+    return names
+
+
+def _ensure_airfoil_batch_xy(xy_batch: np.ndarray) -> np.ndarray:
+    arr = np.asarray(xy_batch, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr.reshape(1, *arr.shape)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected batched airfoil contours, got shape {arr.shape}.")
+    if arr.shape[1] == 2:
+        return np.transpose(arr, (0, 2, 1)).astype(np.float32)
+    if arr.shape[2] == 2:
+        return arr.astype(np.float32)
+    raise ValueError(f"Expected two coordinate axes in airfoil contours, got shape {arr.shape}.")
+
+
+def compute_airfoil_waviness_features(xy_batch: np.ndarray) -> np.ndarray:
+    """Deployable geometry features from the current airfoil only."""
+    pts = _ensure_airfoil_batch_xy(xy_batch)
+    if pts.shape[1] < 4:
+        return np.zeros((pts.shape[0], 2), dtype=np.float32)
+    d1 = np.diff(pts, axis=1)
+    d2 = np.diff(pts, n=2, axis=1)
+    slope_tv = np.mean(np.linalg.norm(d1[:, 1:, :] - d1[:, :-1, :], axis=2), axis=1)
+    curvature_l2 = np.sqrt(np.mean(np.sum(d2 * d2, axis=2), axis=1))
+    return np.stack([curvature_l2, slope_tv], axis=1).astype(np.float32)
+
+
+def compute_geometry_feature_normalization(x_curr_np: np.ndarray):
+    feats = compute_airfoil_waviness_features(x_curr_np).astype(np.float64)
+    mean = feats.mean(axis=0).astype(np.float32)
+    std = np.maximum(feats.std(axis=0).astype(np.float32), 1e-6)
+    return mean, std
+
+
+def set_geometry_feature_norm_stats(mean, std) -> None:
+    global GEOM_FEATURE_NORM_MEAN, GEOM_FEATURE_NORM_STD
+    GEOM_FEATURE_NORM_MEAN = np.asarray(mean, dtype=np.float32).reshape(1, -1).copy()
+    GEOM_FEATURE_NORM_STD = np.maximum(np.asarray(std, dtype=np.float32).reshape(1, -1), 1e-6).copy()
+
+
 def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
     denom = max(float(max_slice), 1.0)
     return np.clip(np.asarray(slice_np, dtype=np.float32).reshape(-1, 1) / denom, 0.0, 1.0).astype(np.float32)
 
 
-def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_curr_np, slice_next_np, max_slice: int, step_compressions_np=None) -> np.ndarray:
+def build_condition_inputs(
+    c_curr_np: np.ndarray,
+    c_next_np: np.ndarray,
+    slice_curr_np,
+    slice_next_np,
+    max_slice: int,
+    step_compressions_np=None,
+    current_airfoils_np=None,
+    geom_features_np=None,
+) -> np.ndarray:
     c_curr_norm = normalize_conditions(c_curr_np)
     parts = [c_curr_norm]
     if USE_PROGRESS_CONDITION:
@@ -682,6 +752,28 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         if parity.shape[0] != c_curr_norm.shape[0]:
             parity = np.zeros((c_curr_norm.shape[0], 1), dtype=np.float32)
         parts.append(parity)
+
+    if APPEND_GEOMETRY_WAVINESS:
+        n_rows = c_curr_norm.shape[0]
+        if geom_features_np is not None:
+            geom_feats = np.asarray(geom_features_np, dtype=np.float32).reshape(n_rows, -1)
+            geom_feats = geom_feats[:, :2] if geom_feats.shape[1] >= 2 else np.zeros((n_rows, 2), dtype=np.float32)
+        elif current_airfoils_np is not None:
+            geom_feats = compute_airfoil_waviness_features(current_airfoils_np)
+        else:
+            geom_feats = np.zeros((n_rows, 2), dtype=np.float32)
+        if geom_feats.shape[0] != n_rows:
+            geom_feats = np.zeros((n_rows, 2), dtype=np.float32)
+        if GEOM_FEATURE_NORM_MEAN is None or GEOM_FEATURE_NORM_STD is None:
+            raise RuntimeError("Geometry feature normalization stats are not set.")
+        geom_norm = (geom_feats - GEOM_FEATURE_NORM_MEAN) / GEOM_FEATURE_NORM_STD
+        parts.append(geom_norm.astype(np.float32))
+
+    if APPEND_FIRST_STEP:
+        is_first = (np.asarray(slice_curr_np, dtype=np.int64).reshape(-1, 1) == 0).astype(np.float32)
+        if is_first.shape[0] != c_curr_norm.shape[0]:
+            is_first = np.zeros((c_curr_norm.shape[0], 1), dtype=np.float32)
+        parts.append(is_first)
 
     return np.concatenate(parts, axis=1).astype(np.float32)
 
@@ -1237,7 +1329,15 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         split["z_next"],
         split["x_curr"],
         split["x_next"],
-        build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice, step_compressions_np=split.get("step_compressions")),
+        build_condition_inputs(
+            split["c_curr"],
+            split["c_next"],
+            split["slice_curr"],
+            split["slice_next"],
+            max_slice,
+            step_compressions_np=split.get("step_compressions"),
+            current_airfoils_np=split.get("x_curr"),
+        ),
         split["alpha_curr"],
         split["alpha_next"],
         z_prev=split.get("z_prev"),  # None → dataset falls back to z_curr (first-step behaviour)
@@ -1593,6 +1693,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"APPEND_STEP_PARITY={APPEND_STEP_PARITY}, "
+        f"APPEND_GEOMETRY_WAVINESS={APPEND_GEOMETRY_WAVINESS}, "
+        f"APPEND_FIRST_STEP={APPEND_FIRST_STEP}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
@@ -2137,6 +2239,11 @@ def rollout_cases(
                 [condition_paths[int(i)][step_idx + 1 : step_idx + 2] for i in active_idx],
                 axis=0,
             )
+            current_xy_active = (
+                decode_latents(bae_model, z_active.detach().cpu().numpy().astype(np.float32), device=device)
+                if APPEND_GEOMETRY_WAVINESS
+                else None
+            )
             c_batch = np.concatenate(
                 [
                     build_condition_inputs(
@@ -2145,6 +2252,9 @@ def rollout_cases(
                         slice_paths[int(i)][step_idx : step_idx + 1],
                         slice_paths[int(i)][step_idx + 1 : step_idx + 2],
                         max_slice=max_slice,
+                        current_airfoils_np=(
+                            current_xy_active[local_idx : local_idx + 1] if current_xy_active is not None else None
+                        ),
                     )
                     for local_idx, i in enumerate(active_idx)
                 ],
@@ -2332,6 +2442,11 @@ def analyze_rollout_drops(
             raw_next = np.concatenate(
                 [condition_paths[int(i)][step_idx + 1:step_idx + 2] for i in active_idx], axis=0
             )
+            current_xy_active = (
+                decode_latents(bae_model, z_active.detach().cpu().numpy().astype(np.float32), device=device)
+                if APPEND_GEOMETRY_WAVINESS
+                else None
+            )
             c_batch = np.concatenate(
                 [
                     build_condition_inputs(
@@ -2339,6 +2454,7 @@ def analyze_rollout_drops(
                         slice_paths[int(i)][step_idx:step_idx + 1],
                         slice_paths[int(i)][step_idx + 1:step_idx + 2],
                         max_slice=max_slice,
+                        current_airfoils_np=current_xy_active[li:li + 1] if current_xy_active is not None else None,
                     )
                     for li, i in enumerate(active_idx)
                 ],
@@ -2861,6 +2977,7 @@ def evaluate_pair_indices(
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs,
+        current_airfoils_np=curr_xy_np,
     )
 
     with torch.no_grad():
@@ -4044,6 +4161,7 @@ def run_condition_importance_test(
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs_ci,
+        current_airfoils_np=curr_xy_np,
     )
     perm = rng.permutation(take)
     c_shuf_np = c_true_np[perm]
@@ -4139,6 +4257,7 @@ def run_per_condition_importance_test(
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs,
+        current_airfoils_np=curr_xy_np,
     )
 
     z_curr = torch.from_numpy(z_curr_np).to(device).float()
@@ -4179,11 +4298,7 @@ def run_per_condition_importance_test(
 
     base_cos = _sample_and_cosine(c_true_np)
     base_mean = float(np.mean(base_cos))
-    condition_names = list(ACTIVE_CONDITION_NAMES)
-    if APPEND_STEP_COMPRESSION:
-        condition_names.append("step_compression")
-    if APPEND_STEP_PARITY:
-        condition_names.append("step_parity")
+    condition_names = condition_feature_names()
     rows = []
     for col_idx, name in enumerate(condition_names):
         if col_idx >= c_true_np.shape[1]:
@@ -4351,6 +4466,7 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
             split["slice_next"],
             max_slice=max_slice,
             step_compressions_np=split.get("step_compressions"),
+            current_airfoils_np=split.get("x_curr"),
         )
 
     def _raw_condition_input(split):
@@ -4370,6 +4486,13 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
             if parity.shape[0] != n_rows:
                 parity = np.zeros((n_rows, 1), dtype=np.float32)
             parts.append(parity)
+        if APPEND_GEOMETRY_WAVINESS:
+            parts.append(compute_airfoil_waviness_features(split["x_curr"]))
+        if APPEND_FIRST_STEP:
+            is_first = (np.asarray(split["slice_curr"], dtype=np.int64).reshape(-1, 1) == 0).astype(np.float32)
+            if is_first.shape[0] != n_rows:
+                is_first = np.zeros((n_rows, 1), dtype=np.float32)
+            parts.append(is_first)
         return np.concatenate(parts, axis=1).astype(np.float32)
 
     def _standardize(train_x, test_x):
@@ -4435,11 +4558,7 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     raw_delta_train = np.asarray(train_split["z_next"], dtype=np.float32) - np.asarray(train_split["z_curr"], dtype=np.float32)
     raw_delta_l2_train = np.linalg.norm(raw_delta_train.reshape(len(raw_delta_train), -1), axis=1)
-    condition_names = list(ACTIVE_CONDITION_NAMES)
-    if APPEND_STEP_COMPRESSION:
-        condition_names.append("step_compression")
-    if APPEND_STEP_PARITY:
-        condition_names.append("step_parity")
+    condition_names = condition_feature_names()
     condition_stats = []
     for idx, name in enumerate(condition_names):
         if idx >= c_model_train.shape[1]:
@@ -4745,6 +4864,8 @@ def main(prepared):
     #condition normalization
     condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
     set_condition_norm_stats(condition_mean, condition_std)
+    geom_feature_mean, geom_feature_std = compute_geometry_feature_normalization(train_split["x_curr"])
+    set_geometry_feature_norm_stats(geom_feature_mean, geom_feature_std)
 
     #delta normalization
     delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
@@ -4753,6 +4874,8 @@ def main(prepared):
     norm_stats = {
         "condition_mean": condition_mean,
         "condition_std": condition_std,
+        "geometry_feature_mean": geom_feature_mean,
+        "geometry_feature_std": geom_feature_std,
         "delta_mean": delta_mean,
         "delta_scale": delta_scale,
         "alpha_mean": alpha_mean,
@@ -5452,8 +5575,13 @@ def main(prepared):
                 "trajectory_pair_stride": int(TRAJECTORY_PAIR_STRIDE),
                 "trajectory_pair_mode": str(train_traj.get("pair_mode", TRAJECTORY_PAIR_MODE)),
                 "append_step_parity": bool(APPEND_STEP_PARITY),
+                "append_geometry_waviness": bool(APPEND_GEOMETRY_WAVINESS),
+                "append_first_step": bool(APPEND_FIRST_STEP),
                 "condition_mean": condition_mean.tolist(),
                 "condition_std": condition_std.tolist(),
+                "geometry_feature_names": ["current_curvature_l2", "current_slope_tv"],
+                "geometry_feature_mean": geom_feature_mean.tolist(),
+                "geometry_feature_std": geom_feature_std.tolist(),
                 "delta_scale_min": float(delta_scale.min()),
                 "delta_scale_max": float(delta_scale.max()),
                 "delta_scale_mean": float(delta_scale.mean()),

@@ -9073,3 +9073,357 @@ The `model_b_step_sweep/` folder has `STEP_COMPRESSION`, `MULTI_STEP_COMPRESSION
 `APPEND_STEP_COMPRESSION`, and `DDM_TRAIN_EPOCHS` all driven by environment
 variables, and a `sweep.sh` that runs 10 uniform-step models plus one
 multi-step model (all steps mixed with step size as condition).
+
+### 21.63 Model B Onestep Copy2: Overlapping step=5 windows and odd/even structure
+
+**Motivation**: The supervisor's next suggestion was to stop improving only
+the rollout sampler and instead improve the individual one-step latent
+transitions
+
+\[
+\Delta z_i = z_{i+5} - z_i
+\]
+
+because rollout quality depends directly on the quality of these local
+updates. The earlier approach often improved step MSE slightly but behaved
+like guessing in rollout, because the model did not reliably learn the
+direction and magnitude of each `delta_z`.
+
+In `model_b_onestep_copy2`, the pair construction was therefore made explicit:
+
+| setting | value |
+| --- | --- |
+| step compression | 5 |
+| pair stride | 1 |
+| pair mode | sliding-window `x_i -> x_(i+5)` |
+
+This means the model is trained and tested not only on non-overlapping pairs
+such as `x0 -> x5`, `x5 -> x10`, but also on overlapping local transitions:
+
+`x0 -> x5`, `x1 -> x6`, `x2 -> x7`, `x3 -> x8`, ...
+
+The resulting dataset sizes are:
+
+| split | pairs | cases |
+| --- | ---: | ---: |
+| train | 14 346 | 748 |
+| val | 793 | 47 |
+| test | 2 286 | 140 |
+
+This is the new clean baseline for `step=5, stride=1`. Old outputs with
+2 481 test pairs should not be compared directly, because they came from an
+older step definition.
+
+#### Effect on step error and rollout
+
+The new sliding-window baseline substantially improves local `delta_z`
+learning compared with the earlier weak-step baseline.
+
+Key results from the epoch-300 run:
+
+| diagnostic | value |
+| --- | ---: |
+| fixed-t audit `t=999` cosine | 0.496 |
+| fixed-t audit `t=999` magnitude ratio | 0.98 |
+| fixed-t audit `t=999` latent closer fraction | 0.581 |
+| Phase-A macro cosine | 0.444 |
+| Phase-A macro absolute log magnitude error | 0.131 |
+| DDIM-5 rollout xy_rmse | 0.0079 |
+| DDIM-5 rollout latent_mse | 8.94e-03 |
+| terminal one-shot rollout xy_rmse | 0.0117 |
+| terminal one-shot rollout latent_mse | 4.78e-02 |
+
+This means the model can now recover a usable local direction even from the
+near-terminal random diffusion prior. DDIM-5 also clearly improves over the
+terminal one-shot sampler, which suggests that the diffusion refinement is
+useful once the local `delta_z` target is better posed.
+
+#### Important pattern: odd/even start slices
+
+The detailed step table showed a strong odd/even pattern:
+
+- odd start slices (`x1->x6`, `x3->x8`, ...) are much easier
+- even start slices (`x0->x5`, `x2->x7`, ...) are much weaker
+- `x0->x5` remains a special weak case because there is no real previous
+  momentum (`z_prev == z_curr`)
+
+Examples:
+
+| transition | delta cosine | wrong direction | weak direction | median magnitude ratio | latent closer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `x0 -> x5` | 0.331 | 14.8 % | 43.0 % | 0.619 | 49.2 % |
+| `x1 -> x6` | 0.804 | 1.6 % | 3.2 % | 1.080 | 90.3 % |
+| `x2 -> x7` | 0.419 | 11.3 % | 30.6 % | 0.755 | 56.5 % |
+| `x3 -> x8` | 0.686 | 6.6 % | 12.3 % | 1.073 | 77.0 % |
+| `x4 -> x9` | 0.451 | 13.3 % | 31.7 % | 0.816 | 55.0 % |
+| `x5 -> x10` | 0.681 | 9.8 % | 18.0 % | 1.010 | 75.4 % |
+| `x6 -> x11` | 0.380 | 17.4 % | 44.0 % | 0.859 | 43.1 % |
+| `x7 -> x12` | 0.673 | 4.1 % | 12.4 % | 0.991 | 78.5 % |
+
+This suggests the model is not simply undertrained. Instead, the training
+data itself alternates between two different transition types.
+
+#### Overlapping Step Analysis
+
+The follow-up analysis tested the hypothesis that the odd/even pattern comes
+from alternating smooth and wavy airfoil states: one step moves toward a
+wavier intermediate geometry, the next step moves back toward a smoother
+geometry.
+
+##### Prediction Quality By Parity
+
+| parity | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 1186 | 0.385 | 0.1492 | 0.4165 | 0.7967 | 0.4882 | 0.4519 |
+| odd | 1100 | 0.5673 | 0.09636 | 0.2445 | 0.9928 | 0.6773 | 0.5809 |
+
+Odd-start transitions are substantially easier: higher direction cosine,
+fewer weak directions, nearly correct magnitude, and much higher latent
+closer fraction.
+
+##### Prediction Quality By Phase And Parity
+
+| phase | parity | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0-25% | even | 433 | 0.4062 | 0.1224 | 0.3649 | 0.7168 | 0.5266 | 0.545 |
+| 0-25% | odd | 368 | 0.7046 | 0.0625 | 0.1168 | 1.066 | 0.7908 | 0.7473 |
+| 25-50% | even | 348 | 0.3951 | 0.1609 | 0.3937 | 0.865 | 0.4741 | 0.4425 |
+| 25-50% | odd | 350 | 0.5852 | 0.07714 | 0.2143 | 0.9957 | 0.6857 | 0.62 |
+| 50-75% | even | 300 | 0.3653 | 0.16 | 0.4733 | 0.8222 | 0.4567 | 0.3967 |
+| 50-75% | odd | 288 | 0.4342 | 0.1354 | 0.375 | 0.8611 | 0.5833 | 0.3924 |
+| 75-100% | even | 105 | 0.3207 | 0.1905 | 0.5429 | 0.8248 | 0.4667 | 0.2571 |
+| 75-100% | odd | 94 | 0.3715 | 0.1809 | 0.4574 | 0.8567 | 0.4894 | 0.3617 |
+
+The odd/even gap is strongest in the first half of the trajectory. Later,
+sample counts become small and all transitions become harder.
+
+##### First Step
+
+| first_step | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| other | 2158 | 0.4812 | 0.1223 | 0.3281 | 0.9278 | 0.5843 | 0.5079 |
+| `x0 -> x5` | 128 | 0.3308 | 0.1484 | 0.4297 | 0.6188 | 0.4922 | 0.6172 |
+
+The first step is directionally weak and strongly underpredicts magnitude.
+It is likely a separate problem from the general odd/even effect because the
+model has no real momentum signal at the beginning of a trajectory.
+
+##### True Geometry Waviness By Parity
+
+| parity | n | true_delta_raw_l2_mean | curr_curvature_l2_mean | next_curvature_l2_mean | waviness_change_curvature_l2_mean | curr_slope_tv_mean | next_slope_tv_mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 1186 | 2.47 | 0.0002578 | 0.0002755 | 1.769e-05 | 0.02709 | 0.03105 |
+| odd | 1100 | 2.715 | 0.000288 | 0.0002617 | -2.636e-05 | 0.03377 | 0.02802 |
+
+This supports the smooth/wavy interpretation:
+
+- even-start transitions increase curvature/waviness on average
+- odd-start transitions decrease curvature/waviness on average
+
+So the model is effectively asked to learn two alternating transition modes:
+`smooth -> wavy` and `wavy -> smooth`.
+
+##### True Consecutive Delta Direction
+
+| parity | n | true_delta_cosine_mean | true_delta_cosine_median | reversal_frac | weak_consistency_frac |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| even_to_odd | 890 | 0.05479 | 0.07761 | 0.4573 | 0.6337 |
+| odd_to_even | 830 | 0.1052 | 0.136 | 0.4361 | 0.6012 |
+
+Consecutive true latent updates are almost orthogonal on average and reverse
+direction in roughly 44-46 % of cases. This explains why a pure smooth
+trajectory assumption fails: the recorded optimizer path alternates heavily
+in latent space.
+
+#### Interpretation
+
+The new results change the diagnosis:
+
+1. The `step=5, stride=1` sliding-window dataset improves local step learning
+   and rollout compared with the earlier weak baseline.
+2. The main remaining step-error source is structured, not random.
+3. The strongest structure is odd/even alternation caused by smooth/wavy
+   intermediate states.
+4. Odd transitions are much easier than even transitions.
+5. `x0 -> x5` is separately weak because the model has no previous-step
+   momentum at the first state.
+
+#### Next controlled experiment
+
+The next experiment should not change losses broadly. The first controlled
+test is to expose the alternating transition type explicitly:
+
+```bash
+MODEL_B_APPEND_STEP_PARITY=1 python3 \
+  /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This appends one deployable condition:
+
+| condition | meaning |
+| --- | --- |
+| `step_parity = 0` | even `step_curr` |
+| `step_parity = 1` | odd `step_curr` |
+
+The checkpoint tag includes `paritycond`, so the run cannot be confused with
+the baseline.
+
+The expected effect is mainly on even transitions:
+
+- higher even `delta_cosine_mean`
+- lower even `weak_direction_frac`
+- better even `latent_closer_frac`
+- improved or at least unchanged DDIM-5 rollout
+
+If this helps, the next thesis-level conclusion is that Model B needs an
+explicit transition-type signal because the optimisation trajectory is not a
+single smooth path but alternates between smooth and wavy intermediate states.
+If parity does not help, then the next candidate is a separate first-step
+head or a learned step-type embedding rather than a binary parity scalar.
+
+#### Result: explicit parity condition
+
+The parity-conditioned run was trained with:
+
+```bash
+MODEL_B_APPEND_STEP_PARITY=1 python3 \
+  /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+The condition vector increased from `c_dim=6` to `c_dim=7`, and the checkpoint
+tag correctly included `paritycond`. The input therefore contained the intended
+binary start-slice parity signal.
+
+However, the result does not support parity as a useful standalone condition.
+
+| metric | baseline stride=1 | parity-conditioned | interpretation |
+| --- | ---: | ---: | --- |
+| fixed-t `t=999` cosine | 0.496 | 0.486 | slightly worse |
+| fixed-t `t=999` closer_z | 0.581 | 0.556 | worse |
+| Phase-A macro cosine | 0.444 | 0.436 | slightly worse |
+| Phase-A macro `|log(mag)|` | 0.131 | 0.109 | magnitude slightly better |
+| terminal one-shot xy_rmse | 0.0117 | 0.0138 | worse |
+| terminal one-shot latent_mse | 4.78e-02 | 7.18e-02 | worse |
+| DDIM-5 xy_rmse | 0.0079 | 0.0063 | better |
+| DDIM-5 latent_mse | 8.94e-03 | 8.58e-03 | slightly better |
+| DDIM-5 AoA_MAE | 0.4905 | 0.6708 | worse |
+
+The apparently better DDIM-5 `xy_rmse` should therefore be treated carefully:
+the same run worsens terminal one-shot behaviour, local direction quality, and
+AoA accumulation. This looks more like sampler/training variance or a magnitude
+side effect than a clean improvement in the learned local `delta_z` field.
+
+The condition-importance audit confirms this. In the parity-conditioned run,
+shuffling `step_parity` did not hurt performance:
+
+| condition | drop |
+| --- | ---: |
+| `mach` | +0.006 |
+| `area_min` | +0.004 |
+| `cl_target` | +0.002 |
+| `progress` | -0.002 |
+| `reynolds` | -0.004 |
+| `step_parity` | -0.016 |
+| `area_margin` | -0.018 |
+
+For the deployable terminal sampler, `step_parity` had only a very small
+positive drop (`+0.003`). The model therefore mostly ignores the parity signal.
+
+##### Parity run: overlapping step analysis
+
+The detailed overlap analysis after parity conditioning still shows the same
+odd/even split:
+
+| parity | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 1186 | 0.366 | 0.1551 | 0.4444 | 0.822 | 0.4435 | 0.4191 |
+| odd | 1100 | 0.5698 | 0.1082 | 0.25 | 0.9342 | 0.6827 | 0.5764 |
+
+Compared with the baseline overlap analysis:
+
+| parity | baseline cosine | parity cosine | baseline latent closer | parity latent closer |
+| --- | ---: | ---: | ---: | ---: |
+| even | 0.385 | 0.366 | 0.4882 | 0.4435 |
+| odd | 0.5673 | 0.5698 | 0.6773 | 0.6827 |
+
+Parity conditioning slightly helps the already easy odd transitions, but makes
+the hard even transitions worse. That is exactly the opposite of the desired
+effect.
+
+The first step is also still weak:
+
+| first_step | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| other | 2158 | 0.4735 | 0.1339 | 0.3448 | 0.9007 | 0.5663 | 0.4898 |
+| `x0 -> x5` | 128 | 0.3055 | 0.1094 | 0.4531 | 0.6506 | 0.4297 | 0.5781 |
+
+This is worse than the baseline `x0 -> x5` cosine (`0.3308`) and latent closer
+(`0.4922`). The binary parity condition therefore does not solve either of the
+two identified local-step problems:
+
+1. hard even transitions (`smooth -> wavy`)
+2. the first transition without real momentum (`x0 -> x5`)
+
+##### Conclusion from parity test
+
+The odd/even structure is real, but a scalar parity condition is too weak or
+too indirect. It tells the model whether the transition starts at an even or
+odd slice, but not the actual geometry state it needs to act on. The useful
+signal is probably not "even vs odd" itself, but transition type:
+
+- current geometry waviness
+- expected waviness change
+- first-step/no-momentum status
+- possibly a learned step-type embedding rather than a hand-coded parity bit
+
+The next experiment should therefore not continue with plain parity. A better
+controlled next step is to add a deployable geometry-transition feature, for
+example current waviness/roughness and optionally `is_first_step`, then check
+whether the hard even rows improve without harming odd rows.
+
+#### Next implementation: deployable waviness + first-step condition
+
+The next implemented variant adds geometry features that are computable from
+the current airfoil itself:
+
+| feature | source | purpose |
+| --- | --- | --- |
+| `current_curvature_l2` | current airfoil geometry | detect smooth vs wavy state |
+| `current_slope_tv` | current airfoil geometry | detect roughness / oscillation |
+| `is_first_step` | `slice_curr == 0` | mark the no-momentum transition `x0 -> x5` |
+
+This differs from parity conditioning. Parity only says whether the start
+index is even or odd. The new features describe the actual current geometry,
+so they are deployable during rollout: after each generated step, decode the
+current latent airfoil and recompute the waviness features for the next model
+call.
+
+The controlled run is:
+
+```bash
+MODEL_B_APPEND_GEOM_WAVINESS=1 MODEL_B_APPEND_FIRST_STEP=1 python3 \
+  /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+Expected `c_dim` with the current preset is `9`:
+
+| block | dimensions |
+| --- | ---: |
+| base deployable conditions | 6 |
+| `current_curvature_l2`, `current_slope_tv` | 2 |
+| `is_first_step` | 1 |
+
+Success criteria:
+
+| diagnostic | desired change |
+| --- | --- |
+| even `delta_cosine_mean` | increase from baseline `0.385` |
+| even `latent_closer_frac` | increase from baseline `0.4882` |
+| `x0 -> x5` cosine | increase from baseline `0.3308` |
+| odd transitions | stay near baseline, not collapse |
+| DDIM-5 rollout | equal or better `xy_rmse`, no large AoA degradation |
+| condition importance | positive drops for waviness and/or `is_first_step` |
+
+If this helps, the thesis conclusion is stronger than the parity result:
+Model B benefits from explicit deployable geometry-state information, not from
+an arbitrary slice-index proxy.
