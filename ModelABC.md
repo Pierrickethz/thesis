@@ -9714,3 +9714,162 @@ python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_
 
 If this helps, expected signs are improved even and `x0 -> x5` cosine without
 the rollout drift increase seen under hard-step sampling.
+
+#### Result: hard-direction weighting
+
+The hard-direction run used:
+
+```bash
+MODEL_B_HARD_DIRECTION_WEIGHTING=1 \
+MODEL_B_HARD_DIRECTION_EVEN_WEIGHT=2.0 \
+MODEL_B_HARD_DIRECTION_FIRST_WEIGHT=2.0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This is still one model only. It did not append parity, waviness, or first-step
+conditions (`c_dim=6`). The training sampler stayed unchanged; only the
+cosine-direction term was weighted for even and first-step rows.
+
+##### Main metrics
+
+| metric | baseline stride=1 | hard-step sampling | hard-direction weighting | interpretation |
+| --- | ---: | ---: | ---: | --- |
+| fixed-t `t=999` cosine | 0.496 | 0.482 | 0.491 | near baseline |
+| fixed-t `t=999` closer_z | 0.581 | 0.582 | 0.561 | slightly worse |
+| fixed-t `t=999` condition uplift | +0.051 | +0.046 | +0.051 | restored vs hard-step |
+| Phase-A macro cosine | 0.444 | 0.424 | 0.433 | better than hard-step, below baseline |
+| Phase-A macro `|log(mag)|` | 0.131 | 0.153 | 0.110 | best magnitude calibration |
+| DDIM-5 xy_rmse | 0.0079 | 0.0092 | 0.0076 | slightly better than baseline |
+| DDIM-5 latent_mse | 8.94e-03 | 1.28e-02 | 1.14e-02 | worse than baseline |
+| DDIM-5 AoA_MAE | 0.4905 | 0.6385 | 0.5818 | better than hard-step, worse than baseline |
+
+Rollout drift reached about `2.00` at the final dropout-analysis row. This is
+lower than hard-step sampling (`2.18`) but still higher than the clean baseline
+(`~1.81`).
+
+##### Overlap analysis
+
+| parity | baseline cosine | hard-step cosine | hard-direction cosine | baseline weak frac | hard-direction weak frac | baseline xy closer | hard-direction xy closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 0.385 | 0.3774 | 0.3796 | 0.4165 | 0.4258 | 0.4519 | 0.4486 |
+| odd | 0.5673 | 0.5454 | 0.5570 | 0.2445 | 0.2491 | 0.5809 | 0.5582 |
+
+Hard-direction weighting is less harmful than hard-step sampling, but it still
+does not lift the even-row direction above the clean baseline. The even/odd
+gap remains visible.
+
+##### First-step result
+
+| first_step | baseline cosine | hard-step cosine | hard-direction cosine | baseline weak frac | hard-direction weak frac | baseline mag ratio | hard-direction mag ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `x0 -> x5` | 0.3308 | 0.3134 | 0.3405 | 0.4297 | 0.3984 | 0.6188 | 0.6293 |
+
+This is the clearest positive signal: `x0 -> x5` improves slightly in cosine,
+weak-direction fraction, and magnitude ratio without a separate first-step
+model. The improvement is small, but it matches the targeted intervention.
+
+##### Conclusion from hard-direction weighting
+
+Hard-direction weighting is preferable to hard-step sampling because it keeps
+the original data distribution and avoids the largest rollout degradation.
+However, it is still not enough to solve the even/odd latent direction problem.
+The local optimizer path itself remains alternating: consecutive true deltas
+are often nearly orthogonal or reversing, so a single smooth transition model
+is being asked to learn two interleaved direction regimes.
+
+For the thesis, the useful conclusion is:
+
+| claim | evidence |
+| --- | --- |
+| Separate models are not needed for the first step | hard-direction improved `x0 -> x5` inside one model |
+| Reweighting the whole sampler is too blunt | hard-step hurt direction and rollout |
+| Direction-only weighting is safer but insufficient | first step improves, even parity does not |
+| The dominant issue is the recorded path geometry | even/odd gap and true consecutive reversals persist |
+
+The next experiment should not increase first-step weighting further unless the
+goal is only `x0 -> x5`. For global rollout, the more promising direction is to
+change the training target or path representation rather than keep weighting
+the same alternating local deltas.
+
+#### Agent scan: next levers after hard-direction
+
+An independent codebase agent inspected `model_b_onestep_copy2` after the
+hard-direction result. The useful outcome is that the next tests should move
+away from parity/first-step weighting and toward the representation of motion
+and rollout robustness.
+
+##### Implemented lever: previous-step delta input
+
+The U-Net already accepted `z_prev`, but the default input was the absolute
+previous latent state. This is useful as a shape anchor, but it is not the
+actual local momentum. A new switch keeps the default unchanged and allows the
+network to receive the previous latent displacement instead:
+
+```bash
+MODEL_B_Z_PREV_COND_MODE=absolute  # default, legacy behavior
+MODEL_B_Z_PREV_COND_MODE=delta     # use z_curr - z_prev as momentum input
+```
+
+This is still one model. It changes the feature representation passed to the
+same U-Net, not the model split.
+
+Recommended next run:
+
+```bash
+MODEL_B_Z_PREV_COND_MODE=delta \
+MODEL_B_LOAD_DDM=0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+Expected signal:
+
+| metric | desired change |
+| --- | --- |
+| overlap `step_curr >= 5` cosine | improves versus clean baseline |
+| even `delta_cosine_mean` | above `0.385` |
+| even `weak_direction_frac` | below `0.4165` |
+| DDIM-5 latent_mse | no worse than baseline `8.94e-03` |
+| rollout z-drift | below hard-direction `~2.00`, ideally near baseline `~1.81` |
+
+Risk: the absolute `z_prev` may have acted as an extra shape anchor. If so,
+the delta-mode run can improve direction while hurting XY or thickness.
+
+##### Next lever if delta-mode helps only one-step: small state noise
+
+A small `z_curr` perturbation can test whether rollout error comes from a
+train/test mismatch: training sees clean trajectory states, rollout sees
+generated states. This should be much less blunt than hard-step sampling.
+
+```bash
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.05 \
+MODEL_B_LOAD_DDM=0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+If `0.05` helps rollout without destroying fixed-t direction, test `0.10`.
+Do not start higher; earlier results show that broad distribution changes can
+damage direction.
+
+##### Code-level candidate: z_prev-consistent rollout consistency
+
+Rollout consistency exists in the code, but the self-consistency U-Net calls
+should be checked against the active `z_prev` semantics before using the loss.
+If enabled, start very small:
+
+```bash
+MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT=0.02 \
+MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS=100 \
+MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES=10,25,50 \
+MODEL_B_LOAD_DDM=0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This is lower priority than `Z_PREV_COND_MODE=delta` because consistency can
+stabilize the model's own wrong direction if applied too early or too strongly.
+
+##### Candidate to avoid for now
+
+Do not increase hard-direction weights further as the next move. The `x0->x5`
+case improved slightly, but even parity and rollout did not. More weight would
+probably overfit the same alternating local path rather than change the
+representation that causes the gap.

@@ -335,8 +335,15 @@ if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"])
     raise ValueError(
         f"MODEL_B_BOOTSTRAP_DDIM_START_T must be in [1, T-1], got {BOOTSTRAP_DDIM_START_T}."
     )
-# MOMENTUM: z_prev - z_curr encodes the last step direction.
+# MOMENTUM: z_prev tracks the previous latent state. The U-Net can consume it
+# either as the legacy absolute state or as the actual previous-step delta.
 USE_Z_PREV_COND = _env_bool("MODEL_B_USE_Z_PREV_COND", True)
+Z_PREV_COND_MODE = os.environ.get("MODEL_B_Z_PREV_COND_MODE", "absolute").strip().lower()
+if Z_PREV_COND_MODE not in {"absolute", "delta"}:
+    raise ValueError(
+        "MODEL_B_Z_PREV_COND_MODE must be one of absolute, delta; "
+        f"got '{Z_PREV_COND_MODE}'."
+    )
 
 # UNET
 UNET_CFG = {
@@ -370,6 +377,7 @@ UNET_CFG.update(
         "middle_channel": 64,
         "up_channels": [64, 32],
         "z_prev_channels": (4 - 1) if USE_Z_PREV_COND else 0,
+        "z_prev_mode": Z_PREV_COND_MODE,
     }
 )
 
@@ -485,7 +493,12 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    zprev_tag = (
+        f"_zprev{Z_PREV_COND_MODE}"
+        if USE_Z_PREV_COND and Z_PREV_COND_MODE != "absolute"
+        else ("_nozprev" if not USE_Z_PREV_COND else "")
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}{zprev_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1771,6 +1784,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"APPEND_GEOMETRY_WAVINESS={APPEND_GEOMETRY_WAVINESS}, "
         f"APPEND_FIRST_STEP={APPEND_FIRST_STEP}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
+        f"USE_Z_PREV_COND={USE_Z_PREV_COND}, "
+        f"Z_PREV_COND_MODE={Z_PREV_COND_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
         f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
@@ -5666,6 +5681,8 @@ def main(prepared):
                 "append_step_parity": bool(APPEND_STEP_PARITY),
                 "append_geometry_waviness": bool(APPEND_GEOMETRY_WAVINESS),
                 "append_first_step": bool(APPEND_FIRST_STEP),
+                "use_z_prev_cond": bool(USE_Z_PREV_COND),
+                "z_prev_cond_mode": str(Z_PREV_COND_MODE),
                 "hard_step_sampling": bool(HARD_STEP_SAMPLING),
                 "hard_step_even_weight": float(HARD_STEP_EVEN_WEIGHT),
                 "hard_step_first_weight": float(HARD_STEP_FIRST_WEIGHT),

@@ -233,10 +233,13 @@ class UNET(nn.Module):
         embed_c=True,
         conditioning_mode="add",
         z_prev_channels=0,
+        z_prev_mode="absolute",
     ):
         super().__init__()
         if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
             raise ValueError(f"Unsupported conditioning_mode '{conditioning_mode}'")
+        if z_prev_mode not in {"absolute", "delta"}:
+            raise ValueError(f"Unsupported z_prev_mode '{z_prev_mode}'")
 
         cond_act = convert_str_to_activ(c_net_activation)
         cond_last_act = nn.Identity() if c_net_last_activation is None else convert_str_to_activ(c_net_last_activation)
@@ -250,6 +253,7 @@ class UNET(nn.Module):
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
         self.z_prev_channels = int(z_prev_channels)
+        self.z_prev_mode = z_prev_mode
 
         self.cond_net = nn.ModuleList()
         self.cond_net.append(nn.Sequential(nn.Linear(c_dim, c_net_hidden_layers[0]), cond_act))
@@ -352,6 +356,8 @@ class UNET(nn.Module):
         if self.z_prev_channels > 0:
             # z_prev=None → fall back to z_curr (no-momentum / first-step behaviour)
             zp = x0_padded if z_prev is None else self._pad_airfoil_like(z_prev)
+            if self.z_prev_mode == "delta":
+                zp = x0_padded - zp
             zp_out = self.z_prev_proj(zp)
             x = torch.cat((x, x0_out, zp_out), dim=1)
         else:
