@@ -9595,3 +9595,122 @@ Success criteria:
 If this helps, the thesis interpretation is that the model capacity was not
 the main issue; the rare/hard transition modes were underrepresented relative
 to the easier odd transitions.
+
+#### Result: hard-step sampling
+
+The hard-step sampling run used one model only:
+
+```bash
+MODEL_B_HARD_STEP_SAMPLING=1 \
+MODEL_B_HARD_STEP_EVEN_WEIGHT=2.0 \
+MODEL_B_HARD_STEP_FIRST_WEIGHT=3.0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This run did not append parity or waviness conditions (`c_dim=6`). It only
+changed the training sampler.
+
+##### Main metrics
+
+| metric | baseline stride=1 | hard-step sampling | interpretation |
+| --- | ---: | ---: | --- |
+| fixed-t `t=999` cosine | 0.496 | 0.482 | worse |
+| fixed-t `t=999` closer_z | 0.581 | 0.582 | similar |
+| fixed-t `t=999` condition uplift | +0.051 | +0.046 | weaker condition use |
+| Phase-A macro cosine | 0.444 | 0.424 | worse |
+| Phase-A macro `|log(mag)|` | 0.131 | 0.153 | worse |
+| DDIM-5 xy_rmse | 0.0079 | 0.0092 | worse |
+| DDIM-5 latent_mse | 8.94e-03 | 1.28e-02 | worse |
+| DDIM-5 AoA_MAE | 0.4905 | 0.6385 | worse |
+
+The rollout drift also increased. In the dropout analysis, final `z-Drift`
+rose to about `2.18`, compared with about `1.81` in the baseline and `1.95`
+in the parity run.
+
+##### Overlap analysis
+
+| parity | baseline cosine | hard-step cosine | baseline latent closer | hard-step latent closer | baseline xy closer | hard-step xy closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 0.385 | 0.3774 | 0.4882 | 0.5118 | 0.4519 | 0.4098 |
+| odd | 0.5673 | 0.5454 | 0.6773 | 0.6636 | 0.5809 | 0.5318 |
+
+Hard sampling slightly improves even latent closer, but it does not improve
+the even direction. It also hurts odd transitions and worsens XY closer.
+
+##### First-step result
+
+| first_step | baseline cosine | hard-step cosine | baseline wrong frac | hard-step wrong frac | baseline mag ratio | hard-step mag ratio | baseline latent closer | hard-step latent closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `x0 -> x5` | 0.3308 | 0.3134 | 0.1484 | 0.2031 | 0.6188 | 0.7124 | 0.4922 | 0.5078 |
+
+The first-step magnitude and latent closer improve slightly, but direction
+gets worse and wrong-direction cases increase. This is not a win for the
+supervisor's target of improving local `Delta_z` direction.
+
+##### Conclusion from hard-step sampling
+
+Hard-step sampling is too blunt. It changes the full training distribution,
+including MSE, magnitude, AoA, and direction pressure. The model reacts by
+improving some closer/magnitude quantities but loses direction quality and
+rollout stability.
+
+The next one-model experiment should therefore **not** resample the data. It
+should keep the same batches but weight only the local direction objective for
+hard cases. This is more targeted:
+
+| idea | why |
+| --- | --- |
+| weighted direction loss for even rows | directly targets the weak even cosine |
+| weighted direction loss for `x0 -> x5` | targets first-step direction without changing all losses |
+| keep MSE/magnitude losses unweighted | avoid distorting magnitude and rollout drift |
+
+Recommended next run after implementation:
+
+```bash
+MODEL_B_HARD_DIRECTION_WEIGHTING=1 \
+MODEL_B_HARD_DIRECTION_EVEN_WEIGHT=2.0 \
+MODEL_B_HARD_DIRECTION_FIRST_WEIGHT=2.0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This still uses one model and the original training distribution. It only
+changes how strongly the cosine-direction term contributes per sample.
+
+#### Implemented: hard-direction weighting
+
+To avoid a separate model, the next experiment keeps the same single UNet and
+the same training distribution. The implementation adds only a per-sample
+weight on the cosine-direction term:
+
+| part | behavior |
+| --- | --- |
+| training sampler | unchanged unless `MODEL_B_HARD_STEP_SAMPLING=1` is also set |
+| `loss_noise` / delta MSE | unchanged |
+| `loss_log_mag` | unchanged |
+| AoA loss | unchanged |
+| `loss_direction` | multiplied for hard local transitions |
+
+The new switches are:
+
+```bash
+MODEL_B_HARD_DIRECTION_WEIGHTING=1
+MODEL_B_HARD_DIRECTION_EVEN_WEIGHT=2.0
+MODEL_B_HARD_DIRECTION_FIRST_WEIGHT=2.0
+```
+
+The checkpoint tag includes `harddir_even..._first...`, while `c_dim` stays at
+the normal deployable value unless other condition flags are enabled. This is
+therefore not a separate first-step model and not a parity-specific model; it
+is a targeted loss weighting inside the same DDM.
+
+Recommended run:
+
+```bash
+MODEL_B_HARD_DIRECTION_WEIGHTING=1 \
+MODEL_B_HARD_DIRECTION_EVEN_WEIGHT=2.0 \
+MODEL_B_HARD_DIRECTION_FIRST_WEIGHT=2.0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+If this helps, expected signs are improved even and `x0 -> x5` cosine without
+the rollout drift increase seen under hard-step sampling.

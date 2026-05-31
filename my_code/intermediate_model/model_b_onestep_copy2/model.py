@@ -292,6 +292,9 @@ ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0
 HARD_STEP_SAMPLING = _env_bool("MODEL_B_HARD_STEP_SAMPLING", False)
 HARD_STEP_EVEN_WEIGHT = _env_float("MODEL_B_HARD_STEP_EVEN_WEIGHT", 1.0)
 HARD_STEP_FIRST_WEIGHT = _env_float("MODEL_B_HARD_STEP_FIRST_WEIGHT", 1.0)
+HARD_DIRECTION_WEIGHTING = _env_bool("MODEL_B_HARD_DIRECTION_WEIGHTING", False)
+HARD_DIRECTION_EVEN_WEIGHT = _env_float("MODEL_B_HARD_DIRECTION_EVEN_WEIGHT", 1.0)
+HARD_DIRECTION_FIRST_WEIGHT = _env_float("MODEL_B_HARD_DIRECTION_FIRST_WEIGHT", 1.0)
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
@@ -403,6 +406,10 @@ if ISW_ENABLED and any(w <= 0.0 for w in ISW_PHASE_WEIGHTS):
     raise ValueError("MODEL_B_ISW_PHASE_WEIGHTS entries must be positive.")
 if HARD_STEP_EVEN_WEIGHT <= 0.0 or HARD_STEP_FIRST_WEIGHT <= 0.0:
     raise ValueError("MODEL_B_HARD_STEP_EVEN_WEIGHT and MODEL_B_HARD_STEP_FIRST_WEIGHT must be positive.")
+if HARD_DIRECTION_EVEN_WEIGHT <= 0.0 or HARD_DIRECTION_FIRST_WEIGHT <= 0.0:
+    raise ValueError(
+        "MODEL_B_HARD_DIRECTION_EVEN_WEIGHT and MODEL_B_HARD_DIRECTION_FIRST_WEIGHT must be positive."
+    )
 if ISW_ENABLED and "progress" not in ACTIVE_CONDITION_NAMES:
     raise ValueError(
         "MODEL_B_ISW_ENABLED requires 'progress' in the active condition preset "
@@ -454,6 +461,11 @@ def build_variant_tag() -> str:
         if HARD_STEP_SAMPLING
         else ""
     )
+    hard_direction_tag = (
+        f"_harddir_even{HARD_DIRECTION_EVEN_WEIGHT:.2f}_first{HARD_DIRECTION_FIRST_WEIGHT:.2f}"
+        if HARD_DIRECTION_WEIGHTING
+        else ""
+    )
     rollout_consistency_tag = (
         f"_rollconsw{ROLLOUT_CONSISTENCY_WEIGHT:.2f}"
         f"_frac{ROLLOUT_CONSISTENCY_FRACTION:.2f}"
@@ -473,7 +485,7 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -539,7 +551,18 @@ refresh_checkpoint_paths()
 
 
 class BezierStepLatentDataset(Dataset):
-    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None):
+    def __init__(
+        self,
+        z_curr,
+        z_next,
+        x_curr,
+        x_next,
+        c_input,
+        alpha_curr,
+        alpha_next,
+        z_prev=None,
+        direction_weight=None,
+    ):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
         self.z_next = np.asarray(z_next, dtype=np.float32)
         self.x_curr = np.asarray(x_curr, dtype=np.float32)
@@ -553,6 +576,10 @@ class BezierStepLatentDataset(Dataset):
             self.z_prev = self.z_curr.copy()
         else:
             self.z_prev = np.asarray(z_prev, dtype=np.float32)
+        if direction_weight is None:
+            self.direction_weight = np.ones((len(self), 1), dtype=np.float32)
+        else:
+            self.direction_weight = np.asarray(direction_weight, dtype=np.float32).reshape(-1, 1)
 
     def __len__(self):
         return int(self.z_curr.shape[0])
@@ -567,6 +594,7 @@ class BezierStepLatentDataset(Dataset):
             torch.from_numpy(self.alpha_curr[idx].copy()),
             torch.from_numpy(self.alpha_next[idx].copy()),
             torch.from_numpy(self.z_prev[idx].copy()),
+            torch.from_numpy(self.direction_weight[idx].copy()),
         )
 
 
@@ -1334,6 +1362,20 @@ def _trajectory_phase_bins(c_curr_np: np.ndarray) -> np.ndarray:
 
 
 def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_balanced: bool = False):
+    direction_weights = None
+    if HARD_DIRECTION_WEIGHTING and shuffle:
+        slice_curr = np.asarray(split["slice_curr"], dtype=np.int64)
+        direction_weights = np.ones(slice_curr.shape[0], dtype=np.float32)
+        even_mask = (slice_curr % 2) == 0
+        first_mask = slice_curr == 0
+        direction_weights[even_mask] *= float(HARD_DIRECTION_EVEN_WEIGHT)
+        direction_weights[first_mask] *= float(HARD_DIRECTION_FIRST_WEIGHT)
+        direction_weights *= float(len(direction_weights)) / max(float(direction_weights.sum()), 1e-12)
+        print(
+            "Hard-direction loss weighting enabled: "
+            f"even_weight={HARD_DIRECTION_EVEN_WEIGHT:.3g}, first_weight={HARD_DIRECTION_FIRST_WEIGHT:.3g}, "
+            f"even_count={int(even_mask.sum())}, first_count={int(first_mask.sum())}."
+        )
     dataset = BezierStepLatentDataset(
         split["z_curr"],
         split["z_next"],
@@ -1351,6 +1393,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         split["alpha_curr"],
         split["alpha_next"],
         z_prev=split.get("z_prev"),  # None → dataset falls back to z_curr (first-step behaviour)
+        direction_weight=direction_weights,
     )
     sampler = None
     sampler_weights = None
@@ -1431,7 +1474,7 @@ def _val_sampling_diagnostic(
     n_done = 0
 
     with torch.no_grad():
-        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in val_loader:
+        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, _direction_weight in val_loader:
             if n_done >= max_samples:
                 break
             z_curr = z_curr.to(device).float()
@@ -1544,7 +1587,7 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
             true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
             mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
             n_done = 0
-            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
+            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch, _direction_weight in loader:
                 if n_done >= max_samples:
                     break
                 take = min(int(z_curr.shape[0]), max_samples - n_done)
@@ -1714,6 +1757,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"HARD_STEP_SAMPLING={HARD_STEP_SAMPLING}, "
         f"HARD_STEP_EVEN_WEIGHT={HARD_STEP_EVEN_WEIGHT}, "
         f"HARD_STEP_FIRST_WEIGHT={HARD_STEP_FIRST_WEIGHT}, "
+        f"HARD_DIRECTION_WEIGHTING={HARD_DIRECTION_WEIGHTING}, "
+        f"HARD_DIRECTION_EVEN_WEIGHT={HARD_DIRECTION_EVEN_WEIGHT}, "
+        f"HARD_DIRECTION_FIRST_WEIGHT={HARD_DIRECTION_FIRST_WEIGHT}, "
         f"ROLLOUT_CONSISTENCY_WEIGHT={ROLLOUT_CONSISTENCY_WEIGHT}, "
         f"ROLLOUT_CONSISTENCY_FRACTION={ROLLOUT_CONSISTENCY_FRACTION}, "
         f"ROLLOUT_CONSISTENCY_START_TIMES={ROLLOUT_CONSISTENCY_START_TIMES}, "
@@ -1803,10 +1849,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
-            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
+            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, direction_weight in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
                 z_prev_batch = z_prev_batch.to(device).float()
+                direction_weight = direction_weight.to(device).float().view(-1)
                 x_curr_true = x_curr_true.to(device).float()
                 x_next_true = x_next_true.to(device).float()
                 c = c_input.to(device).float()
@@ -1833,6 +1880,16 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     _isw_w = _isw_w * (bs / _isw_w.sum())
                 else:
                     _isw_w = None
+
+                if training and HARD_DIRECTION_WEIGHTING:
+                    _hard_dir_w = direction_weight * (bs / direction_weight.sum().clamp_min(1e-6))
+                    if _isw_w is not None:
+                        _direction_w = _hard_dir_w * _isw_w
+                        _direction_w = _direction_w * (bs / _direction_w.sum().clamp_min(1e-6))
+                    else:
+                        _direction_w = _hard_dir_w
+                else:
+                    _direction_w = _isw_w
 
                 # Apaza noise augmentation (only during training, not validation):
                 # perturb z_curr with a random vector whose expected norm is
@@ -1931,8 +1988,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
-                if _isw_w is not None:
-                    loss_direction = (_isw_w * (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1)))).mean()
+                if _direction_w is not None:
+                    loss_direction = (
+                        _direction_w
+                        * (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1)))
+                    ).mean()
                 else:
                     loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
@@ -5609,6 +5669,9 @@ def main(prepared):
                 "hard_step_sampling": bool(HARD_STEP_SAMPLING),
                 "hard_step_even_weight": float(HARD_STEP_EVEN_WEIGHT),
                 "hard_step_first_weight": float(HARD_STEP_FIRST_WEIGHT),
+                "hard_direction_weighting": bool(HARD_DIRECTION_WEIGHTING),
+                "hard_direction_even_weight": float(HARD_DIRECTION_EVEN_WEIGHT),
+                "hard_direction_first_weight": float(HARD_DIRECTION_FIRST_WEIGHT),
                 "condition_mean": condition_mean.tolist(),
                 "condition_std": condition_std.tolist(),
                 "geometry_feature_names": ["current_curvature_l2", "current_slope_tv"],
