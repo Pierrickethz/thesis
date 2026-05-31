@@ -9427,3 +9427,171 @@ Success criteria:
 If this helps, the thesis conclusion is stronger than the parity result:
 Model B benefits from explicit deployable geometry-state information, not from
 an arbitrary slice-index proxy.
+
+#### Result: deployable waviness + first-step condition
+
+The waviness run was trained with:
+
+```bash
+MODEL_B_APPEND_GEOM_WAVINESS=1 MODEL_B_APPEND_FIRST_STEP=1 python3 \
+  /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+The checkpoint tag contains `geomwav_firststep`, and the active condition
+dimension is `c_dim=9`.
+
+##### Main rollout and audit results
+
+| metric | baseline stride=1 | parity-conditioned | waviness + first-step | interpretation |
+| --- | ---: | ---: | ---: | --- |
+| fixed-t `t=999` cosine | 0.496 | 0.486 | 0.485 | not improved |
+| fixed-t `t=999` closer_z | 0.581 | 0.556 | 0.574 | close to baseline |
+| fixed-t `t=999` condition uplift | +0.051 | +0.050 | +0.063 | better condition use |
+| Phase-A macro cosine | 0.444 | 0.436 | 0.431 | worse direction |
+| Phase-A macro `|log(mag)|` | 0.131 | 0.109 | 0.194 | worse magnitude balance |
+| terminal one-shot xy_rmse | 0.0117 | 0.0138 | 0.0110 | slightly better than baseline |
+| terminal one-shot latent_mse | 4.78e-02 | 7.18e-02 | 3.02e-02 | better than baseline |
+| DDIM-5 xy_rmse | 0.0079 | 0.0063 | 0.0080 | roughly baseline |
+| DDIM-5 latent_mse | 8.94e-03 | 8.58e-03 | 1.16e-02 | worse |
+| DDIM-5 AoA_MAE | 0.4905 | 0.6708 | 0.6401 | worse |
+
+The important positive result is condition use. The model clearly uses the new
+geometry features:
+
+| condition | drop |
+| --- | ---: |
+| `mach` | +0.027 |
+| `current_slope_tv` | +0.014 |
+| `current_curvature_l2` | +0.010 |
+| `is_first_step` | -0.002 |
+| `reynolds` | -0.005 |
+| `cl_target` | -0.016 |
+| `area_margin` | -0.022 |
+| `progress` | -0.023 |
+| `area_min` | -0.042 |
+
+The deployable terminal sampler also shows positive use of waviness:
+
+| condition | deployable drop |
+| --- | ---: |
+| `mach` | +0.051 |
+| `current_slope_tv` | +0.023 |
+| `cl_target` | +0.011 |
+| `area_min` | +0.009 |
+| `progress` | +0.006 |
+| `area_margin` | +0.005 |
+| `current_curvature_l2` | +0.004 |
+| `is_first_step` | +0.001 |
+| `reynolds` | -0.001 |
+
+This is different from parity: the geometry-state features are actually used.
+However, the use does not translate into better local latent direction.
+
+##### Overlap result after waviness conditioning
+
+| parity | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 1186 | 0.367 | 0.1703 | 0.457 | 0.7666 | 0.484 | 0.489 |
+| odd | 1100 | 0.5674 | 0.1109 | 0.270 | 0.9408 | 0.6627 | 0.6145 |
+
+Compared with the original baseline:
+
+| parity | baseline cosine | waviness cosine | baseline latent closer | waviness latent closer | baseline xy closer | waviness xy closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 0.385 | 0.367 | 0.4882 | 0.484 | 0.4519 | 0.489 |
+| odd | 0.5673 | 0.5674 | 0.6773 | 0.6627 | 0.5809 | 0.6145 |
+
+The geometry features improve XY closer fractions but do not improve latent
+direction. Even transitions remain the bottleneck.
+
+##### First-step result
+
+| first_step | n | delta_cosine_mean | wrong_direction_frac | weak_direction_frac | delta_raw_l2_ratio_median | latent_closer_frac | xy_closer_frac_raw_data |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| other | 2158 | 0.4736 | 0.1423 | 0.3614 | 0.8925 | 0.5737 | 0.5436 |
+| `x0 -> x5` | 128 | 0.2915 | 0.1328 | 0.4609 | 0.6105 | 0.5078 | 0.6484 |
+
+Compared with the original baseline, `x0 -> x5` has lower direction cosine
+(`0.3308 -> 0.2915`) but slightly better latent closer (`0.4922 -> 0.5078`)
+and better XY closer (`0.6172 -> 0.6484`). This means `is_first_step` does not
+fix the first-step direction problem. It may help the generated geometry look
+closer in XY, but the latent move still points poorly.
+
+##### Conclusion from waviness test
+
+The waviness experiment is informative but not the main solution:
+
+1. The new geometry features are actually used, unlike the simple parity bit.
+2. They improve some geometry-space closeness metrics, especially XY closer.
+3. They do not improve the latent direction field that the supervisor's
+   proposal targets.
+4. `is_first_step` is barely used and does not solve `x0 -> x5`.
+5. The remaining bottleneck is still directional ambiguity in the latent
+   transition, especially for even `smooth -> wavy` moves.
+
+The next controlled experiment should therefore attack direction more directly:
+separate the transition distribution instead of only appending scalar
+conditions. Candidate directions:
+
+| candidate | reason |
+| --- | --- |
+| train separate even/odd heads or models | the two transition modes have different direction fields |
+| train separate first-step head/model | `x0 -> x5` has no momentum and remains special |
+| condition on previous true movement more explicitly | consecutive deltas reverse/orthogonalize often |
+| predict a smoothed target path instead of recorded wavy intermediate path | may remove optimizer zigzag from the target |
+
+The cleanest next test is likely a **two-head transition model**: shared UNet
+backbone, but separate output heads or separate checkpoints for even and odd
+start slices. The success criterion is whether even `delta_cosine_mean` rises
+without losing the odd rows.
+
+#### Revision: keep one model, use hard-step sampling
+
+Separate models are not desired. The next implementation therefore keeps a
+single UNet and only changes the training sampling distribution.
+
+The idea is simple: keep the same architecture and same objective, but sample
+the hard local transitions more often:
+
+| group | reason |
+| --- | --- |
+| even `step_curr` | hard `smooth -> wavy` transitions |
+| `x0 -> x5` | first step has no real previous-momentum signal |
+
+This is controlled by:
+
+```bash
+MODEL_B_HARD_STEP_SAMPLING=1 \
+MODEL_B_HARD_STEP_EVEN_WEIGHT=2.0 \
+MODEL_B_HARD_STEP_FIRST_WEIGHT=3.0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This does **not** create a separate model. It only uses a weighted sampler
+during training. Validation, test, rollout, and the overlap analysis stay on
+the original distribution.
+
+Recommended first test:
+
+| setting | value |
+| --- | --- |
+| `MODEL_B_HARD_STEP_SAMPLING` | `1` |
+| `MODEL_B_HARD_STEP_EVEN_WEIGHT` | `2.0` |
+| `MODEL_B_HARD_STEP_FIRST_WEIGHT` | `3.0` |
+| `MODEL_B_APPEND_GEOM_WAVINESS` | `0` first, because waviness improved XY but not latent direction |
+| `MODEL_B_APPEND_FIRST_STEP` | `0` first, because the scalar was barely used |
+
+Success criteria:
+
+| diagnostic | desired change |
+| --- | --- |
+| even `delta_cosine_mean` | above baseline `0.385` |
+| even `weak_direction_frac` | below baseline `0.4165` |
+| `x0 -> x5` cosine | above baseline `0.3308` |
+| odd cosine | stays near `0.567` |
+| Phase-A macro cosine | does not fall below baseline |
+| DDIM-5 rollout | no large AoA or latent_mse degradation |
+
+If this helps, the thesis interpretation is that the model capacity was not
+the main issue; the rare/hard transition modes were underrepresented relative
+to the easier odd transitions.

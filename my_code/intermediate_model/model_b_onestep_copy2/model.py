@@ -289,6 +289,9 @@ if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
 ISW_ENABLED = _env_bool("MODEL_B_ISW_ENABLED", True)  # Exp.4: ISW aktiv
 ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0, 1.0))  # 2× Gewicht für Phase 0–25%
+HARD_STEP_SAMPLING = _env_bool("MODEL_B_HARD_STEP_SAMPLING", False)
+HARD_STEP_EVEN_WEIGHT = _env_float("MODEL_B_HARD_STEP_EVEN_WEIGHT", 1.0)
+HARD_STEP_FIRST_WEIGHT = _env_float("MODEL_B_HARD_STEP_FIRST_WEIGHT", 1.0)
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
@@ -398,6 +401,8 @@ if ISW_ENABLED and len(ISW_PHASE_WEIGHTS) != 4:
     )
 if ISW_ENABLED and any(w <= 0.0 for w in ISW_PHASE_WEIGHTS):
     raise ValueError("MODEL_B_ISW_PHASE_WEIGHTS entries must be positive.")
+if HARD_STEP_EVEN_WEIGHT <= 0.0 or HARD_STEP_FIRST_WEIGHT <= 0.0:
+    raise ValueError("MODEL_B_HARD_STEP_EVEN_WEIGHT and MODEL_B_HARD_STEP_FIRST_WEIGHT must be positive.")
 if ISW_ENABLED and "progress" not in ACTIVE_CONDITION_NAMES:
     raise ValueError(
         "MODEL_B_ISW_ENABLED requires 'progress' in the active condition preset "
@@ -444,6 +449,11 @@ def build_variant_tag() -> str:
         else ""
     )
     phase_balanced_tag = "_phasebalanced" if PHASE_BALANCED_TRAINING else ""
+    hard_step_tag = (
+        f"_hardsample_even{HARD_STEP_EVEN_WEIGHT:.2f}_first{HARD_STEP_FIRST_WEIGHT:.2f}"
+        if HARD_STEP_SAMPLING
+        else ""
+    )
     rollout_consistency_tag = (
         f"_rollconsw{ROLLOUT_CONSISTENCY_WEIGHT:.2f}"
         f"_frac{ROLLOUT_CONSISTENCY_FRACTION:.2f}"
@@ -463,7 +473,7 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1343,18 +1353,34 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         z_prev=split.get("z_prev"),  # None → dataset falls back to z_curr (first-step behaviour)
     )
     sampler = None
+    sampler_weights = None
     if phase_balanced:
         phase_bins = _trajectory_phase_bins(split["c_curr"])
         counts = np.bincount(phase_bins, minlength=4).astype(np.int64)
-        weights = np.asarray([1.0 / max(int(counts[b]), 1) for b in phase_bins], dtype=np.float64)
-        sampler = WeightedRandomSampler(
-            torch.from_numpy(weights),
-            num_samples=len(dataset),
-            replacement=True,
-        )
+        sampler_weights = np.asarray([1.0 / max(int(counts[b]), 1) for b in phase_bins], dtype=np.float64)
         print(
             "Phase-balanced training sampling enabled: "
             f"observed_counts={counts.tolist()}, expected_equal_share_over_nonempty_phases."
+        )
+    if HARD_STEP_SAMPLING and shuffle:
+        slice_curr = np.asarray(split["slice_curr"], dtype=np.int64)
+        hard_weights = np.ones(len(dataset), dtype=np.float64)
+        even_mask = (slice_curr % 2) == 0
+        first_mask = slice_curr == 0
+        hard_weights[even_mask] *= float(HARD_STEP_EVEN_WEIGHT)
+        hard_weights[first_mask] *= float(HARD_STEP_FIRST_WEIGHT)
+        sampler_weights = hard_weights if sampler_weights is None else sampler_weights * hard_weights
+        print(
+            "Hard-step training sampling enabled: "
+            f"even_weight={HARD_STEP_EVEN_WEIGHT:.3g}, first_weight={HARD_STEP_FIRST_WEIGHT:.3g}, "
+            f"even_count={int(even_mask.sum())}, first_count={int(first_mask.sum())}."
+        )
+    if sampler_weights is not None:
+        sampler_weights = sampler_weights * (len(dataset) / max(float(np.sum(sampler_weights)), 1e-12))
+        sampler = WeightedRandomSampler(
+            torch.from_numpy(sampler_weights),
+            num_samples=len(dataset),
+            replacement=True,
         )
     return DataLoader(
         dataset,
@@ -1685,6 +1711,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
         f"PURE_TERMINAL_FRACTION={PURE_TERMINAL_FRACTION}, "
         f"PHASE_BALANCED_TRAINING={PHASE_BALANCED_TRAINING}, "
+        f"HARD_STEP_SAMPLING={HARD_STEP_SAMPLING}, "
+        f"HARD_STEP_EVEN_WEIGHT={HARD_STEP_EVEN_WEIGHT}, "
+        f"HARD_STEP_FIRST_WEIGHT={HARD_STEP_FIRST_WEIGHT}, "
         f"ROLLOUT_CONSISTENCY_WEIGHT={ROLLOUT_CONSISTENCY_WEIGHT}, "
         f"ROLLOUT_CONSISTENCY_FRACTION={ROLLOUT_CONSISTENCY_FRACTION}, "
         f"ROLLOUT_CONSISTENCY_START_TIMES={ROLLOUT_CONSISTENCY_START_TIMES}, "
@@ -5577,6 +5606,9 @@ def main(prepared):
                 "append_step_parity": bool(APPEND_STEP_PARITY),
                 "append_geometry_waviness": bool(APPEND_GEOMETRY_WAVINESS),
                 "append_first_step": bool(APPEND_FIRST_STEP),
+                "hard_step_sampling": bool(HARD_STEP_SAMPLING),
+                "hard_step_even_weight": float(HARD_STEP_EVEN_WEIGHT),
+                "hard_step_first_weight": float(HARD_STEP_FIRST_WEIGHT),
                 "condition_mean": condition_mean.tolist(),
                 "condition_std": condition_std.tolist(),
                 "geometry_feature_names": ["current_curvature_l2", "current_slope_tv"],
