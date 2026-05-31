@@ -265,15 +265,32 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
 
-SAMPLER_CFG = {
+DEFAULT_SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-2,         
+    "end_x": 2.0e-2,
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
-    "noise_std_x": 1.0,       
+    "noise_std_x": 1.0,
     "noise_std_alpha": 0.01,
 }
+SAMPLER_CFG = {
+    "T": int(os.environ.get("MODEL_B_DDM_T", str(DEFAULT_SAMPLER_CFG["T"]))),
+    "start_x": _env_float("MODEL_B_DDM_START_X", DEFAULT_SAMPLER_CFG["start_x"]),
+    "end_x": _env_float("MODEL_B_DDM_END_X", DEFAULT_SAMPLER_CFG["end_x"]),
+    "start_alpha": _env_float("MODEL_B_DDM_START_ALPHA", DEFAULT_SAMPLER_CFG["start_alpha"]),
+    "end_alpha": _env_float("MODEL_B_DDM_END_ALPHA", DEFAULT_SAMPLER_CFG["end_alpha"]),
+    "noise_std_x": _env_float("MODEL_B_DDM_NOISE_STD_X", DEFAULT_SAMPLER_CFG["noise_std_x"]),
+    "noise_std_alpha": _env_float("MODEL_B_DDM_NOISE_STD_ALPHA", DEFAULT_SAMPLER_CFG["noise_std_alpha"]),
+}
+if int(SAMPLER_CFG["T"]) < 2:
+    raise ValueError(f"MODEL_B_DDM_T must be >= 2, got {SAMPLER_CFG['T']}.")
+if SAMPLER_CFG["start_x"] <= 0.0 or SAMPLER_CFG["end_x"] <= 0.0:
+    raise ValueError("MODEL_B_DDM_START_X and MODEL_B_DDM_END_X must be positive.")
+if SAMPLER_CFG["start_alpha"] <= 0.0 or SAMPLER_CFG["end_alpha"] <= 0.0:
+    raise ValueError("MODEL_B_DDM_START_ALPHA and MODEL_B_DDM_END_ALPHA must be positive.")
+if SAMPLER_CFG["noise_std_x"] <= 0.0 or SAMPLER_CFG["noise_std_alpha"] <= 0.0:
+    raise ValueError("MODEL_B_DDM_NOISE_STD_X and MODEL_B_DDM_NOISE_STD_ALPHA must be positive.")
 
 # Diffusion target: always predict the latent delta z_next - z_curr.
 USE_INITIAL_CONDITIONS_ONLY = True
@@ -498,7 +515,26 @@ def build_variant_tag() -> str:
         if USE_Z_PREV_COND and Z_PREV_COND_MODE != "absolute"
         else ("_nozprev" if not USE_Z_PREV_COND else "")
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}{zprev_tag}"
+    schedule_is_default = (
+        int(SAMPLER_CFG["T"]) == int(DEFAULT_SAMPLER_CFG["T"])
+        and np.isclose(SAMPLER_CFG["start_x"], DEFAULT_SAMPLER_CFG["start_x"])
+        and np.isclose(SAMPLER_CFG["end_x"], DEFAULT_SAMPLER_CFG["end_x"])
+        and np.isclose(SAMPLER_CFG["start_alpha"], DEFAULT_SAMPLER_CFG["start_alpha"])
+        and np.isclose(SAMPLER_CFG["end_alpha"], DEFAULT_SAMPLER_CFG["end_alpha"])
+        and np.isclose(SAMPLER_CFG["noise_std_x"], DEFAULT_SAMPLER_CFG["noise_std_x"])
+        and np.isclose(SAMPLER_CFG["noise_std_alpha"], DEFAULT_SAMPLER_CFG["noise_std_alpha"])
+    )
+    schedule_tag = (
+        ""
+        if schedule_is_default
+        else (
+            f"_ddmT{int(SAMPLER_CFG['T'])}"
+            f"_bx{SAMPLER_CFG['start_x']:.0e}-{SAMPLER_CFG['end_x']:.0e}"
+            f"_ba{SAMPLER_CFG['start_alpha']:.0e}-{SAMPLER_CFG['end_alpha']:.0e}"
+            f"_nsx{SAMPLER_CFG['noise_std_x']:.2g}_nsa{SAMPLER_CFG['noise_std_alpha']:.2g}"
+        )
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{geom_tag}_{first_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{hard_step_tag}{hard_direction_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}{zprev_tag}{schedule_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:

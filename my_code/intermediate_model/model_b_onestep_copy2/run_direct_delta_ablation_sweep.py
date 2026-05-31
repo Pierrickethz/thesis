@@ -110,6 +110,21 @@ def _read_summary(run_tag: str) -> dict:
     return json.loads(path.read_text())
 
 
+def _summary_matches_run(summary_path: Path, run: dict) -> bool:
+    if not summary_path.exists():
+        return False
+    try:
+        summary = json.loads(summary_path.read_text())
+    except Exception:
+        return False
+    config = summary.get("config", {})
+    return (
+        config.get("feature_mode") == run["feature_mode"]
+        and config.get("geom_mode", "none") == run["geom_mode"]
+        and config.get("run_tag", run["run_tag"]) == run["run_tag"]
+    )
+
+
 def _write_markdown(df: pd.DataFrame) -> None:
     if df.empty:
         (SWEEP_DIR / "direct_delta_ablation_sweep.md").write_text(
@@ -166,7 +181,8 @@ def main() -> None:
             }
         )
         summary_path = OUT_ROOT / run["run_tag"] / "summary.json"
-        should_run = not summary_only and not (skip_existing and summary_path.exists())
+        existing_matches = _summary_matches_run(summary_path, run)
+        should_run = not summary_only and not (skip_existing and existing_matches)
         if should_run:
             print(
                 f"\n=== direct-delta ablation: {run['run_tag']} "
