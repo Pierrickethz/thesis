@@ -200,6 +200,7 @@ CONDITION_PRESET = os.environ.get("MODEL_B_CONDITION_PRESET", "cashen_progress_a
 ORACLE_ONLY_CONDITION_NAMES = {"cl_con_current", "area_con_current", "cd_val_current"}
 CONDITION_INPUT_MODE = "current"
 APPEND_STEP_COMPRESSION = False
+APPEND_STEP_PARITY = _env_bool("MODEL_B_APPEND_STEP_PARITY", False)
 USE_PROGRESS_CONDITION = False  # progress is selected through the preset, not appended a second time
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
@@ -412,12 +413,15 @@ def update_condition_dim() -> None:
         base_dim += 1
     if APPEND_STEP_COMPRESSION:
         base_dim += 1
+    if APPEND_STEP_PARITY:
+        base_dim += 1
     UNET_CFG["c_dim"] = int(base_dim)
 
 
 def build_variant_tag() -> str:
     progress_tag = "prog" if USE_PROGRESS_CONDITION else "noprog"
     step_tag = "stepcond" if APPEND_STEP_COMPRESSION else "nostepcond"
+    parity_tag = "paritycond" if APPEND_STEP_PARITY else "noparity"
     pair_tag = f"step{STEP_COMPRESSION}_stride{TRAJECTORY_PAIR_STRIDE}"
     snr_tag = f"snrmin{SNR_MIN_WEIGHT:.2f}_snrmax{SNR_GAMMA:.2f}"
     cond_mode_tag = f"cond{UNET_CFG.get('conditioning_mode', 'add')}"
@@ -449,7 +453,7 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{parity_tag}_{pair_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -671,6 +675,13 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         sc_max = float(max(MULTI_STEP_COMPRESSIONS)) if MULTI_STEP_COMPRESSIONS else float(STEP_COMPRESSION)
         sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
         parts.append(sc_norm)
+
+    if APPEND_STEP_PARITY:
+        # Explicitly expose the observed smooth/wavy alternation: even=0, odd=1.
+        parity = (np.asarray(slice_curr_np, dtype=np.int64).reshape(-1, 1) % 2).astype(np.float32)
+        if parity.shape[0] != c_curr_norm.shape[0]:
+            parity = np.zeros((c_curr_norm.shape[0], 1), dtype=np.float32)
+        parts.append(parity)
 
     return np.concatenate(parts, axis=1).astype(np.float32)
 
@@ -1581,6 +1592,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"ROLLOUT_CONDITION_PRESERVE_WEIGHT={ROLLOUT_CONDITION_PRESERVE_WEIGHT}, "
         f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
+        f"APPEND_STEP_PARITY={APPEND_STEP_PARITY}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
@@ -4170,6 +4182,8 @@ def run_per_condition_importance_test(
     condition_names = list(ACTIVE_CONDITION_NAMES)
     if APPEND_STEP_COMPRESSION:
         condition_names.append("step_compression")
+    if APPEND_STEP_PARITY:
+        condition_names.append("step_parity")
     rows = []
     for col_idx, name in enumerate(condition_names):
         if col_idx >= c_true_np.shape[1]:
@@ -4341,16 +4355,22 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     def _raw_condition_input(split):
         raw_curr = np.asarray(split["c_curr"], dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
-        if not APPEND_STEP_COMPRESSION:
-            return raw_curr.astype(np.float32)
+        parts = [raw_curr.astype(np.float32)]
         n_rows = raw_curr.shape[0]
-        if split.get("step_compressions") is None:
-            sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
-        else:
-            sc_values = np.asarray(split["step_compressions"], dtype=np.float32).reshape(-1, 1)
-            if sc_values.shape[0] != n_rows:
+        if APPEND_STEP_COMPRESSION:
+            if split.get("step_compressions") is None:
                 sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
-        return np.concatenate([raw_curr, sc_values], axis=1).astype(np.float32)
+            else:
+                sc_values = np.asarray(split["step_compressions"], dtype=np.float32).reshape(-1, 1)
+                if sc_values.shape[0] != n_rows:
+                    sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
+            parts.append(sc_values)
+        if APPEND_STEP_PARITY:
+            parity = (np.asarray(split["slice_curr"], dtype=np.int64).reshape(-1, 1) % 2).astype(np.float32)
+            if parity.shape[0] != n_rows:
+                parity = np.zeros((n_rows, 1), dtype=np.float32)
+            parts.append(parity)
+        return np.concatenate(parts, axis=1).astype(np.float32)
 
     def _standardize(train_x, test_x):
         mean = train_x.mean(axis=0, keepdims=True)
@@ -4418,6 +4438,8 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
     condition_names = list(ACTIVE_CONDITION_NAMES)
     if APPEND_STEP_COMPRESSION:
         condition_names.append("step_compression")
+    if APPEND_STEP_PARITY:
+        condition_names.append("step_parity")
     condition_stats = []
     for idx, name in enumerate(condition_names):
         if idx >= c_model_train.shape[1]:
@@ -5429,6 +5451,7 @@ def main(prepared):
                 "step_compression": int(STEP_COMPRESSION),
                 "trajectory_pair_stride": int(TRAJECTORY_PAIR_STRIDE),
                 "trajectory_pair_mode": str(train_traj.get("pair_mode", TRAJECTORY_PAIR_MODE)),
+                "append_step_parity": bool(APPEND_STEP_PARITY),
                 "condition_mean": condition_mean.tolist(),
                 "condition_std": condition_std.tolist(),
                 "delta_scale_min": float(delta_scale.min()),
