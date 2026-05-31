@@ -30,9 +30,10 @@ model.DDM_WEIGHT_DECAY  = 0.0           # kein weight decay für diesen Test
 # Model B bekommt z_final (finales optimiertes Airfoil) als extra Input.
 # Training: echtes z_final aus Dataset.
 # Inference: z_final kommt von Model A (oder Fallback = z_curr).
-model.USE_Z_TARGET_COND = True
-# UNET_CFG wird beim Import berechnet → nach Flag-Setzen manuell updaten
-model.UNET_CFG["z_target_channels"] = (4 - 1)  # latent_channels - 1 = 3
+model.USE_Z_TARGET_COND = False   # deaktiviert
+# c_next als zusätzliche Conditions: kein Leakage, im Rollout immer verfügbar
+model.USE_C_NEXT_COND = True
+model.update_condition_dim()   # c_dim neu berechnen: 6 → 11 (6 c_curr + 1 progress + 4 c_next-basis)
 
 # ── Regularisierung: NICHTS ändern (Baseline-Werte) ───────────────────────
 model.DIRECTION_LOSS_WEIGHT = 1.0       # Baseline: 1.0 (implizite Regularisierung!)

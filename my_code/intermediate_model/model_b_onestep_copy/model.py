@@ -347,6 +347,8 @@ if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"])
 USE_Z_PREV_COND = _env_bool("MODEL_B_USE_Z_PREV_COND", True)
 # GOAL: z_final (final optimised airfoil) as extra input → goal-conditioned Model B
 USE_Z_TARGET_COND = _env_bool("MODEL_B_USE_Z_TARGET_COND", False)
+# GOAL (valid): c_next als zusätzliche Conditions — kein Leakage, im Rollout verfügbar
+USE_C_NEXT_COND = _env_bool("MODEL_B_USE_C_NEXT_COND", False)
 
 # UNET
 UNET_CFG = {
@@ -434,6 +436,9 @@ def update_condition_dim() -> None:
         base_dim += 1
     if APPEND_STEP_COMPRESSION:
         base_dim += 1
+    # c_next als zusätzliche Conditions: verdoppelt den Condition-Anteil aus ACTIVE_CONDITION_INDICES
+    if USE_C_NEXT_COND:
+        base_dim += len(ACTIVE_CONDITION_INDICES)
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -700,6 +705,13 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray, slice_c
         sc_max = float(max(MULTI_STEP_COMPRESSIONS)) if MULTI_STEP_COMPRESSIONS else float(STEP_COMPRESSION)
         sc_norm = (sc_values / max(sc_max, 1e-6)).reshape(-1, 1).astype(np.float32)
         parts.append(sc_norm)
+
+    # c_next als Ziel-Konditionierung: kein Data Leakage (Conditions ≠ latenter Shape).
+    # Im Rollout: c_next = condition_paths[step+1], ist immer verfügbar.
+    # Gibt dem Modell Zielinformation: "wohin soll sich die Aerodynamik entwickeln?"
+    if USE_C_NEXT_COND and c_next_np is not None:
+        c_next_norm = normalize_conditions(c_next_np)
+        parts.append(c_next_norm)
 
     return np.concatenate(parts, axis=1).astype(np.float32)
 
