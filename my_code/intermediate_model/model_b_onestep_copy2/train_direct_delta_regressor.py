@@ -29,6 +29,7 @@ from torch.utils.data import DataLoader, TensorDataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import model
 import pipeline
+from metrics import airfoil_statistics
 
 
 SEED = int(os.environ.get("MODEL_B_DIRECT_SEED", "42"))
@@ -42,6 +43,7 @@ DEPTH = int(os.environ.get("MODEL_B_DIRECT_DEPTH", "3"))
 DROPOUT = float(os.environ.get("MODEL_B_DIRECT_DROPOUT", "0.05"))
 TARGET_NORM = os.environ.get("MODEL_B_DIRECT_TARGET_NORM", "zscore").strip().lower()
 FEATURE_MODE = os.environ.get("MODEL_B_DIRECT_FEATURE_MODE", "zcurr_zprevdelta_c_alpha").strip().lower()
+GEOM_MODE = os.environ.get("MODEL_B_DIRECT_GEOM_MODE", "none").strip().lower()
 RUN_TAG = os.environ.get("MODEL_B_DIRECT_RUN_TAG", "").strip()
 OUT_ROOT = Path(__file__).resolve().parent / "outputs" / "frac100" / "metrics" / "direct_delta_regressor"
 OUT_DIR = OUT_ROOT / RUN_TAG if RUN_TAG else OUT_ROOT
@@ -49,6 +51,10 @@ CSV_DIR = OUT_DIR / "csv"
 
 if TARGET_NORM not in {"zscore", "global"}:
     raise ValueError("MODEL_B_DIRECT_TARGET_NORM must be 'zscore' or 'global'.")
+if GEOM_MODE not in {"none", "current", "next", "current_next", "delta_next_current"}:
+    raise ValueError(
+        "MODEL_B_DIRECT_GEOM_MODE must be one of: none, current, next, current_next, delta_next_current."
+    )
 if FEATURE_MODE not in {
     "c_alpha",
     "zcurr_alpha",
@@ -122,8 +128,69 @@ def make_features(split: dict, max_slice: int) -> np.ndarray:
         parts.append(z_prev.reshape(len(z_curr), -1))
     if "_c_" in FEATURE_MODE or FEATURE_MODE.startswith("c_"):
         parts.append(c_input)
+    geom = split.get("direct_geom_features")
+    if geom is not None:
+        parts.append(np.asarray(geom, dtype=np.float32))
     parts.append(alpha_curr)
     return np.concatenate(parts, axis=1).astype(np.float32)
+
+
+GEOM_STAT_KEYS = (
+    "max_thickness",
+    "mean_thickness",
+    "x_max_thickness",
+    "max_camber_abs",
+    "mean_camber",
+    "x_max_camber_abs",
+    "le_thickness_mean",
+    "le_thickness_max",
+    "le_camber_mean",
+)
+
+
+def _airfoil_stats_matrix(xy_batch: np.ndarray) -> np.ndarray:
+    rows = []
+    for xy in np.asarray(xy_batch, dtype=np.float32):
+        stats = airfoil_statistics(xy)
+        if stats is None:
+            rows.append([np.nan] * len(GEOM_STAT_KEYS))
+        else:
+            rows.append([float(stats.get(key, np.nan)) for key in GEOM_STAT_KEYS])
+    return np.asarray(rows, dtype=np.float32)
+
+
+def make_raw_geometry_features(split: dict) -> np.ndarray:
+    if GEOM_MODE == "none":
+        return np.zeros((len(split["z_curr"]), 0), dtype=np.float32)
+    curr = _airfoil_stats_matrix(split["x_curr"])
+    nxt = _airfoil_stats_matrix(split["x_next"])
+    if GEOM_MODE == "current":
+        return curr
+    if GEOM_MODE == "next":
+        return nxt
+    if GEOM_MODE == "current_next":
+        return np.concatenate([curr, nxt], axis=1).astype(np.float32)
+    if GEOM_MODE == "delta_next_current":
+        return (nxt - curr).astype(np.float32)
+    raise AssertionError(f"Unhandled GEOM_MODE={GEOM_MODE}")
+
+
+def fit_geometry_norm(train_geom: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if train_geom.shape[1] == 0:
+        return np.zeros((1, 0), dtype=np.float32), np.ones((1, 0), dtype=np.float32)
+    mean = np.nanmean(train_geom, axis=0, keepdims=True).astype(np.float32)
+    mean = np.where(np.isfinite(mean), mean, 0.0).astype(np.float32)
+    filled = np.where(np.isfinite(train_geom), train_geom, mean)
+    std = filled.std(axis=0, keepdims=True).astype(np.float32)
+    std = np.maximum(std, 1e-6).astype(np.float32)
+    return mean, std
+
+
+def normalize_geometry(raw_geom: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    if raw_geom.shape[1] == 0:
+        return raw_geom.astype(np.float32)
+    filled = np.where(np.isfinite(raw_geom), raw_geom, mean)
+    return ((filled - mean) / std).astype(np.float32)
 
 
 def make_targets(split: dict) -> np.ndarray:
@@ -279,7 +346,7 @@ def train() -> None:
 
     print("Direct delta_z regressor")
     print(f"  step_compression={model.STEP_COMPRESSION}, pair_stride={model.TRAJECTORY_PAIR_STRIDE}")
-    print(f"  feature_mode={FEATURE_MODE}, target_norm={TARGET_NORM}, device={DEVICE}")
+    print(f"  feature_mode={FEATURE_MODE}, geom_mode={GEOM_MODE}, target_norm={TARGET_NORM}, device={DEVICE}")
 
     prepared = pipeline.prepare_data_b(step=model.STEP_COMPRESSION, pair_stride=model.TRAJECTORY_PAIR_STRIDE)
     bae_model = model.build_ae(DEVICE)
@@ -305,6 +372,10 @@ def train() -> None:
         splits["train"]["x_curr"]
     )
     model.set_geometry_feature_norm_stats(geom_feature_mean, geom_feature_std)
+    raw_geom = {name: make_raw_geometry_features(split) for name, split in splits.items()}
+    direct_geom_mean, direct_geom_std = fit_geometry_norm(raw_geom["train"])
+    for name, split in splits.items():
+        split["direct_geom_features"] = normalize_geometry(raw_geom[name], direct_geom_mean, direct_geom_std)
 
     x_raw = {name: make_features(split, max_slice) for name, split in splits.items()}
     y_raw = {name: make_targets(split) for name, split in splits.items()}
@@ -376,6 +447,7 @@ def train() -> None:
             "state_dict": net.state_dict(),
             "config": {
                 "feature_mode": FEATURE_MODE,
+                "geom_mode": GEOM_MODE,
                 "target_norm": TARGET_NORM,
                 "hidden": HIDDEN,
                 "depth": DEPTH,
@@ -407,6 +479,7 @@ def train() -> None:
             "depth": DEPTH,
             "dropout": DROPOUT,
             "feature_mode": FEATURE_MODE,
+            "geom_mode": GEOM_MODE,
             "run_tag": RUN_TAG,
             "target_norm": TARGET_NORM,
             "step_compression": int(model.STEP_COMPRESSION),
@@ -456,6 +529,7 @@ def summarize_existing_outputs() -> None:
             "depth": DEPTH,
             "dropout": DROPOUT,
             "feature_mode": FEATURE_MODE,
+            "geom_mode": GEOM_MODE,
             "run_tag": RUN_TAG,
             "target_norm": TARGET_NORM,
             "step_compression": int(model.STEP_COMPRESSION),
@@ -484,6 +558,7 @@ def write_markdown_summary(summary: dict) -> None:
         f"- step_compression: {summary['config']['step_compression']}",
         f"- pair_stride: {summary['config']['pair_stride']}",
         f"- feature_mode: `{summary['config']['feature_mode']}`",
+        f"- geom_mode: `{summary['config'].get('geom_mode', 'none')}`",
         f"- target_norm: `{summary['config']['target_norm']}`",
         f"- epochs: {summary['config']['epochs']}",
         "",
