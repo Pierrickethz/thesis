@@ -2,9 +2,9 @@
 #SBATCH --job-name=ddm_overnight
 #SBATCH --array=0-199%8
 #SBATCH --time=08:00:00
-#SBATCH --gres=gpu:1
+#SBATCH --gpus=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=24G
+#SBATCH --mem-per-cpu=4G
 #SBATCH --output=/cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/outputs/frac100/metrics/ddm_overnight_sweep/slurm/%A_%a.out
 #SBATCH --error=/cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/outputs/frac100/metrics/ddm_overnight_sweep/slurm/%A_%a.err
 

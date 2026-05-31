@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,9 @@ METRICS_DIR = LOCAL_ROOT / "outputs" / "frac100" / "metrics"
 SWEEP_DIR = METRICS_DIR / "ddm_overnight_sweep"
 DEFAULT_PROJECT = "model-b-ddm-overnight-sweep"
 DEFAULT_ACCOUNT_EMAIL = "pdeboer@ethz.ch"
+DDM_LINE_RE = re.compile(r"^DDM\[(?P<epoch>\d+)\]\s+(?P<body>.*)$")
+SAMPLE_LINE_RE = re.compile(r"^\s*SAMPLE\[(?P<epoch>\d+)\]\s+(?P<body>.*)$")
+METRIC_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)")
 
 
 @dataclass(frozen=True)
@@ -332,6 +336,33 @@ def log_wandb(row: dict[str, Any], job: SweepJob, project: str, entity: str | No
         wandb.finish()
 
 
+def _parse_metric_body(body: str) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    for key, value in METRIC_RE.findall(body):
+        parsed = _safe_float(value)
+        if parsed is not None:
+            metrics[key] = parsed
+    return metrics
+
+
+def _maybe_log_live_line(line: str, wandb_module: Any) -> None:
+    match = DDM_LINE_RE.match(line)
+    prefix = "train"
+    if match is None:
+        match = SAMPLE_LINE_RE.match(line)
+        prefix = "sample"
+    if match is None:
+        return
+    epoch = int(match.group("epoch"))
+    metrics = _parse_metric_body(match.group("body"))
+    if not metrics:
+        return
+    wandb_module.log(
+        {f"{prefix}/{key}": value for key, value in metrics.items()} | {"epoch": epoch},
+        step=epoch,
+    )
+
+
 def run_job(
     job: SweepJob,
     epochs: int,
@@ -359,12 +390,71 @@ def run_job(
     if wandb_enabled:
         env.setdefault("WANDB_MODE", "online")
 
+    wandb_module = None
+    wandb_run = None
+    if wandb_enabled:
+        try:
+            import wandb  # type: ignore
+
+            wandb_module = wandb
+            config = job.config()
+            config["wandb_account_email"] = wandb_account_email
+            config["epochs"] = int(epochs)
+            wandb_run = wandb.init(
+                project=wandb_project,
+                entity=wandb_entity or None,
+                name=job.run_tag,
+                group="ddm_overnight_200",
+                job_type="ddm_train_eval",
+                config=config,
+                reinit=True,
+            )
+            wandb.log(
+                {
+                    "job_index": job.index,
+                    "end_x": job.end_x,
+                    "ddim_steps": job.ddim_steps,
+                    "job_started": 1,
+                },
+                step=0,
+            )
+        except Exception as exc:
+            print(f"[wandb] could not start live run, continuing without wandb: {exc}", flush=True)
+            wandb_module = None
+            wandb_run = None
+
     print(
         f"[job {job.index:03d}] {job.run_tag}: "
         f"end_x={job.end_x:g}, ddim={job.ddim_steps}, zprev={job.z_prev_mode}, profile={job.profile}",
         flush=True,
     )
-    subprocess.run([python_exe, str(LOCAL_ROOT / "run_pipeline.py")], cwd=str(LOCAL_ROOT), env=env, check=True)
+    stdout_path = run_dir / "stdout.log"
+    return_code = 0
+    with stdout_path.open("w", encoding="utf-8") as stdout_handle:
+        proc = subprocess.Popen(
+            [python_exe, str(LOCAL_ROOT / "run_pipeline.py")],
+            cwd=str(LOCAL_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            stdout_handle.write(line)
+            stdout_handle.flush()
+            if wandb_module is not None:
+                _maybe_log_live_line(line.rstrip("\n"), wandb_module)
+        return_code = proc.wait()
+    if return_code != 0:
+        if wandb_module is not None:
+            wandb_module.log({"job_failed": 1, "return_code": return_code})
+        if wandb_run is not None:
+            wandb_run.summary["return_code"] = return_code
+            wandb_module.finish(exit_code=return_code)
+        raise subprocess.CalledProcessError(return_code, [python_exe, str(LOCAL_ROOT / "run_pipeline.py")])
 
     summary_src = METRICS_DIR / "metrics_summary.json"
     if not summary_src.exists():
@@ -374,8 +464,12 @@ def run_job(
     summary = json.loads(summary_dst.read_text(encoding="utf-8"))
     row = extract_metrics(job, summary, summary_dst)
     append_or_update_outputs(row)
-    if wandb_enabled:
-        log_wandb(row, job, wandb_project, wandb_entity, wandb_account_email)
+    if wandb_module is not None:
+        wandb_module.log({key: value for key, value in row.items() if isinstance(value, (int, float))})
+        if wandb_run is not None:
+            wandb_run.summary.update(row)
+            wandb_run.summary["stdout_log"] = str(stdout_path)
+        wandb_module.finish()
     print(f"[job {job.index:03d}] done. Summary: {summary_dst}", flush=True)
     return row
 
