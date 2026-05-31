@@ -203,6 +203,20 @@ def evaluate(
 def summarize_rows(df: pd.DataFrame, prefix: str) -> dict:
     cos = pd.to_numeric(df["delta_cosine"], errors="coerce")
     ratio = pd.to_numeric(df["delta_raw_l2_ratio"], errors="coerce")
+    if "latent_closer" in df.columns:
+        latent_closer = pd.to_numeric(df["latent_closer"], errors="coerce")
+    elif "latent_closer_frac" in df.columns:
+        latent_closer = pd.to_numeric(df["latent_closer_frac"], errors="coerce")
+    elif "latent_mse" in df.columns and "latent_baseline_mse" in df.columns:
+        latent_mse = pd.to_numeric(df["latent_mse"], errors="coerce")
+        baseline_mse = pd.to_numeric(df["latent_baseline_mse"], errors="coerce")
+        latent_closer = (latent_mse < baseline_mse).astype(float)
+    elif "latent_mse" in df.columns and "curr_latent_mse" in df.columns:
+        latent_mse = pd.to_numeric(df["latent_mse"], errors="coerce")
+        baseline_mse = pd.to_numeric(df["curr_latent_mse"], errors="coerce")
+        latent_closer = (latent_mse < baseline_mse).astype(float)
+    else:
+        latent_closer = pd.Series(np.nan, index=df.index, dtype=np.float64)
     return {
         "split": prefix,
         "n": int(len(df)),
@@ -213,7 +227,7 @@ def summarize_rows(df: pd.DataFrame, prefix: str) -> dict:
         "delta_raw_l2_ratio_median": float(ratio.median()),
         "delta_raw_l2_ratio_filtered_mean": float(ratio[(ratio > 0.05) & (ratio < 20.0)].mean()),
         "latent_mse_mean": float(pd.to_numeric(df["latent_mse"], errors="coerce").mean()),
-        "latent_closer_frac": float(pd.to_numeric(df["latent_closer"], errors="coerce").mean()),
+        "latent_closer_frac": float(latent_closer.mean()),
     }
 
 
@@ -395,6 +409,54 @@ def train() -> None:
     print(f"Direct delta summary: {OUT_DIR / 'summary.md'}")
 
 
+def summarize_existing_outputs() -> None:
+    ensure_dir(OUT_DIR)
+    required = {
+        "train": CSV_DIR / "train_pair_metrics.csv",
+        "val": CSV_DIR / "val_pair_metrics.csv",
+        "test": CSV_DIR / "test_pair_metrics.csv",
+    }
+    missing = [str(path) for path in required.values() if not path.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Cannot run MODEL_B_DIRECT_SUMMARY_ONLY=1 because metrics are missing: "
+            + ", ".join(missing)
+        )
+
+    all_summaries = {}
+    for split_name, path in required.items():
+        all_summaries[split_name] = summarize_rows(pd.read_csv(path), prefix=split_name)
+
+    summary = {
+        "config": {
+            "seed": SEED,
+            "device": DEVICE,
+            "epochs": "summary_only",
+            "batch_size": BATCH_SIZE,
+            "lr": LR,
+            "weight_decay": WEIGHT_DECAY,
+            "hidden": HIDDEN,
+            "depth": DEPTH,
+            "dropout": DROPOUT,
+            "feature_mode": FEATURE_MODE,
+            "target_norm": TARGET_NORM,
+            "step_compression": int(model.STEP_COMPRESSION),
+            "pair_stride": int(model.TRAJECTORY_PAIR_STRIDE),
+        },
+        "direct_delta": all_summaries,
+        "ddm_existing_comparison": load_ddm_comparison(),
+        "outputs": {
+            "csv_dir": str(CSV_DIR),
+            "state": str(OUT_DIR / "direct_delta_regressor_state.pt"),
+            "summary_json": str(OUT_DIR / "summary.json"),
+            "summary_md": str(OUT_DIR / "summary.md"),
+        },
+    }
+    (OUT_DIR / "summary.json").write_text(json.dumps(summary, indent=2))
+    write_markdown_summary(summary)
+    print(f"Direct delta summary regenerated: {OUT_DIR / 'summary.md'}")
+
+
 def write_markdown_summary(summary: dict) -> None:
     test = summary["direct_delta"]["test"]
     ddm = summary["ddm_existing_comparison"]
@@ -443,4 +505,7 @@ def write_markdown_summary(summary: dict) -> None:
 
 
 if __name__ == "__main__":
-    train()
+    if os.environ.get("MODEL_B_DIRECT_SUMMARY_ONLY", "0").strip().lower() in {"1", "true", "yes", "y", "on"}:
+        summarize_existing_outputs()
+    else:
+        train()
