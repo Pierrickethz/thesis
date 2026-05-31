@@ -9873,3 +9873,93 @@ Do not increase hard-direction weights further as the next move. The `x0->x5`
 case improved slightly, but even parity and rollout did not. More weight would
 probably overfit the same alternating local path rather than change the
 representation that causes the gap.
+
+#### Result: previous-step delta input (`zprevdelta`)
+
+The `zprevdelta` run used:
+
+```bash
+MODEL_B_Z_PREV_COND_MODE=delta \
+MODEL_B_LOAD_DDM=0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+This run keeps one model and the same deployable conditions (`c_dim=6`). The
+only change is that the U-Net receives `z_curr - z_prev` instead of the
+absolute previous latent state.
+
+##### Main metrics
+
+| metric | baseline stride=1 | hard-direction | zprevdelta | interpretation |
+| --- | ---: | ---: | ---: | --- |
+| fixed-t `t=999` cosine | 0.496 | 0.491 | 0.484 | worse local denoising direction |
+| fixed-t `t=999` closer_z | 0.581 | 0.561 | 0.559 | worse local closer |
+| fixed-t `t=999` condition uplift | +0.051 | +0.051 | +0.044 | weaker condition use |
+| Phase-A macro cosine | 0.444 | 0.433 | 0.424 | worse than baseline |
+| Phase-A macro `|log(mag)|` | 0.131 | 0.110 | 0.117 | good magnitude calibration |
+| rollout final z-drift | ~1.81 | ~2.00 | 1.69 | best drift so far |
+| DDIM-5 xy_rmse | 0.0079 | 0.0076 | 0.0068 | best rollout geometry |
+| DDIM-5 close_xy | n/a | 0.71 | 0.91 | strong rollout improvement |
+| DDIM-5 latent_mse | 8.94e-03 | 1.14e-02 | 9.90e-03 | close to baseline, not best |
+| DDIM-5 close_z | 0.77 | 0.66 | 0.71 | below baseline, above hard-direction |
+| DDIM-5 AoA_MAE | 0.4905 | 0.5818 | 0.4137 | best AoA rollout |
+
+The result is mixed but important. As a local transition model, `zprevdelta`
+is worse than the clean baseline. As a rollout model, it is better: lower
+drift, lower XY error, and lower AoA error.
+
+##### Overlap analysis
+
+| parity | baseline cosine | hard-direction cosine | zprevdelta cosine | baseline weak frac | zprevdelta weak frac | baseline xy closer | zprevdelta xy closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| even | 0.385 | 0.3796 | 0.3677 | 0.4165 | 0.4511 | 0.4519 | 0.4604 |
+| odd | 0.5673 | 0.5570 | 0.5517 | 0.2445 | 0.2664 | 0.5809 | 0.5618 |
+
+The even/odd local direction problem is not solved. In fact, local direction
+is slightly worse than both baseline and hard-direction weighting. However, XY
+closer for even rows improves slightly, which is consistent with the rollout
+improvement: the motion representation helps generated geometry stay on a
+usable trajectory even when one-step latent cosine does not improve.
+
+##### First-step result
+
+| first_step | baseline cosine | hard-direction cosine | zprevdelta cosine | baseline weak frac | zprevdelta weak frac | baseline latent closer | zprevdelta latent closer | baseline xy closer | zprevdelta xy closer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `x0 -> x5` | 0.3308 | 0.3405 | 0.3123 | 0.4297 | 0.4453 | 0.4922 | 0.4766 | 0.6172 | 0.6562 |
+
+As expected, `zprevdelta` does not help the first step because the first step
+has no real previous motion (`z_prev == z_curr`). It worsens first-step latent
+direction but improves first-step XY closer.
+
+##### Conclusion from zprevdelta
+
+The previous-step delta representation is not a solution for the supervised
+one-step `Delta_z` direction target, but it is currently the best rollout
+stability intervention. This suggests that the rollout problem is not identical
+to the one-step cosine problem:
+
+| observation | interpretation |
+| --- | --- |
+| local cosine decreases | delta-mode does not make the recorded alternating path easier to predict |
+| rollout z-drift improves | relative motion input stabilizes generated trajectories |
+| DDIM-5 xy and AoA improve | rollout benefits from momentum representation despite worse local cosine |
+| first-step latent worsens | no previous motion exists for `x0 -> x5` |
+| first-step XY improves | geometry can still move closer in raw space despite weaker latent cosine |
+
+For the thesis, this is a useful distinction: the best intervention for local
+`Delta_z` cosine was hard-direction weighting on `x0 -> x5`, while the best
+intervention for deployable rollout is `zprevdelta`.
+
+Recommended next controlled run:
+
+```bash
+MODEL_B_Z_PREV_COND_MODE=delta \
+MODEL_B_NOISE_AUG_SIGMA_FACTOR=0.05 \
+MODEL_B_LOAD_DDM=0 \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_onestep_copy2/run_pipeline.py
+```
+
+Rationale: `zprevdelta` already improves rollout stability; small state noise
+tests whether the remaining rollout error is exposure bias from generated
+states. Success should be judged primarily by DDIM-5 `xy_rmse`, `close_xy`,
+`latent_mse`, `AoA_MAE`, and rollout z-drift, not by one-step overlap cosine.
