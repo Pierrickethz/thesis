@@ -682,8 +682,8 @@ def plot_bezier_chain_comparison_a_new(
             final_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
         )
 
-    init_xy_plot = shrink_and_shift_airfoil(renorm_airfoil(init_xy[0].detach().cpu().numpy()))
-    target_xy_plot = shrink_and_shift_airfoil(renorm_airfoil(target_xy[0].detach().cpu().numpy()))
+    init_xy_plot = renorm_airfoil(init_xy[0].detach().cpu().numpy())
+    target_xy_plot = renorm_airfoil(target_xy[0].detach().cpu().numpy())
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
     columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]

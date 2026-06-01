@@ -96,35 +96,7 @@ AE_USE_SCHEDULER = True
 AE_SCHED_T_MAX = AE_EPOCHS
 AE_STAT_INTERVAL = 10
 AE_MODEL_SAVE_INTERVAL = 100
-AE_LOSS_CONFIG = {
-    "point_weight": 1.0,
-    "front_point_weight": 0.35,
-    "front_x_max": 0.15,
-    "front_upper_curvature_weight": 0.0,
-    "front_upper_curvature_x_max": 0.20,
-    "front_curvature_weight": 1.20,
-    "front_curvature_x_max": 0.45,
-    "back_curvature_weight": 0.30,
-    "back_curvature_x_min": 0.55,
-    "back_upper_curvature_weight": 0.45,
-    "back_upper_curvature_x_min": 0.55,
-    "tail_point_weight": 0.35,
-    "tail_x_min": 0.88,
-    "diff1_weight": 0.25,
-    "diff2_weight": 0.30,
-    "tip_x_alignment_weight": 0.12,
-    "tip_y_symmetry_weight": 0.12,
-    "tip_curvature_symmetry_weight": 0.12,
-    "tip_sharpness_weight": 0.0,
-    "tip_point_enforce_weight": 0.0,
-    "tip_side_point_enforce_weight": 0.0,
-    "tip_weight_boost_weight": 0.0,
-    "tip_weight_target": 1.6,
-    "middle_weight_boost_weight": 0.0,
-    "middle_weight_target": 2.2,
-    "middle_weight_x_start": 0.2,
-    "middle_weight_x_end": 0.8,
-}
+AE_LOSS_CONFIG = None
 AE_X_SCALER = [0.0, 1.0]
 AE_Y_SCALER = [0.0, 1.0]
 
@@ -843,7 +815,7 @@ def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: 
             x_batch = x_batch.to(device)
             optimizer.zero_grad(set_to_none=True)
             y, _, _, cp, w = bae_model(x_batch)
-            loss = loss_reg_fn(y, x_batch, cp, w, reg_fac=AE_REG_FAC, loss_config=AE_LOSS_CONFIG)
+            loss = loss_reg_fn(y, x_batch, cp, w, reg_fac=AE_REG_FAC)
             loss.backward()
             optimizer.step()
             train_loss_sum += loss.item() * x_batch.shape[0]
@@ -856,7 +828,7 @@ def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: 
             for (x_batch,) in test_loader:
                 x_batch = x_batch.to(device)
                 y, _, _, cp, w = bae_model(x_batch)
-                loss = loss_reg_fn(y, x_batch, cp, w, reg_fac=AE_REG_FAC, loss_config=AE_LOSS_CONFIG)
+                loss = loss_reg_fn(y, x_batch, cp, w, reg_fac=AE_REG_FAC)
                 test_loss_sum += loss.item() * x_batch.shape[0]
 
         train_loss = train_loss_sum / max(1, len(bezier_train))
