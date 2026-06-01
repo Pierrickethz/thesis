@@ -16,6 +16,7 @@ from typing import Any
 LOCAL_ROOT = Path(__file__).resolve().parent
 METRICS_DIR = LOCAL_ROOT / "outputs" / "frac100" / "metrics"
 SWEEP_DIR = METRICS_DIR / "ddm_overnight_sweep"
+SWEEP_NAME = "ddm_overnight_sweep"
 DEFAULT_PROJECT = "model-b-ddm-overnight-sweep"
 DEFAULT_ACCOUNT_EMAIL = "pdeboer@ethz.ch"
 DDM_LINE_RE = re.compile(r"^DDM\[(?P<epoch>\d+)\]\s+(?P<body>.*)$")
@@ -83,7 +84,16 @@ def _profile_env(profile: str) -> dict[str, str]:
     return profiles[profile]
 
 
-def build_jobs(count: int = 200) -> list[SweepJob]:
+def set_sweep_name(name: str) -> None:
+    global SWEEP_NAME, SWEEP_DIR
+    clean = name.strip()
+    if not clean:
+        raise ValueError("Sweep name must not be empty.")
+    SWEEP_NAME = clean
+    SWEEP_DIR = METRICS_DIR / clean
+
+
+def _build_overnight_specs() -> list[tuple[float, int, str, str, int]]:
     specs: list[tuple[float, int, str, str, int]] = []
 
     # Core grid: the new low-noise region around the known 0.005 baseline.
@@ -104,6 +114,30 @@ def build_jobs(count: int = 200) -> list[SweepJob]:
         for ddim_steps in (5, 8):
             for z_prev_mode in ("absolute", "delta"):
                 specs.append((end_x, ddim_steps, z_prev_mode, "rc005", 42))
+    return specs
+
+
+def _build_focused_specs() -> list[tuple[float, int, str, str, int]]:
+    specs: list[tuple[float, int, str, str, int]] = []
+    # Focused from wandb_export_2026-06-01: low end_x, DDIM 1/3/5, base/rc002.
+    for seed in (42, 123, 777, 2024, 31415):
+        for end_x in (0.002, 0.003, 0.006):
+            for ddim_steps in (1, 3, 5):
+                for z_prev_mode in ("delta", "absolute"):
+                    for profile in ("base", "rc002"):
+                        specs.append((end_x, ddim_steps, z_prev_mode, profile, seed))
+    return specs
+
+
+def build_jobs(count: int = 200, preset: str = "overnight") -> list[SweepJob]:
+    if preset == "overnight":
+        specs = _build_overnight_specs()
+        prefix = "overnight"
+    elif preset == "focused":
+        specs = _build_focused_specs()
+        prefix = "focused"
+    else:
+        raise ValueError(f"Unknown preset '{preset}'. Expected overnight or focused.")
 
     if len(specs) < count:
         raise RuntimeError(f"Internal sweep only generated {len(specs)} specs, need {count}.")
@@ -111,7 +145,7 @@ def build_jobs(count: int = 200) -> list[SweepJob]:
     jobs: list[SweepJob] = []
     for index, (end_x, ddim_steps, z_prev_mode, profile, seed) in enumerate(specs[:count]):
         run_tag = (
-            f"overnight_j{index:03d}"
+            f"{prefix}_j{index:03d}"
             f"_ex{_tag_float(end_x)}"
             f"_d{ddim_steps}"
             f"_z{z_prev_mode[:3]}"
@@ -266,9 +300,9 @@ def write_manifest(jobs: list[SweepJob]) -> None:
 
 def append_or_update_outputs(row: dict[str, Any]) -> None:
     SWEEP_DIR.mkdir(parents=True, exist_ok=True)
-    json_path = SWEEP_DIR / "ddm_overnight_sweep.json"
-    csv_path = SWEEP_DIR / "ddm_overnight_sweep.csv"
-    md_path = SWEEP_DIR / "ddm_overnight_sweep.md"
+    json_path = SWEEP_DIR / f"{SWEEP_NAME}.json"
+    csv_path = SWEEP_DIR / f"{SWEEP_NAME}.csv"
+    md_path = SWEEP_DIR / f"{SWEEP_NAME}.md"
 
     rows: list[dict[str, Any]] = []
     if json_path.exists():
@@ -298,7 +332,7 @@ def append_or_update_outputs(row: dict[str, Any]) -> None:
         ),
     )
     lines = [
-        "# DDM Overnight Sweep",
+        f"# {SWEEP_NAME.replace('_', ' ').title()}",
         "",
         "| job | run | end_x | ddim | zprev | profile | xy | close_z | AoA | t999_cos | uplift |",
         "| ---: | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |",
@@ -404,7 +438,7 @@ def run_job(
                 project=wandb_project,
                 entity=wandb_entity or None,
                 name=job.run_tag,
-                group="ddm_overnight_200",
+                group=os.environ.get("WANDB_GROUP", SWEEP_NAME),
                 job_type="ddm_train_eval",
                 config=config,
                 reinit=True,
@@ -475,9 +509,11 @@ def run_job(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run or generate a 200-job DDM overnight sweep.")
+    parser = argparse.ArgumentParser(description="Run or generate DDM sweeps.")
     parser.add_argument("--count", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=120)
+    parser.add_argument("--preset", choices=["overnight", "focused"], default="overnight")
+    parser.add_argument("--sweep-name", default=os.environ.get("MODEL_B_SWEEP_NAME", "ddm_overnight_sweep"))
     parser.add_argument("--job-index", type=int)
     parser.add_argument("--run-all", action="store_true")
     parser.add_argument("--generate-only", action="store_true")
@@ -493,7 +529,8 @@ def main() -> None:
     if args.epochs < 1:
         raise ValueError("--epochs must be positive.")
 
-    jobs = build_jobs(args.count)
+    set_sweep_name(args.sweep_name)
+    jobs = build_jobs(args.count, preset=args.preset)
     write_manifest(jobs)
     print(f"Manifest written: {SWEEP_DIR / 'manifest.csv'}")
 

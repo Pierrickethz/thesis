@@ -26,6 +26,7 @@ elif [ -f "/cluster/home/pdeboer/myenv/bin/activate" ]; then
 fi
 
 export WANDB_PROJECT="${WANDB_PROJECT:-model-b-ddm-overnight-sweep}"
+export WANDB_ENTITY="${WANDB_ENTITY:-pdeboer-eth-z-rich-org}"
 export WANDB_ACCOUNT_EMAIL="${WANDB_ACCOUNT_EMAIL:-pdeboer@ethz.ch}"
 
 python3 "${MODEL_DIR}/run_ddm_overnight_sweep.py" \
@@ -34,4 +35,5 @@ python3 "${MODEL_DIR}/run_ddm_overnight_sweep.py" \
   --epochs "${MODEL_B_OVERNIGHT_EPOCHS:-120}" \
   --wandb \
   --wandb-project "${WANDB_PROJECT}" \
+  --wandb-entity "${WANDB_ENTITY}" \
   --wandb-account-email "${WANDB_ACCOUNT_EMAIL}"
