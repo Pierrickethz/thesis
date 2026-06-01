@@ -380,7 +380,7 @@ class UNET(nn.Module):
             nn.Conv1d(up_channels[-2], up_channels[-1], kernel_size=1),
             block_act,
         )
-        self.out_head = nn.Conv1d(up_channels[-1], latent_channels, kernel_size=1)
+        self.out_head = nn.Conv1d(up_channels[-1], latent_channels + 1, kernel_size=1)
         self.out_pool = nn.MaxPool1d(kernel_size=2, stride=2)
 
     def infer(self, x, alpha, c, x0, t):
