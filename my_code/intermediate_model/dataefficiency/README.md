@@ -22,6 +22,18 @@ Run the full data-efficiency sweep and plot:
 python3 my_code/intermediate_model/dataefficiency/pipeline.py
 ```
 
+The orchestrator checks each model's AE checkpoint before the fraction loop:
+
+- `../model_a/checkpoint_ae/ae_state_dict.pt`
+- `../model_b/checkpoint_ae/ae_state_dict.pt`
+
+If a checkpoint is missing, that model trains its AE once on the first requested fraction run.
+All later fractions force AE loading from the saved checkpoint, while the DDM is still trained
+per fraction.
+
+DDM checkpoints are intentionally never loaded by this pipeline. Every fraction trains its DDM
+from scratch so the data-efficiency comparison is not contaminated by an earlier run.
+
 Useful variants:
 
 ```bash

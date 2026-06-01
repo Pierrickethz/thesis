@@ -149,13 +149,13 @@ def prepare_data_a():
     }
 
 
-def main(fraction: int = 100, output_dir: str | None = None):
+def main(fraction: int = 100, output_dir: str | None = None, load_ae: bool = True):
     prepared_a = prepare_data_a()
     print(f"\nRunning model_a fraction {fraction}%")
     model.DATA_DIR = str(data_dir_a)
     model.TRAIN_FRACTION = fraction
     model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_a / f"frac{fraction}")
-    model.LOADING_AE = True
+    model.LOADING_AE = bool(load_ae)
     model.LOADING_DDM = False
     model.SEED = seed
     model.BATCH_SIZE = batch_size

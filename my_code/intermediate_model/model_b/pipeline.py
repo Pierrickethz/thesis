@@ -235,7 +235,7 @@ def prepare_data_b(step: int = 5):
     }
 
 
-def main(fraction: int = 100, output_dir: str | None = None):
+def main(fraction: int = 100, output_dir: str | None = None, load_ae: bool | None = None):
 
     #prepared data 
     prepared_b = prepare_data_b(step=5)
@@ -245,6 +245,9 @@ def main(fraction: int = 100, output_dir: str | None = None):
     model.DATA_DIR = str(data_dir_b)
     model.TRAIN_FRACTION = fraction
     model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_b / f"frac{fraction}")
+    if load_ae is not None:
+        model.LOADING_AE = bool(load_ae)
+    model.LOADING_DDM = False
     model.SEED = seed
     model.BATCH_SIZE = batch_size
     summary = model.main(prepared_b)

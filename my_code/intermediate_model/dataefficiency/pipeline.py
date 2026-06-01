@@ -15,16 +15,36 @@ if str(INTERMEDIATE_MODEL_DIR) not in sys.path:
 
 def run_model_a(fractions: list[int]) -> None:
     from model_a import pipeline as model_a_pipeline
+    from model_a import model as model_a
 
+    model_a.LOADING_DDM = False
     for fraction in fractions:
-        model_a_pipeline.main(fraction=fraction)
+        load_ae = model_a.AE_STATE_PATH.exists()
+        if load_ae:
+            print(f"[dataefficiency] model_a AE: loading checkpoint {model_a.AE_STATE_PATH}")
+        else:
+            print(f"[dataefficiency] model_a AE: checkpoint missing, training once at frac{fraction}")
+        model_a_pipeline.main(fraction=fraction, load_ae=load_ae)
+        if not model_a.AE_STATE_PATH.exists():
+            raise FileNotFoundError(f"model_a AE checkpoint was not created: {model_a.AE_STATE_PATH}")
+        model_a.LOADING_AE = True
 
 
 def run_model_b(fractions: list[int]) -> None:
     from model_b import pipeline as model_b_pipeline
+    from model_b import model as model_b
 
+    model_b.LOADING_DDM = False
     for fraction in fractions:
-        model_b_pipeline.main(fraction=fraction)
+        load_ae = model_b.AE_STATE_PATH.exists()
+        if load_ae:
+            print(f"[dataefficiency] model_b AE: loading checkpoint {model_b.AE_STATE_PATH}")
+        else:
+            print(f"[dataefficiency] model_b AE: checkpoint missing, training once at frac{fraction}")
+        model_b_pipeline.main(fraction=fraction, load_ae=load_ae)
+        if not model_b.AE_STATE_PATH.exists():
+            raise FileNotFoundError(f"model_b AE checkpoint was not created: {model_b.AE_STATE_PATH}")
+        model_b.LOADING_AE = True
 
 
 def main() -> None:
