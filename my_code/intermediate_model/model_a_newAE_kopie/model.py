@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import importlib
+import importlib.util
 import platform
 import random
 import socket
@@ -271,9 +272,40 @@ def _load_ae_stats_file(path: Path):
 
 def get_model_b_test_case_nums():
     parent_dir = LOCAL_ROOT.parent
-    if str(parent_dir) not in sys.path:
-        sys.path.insert(0, str(parent_dir))
-    pipeline_b = importlib.import_module("model_b.pipeline")
+    candidate_dirs = [
+        parent_dir / "model_b",
+        parent_dir / "model_b_onestep_copy2",
+        parent_dir / "other" / "model_b",
+    ]
+    pipeline_b = None
+    errors = []
+    for candidate_dir in candidate_dirs:
+        pipeline_path = candidate_dir / "pipeline.py"
+        if not pipeline_path.exists():
+            continue
+        old_model_module = sys.modules.pop("model", None)
+        old_path = list(sys.path)
+        try:
+            if str(candidate_dir) not in sys.path:
+                sys.path.insert(0, str(candidate_dir))
+            spec = importlib.util.spec_from_file_location(f"_model_b_pipeline_{candidate_dir.name}", pipeline_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create import spec for {pipeline_path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            pipeline_b = module
+            break
+        except Exception as exc:
+            errors.append(f"{pipeline_path}: {exc}")
+        finally:
+            sys.path[:] = old_path
+            if old_model_module is not None:
+                sys.modules["model"] = old_model_module
+            else:
+                sys.modules.pop("model", None)
+    if pipeline_b is None:
+        detail = "\n".join(errors) if errors else "No candidate model_b pipeline.py found."
+        raise ModuleNotFoundError(f"Could not load a model_b pipeline for common test cases.\n{detail}")
     prepared_b = pipeline_b.prepare_data_b()
     return np.asarray(prepared_b["test_trajectory"]["case_nums_np"], dtype=np.int64)
 

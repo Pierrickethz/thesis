@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 
 if __package__:
     from . import model, pipeline
@@ -15,6 +16,13 @@ else:
 fractions = [100]
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
 def main():
     prepared_a = pipeline.prepare_data_a()
     local_output_root = Path(__file__).resolve().parent / "outputs"
@@ -24,8 +32,8 @@ def main():
         model.DEVICE = "auto"
         model.TRAIN_FRACTION = fraction
         model.OUTPUT_DIR = str(local_output_root / f"frac{fraction}")
-        model.LOADING_AE = True
-        model.LOADING_DDM = False
+        model.LOADING_AE = _env_flag("MODEL_A_LOAD_AE", True)
+        model.LOADING_DDM = _env_flag("MODEL_A_LOAD_DDM", False)
         model.SEED = pipeline.seed
         model.BATCH_SIZE = pipeline.batch_size
         model.main(prepared_a)
