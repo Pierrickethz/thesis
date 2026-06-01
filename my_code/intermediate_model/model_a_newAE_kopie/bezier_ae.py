@@ -294,9 +294,199 @@ def weights_init(m):
         nn.init.zeros_(m.bias)
 
 
-def loss_reg_fn(y, x, cp, w, reg_fac=0.001):
+def _sequence_diff_loss(y, x, order=1):
+    if order < 1:
+        raise ValueError("order must be >= 1")
+
+    y_diff = y
+    x_diff = x
+    for _ in range(order):
+        y_diff = y_diff[:, :, 1:] - y_diff[:, :, :-1]
+        x_diff = x_diff[:, :, 1:] - x_diff[:, :, :-1]
+
+    return F.mse_loss(y_diff, x_diff)
+
+
+def _masked_curve_mse(y, x, mask):
+    if torch.count_nonzero(mask) == 0:
+        return torch.zeros((), device=y.device)
+    mask = mask.unsqueeze(1).to(y.dtype)
+    sq_error = ((y - x) ** 2) * mask
+    return sq_error.sum() / torch.clamp(mask.sum() * y.shape[1], min=1.0)
+
+
+def _masked_curvature_mse(y, x, mask):
+    if y.shape[2] < 3 or not mask.any():
+        return torch.zeros((), device=y.device)
+    y_second = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+    x_second = x[:, :, 2:] - 2.0 * x[:, :, 1:-1] + x[:, :, :-2]
+    curv_sq_error = ((y_second - x_second) ** 2) * mask.unsqueeze(1).to(y.dtype)
+    return curv_sq_error.sum() / torch.clamp(mask.sum() * y.shape[1], min=1).to(y.dtype)
+
+
+def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
+    if loss_config is None:
+        loss_config = {}
+
+    point_weight = float(loss_config.get("point_weight", 1.0))
+    front_point_weight = float(loss_config.get("front_point_weight", 0.0))
+    front_x_max = float(loss_config.get("front_x_max", 0.15))
+    tail_point_weight = float(loss_config.get("tail_point_weight", 0.0))
+    tail_x_min = float(loss_config.get("tail_x_min", 0.88))
+    front_curvature_weight = float(loss_config.get("front_curvature_weight", 0.0))
+    front_curvature_x_max = float(loss_config.get("front_curvature_x_max", 0.45))
+    front_upper_curvature_weight = float(loss_config.get("front_upper_curvature_weight", 0.0))
+    front_upper_curvature_x_max = float(loss_config.get("front_upper_curvature_x_max", 0.20))
+    back_curvature_weight = float(loss_config.get("back_curvature_weight", 0.0))
+    back_curvature_x_min = float(loss_config.get("back_curvature_x_min", 0.55))
+    back_upper_curvature_weight = float(loss_config.get("back_upper_curvature_weight", 0.0))
+    back_upper_curvature_x_min = float(loss_config.get("back_upper_curvature_x_min", 0.55))
+    diff1_weight = float(loss_config.get("diff1_weight", 0.0))
+    diff2_weight = float(loss_config.get("diff2_weight", 0.0))
+    tip_x_alignment_weight = float(loss_config.get("tip_x_alignment_weight", 0.0))
+    tip_y_symmetry_weight = float(loss_config.get("tip_y_symmetry_weight", 0.0))
+    tip_curvature_symmetry_weight = float(loss_config.get("tip_curvature_symmetry_weight", 0.0))
+    tip_sharpness_weight = float(loss_config.get("tip_sharpness_weight", 0.0))
+    tip_point_enforce_weight = float(loss_config.get("tip_point_enforce_weight", 0.0))
+    tip_side_point_enforce_weight = float(loss_config.get("tip_side_point_enforce_weight", 0.0))
+    tip_weight_boost_weight = float(loss_config.get("tip_weight_boost_weight", 0.0))
+    tip_weight_target = float(loss_config.get("tip_weight_target", 1.5))
+    middle_weight_boost_weight = float(loss_config.get("middle_weight_boost_weight", 0.0))
+    middle_weight_target = float(loss_config.get("middle_weight_target", 2.0))
+    middle_weight_x_start = float(loss_config.get("middle_weight_x_start", 0.2))
+    middle_weight_x_end = float(loss_config.get("middle_weight_x_end", 0.8))
+
+    x_coord = x[:, 0, :]
+    x_min = x_coord.min(dim=1, keepdim=True).values
+    x_max = x_coord.max(dim=1, keepdim=True).values
+    x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+    center_idx = torch.arange(1, y.shape[2] - 1, device=y.device).view(1, -1)
+    tip_idx = torch.argmin(x_coord, dim=1, keepdim=True)
+
+    point_loss = F.mse_loss(y, x)
+    front_point_loss = _masked_curve_mse(y, x, x_norm <= front_x_max) if front_point_weight > 0.0 else torch.zeros((), device=y.device)
+    tail_point_loss = _masked_curve_mse(y, x, x_norm >= tail_x_min) if tail_point_weight > 0.0 else torch.zeros((), device=y.device)
+    front_curvature_loss = (
+        _masked_curvature_mse(y, x, x_norm[:, 1:-1] <= front_curvature_x_max)
+        if front_curvature_weight > 0.0
+        else torch.zeros((), device=y.device)
+    )
+    front_upper_curvature_loss = (
+        _masked_curvature_mse(y, x, (center_idx < tip_idx) & (x_norm[:, 1:-1] <= front_upper_curvature_x_max))
+        if front_upper_curvature_weight > 0.0
+        else torch.zeros((), device=y.device)
+    )
+    back_curvature_loss = (
+        _masked_curvature_mse(y, x, x_norm[:, 1:-1] >= back_curvature_x_min)
+        if back_curvature_weight > 0.0
+        else torch.zeros((), device=y.device)
+    )
+    back_upper_curvature_loss = (
+        _masked_curvature_mse(y, x, (center_idx < tip_idx) & (x_norm[:, 1:-1] >= back_upper_curvature_x_min))
+        if back_upper_curvature_weight > 0.0
+        else torch.zeros((), device=y.device)
+    )
+    diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
+    diff2_loss = _sequence_diff_loss(y, x, order=2) if diff2_weight > 0.0 else torch.zeros((), device=y.device)
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
-    return F.mse_loss(y, x) + reg_fac * mean_reg
+
+    tip_idx_cp = cp.shape[2] // 2 - 1
+    tip_upper_idx = max(0, tip_idx_cp - 1)
+    tip_lower_idx = min(cp.shape[2] - 1, tip_idx_cp + 1)
+    tip_x = cp[:, 0, tip_idx_cp]
+    tip_y = cp[:, 1, tip_idx_cp]
+    tip_upper_x = cp[:, 0, tip_upper_idx]
+    tip_lower_x = cp[:, 0, tip_lower_idx]
+    tip_upper_y = cp[:, 1, tip_upper_idx]
+    tip_lower_y = cp[:, 1, tip_lower_idx]
+
+    tip_x_alignment_loss = F.mse_loss(tip_upper_x, tip_lower_x) if tip_x_alignment_weight > 0.0 else torch.zeros((), device=y.device)
+    tip_y_symmetry_loss = (
+        F.mse_loss(tip_upper_y - tip_y, -(tip_lower_y - tip_y)) if tip_y_symmetry_weight > 0.0 else torch.zeros((), device=y.device)
+    )
+    tip_sharpness_loss = (
+        ((tip_upper_x - tip_x).pow(2) + (tip_lower_x - tip_x).pow(2)).mean()
+        if tip_sharpness_weight > 0.0
+        else torch.zeros((), device=y.device)
+    )
+    if tip_curvature_symmetry_weight > 0.0 and tip_upper_idx - 1 >= 0 and tip_lower_idx + 1 < cp.shape[2]:
+        tip_point = torch.stack((tip_x, tip_y), dim=1)
+        upper1 = cp[:, :, tip_upper_idx]
+        upper2 = cp[:, :, tip_upper_idx - 1]
+        lower1 = cp[:, :, tip_lower_idx]
+        lower2 = cp[:, :, tip_lower_idx + 1]
+        upper_curv = torch.norm(upper2 - 2.0 * upper1 + tip_point, dim=1)
+        lower_curv = torch.norm(tip_point - 2.0 * lower1 + lower2, dim=1)
+        tip_curvature_symmetry_loss = F.mse_loss(upper_curv, lower_curv)
+    else:
+        tip_curvature_symmetry_loss = torch.zeros((), device=y.device)
+
+    if tip_point_enforce_weight > 0.0:
+        x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
+        x_tip = x[torch.arange(x.shape[0], device=x.device), :, x_tip_idx]
+        tip_dist = ((y.transpose(1, 2) - x_tip.unsqueeze(1)) ** 2).sum(dim=2)
+        y_tip_idx = torch.argmin(tip_dist, dim=1)
+        y_tip = y[torch.arange(y.shape[0], device=y.device), :, y_tip_idx]
+        tip_point_enforce_loss = F.mse_loss(y_tip, x_tip)
+    else:
+        tip_point_enforce_loss = torch.zeros((), device=y.device)
+
+    if tip_side_point_enforce_weight > 0.0:
+        x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
+        upper_true_idx = torch.clamp(x_tip_idx - 3, min=0)
+        lower_true_idx = torch.clamp(x_tip_idx + 3, max=x.shape[2] - 1)
+        row_idx = torch.arange(x.shape[0], device=x.device)
+        x_upper = x[row_idx, :, upper_true_idx]
+        x_lower = x[row_idx, :, lower_true_idx]
+        upper_dist = ((y.transpose(1, 2) - x_upper.unsqueeze(1)) ** 2).sum(dim=2)
+        lower_dist = ((y.transpose(1, 2) - x_lower.unsqueeze(1)) ** 2).sum(dim=2)
+        y_upper = y[row_idx, :, torch.argmin(upper_dist, dim=1)]
+        y_lower = y[row_idx, :, torch.argmin(lower_dist, dim=1)]
+        tip_side_point_enforce_loss = 0.5 * (F.mse_loss(y_upper, x_upper) + F.mse_loss(y_lower, x_lower))
+    else:
+        tip_side_point_enforce_loss = torch.zeros((), device=y.device)
+
+    if tip_weight_boost_weight > 0.0:
+        tip_zone_w = torch.cat([w[:, :, tip_upper_idx : tip_upper_idx + 1], w[:, :, tip_lower_idx : tip_lower_idx + 1]], dim=2)
+        tip_weight_boost_loss = F.mse_loss(tip_zone_w, torch.full_like(tip_zone_w, tip_weight_target))
+    else:
+        tip_weight_boost_loss = torch.zeros((), device=y.device)
+
+    if middle_weight_boost_weight > 0.0:
+        cp_x = cp[:, 0, :]
+        cp_x_min = cp_x.min(dim=1, keepdim=True).values
+        cp_x_max = cp_x.max(dim=1, keepdim=True).values
+        cp_x_norm = (cp_x - cp_x_min) / torch.clamp(cp_x_max - cp_x_min, min=1e-8)
+        middle_mask = (cp_x_norm >= middle_weight_x_start) & (cp_x_norm <= middle_weight_x_end)
+        if middle_mask.any():
+            middle_target = torch.full_like(w, middle_weight_target)
+            middle_weight_boost_loss = ((w - middle_target) ** 2 * middle_mask.unsqueeze(1).to(w.dtype)).sum()
+            middle_weight_boost_loss = middle_weight_boost_loss / torch.clamp(middle_mask.sum(), min=1).to(w.dtype)
+        else:
+            middle_weight_boost_loss = torch.zeros((), device=y.device)
+    else:
+        middle_weight_boost_loss = torch.zeros((), device=y.device)
+
+    return (
+        point_weight * point_loss
+        + front_point_weight * front_point_loss
+        + tail_point_weight * tail_point_loss
+        + front_upper_curvature_weight * front_upper_curvature_loss
+        + front_curvature_weight * front_curvature_loss
+        + back_curvature_weight * back_curvature_loss
+        + back_upper_curvature_weight * back_upper_curvature_loss
+        + diff1_weight * diff1_loss
+        + diff2_weight * diff2_loss
+        + reg_fac * mean_reg
+        + tip_x_alignment_weight * tip_x_alignment_loss
+        + tip_y_symmetry_weight * tip_y_symmetry_loss
+        + tip_curvature_symmetry_weight * tip_curvature_symmetry_loss
+        + tip_sharpness_weight * tip_sharpness_loss
+        + tip_point_enforce_weight * tip_point_enforce_loss
+        + tip_side_point_enforce_weight * tip_side_point_enforce_loss
+        + tip_weight_boost_weight * tip_weight_boost_loss
+        + middle_weight_boost_weight * middle_weight_boost_loss
+    )
 
 
 class GaussianFourierFeatureTransform(torch.nn.Module):
