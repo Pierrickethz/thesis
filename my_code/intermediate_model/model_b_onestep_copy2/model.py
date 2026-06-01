@@ -2953,8 +2953,7 @@ def evaluate_generation(
         )
         all_alpha_true = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1, 1)
         n_total = len(target_xy)
-        sel = np.random.default_rng(42).choice(n_total, size=min(5, n_total), replace=False).tolist()
-        sel = [int(i) for i in sel]
+        sel = [int(i) for i in [108, 67, 52, 119, 42] if int(i) < n_total]
         plot_true_vs_generated(
             init_xy,
             target_xy,

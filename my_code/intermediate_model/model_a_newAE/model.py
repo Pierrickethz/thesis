@@ -1533,7 +1533,7 @@ def main(prepared):
                 device=device,
                 filename="tip_diagnostic_bezier_airfoils_a_new.png",
                 seed=SEED,
-                selected_indices=[108, 67, 139, 119, 42],
+                selected_indices=[108, 67, 52, 119, 42],
             )
             plot_bezier_chain_comparison_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
