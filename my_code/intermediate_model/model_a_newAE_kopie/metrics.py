@@ -231,6 +231,7 @@ def test_evaluation_latent_new(
     punish_tail_crossing=False,
     loss_type="mse",
     huber_delta=1.0,
+    latent_mean_std=None,
 ):
     unet.eval()
     bae_model.eval()
@@ -252,6 +253,14 @@ def test_evaluation_latent_new(
     test_alpha = 0.0
     n_test = 0
 
+    def _normalize_latent(z):
+        if latent_mean_std is None:
+            return z
+        mean, std = latent_mean_std
+        mean_t = torch.as_tensor(mean, dtype=z.dtype, device=z.device)
+        std_t = torch.as_tensor(std, dtype=z.dtype, device=z.device)
+        return (z - mean_t) / std_t
+
     with torch.no_grad():
         for x_init_batch, x_target_batch, c_scaled_batch, alpha_scaled_batch, _ in test_loader:
             x_init_batch = x_init_batch.to(device).float()
@@ -261,6 +270,8 @@ def test_evaluation_latent_new(
 
             init_latent = bae_model.encode(x_init_batch, z_ae_mode=True, scale_input=True)
             target_latent = bae_model.encode(x_target_batch, z_ae_mode=True, scale_input=True)
+            init_latent = _normalize_latent(init_latent)
+            target_latent = _normalize_latent(target_latent)
 
             bs = c_scaled_batch.shape[0]
             t = torch.randint(0, sampler.T, (bs,), device=device).long()
@@ -310,4 +321,3 @@ def test_evaluation_latent_new(
         "test_aoa_noise_loss": test_alpha / n_test,
         "n_test": int(n_test),
     }
-

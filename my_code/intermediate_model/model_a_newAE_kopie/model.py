@@ -92,6 +92,8 @@ AE_UNRESTRICTED = False
 AE_TIP_STRATEGY = "soft"          # "soft" → restricted_free_cp=3; "hard" → 6
 AE_DECODER_MODE = "global"
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
+AE_LATENT_CHANNELS = 3
+AE_LATENT_N_DIM = AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 2
 AE_USE_SCHEDULER = True
 AE_SCHED_T_MAX = AE_EPOCHS
 AE_STAT_INTERVAL = 10
@@ -136,11 +138,13 @@ DDM_DECODED_UPPER_CURVATURE_X = 0.75
 DDM_DECODED_FRONT_CONTOUR_WEIGHT = 0.08
 DDM_DECODED_FRONT_CONTOUR_X = 0.30
 DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
+DDM_STANDARDIZE_LATENTS = True
+DDM_LATENT_STD_EPS = 1e-6
 
 #UNET hyperparameters
 UNET_CFG = {
-    "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
-    "latent_channels": 4,
+    "N_dim": AE_LATENT_N_DIM,
+    "latent_channels": AE_LATENT_CHANNELS,
     "down_channels": [32, 64],
     "middle_channel": 64,
     "up_channels": [64, 32],
@@ -320,7 +324,18 @@ def common_model_a_b_test_indices(case_nums_test_np):
     return indices, common_cases
 
 
-def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alpha_true_np,device: str,case_nums_np=None,):
+def evaluate_generation(
+    bae_model,
+    unet,
+    sampler,
+    init_xy_np,
+    target_xy_np,
+    c_np,
+    alpha_true_np,
+    device: str,
+    case_nums_np=None,
+    latent_mean_std=None,
+):
     c_scaled = normalize_with_stats(c_np, PARAMS_MEAN_STD)
 
     unet.eval()
@@ -334,9 +349,20 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         alpha_t = torch.from_numpy(np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)).to(device)
         init_latent = bae_model.encode(init_t, z_ae_mode=True, scale_input=True)
         target_latent = bae_model.encode(target_t, z_ae_mode=True, scale_input=True)
-        noise_x = torch.randn_like(target_latent)
+        init_latent_model = (
+            torch.from_numpy(normalize_latents_np(init_latent.detach().cpu().numpy(), latent_mean_std)).to(device)
+            if latent_mean_std is not None
+            else init_latent
+        )
+        target_latent_model = (
+            torch.from_numpy(normalize_latents_np(target_latent.detach().cpu().numpy(), latent_mean_std)).to(device)
+            if latent_mean_std is not None
+            else target_latent
+        )
+        noise_x = torch.randn_like(target_latent_model)
         noise_alpha = torch.randn_like(alpha_t)
-        gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent, T=sampler.T)
+        gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent_model, T=sampler.T)
+        gen_latent = denormalize_latents_tensor(gen_latent_model, latent_mean_std)
         gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
         bae_model.change_auto_batch(old_auto_batch)
         alpha_pred = denormalize_tensor_with_stats(alpha_scaled, AOAS_MEAN_STD)
@@ -533,8 +559,19 @@ def ensure_dir(path: Path) -> Path:
 
 
 def save_json(obj, path: Path) -> None:
+    def _default(value):
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, (np.floating,)):
+            return float(value)
+        if isinstance(value, (np.integer,)):
+            return int(value)
+        if isinstance(value, (np.bool_,)):
+            return bool(value)
+        return str(value)
+
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
+        json.dump(obj, f, indent=2, default=_default)
 
 
 def _format_metric_float(value: float):
@@ -715,6 +752,8 @@ def build_repro_metadata(device: str) -> dict:
             "T_max": AE_SCHED_T_MAX,
             "x_scaler": AE_X_SCALER,
             "y_scaler": AE_Y_SCALER,
+            "latent_channels": AE_LATENT_CHANNELS,
+            "latent_n_dim": AE_LATENT_N_DIM,
             "loading_ae": LOADING_AE,
         },
         "ddm_config": {
@@ -727,6 +766,8 @@ def build_repro_metadata(device: str) -> dict:
             "params_mean_std": [PARAMS_MEAN_STD[0].tolist(), PARAMS_MEAN_STD[1].tolist()],
             "aoas_mean_std": list(AOAS_MEAN_STD),
             "loading_ddm": LOADING_DDM,
+            "standardize_latents": DDM_STANDARDIZE_LATENTS,
+            "latent_std_eps": DDM_LATENT_STD_EPS,
         },
     }
     if device == "cuda" and torch.cuda.is_available():
@@ -792,6 +833,41 @@ def encode_airfoils(bae_model: BAE, x_np: np.ndarray, device: str, batch_size: i
         except Exception:
             pass
     return np.concatenate(encoded, axis=0) if encoded else np.empty((0,), dtype=np.float32)
+
+
+def fit_latent_mean_std(*latent_arrays: np.ndarray):
+    stacked = np.concatenate([np.asarray(arr, dtype=np.float32) for arr in latent_arrays if len(arr)], axis=0)
+    mean = np.mean(stacked, axis=0, keepdims=True).astype(np.float32)
+    std = np.std(stacked, axis=0, keepdims=True).astype(np.float32)
+    std = np.maximum(std, DDM_LATENT_STD_EPS).astype(np.float32)
+    return mean, std
+
+
+def normalize_latents_np(latents: np.ndarray, latent_mean_std):
+    if latent_mean_std is None:
+        return np.asarray(latents, dtype=np.float32)
+    mean, std = latent_mean_std
+    return ((np.asarray(latents, dtype=np.float32) - mean) / std).astype(np.float32)
+
+
+def denormalize_latents_tensor(latents: torch.Tensor, latent_mean_std):
+    if latent_mean_std is None:
+        return latents
+    mean, std = latent_mean_std
+    mean_t = torch.as_tensor(mean, dtype=latents.dtype, device=latents.device)
+    std_t = torch.as_tensor(std, dtype=latents.dtype, device=latents.device)
+    return latents * std_t + mean_t
+
+
+def latent_mean_std_from_ddm_stats(ddm_stats):
+    if not ddm_stats:
+        return None
+    latent_norm = ddm_stats.get("latent_normalization", {}) if isinstance(ddm_stats, dict) else {}
+    if not latent_norm.get("enabled", False):
+        return None
+    mean = np.asarray(latent_norm["mean"], dtype=np.float32)
+    std = np.asarray(latent_norm["std"], dtype=np.float32)
+    return mean, std
 
 def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str) -> dict:
     bezier_train = torch.tensor(normalize_xy(train_np), dtype=torch.float32)
@@ -901,6 +977,20 @@ def train_ddm(
     latent_init_train = encode_airfoils(bae_model, init_train_np, device=device)
     latent_test = encode_airfoils(bae_model, target_test_np, device=device)
     latent_init_test = encode_airfoils(bae_model, init_test_np, device=device)
+    latent_mean_std = fit_latent_mean_std(latent_train, latent_init_train) if DDM_STANDARDIZE_LATENTS else None
+    if latent_mean_std is not None:
+        latent_mean, latent_std = latent_mean_std
+        print(
+            "DDM latent standardization active:",
+            f"mean={float(np.mean(latent_mean)):.4f},",
+            f"std_mean={float(np.mean(latent_std)):.4f},",
+            f"std_min={float(np.min(latent_std)):.4e},",
+            f"std_max={float(np.max(latent_std)):.4f}",
+        )
+        latent_train = normalize_latents_np(latent_train, latent_mean_std)
+        latent_init_train = normalize_latents_np(latent_init_train, latent_mean_std)
+        latent_test = normalize_latents_np(latent_test, latent_mean_std)
+        latent_init_test = normalize_latents_np(latent_init_test, latent_mean_std)
     train_sample_weights_np = compute_thickness_sample_weights(target_train_np) if DDM_USE_THICKNESS_SAMPLE_WEIGHTING else np.ones(len(target_train_np), dtype=np.float32)
 
     if DDM_USE_THICKNESS_SAMPLE_WEIGHTING:
@@ -962,6 +1052,7 @@ def train_ddm(
         ReduceLROnPlateau_patience=DDM_RLROP_PATIENCE,
         checkpoint=None,
         train_mode=True,
+        latent_mean_std=latent_mean_std,
     )
     ddm.train(
         dataset_train=dataset_train,
@@ -980,6 +1071,14 @@ def train_ddm(
         plot_seed=0,
     )
     ddm.unet.eval()
+    ddm.stats["latent_normalization"] = {
+        "enabled": bool(latent_mean_std is not None),
+        "mode": "standardize_z_target_and_z_init",
+        "fit_on": "train target and train init Anna-AE latents",
+        "eps": float(DDM_LATENT_STD_EPS),
+        "mean": latent_mean_std[0].astype(np.float32) if latent_mean_std is not None else None,
+        "std": latent_mean_std[1].astype(np.float32) if latent_mean_std is not None else None,
+    }
     return ddm.unet, ddm.sampler, ddm.stats
 
 #Train / Load DDM 
@@ -1305,6 +1404,7 @@ def main(prepared):
         }
 
         #test the DDM and save metrics and plots
+        latent_mean_std = latent_mean_std_from_ddm_stats(ddm_stats)
         test_dataset = TensorDataset(
             torch.from_numpy(np.asarray(init_airfoils_test_np, dtype=np.float32)),
             torch.from_numpy(np.asarray(target_airfoils_test_np, dtype=np.float32)),
@@ -1372,6 +1472,7 @@ def main(prepared):
             punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
             loss_type=DDM_LOSS_TYPE,
             huber_delta=DDM_HUBER_DELTA,
+            latent_mean_std=latent_mean_std,
         )
         test_metrics["latent_and_aoa_mse_loss"] = float(test_metrics["test_total_loss"])
         test_metrics["latent_mse_loss"] = float(test_metrics["test_latent_noise_loss"])
@@ -1387,6 +1488,7 @@ def main(prepared):
             alpha_true_np=alpha_test_np[generation_case_indices],
             device=device,
             case_nums_np=generation_case_nums,
+            latent_mean_std=latent_mean_std,
         )
         block_a_metrics["sample_source"] = generation_sample_source
         block_a_metrics["generation_metric_seed"] = int(GENERATION_METRIC_SEED)
@@ -1452,6 +1554,7 @@ def main(prepared):
                     "test_loss_csv": "csv/test_loss_ddm.csv",
                     "training_history_csv": "csv/training_history_a_new.csv",
                     "airfoil_statistics_per_sample_csv": "csv/block_a_airfoil_statistics_per_sample_a_new.csv",
+                    "latent_normalization": ddm_stats.get("latent_normalization", None),
                 },
             },
         }
@@ -1473,6 +1576,7 @@ def main(prepared):
                 "aoa_target_column": "alpha",
                 "ae_match_source": "checkpoint architecture + supervisor settings",
                 "ddm_match_source": "checkpoint normalization values + ddm_baseline config",
+                "ddm_latent_standardization": ddm_stats.get("latent_normalization", None),
             },
             output_dir / "run_summary.json",
         )

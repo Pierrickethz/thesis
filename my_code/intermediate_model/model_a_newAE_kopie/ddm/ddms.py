@@ -64,6 +64,7 @@ class DDM:
         ReduceLROnPlateau_patience: int = 10,
         checkpoint: str | None = None,
         train_mode: bool = True,
+        latent_mean_std=None,
     ):
         self.unet = unet
         self.sampler = sampler
@@ -93,6 +94,7 @@ class DDM:
         self.stats = self._init_stats()
         self.params_mean_std = None
         self.aoas_mean_std = None
+        self.latent_mean_std = latent_mean_std
 
         self.opt = torch.optim.Adam(self.unet.parameters(), lr=opt_lr, betas=opt_betas, eps=opt_eps)
         self.lr_scheduler = lr_scheduler
@@ -177,16 +179,18 @@ class DDM:
             pass
 
         try:
+            latent_decode = self._denormalize_latent(latent)
+            target_decode = self._denormalize_latent(target_latent) if target_latent is not None else None
             decoded = self.bae_model.decode_z(
-                latent,
+                latent_decode,
                 z_ae_mode=True,
                 denormalize_output=True,
                 normalized_data=False,
             )[0]
             target_decoded = None
-            if target_latent is not None:
+            if target_decode is not None:
                 target_decoded = self.bae_model.decode_z(
-                    target_latent,
+                    target_decode,
                     z_ae_mode=True,
                     denormalize_output=True,
                     normalized_data=False,
@@ -198,6 +202,14 @@ class DDM:
                 pass
 
         return decoded, target_decoded
+
+    def _denormalize_latent(self, latent):
+        if latent is None or self.latent_mean_std is None:
+            return latent
+        mean, std = self.latent_mean_std
+        mean_t = torch.as_tensor(mean, dtype=latent.dtype, device=latent.device)
+        std_t = torch.as_tensor(std, dtype=latent.dtype, device=latent.device)
+        return latent * std_t + mean_t
 
     def _compute_reg_term(self, x_noisy, x_noise_pred, t, x_target, sample_weight=None):
         need_decode = (
@@ -553,6 +565,7 @@ class DDM:
         )
 
         if output_decoded:
+            gen_airfoil = self._denormalize_latent(gen_airfoil)
             gen_airfoil = self.bae_model.decode_z(
                 gen_airfoil,
                 z_ae_mode=True,
