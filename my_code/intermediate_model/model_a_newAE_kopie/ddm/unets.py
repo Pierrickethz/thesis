@@ -421,6 +421,7 @@ class UNET(nn.Module):
 
         x = self._pad_airfoil_like(x)
         x0 = self._pad_airfoil_like(x0)
+        x0 = x0[:, :self.extra_x_channels, :]
         x0 = self.x0_proj(x0)
         x = torch.cat((x, x0), dim=1)
 
