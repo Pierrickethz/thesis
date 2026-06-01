@@ -53,6 +53,7 @@ def sample_plot_image(
     ylim_dec=[-0.3, 0.3],
     dpi=800,
     modeled=False,
+    latent_mean_std=None,
 ):
     with torch.no_grad():
         if seed is not None:
@@ -106,7 +107,12 @@ def sample_plot_image(
                 bae_model.change_auto_batch(True)
             except Exception:
                 pass
-            decoded_airfoil_noised = bae_model.decode_z(image_plt.to(device), z_ae_mode=True, denormalize_output=True, normalized_data=False)[0]
+            image_decode = image_plt.to(device)
+            if latent_mean_std is not None:
+                mean_t = torch.tensor(latent_mean_std[0], dtype=image_decode.dtype, device=image_decode.device)
+                std_t = torch.tensor(latent_mean_std[1], dtype=image_decode.dtype, device=image_decode.device)
+                image_decode = image_decode * std_t + mean_t
+            decoded_airfoil_noised = bae_model.decode_z(image_decode, z_ae_mode=True, denormalize_output=True, normalized_data=False)[0]
             try:
                 bae_model.change_auto_batch(False)
             except Exception:

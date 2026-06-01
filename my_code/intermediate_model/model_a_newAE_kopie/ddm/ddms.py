@@ -376,6 +376,7 @@ class DDM:
                     xlim_dec=[-0.005, 1.005],
                     ylim_dec=[-0.125, 0.125],
                     modeled=modeled,
+                    latent_mean_std=self.latent_mean_std,
                 )
         finally:
             self.unet.train()
