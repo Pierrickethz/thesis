@@ -314,7 +314,7 @@ class UNET(nn.Module):
         )
 
         pad_mode = padding_mode
-        self.input_proj = nn.Conv1d(latent_channels + c_dim_latent + self.extra_x_channels, down_channels[0], kernel_size=3, padding=1, padding_mode=pad_mode)
+        self.input_proj = nn.Conv1d(latent_channels + c_dim_latent + self.extra_x_channels + 1, down_channels[0], kernel_size=3, padding=1, padding_mode=pad_mode)
         self.input_pad = nn.ConstantPad1d(1, 1)
         self.input_upsample = nn.Upsample(scale_factor=upsampling_factor, mode="nearest")
         self.x0_proj = nn.Conv1d(self.extra_x_channels, self.extra_x_channels, kernel_size=1)
