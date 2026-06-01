@@ -63,8 +63,8 @@ class BAE(nn.Module):
         learn_weights=True,
         n_channels=2,
         no_activ=False,
-        x_scaler=[0.0, 1.0],
-        y_scaler=[0.0, 1.0],
+        x_scaler=[0.25, 1.0],
+        y_scaler=[0.0, 5.0],
     ):
         super().__init__()
         self.n_control_points = n_control_points

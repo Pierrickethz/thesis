@@ -684,6 +684,24 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2, default=_json_default)
 
 
+def load_json_lenient(path: Path):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        decoder = json.JSONDecoder()
+        stripped = text.lstrip()
+        obj, end = decoder.raw_decode(stripped)
+        trailing = stripped[end:].strip()
+        if trailing:
+            print(
+                f"Warning: {path} contains trailing data after the first JSON object; "
+                "using the first object for metrics summary."
+            )
+        return obj
+
+
 def begin_chainplot_run(plot_dir: Path) -> None:
     """Remove previous chain artifacts so an interrupted run cannot look current."""
     for name in (
@@ -5611,8 +5629,7 @@ def main(prepared):
     _chain_inf_json = plot_dir / "chainplot_inference_index.json"
     _chain_case84_section = None
     if _chain_inf_json.exists():
-        with open(_chain_inf_json, encoding="utf-8") as _cf:
-            _chain_inf_data = json.load(_cf)
+        _chain_inf_data = load_json_lenient(_chain_inf_json)
         _case84_rows = [r for r in _chain_inf_data.get("rows", []) if r.get("case_num") == 84]
         if _case84_rows:
             _chain_case84_section = {
