@@ -182,28 +182,54 @@ class BezierAutoencoder(nn.Module):
             x[:, 0, :] = (x[:, 0, :] - self.x_scaler[0]) * self.x_scaler[1]
             x[:, 1, :] = (x[:, 1, :] - self.y_scaler[0]) * self.y_scaler[1]
         x = x.flatten(start_dim=1)
-        cp = x
         w = x if self.learn_weights else torch.ones(x.shape[0], 1, self.w_size, device=x.device)
+        cp = x
         for layer in self.cp_encoder:
             cp = layer(cp)
         cp = cp.view(-1, 2, self.n_control_points if self.unrestricted else self.n_control_points - 2)
-        cp = self.cp_transform(cp) if z_ae_mode else self.cp_transform(cp)
-        cp_ae = cp
+
+        if return_z and normalize_output:
+            cp_out = cp
+            if not self.unrestricted:
+                cp_loop_point_b = self.cp_loop_point.repeat(cp_out.shape[0], 1, 1).to(cp.device)
+                cp_out = torch.cat((cp_loop_point_b, cp_out, cp_loop_point_b), dim=2)
+
+        if z_ae_mode:
+            if normalize_output:
+                cp_ae = cp
+                cp = self.cp_transform(cp)
+            else:
+                cp = self.cp_transform(cp)
+                cp_ae = cp
+
         if not self.unrestricted:
             cp_loop_point_b = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
             cp = torch.cat((cp_loop_point_b, cp, cp_loop_point_b), dim=2)
+
         if self.learn_weights:
             for layer in self.w_encoder:
                 w = layer(w)
         w = torch.clamp(w * self.w_multiplier, self.w_min, self.w_multiplier)
         w = w.view(-1, 1, self.n_control_points if self.unrestricted else self.n_control_points - 2)
-        w_ae = w
+
+        if z_ae_mode:
+            if normalize_output:
+                w_ae = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
+            else:
+                w_ae = w
+
         if not self.unrestricted:
             w = nn.ConstantPad1d((1, 1), 1.0)(w)
+
         if z_ae_mode:
             return torch.cat([w_ae, cp_ae], dim=1)
         if return_z:
-            return torch.cat([w, cp], dim=1)
+            if normalize_output:
+                w_out = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1
+                z = torch.cat([w_out, cp_out], dim=1)
+            else:
+                z = torch.cat([w, cp], dim=1)
+            return z
         return cp, w
 
 

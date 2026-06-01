@@ -5,6 +5,7 @@ import csv
 import json
 import os
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +58,20 @@ def load_state_dict_flexible(path: Path):
 
 
 def build_anna_ae(args, device: str):
+    candidate_checkpoints = [
+        Path(args.anna_ae_checkpoint) if args.anna_ae_checkpoint else None,
+        THIS_DIR / "checkpoint_ae" / "ae_state_dict.pt",
+        THIS_DIR / "outputs" / "compare_anna_vs_model_a_newAE" / "ae_state_dict.pt",
+    ]
+    anna_ae_checkpoint = next((path for path in candidate_checkpoints if path is not None and path.exists()), None)
+    if anna_ae_checkpoint is not None:
+        args.anna_ae_checkpoint = str(anna_ae_checkpoint)
+    if not Path(args.anna_ae_checkpoint).exists():
+        tried = ", ".join(str(path) for path in candidate_checkpoints if path is not None)
+        raise FileNotFoundError(
+            "Anna AE checkpoint not found. Expected it in model_a_newAE_kopie or pass "
+            f"--anna-ae-checkpoint explicitly. Tried: {tried}"
+        )
     model = AnnaBezierAutoencoder(
         n_control_points=args.anna_control_points,
         n_data_points=192,
@@ -69,9 +84,8 @@ def build_anna_ae(args, device: str):
         x_scaler=[args.anna_x_shift, args.anna_x_scale],
         y_scaler=[args.anna_y_shift, args.anna_y_scale],
     )
-    if args.anna_ae_checkpoint:
-        state_dict, _ = load_state_dict_flexible(Path(args.anna_ae_checkpoint))
-        model.load_state_dict(state_dict)
+    state_dict, _ = load_state_dict_flexible(Path(args.anna_ae_checkpoint))
+    model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
     return model
@@ -93,8 +107,28 @@ def build_own_ae(device: str):
     return bae, stats
 
 
+def _scale_xy_for_model(x: torch.Tensor, ae_model) -> torch.Tensor:
+    x = x.clone()
+    x_scaler = getattr(ae_model, "x_scaler", [0.0, 1.0])
+    y_scaler = getattr(ae_model, "y_scaler", [0.0, 1.0])
+    x[:, 0, :] = (x[:, 0, :] - float(x_scaler[0])) * float(x_scaler[1])
+    x[:, 1, :] = (x[:, 1, :] - float(y_scaler[0])) * float(y_scaler[1])
+    return x
+
+
+def _denormalize_xy_for_model(x: torch.Tensor, ae_model) -> torch.Tensor:
+    x = x.clone()
+    x_scaler = getattr(ae_model, "x_scaler", [0.0, 1.0])
+    y_scaler = getattr(ae_model, "y_scaler", [0.0, 1.0])
+    x[:, 0, :] = x[:, 0, :] / float(x_scaler[1]) + float(x_scaler[0])
+    x[:, 1, :] = x[:, 1, :] / float(y_scaler[1]) + float(y_scaler[0])
+    return x
+
+
 @torch.no_grad()
-def evaluate_ae_reconstruction(name: str, ae_model, x_np: np.ndarray, device: str, batch_size: int):
+def evaluate_ae_reconstruction(name: str, ae_model, x_np: np.ndarray, device: str, batch_size: int, mode: str):
+    if mode not in {"forward", "latent_z"}:
+        raise ValueError(f"Unknown AE reconstruction mode: {mode}")
     ae_model.eval()
     old_auto_batch = getattr(ae_model, "auto_batch", None)
     if hasattr(ae_model, "change_auto_batch"):
@@ -107,10 +141,14 @@ def evaluate_ae_reconstruction(name: str, ae_model, x_np: np.ndarray, device: st
 
     for start in range(0, len(x_np), batch_size):
         end = min(start + batch_size, len(x_np))
-        x = torch.from_numpy(np.asarray(x_np[start:end], dtype=np.float32)).to(device)
-        z = ae_model.encode(x.clone(), z_ae_mode=True, scale_input=True)
-        recon, _, _ = ae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
         target = torch.from_numpy(np.asarray(x_np[start:end], dtype=np.float32)).to(device)
+        if mode == "forward":
+            model_input = _scale_xy_for_model(target, ae_model)
+            recon_norm, _, _, _, _ = ae_model(model_input)
+            recon = _denormalize_xy_for_model(recon_norm, ae_model)
+        else:
+            z = ae_model.encode(target.clone(), z_ae_mode=True, scale_input=True)
+            recon, _, _ = ae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
         diff = recon - target
         mse_values.append(torch.mean(diff ** 2, dim=(1, 2)).detach().cpu().numpy())
         mae_values.append(torch.mean(torch.abs(diff), dim=(1, 2)).detach().cpu().numpy())
@@ -127,6 +165,7 @@ def evaluate_ae_reconstruction(name: str, ae_model, x_np: np.ndarray, device: st
     point_l2_max = np.concatenate(max_point_l2)
     return {
         "name": name,
+        "mode": mode,
         "n": int(len(x_np)),
         "xy_recon_mse": float(np.mean(mse)),
         "xy_recon_mae": float(np.mean(mae)),
@@ -178,9 +217,17 @@ def evaluate_anna_ddm_if_available(args, prepared, anna_ae, device: str):
     if not args.anna_ddm_checkpoint:
         return {
             "available": False,
-            "reason": "Set --anna-ddm-checkpoint or ANNA_DDM_CHECKPOINT to compare Anna DDM.",
+            "reason": "Set --anna-ddm-checkpoint or ANNA_DDM_CHECKPOINT to compare Anna DDM from thesis/anna_modela.",
+        }
+    if not Path(args.anna_ddm_checkpoint).exists():
+        return {
+            "available": False,
+            "reason": f"Anna DDM checkpoint not found: {args.anna_ddm_checkpoint}",
         }
     try:
+        # anna_modela/ddm.py imports a plotting helper for training hooks. The
+        # comparison only loads and samples, so a stub keeps checkpoint eval light.
+        sys.modules.setdefault("anna_modela.plotting", types.ModuleType("anna_modela.plotting"))
         from anna_modela.ddm import DDM_AoAInit
         from anna_modela.samplers import BaselineSampler_AoA
         from anna_modela.unets import Unet_AoAInit
@@ -252,8 +299,16 @@ def write_csv(path: Path, rows: list[dict]):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Compare Anna AE/DDM against model_a_newAE on the same Model A test set.")
-    parser.add_argument("--anna-ae-checkpoint", default=os.environ.get("ANNA_AE_CHECKPOINT", ""))
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compare model_a_newAE against Anna's AE from model_a_newAE_kopie "
+            "and Anna's DDM from thesis/anna_modela on the same Model A test set."
+        )
+    )
+    parser.add_argument(
+        "--anna-ae-checkpoint",
+        default=os.environ.get("ANNA_AE_CHECKPOINT", str(THIS_DIR / "checkpoint_ae" / "ae_state_dict.pt")),
+    )
     parser.add_argument("--anna-ddm-checkpoint", default=os.environ.get("ANNA_DDM_CHECKPOINT", ""))
     parser.add_argument("--output-dir", default=str(THIS_DIR / "outputs" / "compare_anna_vs_model_a_newAE"))
     parser.add_argument("--device", default="auto")
@@ -282,18 +337,23 @@ def main():
     anna_ae = build_anna_ae(args, device)
     own_bae, own_ae_stats = build_own_ae(device)
 
-    ae_rows = [
-        evaluate_ae_reconstruction("anna_ae_raw_test_set", anna_ae, x_test, device, args.batch_size),
-        evaluate_ae_reconstruction("model_a_newAE_raw_test_set", own_bae, x_test, device, args.batch_size),
-    ]
-    if args.also_te_aligned:
-        x_test_te = te_align_xy(x_test)
+    ae_rows = []
+    for mode in ("forward", "latent_z"):
         ae_rows.extend(
             [
-                evaluate_ae_reconstruction("anna_ae_te_aligned_test_set", anna_ae, x_test_te, device, args.batch_size),
-                evaluate_ae_reconstruction("model_a_newAE_te_aligned_test_set", own_bae, x_test_te, device, args.batch_size),
+                evaluate_ae_reconstruction("anna_ae_raw_test_set", anna_ae, x_test, device, args.batch_size, mode=mode),
+                evaluate_ae_reconstruction("model_a_newAE_raw_test_set", own_bae, x_test, device, args.batch_size, mode=mode),
             ]
         )
+    if args.also_te_aligned:
+        x_test_te = te_align_xy(x_test)
+        for mode in ("forward", "latent_z"):
+            ae_rows.extend(
+                [
+                    evaluate_ae_reconstruction("anna_ae_te_aligned_test_set", anna_ae, x_test_te, device, args.batch_size, mode=mode),
+                    evaluate_ae_reconstruction("model_a_newAE_te_aligned_test_set", own_bae, x_test_te, device, args.batch_size, mode=mode),
+                ]
+            )
 
     ddm_results = {
         "model_a_newAE": evaluate_own_ddm(prepared, own_bae, device),
