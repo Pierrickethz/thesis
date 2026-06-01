@@ -1,20 +1,25 @@
 import sys
+import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+os.environ["MODEL_B_LOAD_AE"] = "1"
+os.environ["MODEL_B_LOAD_DDM"] = "1"
 
 import model
 import pipeline
 
 
-LOAD_AE = model.LOADING_AE
-LOAD_DDM = model.LOADING_DDM
+LOAD_AE = True
+LOAD_DDM = True
 
 
 def main():
     model.LOADING_AE  = LOAD_AE
     model.LOADING_DDM = LOAD_DDM
 
+    print(f"[run_pipeline] LOAD_AE=True   → lade: {model.AE_STATE_PATH}")
     if LOAD_DDM:
         import model as M
         M.refresh_checkpoint_paths()
