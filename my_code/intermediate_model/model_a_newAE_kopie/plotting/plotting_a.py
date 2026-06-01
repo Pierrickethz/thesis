@@ -436,6 +436,7 @@ def plot_true_vs_generated_airfoils_a_new(
     filename: str,
     seed: int = 42,
     selected_indices=None,
+    latent_mean_std=None,
 ):
     if selected_indices is None:
         rng = np.random.default_rng(seed)
@@ -454,9 +455,19 @@ def plot_true_vs_generated_airfoils_a_new(
             init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
             c_scaled = torch.from_numpy(np.asarray(c_scaled_test[idx:idx + 1], dtype=np.float32)).to(device)
             init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
-            noise_x = torch.randn_like(init_latent)
+            if latent_mean_std is not None:
+                mean_t = torch.tensor(latent_mean_std[0], dtype=init_latent.dtype, device=init_latent.device)
+                std_t = torch.tensor(latent_mean_std[1], dtype=init_latent.dtype, device=init_latent.device)
+                init_latent_model = (init_latent - mean_t) / std_t
+            else:
+                init_latent_model = init_latent
+            noise_x = torch.randn_like(init_latent_model)
             noise_alpha = torch.randn(1, 1, device=device)
-            gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent, T=sampler.T)
+            gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent_model, T=sampler.T)
+            if latent_mean_std is not None:
+                gen_latent = gen_latent_model * std_t + mean_t
+            else:
+                gen_latent = gen_latent_model
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
             alpha_mean, alpha_std = alpha_stats
             alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
@@ -496,6 +507,7 @@ def plot_tip_diagnostic_airfoils_a_new(
     filename: str,
     seed: int = 42,
     selected_indices=None,
+    latent_mean_std=None,
 ):
     if selected_indices is None:
         rng = np.random.default_rng(seed)
@@ -522,9 +534,19 @@ def plot_tip_diagnostic_airfoils_a_new(
             ae_roundtrip_latent = bae_model.encode(ae_recon_xy, z_ae_mode=True, scale_input=True)
 
             init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
-            noise_x = torch.randn_like(init_latent)
+            if latent_mean_std is not None:
+                mean_t = torch.tensor(latent_mean_std[0], dtype=init_latent.dtype, device=init_latent.device)
+                std_t = torch.tensor(latent_mean_std[1], dtype=init_latent.dtype, device=init_latent.device)
+                init_latent_model = (init_latent - mean_t) / std_t
+            else:
+                init_latent_model = init_latent
+            noise_x = torch.randn_like(init_latent_model)
             noise_alpha = torch.randn(1, 1, device=device)
-            gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent, T=sampler.T)
+            gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent_model, T=sampler.T)
+            if latent_mean_std is not None:
+                gen_latent = gen_latent_model * std_t + mean_t
+            else:
+                gen_latent = gen_latent_model
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
 
             alpha_mean, alpha_std = alpha_stats

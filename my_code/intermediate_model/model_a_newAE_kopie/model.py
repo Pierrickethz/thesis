@@ -1629,6 +1629,7 @@ def main(prepared):
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
                 selected_indices=[108, 67, 139, 119, 42],
+                latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
             plot_tip_diagnostic_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
@@ -1644,6 +1645,7 @@ def main(prepared):
                 filename="tip_diagnostic_bezier_airfoils_a_new.png",
                 seed=SEED,
                 selected_indices=[108, 67, 139, 119, 42],
+                latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
             plot_bezier_chain_comparison_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
