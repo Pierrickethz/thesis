@@ -38,7 +38,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "dynamicarea_zprev_logmag2_clean_isw")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_j018_ex0p002_d1_zdel_base_s42")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -251,10 +251,10 @@ DDIM_INTERMEDIATE_START_TIMES = (10, 25, 50, 100, 250, 500)
 DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45))
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
-ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
-ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","ddim_x0",).strip().lower()   # Exp.4: DDIM-5 ist jetzt Standard-Deployment
+ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "1"))
+ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","ddim_x0",).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
-ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))   # 5 Schritte = bestes Rollout-Ergebnis (0.0059)
+ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "1"))
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
@@ -274,7 +274,7 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 DEFAULT_SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-2,
+    "end_x": 2.0e-3,
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
     "noise_std_x": 1.0,
@@ -362,7 +362,7 @@ if BOOTSTRAP_DDIM_START_T < 1 or BOOTSTRAP_DDIM_START_T >= int(SAMPLER_CFG["T"])
 # MOMENTUM: z_prev tracks the previous latent state. The U-Net can consume it
 # either as the legacy absolute state or as the actual previous-step delta.
 USE_Z_PREV_COND = _env_bool("MODEL_B_USE_Z_PREV_COND", True)
-Z_PREV_COND_MODE = os.environ.get("MODEL_B_Z_PREV_COND_MODE", "absolute").strip().lower()
+Z_PREV_COND_MODE = os.environ.get("MODEL_B_Z_PREV_COND_MODE", "delta").strip().lower()
 if Z_PREV_COND_MODE not in {"absolute", "delta"}:
     raise ValueError(
         "MODEL_B_Z_PREV_COND_MODE must be one of absolute, delta; "

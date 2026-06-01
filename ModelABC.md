@@ -151,3 +151,85 @@ Die vielversprechendste Richtung ist deshalb:
 > Die einfache Bezier-AE-Basis behalten, aber gezielt unsere alten Tip-/Tail-Mechanismen als kleine, kontrollierte Erweiterungen wieder einfuehren.
 
 Das Ziel ist nicht, die alte Architektur komplett zurueckzuholen, sondern die globale Staerke der neuen Basis mit minimaler lokaler Tip-/Tail-Kontrolle zu kombinieren.
+
+## Model B one-step copy2: Step-1-Sweep vom 2026-06-01
+
+Nach der AE/Tip-Diskussion haben wir den Fokus auf `model_b_onestep_copy2` gelegt und den W&B-Export `wandb_export_2026-06-01T16_19_58.683+02_00.csv` ausgewertet. Ziel war nicht nur, den niedrigsten Validation-Loss zu finden, sondern die deploybare Geometrie im finalen Rollout und die Qualitaet der einzelnen Delta-Schritte zu vergleichen.
+
+Der bisherige Referenzlauf war:
+
+- `step1_j030_ex0p003_d1_zdel_base_s42`
+- `end_x=0.003`
+- `z_prev_cond_mode=delta`
+- `ddim_x0` mit einem Schritt
+- `MATCH_TERMINAL_PRIOR=1`
+
+Dieser Lauf sah im Validation-Loss relativ gut aus, war aber im deploybaren Rollout nicht der beste Kandidat:
+
+- terminal rollout `xy_rmse=0.006906`
+- DDIM rollout `xy_rmse=0.007137`
+- terminal `close_xy=0.764`
+- terminal `close_z=0.750`
+- terminal `aoa_mae=0.454`
+
+Der beste Gesamt-Kandidat im Sweep war:
+
+- `step1_j018_ex0p002_d1_zdel_base_s42`
+- `end_x=0.002`
+- `z_prev_cond_mode=delta`
+- `ddim_x0` mit einem Schritt
+- `MATCH_TERMINAL_PRIOR=1`
+- base-Profil, also keine Rollout-Consistency-Overrides und keine extra `dir2mag`-Profil-Overrides
+
+Gegenueber `j030` war `j018` deutlich besser:
+
+| Metrik | `j030_ex0p003_zdel_base` | `j018_ex0p002_zdel_base` |
+|---|---:|---:|
+| terminal rollout `xy_rmse` | 0.006906 | 0.005707 |
+| DDIM rollout `xy_rmse` | 0.007137 | 0.005590 |
+| terminal `close_xy` | 0.764 | 0.943 |
+| terminal `close_z` | 0.750 | 0.871 |
+| terminal `aoa_mae` | 0.454 | 0.419 |
+| `val_total_last` | 0.015132 | 0.015252 |
+
+Die wichtigste Beobachtung: Der niedrigste Validation-Loss war nicht der beste Selektionsindikator. Einige `end_x=0.003`-Runs hatten bessere oder aehnliche `val_total_last`-Werte, rollten aber geometrisch schlechter aus. Das spricht dafuer, dass der deploybare Rollout direkt als Auswahlkriterium verwendet werden muss.
+
+### Delta-Step-Qualitaet
+
+Fuer die Frage, ob `j018` auch die einzelnen Delta-Schritte besser trifft, waren im W&B-Export nur aggregierte Step-/Sample-Proxies verfuegbar, nicht die volle `overlapping_step_curr_metrics.csv` fuer diesen Run. Trotzdem zeigen die verfuegbaren Delta-Signale ein konsistentes Bild:
+
+| Metrik | `j030_ex0p003_zdel_base` | `j018_ex0p002_zdel_base` |
+|---|---:|---:|
+| `sample/cos` | 0.601 | 0.614 |
+| `sample/mag` | 1.06 | 1.04 |
+| `sample/z_ratio` | 1.01 | 1.00 |
+| `sample/closer` | 0.688 | 0.688 |
+| `train/dir` | 0.006 | 0.005 |
+| `train/delta` | 0.00646 | 0.00733 |
+
+Interpretation: `j018` ist bei der Delta-Richtung und Magnitude-Kalibrierung besser, obwohl der reine normalisierte Delta-MSE bei `j030` niedriger ist. Das passt zum Rollout-Ergebnis: Ein Modell kann im Delta-MSE gut aussehen, aber fuer Optimierung und Rollout schlechter sein, wenn Richtung und Magnitude weniger stabil sind. Fuer deploybare Schrittvorhersagen ist `j018` deshalb der praktisch bessere Kandidat.
+
+Zur wasserdichten per-step-Bewertung sollte fuer `j018` noch dieselbe overlapping-step Analyse nachgezogen werden, die fuer `j030` bereits im grossen Metrikblock vorhanden war.
+
+### Runner-ups und Trade-offs
+
+Zwei weitere Runs waren interessant, aber nicht besser als Primaerkandidat:
+
+- `step1_j003_ex0p0015_d1_zabs_rc003_s42`: terminal `xy_rmse=0.005850`, `close_xy=0.957`, `close_z=0.786`, `aoa_mae=0.396`. Sehr stark in XY und AoA, aber deutlich schlechter in latent/close-Z als `j018`.
+- `step1_j020_ex0p002_d1_zdel_rc002_s42`: terminal `xy_rmse=0.006000`, `close_xy=0.957`, `close_z=0.829`, `aoa_mae=0.377`. Besser fuer AoA und close-XY, aber schlechtere Geometrie-RMSE und schlechteres close-Z als `j018`.
+
+Damit ist `j018` der beste Default, waehrend `j020` als moeglicher AoA-fokussierter Alternativlauf notiert bleibt.
+
+### Umgesetzte Entscheidung
+
+`model_b_onestep_copy2/model.py` wurde auf den `j018`-Run als Default umgestellt:
+
+- `RUN_VARIANT_TAG="step1_j018_ex0p002_d1_zdel_base_s42"`
+- `DEFAULT_SAMPLER_CFG["end_x"]=2.0e-3`
+- `MODEL_B_Z_PREV_COND_MODE` Default: `delta`
+- `ROLLOUT_DDIM_CANDIDATE_STEPS` Default: `1`
+- `ROLLOUT_GEOMETRY_DDIM_STEPS` Default: `1`
+- `MATCH_TERMINAL_PRIOR` bleibt `True`
+- Seed bleibt `42`
+
+Die Direction-/LogMag-Loss-Defaults wurden nicht deaktiviert. Der W&B-Run war `base`, weil keine expliziten Profil-Overrides gesetzt waren; die Code-Defaults fuer diese Losses waren dabei weiterhin aktiv.
