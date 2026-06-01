@@ -72,11 +72,35 @@ def _profile_env(profile: str) -> dict[str, str]:
             "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES": "10,25,50",
             "MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS": "20",
         },
+        "rc001": {
+            "MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT": "0.01",
+            "MODEL_B_ROLLOUT_CONSISTENCY_FRACTION": "0.125",
+            "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES": "10,25,50",
+            "MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS": "20",
+        },
+        "rc003": {
+            "MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT": "0.03",
+            "MODEL_B_ROLLOUT_CONSISTENCY_FRACTION": "0.125",
+            "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES": "10,25,50",
+            "MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS": "20",
+        },
         "rc005": {
             "MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT": "0.05",
             "MODEL_B_ROLLOUT_CONSISTENCY_FRACTION": "0.125",
             "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES": "10,25,50",
             "MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS": "20",
+        },
+        "dir2mag01": {
+            "MODEL_B_DIRECTION_LOSS_WEIGHT": "2.0",
+            "MODEL_B_LOG_MAG_LOSS_WEIGHT": "0.01",
+        },
+        "rc002_dir2mag01": {
+            "MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT": "0.02",
+            "MODEL_B_ROLLOUT_CONSISTENCY_FRACTION": "0.125",
+            "MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES": "10,25,50",
+            "MODEL_B_ROLLOUT_CONSISTENCY_WARMUP_EPOCHS": "20",
+            "MODEL_B_DIRECTION_LOSS_WEIGHT": "2.0",
+            "MODEL_B_LOG_MAG_LOSS_WEIGHT": "0.01",
         },
     }
     if profile not in profiles:
@@ -129,6 +153,17 @@ def _build_focused_specs() -> list[tuple[float, int, str, str, int]]:
     return specs
 
 
+def _build_step1_specs() -> list[tuple[float, int, str, str, int]]:
+    specs: list[tuple[float, int, str, str, int]] = []
+    # Step-1 isolation: reduce open-loop rollout error by making terminal x0 one-step sharper.
+    for seed in (42, 123, 777, 2024, 31415):
+        for end_x in (0.0015, 0.002, 0.003):
+            for z_prev_mode in ("absolute", "delta"):
+                for profile in ("base", "rc001", "rc002", "rc003", "dir2mag01", "rc002_dir2mag01"):
+                    specs.append((end_x, 1, z_prev_mode, profile, seed))
+    return specs
+
+
 def build_jobs(count: int = 200, preset: str = "overnight") -> list[SweepJob]:
     if preset == "overnight":
         specs = _build_overnight_specs()
@@ -136,8 +171,11 @@ def build_jobs(count: int = 200, preset: str = "overnight") -> list[SweepJob]:
     elif preset == "focused":
         specs = _build_focused_specs()
         prefix = "focused"
+    elif preset == "step1":
+        specs = _build_step1_specs()
+        prefix = "step1"
     else:
-        raise ValueError(f"Unknown preset '{preset}'. Expected overnight or focused.")
+        raise ValueError(f"Unknown preset '{preset}'. Expected overnight, focused, or step1.")
 
     if len(specs) < count:
         raise RuntimeError(f"Internal sweep only generated {len(specs)} specs, need {count}.")
@@ -512,7 +550,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run or generate DDM sweeps.")
     parser.add_argument("--count", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=120)
-    parser.add_argument("--preset", choices=["overnight", "focused"], default="overnight")
+    parser.add_argument("--preset", choices=["overnight", "focused", "step1"], default="overnight")
     parser.add_argument("--sweep-name", default=os.environ.get("MODEL_B_SWEEP_NAME", "ddm_overnight_sweep"))
     parser.add_argument("--job-index", type=int)
     parser.add_argument("--run-all", action="store_true")
