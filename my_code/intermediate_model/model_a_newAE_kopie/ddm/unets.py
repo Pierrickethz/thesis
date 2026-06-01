@@ -276,12 +276,12 @@ class UNET(nn.Module):
         self.film_conditioning = film_conditioning
         self.cross_attention_conditioning = cross_attention_conditioning
         self.c_dim_latent = c_dim_latent
-        self.extra_x_channels = latent_channels - 1
+        self.extra_x_channels = latent_channels
         self.special_condition_indices = sorted({int(i) for i in (special_condition_indices or []) if 0 <= int(i) < int(c_dim)})
         self.primary_condition_indices = [idx for idx in range(int(c_dim)) if idx not in self.special_condition_indices]
 
         self.null_c_emb = nn.Parameter(torch.randn(c_dim))
-        self.null_x0_emb = nn.Parameter(torch.randn((latent_channels - 1, N_dim)))
+        self.null_x0_emb = nn.Parameter(torch.randn((latent_channels, N_dim)))
 
         def _build_cond_net(input_dim: int):
             layers = nn.ModuleList()
@@ -421,7 +421,6 @@ class UNET(nn.Module):
 
         x = self._pad_airfoil_like(x)
         x0 = self._pad_airfoil_like(x0)
-        x0 = x0[:, :self.extra_x_channels, :]
         x0 = self.x0_proj(x0)
         x = torch.cat((x, x0), dim=1)
 

@@ -93,7 +93,7 @@ AE_TIP_STRATEGY = "soft"          # "soft" → restricted_free_cp=3; "hard" → 
 AE_DECODER_MODE = "global"
 AE_RESTRICTED_FREE_CP = 6 if AE_TIP_STRATEGY == "hard" else 3
 AE_LATENT_CHANNELS = 3
-AE_LATENT_N_DIM = AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 1
+AE_LATENT_N_DIM = AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - 2
 AE_USE_SCHEDULER = True
 AE_SCHED_T_MAX = AE_EPOCHS
 AE_STAT_INTERVAL = 10
@@ -145,11 +145,11 @@ DDM_LATENT_STD_EPS = 1e-2  # floor for near-zero-variance dims (avoids division 
 UNET_CFG = {
     "N_dim": AE_LATENT_N_DIM,
     "latent_channels": AE_LATENT_CHANNELS,
-    "down_channels": [32, 64],
-    "middle_channel": 64,
-    "up_channels": [64, 32],
+    "down_channels": [64, 128, 256],
+    "middle_channel": 256,
+    "up_channels": [256, 128, 64],
     "time_emb_dim": 64,
-    "upsampling_factor": 2,
+    "upsampling_factor": 1,
     "kernel_size": 3,
     "c_dim": 4,
     "c_dim_latent": 16,
