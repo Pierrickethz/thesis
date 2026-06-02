@@ -19,8 +19,7 @@ class TimeEmbedding(nn.Module):
 
 
 def _make_norm(channels: int) -> nn.Module:
-    num_groups = max(1, channels // 8)
-    return nn.GroupNorm(num_groups, channels)
+    return nn.BatchNorm1d(channels)
 
 
 _SUPPORTED_CONDITIONING_MODES = {"add", "film", "film2"}

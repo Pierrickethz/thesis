@@ -42,6 +42,10 @@ Der direkte AE-Vergleich war sehr eindeutig:
 - Die Middle-Band-Fehler, Slope und Curvature wurden ebenfalls besser.
 - Der maximale Punktfehler wurde stark reduziert.
 
+Nach der spaeteren Kontrolle an Model B mit Case `52` auf drei echten Zwischen-Slices ist die Antwort noch klarer: der neue AE ist nicht nur global besser, sondern auch auf den welligen/intermediate Airfoils besser als der alte Model-B-AE. Auf den Slices `1`, `7` und `19` lag der neue AE bei `xy_recon_mse=7.81e-06` im Mittel, der alte AE bei `2.30e-04`. Das ist etwa 29x niedriger. Auch die sichtbaren Punktmetriken sind deutlich besser: mean point L2 `0.00318` statt `0.01544`, p95 point L2 `0.00747` statt `0.05268`, und Tip L2 `0.01135` statt `0.07253`.
+
+Damit ist die neue AE-Basis auch fuer "wavy" oder optisch unschoene Zwischenformen klar besser als der alte AE. Was weiterhin stimmt: die neue AE-Basis glaettet lokal manche Welligkeit und hat keine explizite Tip-/Tail-Spezialbehandlung. Die Waviness-Second-Difference-Metrik war deshalb nur leicht besser (`1.11e-04` vs. `1.18e-04`) und erklaert die visuelle Skepsis. Aber der alte AE trifft diese wavy Shapes insgesamt schlechter, vor allem an Leading Edge/Tip und in den hohen Punktfehlern.
+
 Aber es gab einen klaren Nachteil:
 
 - `tip_error_l2` wurde schlechter.
@@ -476,10 +480,10 @@ Legende:
 | `upsampling_factor` | `2` | `2` | gleich | Ja | Angeglichen. |
 | `time_emb_dim` | `64` | `64` | gleich | Ja | Angeglichen. |
 | `block_norms` | `[True, True, True]` | `[True, True, True]` | gleich | Ja | Angeglichen. |
-| Norm-Typ | abhängig von jeweiligem UNet-Code, effektiv Norm-Blöcke aktiv | GroupNorm im B-UNet | prüfen | Ja, falls Backbone exakt gleich sein soll | Für strikte Vergleichbarkeit UNet-Implementierungen selbst diffen/angleichen. |
-| Conditioning-Mechanismus | Add/Embedding-Conditioning aus A-UNet-Konfig | FiLM + `z_prev` Momentum | fix nötig / ok verschieden | Teilweise | Shared backbone spricht für Angleichen; `z_prev` ist aber methodisch B-spezifisch. |
-| `c_dim` | `4` | `6` (`cashen_progress_area_dynamic`) | ok verschieden / Ablation | Nicht zwingend | B braucht Current-State-Infos; für strengen Test B-Ablation mit `cashen` machen. |
-| Conditioning-Inhalte | Mach, Reynolds, `Cl_target`, `area_min` | plus Progress und Area-Margin | ok verschieden | Nein | Laut Projektplan soll B current state/trajectory nutzen dürfen. |
+| Norm-Typ | `BatchNorm1d` in A-UNet-Blöcken | `BatchNorm1d` in B-UNet-Blöcken | gleich | Ja | Angeglichen: B-UNet nutzt jetzt denselben Norm-Typ wie A. |
+| Conditioning-Mechanismus | eingebettetes `c` wird an Time-Embedding gehängt; A-UNet hat FiLM/CrossAttention-Code, aber aktuelle `UNET_CFG` schaltet es nicht ein | `conditioning_mode="film"` plus `z_prev` Momentum | nicht gleich / ok verschieden | Teilweise | A und B konditionieren technisch verschieden. B-FiLM und `z_prev` sind methodisch B-spezifisch, müssen aber klar dokumentiert werden. |
+| `c_dim` | `4` | dynamisch, default `6` bei `cashen_progress_area_dynamic` | ok verschieden / Ablation | Nicht zwingend | B braucht Current-State-Infos; für strengen Conditioning-Test B-Ablation mit Preset `cashen` (`c_dim=4`) machen. |
+| Conditioning-Inhalte | Mach, Reynolds, `Cl_target`, `area_min` | Mach, Reynolds, `Cl_target`, `area_min`, `progress`, `area_margin` | ok verschieden | Nein | Laut Projektplan soll B current state/trajectory nutzen dürfen. |
 | `z_prev` Conditioning | nein | ja, `z_prev_channels=3` | ok verschieden | Nein | B-spezifisch für Step-Richtung/Momentum; muss dokumentiert werden. |
 | **Sampler `T`** | `1000` | `1000` | gleich | Ja | Angeglichen. |
 | `beta/start_x` | `1e-4` | `1e-4` | gleich | Ja | Angeglichen. |
@@ -525,15 +529,16 @@ Model B nutzt aktuell `PRED_MODE = "x0"` für saubere normalisierte Delta-Predic
 
 4. **UNet-Kapazität**
 
-Die neue B-Kopie wurde bei der UNet-Kapazität an `model_a_newAE_kopie` angeglichen:
+Die neue B-Kopie wurde bei der UNet-Kapazität und beim Norm-Typ an `model_a_newAE_kopie` angeglichen:
 
 - `down_channels = [64, 128, 256]`
 - `middle_channel = 256`
 - `up_channels = [256, 128, 64]`
-- FiLM
-- `z_prev`-Momentum-Konditionierung
+- `upsampling_factor = 2`
+- `block_norms = [True, True, True]`
+- Norm-Typ: `BatchNorm1d`
 
-Damit ist die Kapazität gleich. Weiterhin verschieden bleiben FiLM/`z_prev`, weil sie zur Step-Prediction-Logik von B gehören; diese Unterschiede müssen als B-spezifische Methodik dokumentiert oder später separat abladiert werden.
+Damit sind Kapazität und Norm-Typ gleich. Weiterhin verschieden bleiben FiLM/`z_prev`, weil sie zur Step-Prediction-Logik von B gehören; diese Unterschiede müssen als B-spezifische Methodik dokumentiert oder später separat abladiert werden.
 
 5. **Sampler Schedule**
 
@@ -547,7 +552,48 @@ Für die finalen Metriken muss dieselbe common `case_num` intersection verwendet
 
 7. **AE-Metriken nochmals in B-Kopie prüfen**
 
-Nach dem AE-Tausch sollten die AE-Rekonstruktionsmetriken in `model_b_newAE_kopie` nochmal laufen und gegen `model_a_newAE_kopie` abgeglichen werden. Sie sollten bis auf numerische Details gleich sein. Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` sind bei der neuen AE-Diagnostik noch nicht robust.
+Nach dem AE-Tausch wurden die AE-Rekonstruktionsmetriken in `model_b_newAE_kopie` fuer echte Zwischen-Slices geprueft. Wichtig: `model_a_newAE_kopie` trainiert den AE auf allen Slices des Datensatzes, nicht nur auf Initial und Target. In der lokalen Kontrolle hatte der AE-Trainingssplit `19891` Airfoils, davon `748` initial, `748` final und `18395` middle/intermediate; die AE-Basis kennt also die Zwischenformen im Training.
+
+Fuer Case `52` wurden im Train-Split drei nicht-initiale und nicht-finale Slices ausgewaehlt: `1`, `7`, `19`. Die Plot-Auswertung zeigt jeweils `xy Airfoil | bezier airfoil | xy reconstructions`.
+
+| Metrik, Case 52 | Slice/Aggregat | Alter Model-B-AE | Neuer shared AE in `model_b_newAE_kopie` | Ergebnis |
+|---|---:|---:|---:|---|
+| `xy_recon_mse` | mean | `2.30e-04` | `7.81e-06` | neuer AE ca. 29x besser |
+| `xy_recon_mse` | 1 | `2.24e-04` | `8.05e-06` | neuer AE besser |
+| `xy_recon_mse` | 7 | `2.30e-04` | `7.48e-06` | neuer AE besser |
+| `xy_recon_mse` | 19 | `2.36e-04` | `7.89e-06` | neuer AE besser |
+| `xy_recon_rmse` | mean | `0.01517` | `0.00279` | neuer AE deutlich besser |
+| `xy_recon_rmse` | 1 | `0.01497` | `0.00284` | neuer AE besser |
+| `xy_recon_rmse` | 7 | `0.01516` | `0.00274` | neuer AE besser |
+| `xy_recon_rmse` | 19 | `0.01537` | `0.00281` | neuer AE besser |
+| point L2 mean | mean | `0.01544` | `0.00318` | neuer AE deutlich besser |
+| point L2 mean | 1 | `0.01567` | `0.00334` | neuer AE besser |
+| point L2 mean | 7 | `0.01495` | `0.00306` | neuer AE besser |
+| point L2 mean | 19 | `0.01570` | `0.00314` | neuer AE besser |
+| point L2 p95 | mean | `0.05268` | `0.00747` | neuer AE deutlich besser bei Ausreissern |
+| point L2 p95 | 1 | `0.04660` | `0.00674` | neuer AE besser |
+| point L2 p95 | 7 | `0.05602` | `0.00806` | neuer AE besser |
+| point L2 p95 | 19 | `0.05540` | `0.00761` | neuer AE besser |
+| point L2 max | mean | `0.07314` | `0.01248` | neuer AE deutlich besser |
+| point L2 max | 1 | `0.07373` | `0.01429` | neuer AE besser |
+| point L2 max | 7 | `0.07335` | `0.01141` | neuer AE besser |
+| point L2 max | 19 | `0.07233` | `0.01175` | neuer AE besser |
+| middle-band point L2 mean | mean | `0.01170` | `0.00284` | neuer AE deutlich besser |
+| middle-band point L2 mean | 1 | `0.01238` | `0.00308` | neuer AE besser |
+| middle-band point L2 mean | 7 | `0.01090` | `0.00264` | neuer AE besser |
+| middle-band point L2 mean | 19 | `0.01181` | `0.00280` | neuer AE besser |
+| tip L2 | mean | `0.07253` | `0.01135` | neuer AE deutlich besser |
+| tip L2 | 1 | `0.07211` | `0.01429` | neuer AE besser |
+| tip L2 | 7 | `0.07315` | `0.00968` | neuer AE besser |
+| tip L2 | 19 | `0.07233` | `0.01007` | neuer AE besser |
+| middle waviness abs second-diff error | mean | `1.18e-04` | `1.11e-04` | neuer AE nur leicht besser |
+| middle waviness abs second-diff error | 1 | `1.20e-04` | `1.12e-04` | neuer AE leicht besser |
+| middle waviness abs second-diff error | 7 | `1.31e-04` | `1.26e-04` | neuer AE leicht besser |
+| middle waviness abs second-diff error | 19 | `1.04e-04` | `9.51e-05` | neuer AE leicht besser |
+
+Interpretation: Ja, der neue AE ist global besser und auch bei den welligen/intermediate Airfoils besser. Die visuelle Unsicherheit kommt daher, dass die neue AE-Basis lokale Welligkeit etwas glaettet und keine explizite Tip-/Tail-Sonderstruktur hat. Im direkten alten-vs-neuen Vergleich verliert der alte AE aber deutlich staerker: er hat viel groessere Punktfehler, schlechtere Tip-Treffer und schlechtere globale Rekonstruktion. Fuer die Vergleichbarkeit von Model A und Model B ist der shared newAE deshalb weiterhin die bessere Basis.
+
+Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` sind bei der neuen AE-Diagnostik noch nicht robust.
 
 ### Nächster Schritt
 
