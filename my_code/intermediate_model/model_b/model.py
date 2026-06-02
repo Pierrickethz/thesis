@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -508,6 +509,16 @@ def set_use_progress_condition(enabled: bool) -> None:
 
 update_condition_dim()
 refresh_checkpoint_paths()
+
+
+def build_unet_from_cfg(device: str):
+    valid_keys = set(inspect.signature(UNET.__init__).parameters)
+    valid_keys.discard("self")
+    cfg = {key: value for key, value in UNET_CFG.items() if key in valid_keys}
+    ignored = sorted(set(UNET_CFG) - set(cfg))
+    if ignored:
+        print(f"UNET config: ignoring unsupported keys for this UNET implementation: {ignored}")
+    return UNET(**cfg).to(device)
 
 
 class BezierStepLatentDataset(Dataset):
@@ -4701,7 +4712,7 @@ def main(prepared):
     test_loader = make_loader(test_split, shuffle=False, batch_size=batch_test, max_slice=max_slice)
 
     #get unet and sampler
-    unet = UNET(**UNET_CFG).to(device)
+    unet = build_unet_from_cfg(device)
     sampler = BaselineSampler_AoA(**SAMPLER_CFG)
 
     #train DDM 
