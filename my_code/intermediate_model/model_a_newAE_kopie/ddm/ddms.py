@@ -585,8 +585,10 @@ class DDM:
                 self.stats["test_loss_mean_reg"] = np.append(self.stats["test_loss_mean_reg"], reg_loss.item())
                 self.stats["test_loss_epoch"] = np.append(self.stats["test_loss_epoch"], epoch)
 
-                # Track best model by val loss
-                if total_loss.item() < _best_val_loss:
+                # Track best model by val loss — skip early warmup epochs
+                # (early epochs have artificially low noisy val loss from random t-sampling)
+                _warmup = int(0.35 * epochs)  # start tracking after 35% of training
+                if epoch >= _warmup and total_loss.item() < _best_val_loss:
                     _best_val_loss = total_loss.item()
                     _best_val_epoch = epoch
                     _best_unet_state = {k: v.cpu().clone() for k, v in self.unet.state_dict().items()}
