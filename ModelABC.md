@@ -233,3 +233,322 @@ Damit ist `j018` der beste Default, waehrend `j020` als moeglicher AoA-fokussier
 - Seed bleibt `42`
 
 Die Direction-/LogMag-Loss-Defaults wurden nicht deaktiviert. Der W&B-Run war `base`, weil keine expliziten Profil-Overrides gesetzt waren; die Code-Defaults fuer diese Losses waren dabei weiterhin aktiv.
+
+## model_a_newAE_kopie: Vollständige DDM-Entwicklung (2026-06-02)
+
+### Ausgangslage und Ziel
+
+**Ziel**: Anna's model_a Baseline von **2e-05 generation xy_mse** schlagen.
+
+**Kontext**: Wir haben einen neuen AE (32 CP, 3 Kanäle, einfachere Architektur) der global deutlich besser rekonstruiert als der alte AE:
+- Unser AE: `xy_recon_mse = 6.26e-06` ✅ (14× besser als alter AE mit 8.71e-05)
+- Latent-Shape: [3, 32] = 96 Dimensionen
+- AE eingefroren für alle folgenden DDM-Experimente
+
+Anna's Model: `AE_N_CONTROL_POINTS=80, cp_layers=[384,384,384], 4 latent channels, 2000 Epochs`
+→ Latent-Shape [4, 77] = 308 Dimensionen — viel reicher
+
+---
+
+### Analyse von Anna's model_a Code
+
+**Vergleich der Architekturen:**
+
+| Feature | Anna's model_a | Unser model_a_newAE |
+|---------|---------------|---------------------|
+| AE CP | 80, [384,384,384] | 32, [64,32] |
+| Latent dims | [4, 77] = 308 | [3, 32] = 96 |
+| AE Epochs | 2000 | 500 |
+| DDM UNet | [32,64]/middle=64, upsample=2 | [64,128,256]/middle=256 |
+| DDM Epochs | 4500 | variiert |
+| pred_mode | epsilon | epsilon |
+| Sampler | DDPM T=1000 | DDPM T=1000 |
+
+**Schlüsselerkenntnis aus Code-Analyse**: Anna nutzt `upsampling_factor=2` im UNet (Decoder verdoppelt intern die Sequenzlänge) und 4500 Trainings-Epochs. Wir hatten 3500 und `upsampling_factor=1`.
+
+---
+
+### Experiment-Chronologie und Intuition
+
+#### Schritt 1: x0-Prediction → x0-Kollaps entdeckt
+**Konfiguration**: x0-mode, single-shot Sampling
+**Ergebnis**: `xy_mse = 4.552e-05`
+**Was passiert**: Das Modell sagt x0 vorher, aber beim Sampling wurde nur **ein** Forward-Pass bei t=999 gemacht (single-shot). Wir vermuteten, das iterative DDIM-Sampling würde helfen.
+
+**Test**: Iteratives DDIM x0-Sampling implementiert (1000 Schritte statt 1).
+**Ergebnis**: Identisch — `xy_mse = 4.552e-05` (bit-für-bit gleich!)
+
+**Diagnose**: Das Modell ignoriert `t` und `x_t` komplett. Es lernt nur den konditionierten Mittelwert `E[x0 | c, x_init]`. Egal ob 1 oder 1000 DDIM-Schritte — gleiche Ausgabe.
+
+**Intuition dahinter**: Bei x0-Prediction mit uniformem t-Sampling lernt das Modell einen "mittleren" Ausgabewert der für alle t funktioniert, nicht ein t-sensibles Denoising. Das ist ein bekannter Kollaps bei x0-Prediction.
+
+---
+
+#### Schritt 2: Wechsel zu Epsilon-Prediction
+**Intuition**: Anna's model_a und alle guten Diffusionsmodelle nutzen Epsilon-Prediction. Das Modell prediziert das hinzugefügte Rauschen, nicht den sauberen Wert direkt. Das erzwingt t-Abhängigkeit (bei kleinem t = wenig Rauschen → leichte Aufgabe; bei großem t = viel Rauschen → schwere Aufgabe).
+
+**Änderung**: `DDM_PRED_MODE = "x0"` → `"epsilon"`, `noise_std = 1.0`
+
+**Ergebnis**: `xy_mse = 4.248e-05` (+7% Verbesserung)
+**AoA-Korrelation**: 0.915 → 0.937 (deutlich besser)
+
+---
+
+#### Schritt 3: DDIM-5 Test
+**Intuition**: Model B hatte mit DDIM-5 gute Ergebnisse. Deterministisches Sampling ohne akkumuliertes Rauschen sollte schärfere Ergebnisse geben.
+
+**Ergebnis**: `xy_mse = 2.468e-04` — **katastrophal**
+
+**Warum**: Das Modell wurde mit DDPM (T=1000 stochastisch) trainiert. 5 große DDIM-Sprünge erzeugen geometrisch inkonsistente Zwischenzustände die das Modell nicht gelernt hat zu denoisen.
+
+---
+
+#### Schritt 4: Tip-Loss im decoded Space
+**Intuition**: Der Leading Edge (Tip) ist geometrisch kritisch. Der DDM kann den Latent-Vektor perfekt rekonstruieren aber trotzdem schlecht am Tip sein, weil kleine Latent-Fehler am Tip zu großen xy-Fehlern führen (nichtlinearer Decoder). Ein Tip-spezifischer Loss im dekodierten Raum zwingt das Modell, diesem Bereich mehr Aufmerksamkeit zu geben.
+
+**Implementierung**: `_compute_reg_term` dekodiert x0_pred → xy-Koordinaten, findet Leading-Edge-Punkt (min x-Koordinate), bestraft Fehler bei den 5 Tip-Punkten. Nur aktiv für t < 0.15*T (frühe Denoising-Schritte).
+
+**Änderung**: `DDM_TIP_LOSS_WEIGHT = 0.5`, `DDM_TIP_LOSS_N_NEIGHBORS = 2`
+
+**Ergebnis**: `xy_mse = 4.187e-05` (+1.4% über epsilon-only)
+Außerdem: x0_pred wird jetzt für alle Geometry-Losses genutzt (sauberer als DDPM-Posterior).
+
+---
+
+#### Schritt 5: Weight Decay
+**Intuition**: Die Trainingskurve zeigt klassisches Overfitting (Train sinkt, Test stagniert/steigt). `weight_decay=1e-4` sollte L2-Regularisierung bieten.
+
+**Ergebnis**: **Kollaps** ab Epoch ~1600. Test-Loss explodiert auf Werte bis 15000.
+
+**Warum**: Adam mit `weight_decay=1e-4` ist zu aggressiv bei diesem Datensatz. Die Gewichte werden zu klein, das Modell verliert seine Vorhersagefähigkeit. 
+
+---
+
+#### Schritt 6: Kleineres UNet [32,64,128]
+**Intuition**: Das große UNet [64,128,256] overfittet auf dem kleinen Datensatz. Kleines Modell = weniger Overfitting.
+
+**Ergebnis**: `xy_mse = 1.853e-04` — AoA-Korrelation kollabiert auf 0.02.
+
+**Warum**: UNet zu klein für die Komplexität der Aufgabe. Das Modell kann die bedingte Verteilung nicht lernen.
+
+---
+
+#### Schritt 7: Code-Vergleich Anna's model_a → 4500 Epochs + upsampling_factor=2
+**Intuition**: Direkter Code-Vergleich zeigt: Anna nutzt `DDM_TRAIN_EPOCHS=4500` (wir hatten 3500) und `upsampling_factor=2` im UNet. Die Kombination gibt dem Modell (a) mehr Zeit nach LR-Drops und (b) feinere Auflösung im Decoder-Pfad.
+
+**Ergebnis**: `xy_mse = 3.858e-05` — **neues Bestes!** (+8% über Tip-Loss)
+
+**Beobachtung**: Best epoch smooth = 4288 von 4500 → Modell verbesserte sich fast bis zum Ende. Mehr Epochs könnten weiter helfen.
+
+---
+
+#### Schritt 8: Best-Model Checkpoint
+**Intuition**: Da `best_epoch_smooth=4288/4500` immer nahe am Ende liegt, fragen wir uns: nutzen wir den besten Checkpoint oder den letzten? Implementierung von In-RAM Best-Checkpoint-Tracking.
+
+**Problem**: Val-Loss ist verrauscht (single random-t Batch). Frühe Epochs haben zufällig niedrigen Val-Loss.
+
+**Fix**: Warmup von 35% der Epochs → Best-Tracking erst ab Epoch 1575.
+
+**Ergebnis ohne Warmup**: `xy_mse = 3.927e-05` (schlechter als last epoch!)
+**Ergebnis mit Warmup**: laufend...
+
+---
+
+### Experiment-Tabelle (vollständig)
+
+| Config | xy_mse | Verbesserung | Intuition |
+|--------|--------|-------------|-----------|
+| x0 single-shot | 4.552e-05 | Baseline | - |
+| x0 + DDIM-1000 | 4.552e-05 | 0% | Modell ignoriert t → Kollaps |
+| epsilon DDPM | 4.248e-05 | +7% | t-Abhängigkeit erzwingen |
+| epsilon + DDIM-5 | 2.468e-04 | -458% ✗ | 5 Schritte zu grob |
+| epsilon + tip_loss | 4.187e-05 | +1.4% | Tip-Geometrie direkt bestrafen |
+| + weight_decay 1e-4 | Kollaps ✗ | - | zu aggressiv |
+| + kleines UNet | 1.853e-04 ✗ | - | zu klein |
+| **+ 4500ep + upsample=2** | **3.858e-05** | **+8%** | **Anna's Architektur-Hebel** |
+| + best checkpoint | 3.927e-05 | -2% | Val-Loss zu verrauscht |
+| + best checkpoint + warmup | laufend | ? | - |
+
+### Aktueller Best-Stand
+- **xy_mse = 3.858e-05** (Faktor ~1.93× über Anna-Ziel 2e-05)
+- Config: epsilon DDPM, T=1000, UNet [64,128,256]/middle=256, upsampling_factor=2, 4500 Epochs, tip_loss=0.5
+
+### Offene Hebel
+1. **Mehr Epochs (6000)**: best_epoch=4288/4500 → Modell verbessert sich noch
+2. **Cosine Beta Schedule**: mehr Gewicht auf Refinement-Regime  
+3. **Stärkere Geometry-Losses**: decoded_thickness/front_contour hochdrehen
+4. **Best-Checkpoint mit Warmup**: funktioniert nach Fix
+
+---
+
+## model_b_newAE_kopie: Model B mit gemeinsamem newAE (2026-06-02)
+
+### Ziel
+
+Nach dem Architekturvergleich soll Model B neu aufgesetzt werden, aber mit dem gleichen Autoencoder wie `model_a_newAE_kopie`. Damit wird die Geometrierepräsentation zwischen A und B vergleichbarer: Model A generiert das finale optimierte Airfoil direkt, Model B lernt weiterhin Optimizer-Steps/Latent-Deltas entlang der Trajektorie.
+
+Wichtig: `model_b` selbst bleibt unverändert. Die Änderungen liegen nur in:
+
+- `my_code/intermediate_model/model_b_newAE_kopie`
+
+### Umgesetzt
+
+`model_b_newAE_kopie` wurde aus dem aktuellen `model_b` erstellt, damit die bestehende Step-Prediction-Pipeline, Rollout-Logik und Metriken erhalten bleiben.
+
+Der lokale AE wurde durch den AE aus `model_a_newAE_kopie` ersetzt:
+
+- `bezier_ae.py` aus `model_a_newAE_kopie`
+- `checkpoint_ae/ae_state_dict.pt` aus `model_a_newAE_kopie`
+- `checkpoint_ae/ae_stats.pt` aus `model_a_newAE_kopie`
+
+Die AE-Konfiguration in `model_b_newAE_kopie/model.py` wurde auf den gemeinsamen newAE gesetzt:
+
+| Parameter | Wert |
+|---|---:|
+| `AE_N_CONTROL_POINTS` | 32 |
+| `AE_LATENT_CHANNELS` | 3 |
+| `AE_LATENT_N_DIM` | 32 |
+| `AE_CP_LAYERS` | `[64, 32]` |
+| `AE_W_LAYERS` | `[64, 32]` |
+| `AE_BATCH_SIZE` | 64 |
+| `AE_EPOCHS` | 500 |
+| `AE_X_SCALER` | `[0.0, 1.0]` |
+| `AE_Y_SCALER` | `[0.0, 1.0]` |
+
+Der B-UNet wurde dimensional an die neue Latentform angepasst:
+
+- AE-Latent: `[3, 32]`
+- Diffusion-Ziel: Latent-Delta `[3, 32]`
+- UNet-intern bleibt ein zusätzlicher AoA-Ausgabekanal erhalten, deshalb `UNET_CFG["latent_channels"] = 4`
+- `z_prev_channels = 3`, weil Momentum-Konditionierung nur die AE-Latentkanäle bekommt
+- `N_dim = 32`
+
+Der j018-Default aus der letzten Model-B-Auswertung wurde als Ausgangspunkt übernommen:
+
+- `RUN_VARIANT_TAG = "step1_j018_ex0p002_d1_zdel_base_s42_newAE"`
+- `SAMPLER_CFG["end_x"] = 2.0e-3`
+
+### Smoke-Test
+
+Ein lokaler CPU-Smoke-Test war erfolgreich:
+
+- AE-Checkpoint lädt aus `model_b_newAE_kopie/checkpoint_ae`.
+- AE forward/encode/decode ist konsistent:
+  - `forward -> (B, 2, 192)`
+  - `z -> (B, 3, 32)`
+  - `decode_z -> (B, 2, 192)`
+- UNet forward ist konsistent:
+  - latent output `(B, 3, 32)`
+  - AoA output `(B, 1)`
+
+Damit ist die neue Kopie strukturell lauffähig. Alte DDM-Checkpoints aus `model_b` sind wegen 80-CP-AE vs. 32-CP-newAE nicht kompatibel; der DDM muss in dieser Kopie neu trainiert werden.
+
+### Architekturvergleich: Model A newAE vs. Model B newAE-Kopie
+
+Legende:
+
+- `gleich`: für Vergleich angeglichen
+- `ok verschieden`: laut Projektplan methodisch verschieden, weil A final design generiert und B optimizer steps lernt
+- `fix nötig`: sollte für fairen Vergleich noch angeglichen oder als Ablation getestet werden
+- `dokumentieren`: darf verschieden bleiben, muss aber in Methodik/Resultaten explizit stehen
+
+| Komponente | Model A neu (`model_a_newAE_kopie`) | Model B neu (`model_b_newAE_kopie`) | Status | Muss laut Projekt gleich sein? | Kommentar / nächste Aktion |
+|---|---|---|---|---|---|
+| **Aufgabe / Target** | Final optimiertes Airfoil direkt | Optimizer-Step / Latent-Delta `z_next - z_curr` | ok verschieden | Nein | Projektplan definiert A und B absichtlich unterschiedlich. |
+| **Training pairs pro Run** | 1 Paar: initial/final | Viele Trajectory-Step-Paare | ok verschieden | Nein | Das ist der zentrale Data-Efficiency-Vorteil von B. |
+| **AE-Architektur** | Bezier newAE | Bezier newAE aus Model A kopiert | gleich | Ja | Shared representation ist laut Projektplan wichtig. |
+| `AE_N_CONTROL_POINTS` | `32` | `32` | gleich | Ja | Angeglichen. |
+| `AE_N_DATA_POINTS` | `192` | `192` | gleich | Ja | Angeglichen. |
+| `AE_CP_LAYERS` | `[64, 32]` | `[64, 32]` | gleich | Ja | Angeglichen. |
+| `AE_W_LAYERS` | `[64, 32]` | `[64, 32]` | gleich | Ja | Angeglichen. |
+| `AE_LATENT_CHANNELS` | `3` | `3` | gleich | Ja | AE-Latent ist `[3, 32]`. |
+| `AE_LATENT_N_DIM` | `32` | `32` | gleich | Ja | B-UNet wurde daran angepasst. |
+| AE Checkpoint | `model_a_newAE_kopie/checkpoint_ae` | Kopie desselben Checkpoints | gleich | Ja | DDM muss in B neu trainiert werden. |
+| AE Loss | einfacher `loss_reg_fn`, `AE_LOSS_CONFIG=None` | gleicher AE-Checkpoint; lokale AE-Loss-Config im B-Code nicht relevant solange AE geladen wird | gleich praktisch / prüfen | Ja | Falls B-AE neu trainiert wird, muss die Trainingsloss exakt an A angeglichen bleiben. |
+| AE Input-Skalierung | `x=[0,1]`, `y=[0,1]` | `x=[0,1]`, `y=[0,1]` | gleich | Ja | Angeglichen. |
+| **Latent-Normalisierung DDM** | Standardisierung von target/init Latents, `eps=0.01` | Delta-Normalisierung per mean/max-absolute scale | fix nötig / dokumentieren | Teilweise | Da B Deltas prediziert, darf Norm anders sein; für strenge Ablation mean/std+`eps=0.01` testen. |
+| **UNet Zielgröße** | Final latent `[3,32]` + AoA | Delta latent `[3,32]` + AoA | ok verschieden | Nein | Output-Meaning muss verschieden sein; Shape ist vergleichbar. |
+| `UNET_CFG["N_dim"]` | `32` | `32` | gleich | Ja | Angeglichen. |
+| `UNET_CFG["latent_channels"]` | `3` | `4` intern | dokumentieren | Nein / technisch | B braucht intern 1 extra AoA-Kanal, gibt aber latent output `[3,32]` aus. |
+| `down_channels` | `[64, 128, 256]` | `[64, 128, 256]` | gleich | Ja | Angeglichen. |
+| `middle_channel` | `256` | `256` | gleich | Ja | Angeglichen. |
+| `up_channels` | `[256, 128, 64]` | `[256, 128, 64]` | gleich | Ja | Angeglichen. |
+| `upsampling_factor` | `2` | `2` | gleich | Ja | Angeglichen. |
+| `time_emb_dim` | `64` | `64` | gleich | Ja | Angeglichen. |
+| `block_norms` | `[True, True, True]` | `[True, True, True]` | gleich | Ja | Angeglichen. |
+| Norm-Typ | abhängig von jeweiligem UNet-Code, effektiv Norm-Blöcke aktiv | GroupNorm im B-UNet | prüfen | Ja, falls Backbone exakt gleich sein soll | Für strikte Vergleichbarkeit UNet-Implementierungen selbst diffen/angleichen. |
+| Conditioning-Mechanismus | Add/Embedding-Conditioning aus A-UNet-Konfig | FiLM + `z_prev` Momentum | fix nötig / ok verschieden | Teilweise | Shared backbone spricht für Angleichen; `z_prev` ist aber methodisch B-spezifisch. |
+| `c_dim` | `4` | `6` (`cashen_progress_area_dynamic`) | ok verschieden / Ablation | Nicht zwingend | B braucht Current-State-Infos; für strengen Test B-Ablation mit `cashen` machen. |
+| Conditioning-Inhalte | Mach, Reynolds, `Cl_target`, `area_min` | plus Progress und Area-Margin | ok verschieden | Nein | Laut Projektplan soll B current state/trajectory nutzen dürfen. |
+| `z_prev` Conditioning | nein | ja, `z_prev_channels=3` | ok verschieden | Nein | B-spezifisch für Step-Richtung/Momentum; muss dokumentiert werden. |
+| **Sampler `T`** | `1000` | `1000` | gleich | Ja | Angeglichen. |
+| `beta/start_x` | `1e-4` | `1e-4` | gleich | Ja | Angeglichen. |
+| `beta/end_x` | `0.02` | `0.002` | ok verschieden / dokumentieren | Nein | B prediziert kleine Step-Deltas; j018 war bestes Rollout-Setup. |
+| `start_alpha` | `1e-4` | `1e-5` | dokumentieren | Nicht zwingend | AoA-Delta in B ist kleiner skaliert. |
+| `end_alpha` | `0.26` | `2.3e-4` | dokumentieren | Nicht zwingend | Nicht direkt vergleichbar wegen final AoA vs AoA-Step. |
+| `noise_std_x` | `1.0` | `1.0` | gleich | Ja | Angeglichen. |
+| `noise_std_alpha` | `1.0` | `0.01` | dokumentieren | Nicht zwingend | B-AoA-Ziel ist Delta/Step-orientiert. |
+| **Prediction mode** | `epsilon` | `x0` clean delta | fix nötig / Ablation | Eher ja für sampler fairness | Optional B mit epsilon-delta testen; sonst methodisch erklären. |
+| DDM Loss-Typ | Huber, `delta=0.5` | Huber, `delta=0.5` | gleich | Ja | Basis-Loss gleich. |
+| DDM LR | `1e-3` | `1e-3` | gleich | Ja | Angeglichen. |
+| DDM Epochs | `4500` | `4500` | gleich | Ja | Angeglichen. |
+| DDM Batch | `64` | `64` | gleich | Ja | Angeglichen. |
+| Optimizer | Adam, betas `(0.9,0.99)`, eps `1e-8`, weight decay `0`, ReduceLROnPlateau | Adam, betas `(0.9,0.99)`, eps `1e-8`, weight decay `0`, ReduceLROnPlateau | gleich | Ja | Angeglichen; Scheduler stepped auf `val_total`. |
+| Zusatzloss Geometrie | Thickness, curvature, front contour, tip loss | Direction loss, log-mag loss, optional rollout consistency | ok verschieden / dokumentieren | Nein | Losses passen zu unterschiedlichen Targets. Für Backbone-Fairness separat als Ablation. |
+| Tip-/decoded Geometry-Loss | aktiv in A-DDM | nicht äquivalent in B-DDM | ok verschieden / Ablation | Nicht zwingend | B bewertet Step-Rollout; optional decoded rollout geometry loss testen. |
+| Direction loss | nein | `1.0` | ok verschieden | Nein | B-spezifisch, weil Step-Richtung entscheidend ist. |
+| Log-magnitude loss | nein | `0.005` | ok verschieden | Nein | B-spezifisch für Step-Skalierung. |
+| Rollout consistency | nein | Default `0.0` aktuell aus | gleich praktisch | Nein | Wenn aktiviert, klar als B-Erweiterung markieren. |
+| Step compression | nicht relevant | `5` | ok verschieden | Nein | B-Trajectory-Kompression ist Teil der Step-Methode. |
+| Evaluation Split | common case intersection verwendet | muss dieselbe common intersection verwenden | fix nötig | Ja | 140 gemeinsame Test-Cases beibehalten. |
+| Metriken | Final XY/shape/AoA/AE metrics | Rollout XY/shape/AoA plus step quality | ok verschieden + gemeinsame Endmetriken nötig | Teilweise | End-Rollout von B gegen final target auf gleichen Cases vergleichen. |
+
+### Was für den fairen Vergleich noch angeglichen oder dokumentiert werden muss
+
+1. **Latent-/Delta-Normalisierung**
+
+Model A newAE standardisiert Ziel- und Initial-Latents mit `eps=0.01`.
+
+Model B normalisiert aktuell die Optimizer-Step-Deltas über `compute_delta_normalization`, also pro Dimension mit Mittelwert und max-absolute Scale. Das ist für Delta-Prediction sinnvoll, aber nicht identisch zu Model A. Für die Thesis muss das klar dokumentiert werden. Für eine strengere Ablation sollte zusätzlich eine B-Variante getestet werden, die Delta-Targets mit mean/std und `eps=0.01` standardisiert.
+
+2. **Conditioning**
+
+Model B verwendet aktuell `cashen_progress_area_dynamic`, also deployable Step-Conditioning mit Progress und Area-Margin. Dadurch ist `c_dim=6`.
+
+Das passt zur Optimizer-Step-Aufgabe, ist aber nicht identisch zu Model A. Für die Vergleichstabelle muss klar stehen: B bekommt aktuelle Trajektorien-/State-Information. Falls ein strikt identischer Conditioning-Vergleich verlangt wird, braucht es eine B-Ablation mit nur `cashen`.
+
+3. **Diffusion Target und `pred_mode`**
+
+Model A newAE nutzt epsilon prediction für direkte finale Latents.
+
+Model B nutzt aktuell `PRED_MODE = "x0"` für saubere normalisierte Delta-Prediction, weil die one-step/terminal/DDIM-Rollout-Tools auf clean delta prediction ausgelegt sind. Das ist methodisch okay für Model B, aber nicht sampler-identisch. Optional sollte eine epsilon-delta-B-Ablation getestet werden.
+
+4. **UNet-Kapazität**
+
+Die neue B-Kopie wurde bei der UNet-Kapazität an `model_a_newAE_kopie` angeglichen:
+
+- `down_channels = [64, 128, 256]`
+- `middle_channel = 256`
+- `up_channels = [256, 128, 64]`
+- FiLM
+- `z_prev`-Momentum-Konditionierung
+
+Damit ist die Kapazität gleich. Weiterhin verschieden bleiben FiLM/`z_prev`, weil sie zur Step-Prediction-Logik von B gehören; diese Unterschiede müssen als B-spezifische Methodik dokumentiert oder später separat abladiert werden.
+
+5. **Sampler Schedule**
+
+Model A final-design-DDM nutzt `end_x=0.02` und AoA-Schedule bis `0.26`.
+
+Model B nutzt für kleine Optimizer-Step-Deltas den j018-Step-Schedule mit `end_x=0.002` und kleinem AoA-Noise (`end_alpha=2.3e-4`). Das ist erwartbar, aber im Vergleich nicht verstecken.
+
+6. **Gemeinsamer Testsplit**
+
+Für die finalen Metriken muss dieselbe common `case_num` intersection verwendet werden wie bei Model A, insbesondere die 140 gemeinsamen Model-B-Test-Trajectory-Cases. Sonst vergleichen wir unterschiedliche Testmengen.
+
+7. **AE-Metriken nochmals in B-Kopie prüfen**
+
+Nach dem AE-Tausch sollten die AE-Rekonstruktionsmetriken in `model_b_newAE_kopie` nochmal laufen und gegen `model_a_newAE_kopie` abgeglichen werden. Sie sollten bis auf numerische Details gleich sein. Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` sind bei der neuen AE-Diagnostik noch nicht robust.
+
+### Nächster Schritt
+
+`model_b_newAE_kopie` ist bereit für einen frischen DDM-Trainingslauf mit dem gemeinsamen newAE. Danach müssen die Rollout-Metriken gegen Model A auf dem gemeinsamen Testsplit ausgewertet werden.
