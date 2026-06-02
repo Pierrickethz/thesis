@@ -118,12 +118,12 @@ DDM_HUBER_DELTA = 0.5
 DDM_OPT_LR = 1e-3
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
-DDM_OPT_WEIGHT_DECAY = 1e-4        # L2 Regularisierung gegen Overfitting
+DDM_OPT_WEIGHT_DECAY = 0.0
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
 DDM_RLROP_PATIENCE = 600
-DDM_TRAIN_EPOCHS = 3500
+DDM_TRAIN_EPOCHS = 4500
 DDM_STATS_INTERVAL = 1
 DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
@@ -155,7 +155,7 @@ UNET_CFG = {
     "middle_channel": 256,
     "up_channels": [256, 128, 64],
     "time_emb_dim": 64,
-    "upsampling_factor": 1,
+    "upsampling_factor": 2,
     "kernel_size": 3,
     "c_dim": 4,
     "c_dim_latent": 16,
