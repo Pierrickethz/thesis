@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn as nn
 
 
 def _json_default(value):
@@ -32,14 +33,243 @@ def _ensure_import_path(model_dir: Path) -> None:
             sys.path.insert(0, path_s)
 
 
+_EPS = 1e-7
+
+
+class _FallbackBezierLayer(nn.Module):
+    def __init__(self, n_control_points: int, n_data_points: int) -> None:
+        super().__init__()
+        self.n_control_points = n_control_points
+        self.n_data_points = n_data_points
+
+    def forward(self, input: torch.Tensor, control_points: torch.Tensor, weights: torch.Tensor):
+        bs, pv, intvls = self.generate_bernstein_polynomial(input)
+        dp = (control_points * weights) @ bs / (weights @ bs + _EPS)
+        return dp, pv, intvls
+
+    def generate_bernstein_polynomial(self, intvls: torch.Tensor):
+        pv = torch.cumsum(intvls, -1).clamp(0, 1).unsqueeze(1)
+        pw1 = torch.arange(0.0, self.n_control_points, device=intvls.device).view(1, -1, 1)
+        pw2 = torch.flip(pw1, (1,))
+        lbs = (
+            pw1 * torch.log(pv + _EPS)
+            + pw2 * torch.log(1 - pv + _EPS)
+            + torch.lgamma(torch.tensor(self.n_control_points, device=intvls.device) + _EPS).view(1, -1, 1)
+            - torch.lgamma(pw1 + 1 + _EPS)
+            - torch.lgamma(pw2 + 1 + _EPS)
+        )
+        return torch.exp(lbs), pv, intvls
+
+
+def _fallback_activation(name: str):
+    name = str(name).upper()
+    if name == "GELU":
+        return nn.GELU()
+    if name == "TANH":
+        return nn.Tanh()
+    if name == "RELU":
+        return nn.ReLU()
+    if name == "LEAKYRELU":
+        return nn.LeakyReLU()
+    raise ValueError(f"Unsupported fallback activation: {name}")
+
+
+class _FallbackAnnaBezierAutoencoder(nn.Module):
+    """Minimal Anna BezierAutoencoder matching the checkpoint shared in model_a_newAE_kopie."""
+
+    def __init__(
+        self,
+        n_control_points: int = 32,
+        n_data_points: int = 192,
+        cp_layers: list[int] | None = None,
+        w_layers: list[int] | None = None,
+        batch_size: int = 64,
+        auto_batch: bool = True,
+        w_multiplier: float = 2.0,
+        w_min: float = 0.1,
+        cpx_bound: list[float] | None = None,
+        cpy_bound: list[float] | None = None,
+        unrestricted: bool = False,
+        activation_cp: str = "gelu",
+        activation_w: str = "gelu",
+        learn_weights: bool = True,
+        n_channels: int = 2,
+        no_activ: bool = False,
+        x_scaler: list[float] | None = None,
+        y_scaler: list[float] | None = None,
+    ) -> None:
+        super().__init__()
+        cp_layers = cp_layers or [64, 32]
+        w_layers = w_layers or [64, 32]
+        cpx_bound = cpx_bound or [-0.75, 1.00]
+        cpy_bound = cpy_bound or [-0.75, 0.75]
+        x_scaler = x_scaler or [0.0, 1.0]
+        y_scaler = y_scaler or [0.0, 1.0]
+
+        self.n_control_points = n_control_points
+        self.n_data_points = n_data_points
+        self.cp_layers = cp_layers
+        self.w_layers = w_layers
+        self.auto_batch = auto_batch
+        self.batch_size = batch_size
+        self.unrestricted = unrestricted
+        self.cpx_bound = cpx_bound
+        self.cpy_bound = cpy_bound
+        self.w_multiplier = w_multiplier
+        self.w_min = w_min
+        self.learn_weights = learn_weights
+        self.x_scaler = x_scaler
+        self.y_scaler = y_scaler
+
+        base_intvls_init = torch.ones((1, n_data_points), requires_grad=False) / (n_data_points - 1)
+        base_intvls_init[0, 0] = 0
+        self.register_buffer("base_intvls", base_intvls_init, persistent=False)
+        self.register_buffer("base_intvls_batch", base_intvls_init, persistent=False)
+
+        if not self.unrestricted:
+            trailing_point = [x_scaler[1] * (1.0 - x_scaler[0]), y_scaler[1] * (0.0 - y_scaler[0])]
+            base_loop_point = torch.tensor(trailing_point, requires_grad=False).view(1, 2, 1)
+            self.register_buffer("cp_loop_point", base_loop_point, persistent=False)
+            self.register_buffer("cp_loop_point_batch", base_loop_point.repeat(batch_size, 1, 1), persistent=False)
+
+        self.bezier_decoder = _FallbackBezierLayer(n_control_points, n_data_points)
+        cp_act = _fallback_activation(activation_cp)
+        w_act = _fallback_activation(activation_w)
+
+        self.cp_encoder = nn.ModuleList([nn.Linear(n_channels * n_data_points, cp_layers[0]), cp_act])
+        for i in range(len(cp_layers) - 1):
+            self.cp_encoder.extend([nn.Linear(cp_layers[i], cp_layers[i + 1]), _fallback_activation(activation_cp)])
+        cp_out = 2 * n_control_points if unrestricted else 2 * n_control_points - 4
+        self.cp_encoder.append(nn.Linear(cp_layers[-1], cp_out))
+        if not no_activ:
+            self.cp_encoder.append(nn.Tanh())
+
+        self.w_encoder = nn.ModuleList([nn.Linear(n_channels * n_data_points, w_layers[0]), w_act])
+        for i in range(len(w_layers) - 1):
+            self.w_encoder.extend([nn.Linear(w_layers[i], w_layers[i + 1]), _fallback_activation(activation_w)])
+        self.w_size = n_control_points if unrestricted else n_control_points - 2
+        self.w_encoder.extend([nn.Linear(w_layers[-1], self.w_size), nn.Sigmoid()])
+
+    def change_auto_batch(self, auto_batch):
+        self.auto_batch = auto_batch
+
+    def cp_transform(self, cp_ae):
+        cp_ae = (cp_ae + 1) / 2
+        cp_ae = cp_ae * torch.tensor(
+            [self.cpx_bound[1] - self.cpx_bound[0], self.cpy_bound[1] - self.cpy_bound[0]],
+            device=cp_ae.device,
+        ).view(1, 2, 1)
+        return cp_ae + torch.tensor([self.cpx_bound[0], self.cpy_bound[0]], device=cp_ae.device).view(1, 2, 1)
+
+    def decode(self, cp, w):
+        intvl_b = self.base_intvls.repeat(cp.shape[0], 1).to(cp.device) if self.auto_batch else self.base_intvls_batch
+        return self.bezier_decoder(intvl_b, cp, w)
+
+    def encode(self, x, return_z=False, z_ae_mode=False, normalize_output=False, scale_input=False):
+        if scale_input:
+            x[:, 0, :] = (x[:, 0, :] - self.x_scaler[0]) * self.x_scaler[1]
+            x[:, 1, :] = (x[:, 1, :] - self.y_scaler[0]) * self.y_scaler[1]
+        flat = x.flatten(start_dim=1)
+        cp = flat
+        for layer in self.cp_encoder:
+            cp = layer(cp)
+        cp = cp.view(-1, 2, self.n_control_points if self.unrestricted else self.n_control_points - 2)
+
+        if z_ae_mode:
+            cp_ae = cp
+            if normalize_output:
+                cp = self.cp_transform(cp)
+            else:
+                cp = self.cp_transform(cp)
+                cp_ae = cp
+
+        if not self.unrestricted:
+            cp_loop = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
+            cp = torch.cat((cp_loop, cp, cp_loop), dim=2)
+
+        w = flat
+        for layer in self.w_encoder:
+            w = layer(w)
+        w = torch.clamp(w * self.w_multiplier, self.w_min, self.w_multiplier)
+        w = w.view(-1, 1, self.w_size)
+
+        if z_ae_mode:
+            w_ae = 2 * (w - self.w_min) / (self.w_multiplier - self.w_min) - 1 if normalize_output else w
+
+        if not self.unrestricted:
+            w = nn.ConstantPad1d((1, 1), 1.0)(w)
+
+        if z_ae_mode:
+            return torch.cat([w_ae, cp_ae], dim=1)
+        if return_z:
+            return torch.cat([w, cp], dim=1)
+        return cp, w
+
+    def decode_z(self, z, z_ae_mode=False, normalized_data=False, denormalize_output=False):
+        w = z[:, 0, :].unsqueeze(1)
+        cp = z[:, 1:, :]
+        if normalized_data:
+            cp = self.cp_transform(cp)
+            w = ((w + 1) / 2) * (self.w_multiplier - self.w_min) + self.w_min
+        if z_ae_mode and not self.unrestricted:
+            cp_loop = self.cp_loop_point.repeat(cp.shape[0], 1, 1).to(cp.device)
+            cp = torch.cat((cp_loop, cp, cp_loop), dim=2)
+            w = nn.ConstantPad1d((1, 1), 1.0)(w)
+        dp, pv, intvls = self.decode(cp, w)
+        if denormalize_output:
+            dp[:, 0, :] = dp[:, 0, :] / self.x_scaler[1] + self.x_scaler[0]
+            dp[:, 1, :] = dp[:, 1, :] / self.y_scaler[1] + self.y_scaler[0]
+        return dp, pv, intvls
+
+
+class _FallbackAnnaModel:
+    AE_N_CONTROL_POINTS = 32
+    AE_CP_LAYERS = [64, 32]
+    AE_W_LAYERS = [64, 32]
+    AE_X_SCALER = [0.0, 1.0]
+    AE_Y_SCALER = [0.0, 1.0]
+    DDM_WEIGHTS = None
+    DDM_LOSS_TYPE = None
+    DDM_HUBER_DELTA = None
+    DDM_TRAIN_EPOCHS = None
+    UNET_CFG = None
+    SAMPLER_CFG = None
+
+    def __init__(self, model_dir: Path):
+        self.__file__ = str(model_dir / "debug_anna_ae_ddm.py")
+        self.AE_STATE_PATH = model_dir / "checkpoint_ae" / "ae_state_dict.pt"
+
+    def build_ae(self):
+        return _FallbackAnnaBezierAutoencoder()
+
+    @staticmethod
+    def encode_airfoils(bae_model, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
+        bae_model.eval()
+        encoded = []
+        with torch.no_grad():
+            try:
+                bae_model.change_auto_batch(True)
+            except Exception:
+                pass
+            for start in range(0, len(x_np), batch_size):
+                x_batch = torch.from_numpy(np.asarray(x_np[start : start + batch_size], dtype=np.float32)).to(device)
+                z_batch = bae_model.encode(x_batch, z_ae_mode=True, normalize_output=False)
+                encoded.append(z_batch.detach().cpu().numpy().astype(np.float32))
+        return np.concatenate(encoded, axis=0)
+
+
 def _load_local_modules(model_dir: Path):
     _ensure_import_path(model_dir)
     model_path = model_dir / "model.py"
     pipeline_path = model_dir / "pipeline.py"
-    if not model_path.exists():
-        raise FileNotFoundError(f"Missing model.py in {model_dir}")
-    if not pipeline_path.exists():
-        raise FileNotFoundError(f"Missing pipeline.py in {model_dir}")
+    if not model_path.exists() or not pipeline_path.exists():
+        from model_a import pipeline as pipeline_mod
+
+        print(
+            "[debug] model.py/pipeline.py not found in model_dir; "
+            "using fallback Anna AE plus model_a.pipeline data preparation."
+        )
+        return _FallbackAnnaModel(model_dir), pipeline_mod
 
     model_spec = importlib.util.spec_from_file_location("_debug_local_model", model_path)
     if model_spec is None or model_spec.loader is None:
