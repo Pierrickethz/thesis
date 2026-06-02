@@ -478,6 +478,11 @@ class DDM:
         train_loader = DataLoader(dataset_train, batch_size=batch_size_train, shuffle=True)
         test_loader = DataLoader(dataset_test, batch_size=batch_size_test, shuffle=False)
 
+        # Best-model tracking (in RAM, no disk I/O needed)
+        _best_val_loss = float("inf")
+        _best_val_epoch = -1
+        _best_unet_state: dict | None = None
+
         #for each epoches
         for epoch in range(self.stats["epoch"], epochs):
             last_t_mean = 0.0
@@ -580,6 +585,12 @@ class DDM:
                 self.stats["test_loss_mean_reg"] = np.append(self.stats["test_loss_mean_reg"], reg_loss.item())
                 self.stats["test_loss_epoch"] = np.append(self.stats["test_loss_epoch"], epoch)
 
+                # Track best model by val loss
+                if total_loss.item() < _best_val_loss:
+                    _best_val_loss = total_loss.item()
+                    _best_val_epoch = epoch
+                    _best_unet_state = {k: v.cpu().clone() for k, v in self.unet.state_dict().items()}
+
                 self.unet.train()
                 self._step_plateau_scheduler(total_loss)
 
@@ -602,6 +613,14 @@ class DDM:
                 device=device,
                 **kwargs,
             )
+
+        # Restore best model weights after training
+        if _best_unet_state is not None:
+            _dev = next(self.unet.parameters()).device
+            self.unet.load_state_dict({k: v.to(_dev) for k, v in _best_unet_state.items()})
+            self.stats["best_val_epoch_restored"] = int(_best_val_epoch)
+            self.stats["best_val_loss_restored"] = float(_best_val_loss)
+            print(f"Best model restored from epoch {_best_val_epoch} (val_loss={_best_val_loss:.6f})")
 
     def __call__(self, noise_list, params, encoded_init, output_decoded=False, T=None):
         noise_x, noise_alpha = noise_list
