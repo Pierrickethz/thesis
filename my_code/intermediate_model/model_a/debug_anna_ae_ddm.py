@@ -258,18 +258,128 @@ class _FallbackAnnaModel:
         return np.concatenate(encoded, axis=0)
 
 
+def _resolve_existing_dir(*candidates: Path | str) -> Path:
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.exists():
+            return path
+    return Path(candidates[0])
+
+
+def _calc_polygon_area(points_xy: np.ndarray) -> float:
+    pts = np.asarray(points_xy, dtype=np.float32)
+    x = pts[0]
+    y = pts[1]
+    return float(0.5 * abs(np.sum(x[:-1] * y[1:]) + x[-1] * y[0] - np.sum(y[:-1] * x[1:]) - y[-1] * x[0]))
+
+
+def _build_model_a_pairs(df_split, airfoils_split, split_name: str):
+    df_split = df_split.reset_index(drop=True).copy()
+    airfoils_np = np.asarray(airfoils_split, dtype=np.float32)
+    df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
+
+    init_rows = (
+        df_split.loc[df_split["initial"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+    final_rows = (
+        df_split.loc[df_split["final"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+
+    pair_rows = init_rows[["case_num", "_row_idx"]].merge(
+        final_rows[["case_num", "_row_idx"]],
+        on="case_num",
+        how="inner",
+        suffixes=("_init", "_final"),
+    ).sort_values("case_num")
+    if pair_rows.empty:
+        raise RuntimeError(f"No Model A pairs found in split '{split_name}'.")
+
+    init_idx = pair_rows["_row_idx_init"].to_numpy(dtype=np.int64)
+    final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
+    init_airfoils_np = airfoils_np[init_idx]
+    target_airfoils_np = airfoils_np[final_idx]
+    area_initial = np.asarray([_calc_polygon_area(init_airfoils_np[i]) for i in range(len(init_airfoils_np))], dtype=np.float32)
+    area_target_ratio = df_split.loc[final_idx, "area_target"].to_numpy(dtype=np.float32)
+    min_area = (area_target_ratio * area_initial).astype(np.float32)
+    conditions_np = np.column_stack(
+        [
+            df_split.loc[final_idx, "mach"].to_numpy(dtype=np.float32),
+            df_split.loc[final_idx, "reynolds"].to_numpy(dtype=np.float32),
+            df_split.loc[final_idx, "cl_target"].to_numpy(dtype=np.float32),
+            min_area,
+        ]
+    ).astype(np.float32)
+
+    return {
+        "init_airfoils_np": init_airfoils_np,
+        "target_airfoils_np": target_airfoils_np,
+        "conditions_np": conditions_np,
+        "alpha_np": df_split.loc[final_idx, ["alpha"]].to_numpy(dtype=np.float32),
+        "area_initial_np": area_initial,
+        "min_area_np": min_area,
+        "pair_case_nums": pair_rows["case_num"].to_numpy(dtype=np.int64),
+    }
+
+
+class _FallbackPipeline:
+    def __init__(self, repo_root: Path):
+        self.repo_root = repo_root
+        self.data_dir_a = _resolve_existing_dir(
+            "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
+            repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
+        )
+
+    def prepare_data_a(self):
+        import pandas as pd
+
+        df_train, df_test, df_val = pd.read_pickle(self.data_dir_a / "train_test_val.pkl")
+        airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(self.data_dir_a / "train_test_val_airfoils.pkl")
+        train_pairs = _build_model_a_pairs(df_train, airfoils_train, "train")
+        val_pairs = _build_model_a_pairs(df_val, airfoils_val, "val")
+        test_pairs = _build_model_a_pairs(df_test, airfoils_test, "test")
+        return {
+            "all_airfoils_train_np": np.asarray(airfoils_train, dtype=np.float32),
+            "all_airfoils_val_np": np.asarray(airfoils_val, dtype=np.float32),
+            "all_airfoils_test_np": np.asarray(airfoils_test, dtype=np.float32),
+            "init_airfoils_train_np": train_pairs["init_airfoils_np"],
+            "target_airfoils_train_np": train_pairs["target_airfoils_np"],
+            "init_airfoils_val_np": val_pairs["init_airfoils_np"],
+            "target_airfoils_val_np": val_pairs["target_airfoils_np"],
+            "init_airfoils_test_np": test_pairs["init_airfoils_np"],
+            "target_airfoils_test_np": test_pairs["target_airfoils_np"],
+            "c_train_np": train_pairs["conditions_np"],
+            "c_val_np": val_pairs["conditions_np"],
+            "c_test_np": test_pairs["conditions_np"],
+            "alpha_train_np": train_pairs["alpha_np"],
+            "alpha_val_np": val_pairs["alpha_np"],
+            "alpha_test_np": test_pairs["alpha_np"],
+            "area_initial_train_np": train_pairs["area_initial_np"],
+            "area_initial_val_np": val_pairs["area_initial_np"],
+            "area_initial_test_np": test_pairs["area_initial_np"],
+            "min_area_train_np": train_pairs["min_area_np"],
+            "min_area_val_np": val_pairs["min_area_np"],
+            "min_area_test_np": test_pairs["min_area_np"],
+            "case_nums_train_np": train_pairs["pair_case_nums"],
+            "case_nums_val_np": val_pairs["pair_case_nums"],
+            "case_nums_test_np": test_pairs["pair_case_nums"],
+        }
+
+
 def _load_local_modules(model_dir: Path):
     _ensure_import_path(model_dir)
     model_path = model_dir / "model.py"
     pipeline_path = model_dir / "pipeline.py"
     if not model_path.exists() or not pipeline_path.exists():
-        from model_a import pipeline as pipeline_mod
-
         print(
             "[debug] model.py/pipeline.py not found in model_dir; "
-            "using fallback Anna AE plus model_a.pipeline data preparation."
+            "using fallback Anna AE plus direct Model-A data preparation."
         )
-        return _FallbackAnnaModel(model_dir), pipeline_mod
+        repo_root = model_dir.parent.parent.parent
+        return _FallbackAnnaModel(model_dir), _FallbackPipeline(repo_root)
 
     model_spec = importlib.util.spec_from_file_location("_debug_local_model", model_path)
     if model_spec is None or model_spec.loader is None:
@@ -444,6 +554,103 @@ def _decode_z(model_mod, ae, z: np.ndarray, device: str, batch_size: int = 512) 
     return np.concatenate(decoded, axis=0)
 
 
+def _normalize_xy_for_model(model_mod, x_np: np.ndarray) -> np.ndarray:
+    normalize_fn = getattr(model_mod, "normalize_xy", None)
+    if normalize_fn is not None:
+        return normalize_fn(x_np)
+    x = np.asarray(x_np, dtype=np.float32).copy()
+    x_scaler = getattr(model_mod, "AE_X_SCALER", [0.0, 1.0])
+    y_scaler = getattr(model_mod, "AE_Y_SCALER", [0.0, 1.0])
+    x[:, 0, :] = (x[:, 0, :] - x_scaler[0]) * x_scaler[1]
+    x[:, 1, :] = (x[:, 1, :] - y_scaler[0]) * y_scaler[1]
+    return x
+
+
+def _denormalize_xy_for_model(model_mod, x_np: np.ndarray) -> np.ndarray:
+    x = np.asarray(x_np, dtype=np.float32).copy()
+    x_scaler = getattr(model_mod, "AE_X_SCALER", [0.0, 1.0])
+    y_scaler = getattr(model_mod, "AE_Y_SCALER", [0.0, 1.0])
+    x[:, 0, :] = x[:, 0, :] / x_scaler[1] + x_scaler[0]
+    x[:, 1, :] = x[:, 1, :] / y_scaler[1] + y_scaler[0]
+    return x
+
+
+def _te_align_airfoils(x_np: np.ndarray) -> np.ndarray:
+    x = np.asarray(x_np, dtype=np.float32).copy()
+    x[:, 1, :] -= x[:, 1, [0]]
+    x[:, 0, :] += 1.0 - x[:, 0, [0]]
+    return x
+
+
+def _forward_reconstruct(model_mod, ae, x_np: np.ndarray, device: str, batch_size: int = 512) -> np.ndarray:
+    recon = []
+    ae.eval()
+    with torch.no_grad():
+        try:
+            ae.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, len(x_np), batch_size):
+            x_norm = torch.from_numpy(_normalize_xy_for_model(model_mod, x_np[start : start + batch_size])).to(device)
+            out = ae.forward(x_norm)[0]
+            recon.append(out.detach().cpu().numpy().astype(np.float32))
+        try:
+            ae.change_auto_batch(False)
+        except Exception:
+            pass
+    return _denormalize_xy_for_model(model_mod, np.concatenate(recon, axis=0))
+
+
+def _encode_decode_variant(model_mod, ae, x_np: np.ndarray, device: str, normalize_output: bool, normalized_data: bool) -> np.ndarray:
+    decoded = []
+    ae.eval()
+    with torch.no_grad():
+        try:
+            ae.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, len(x_np), 512):
+            x_norm = torch.from_numpy(_normalize_xy_for_model(model_mod, x_np[start : start + 512])).to(device)
+            z = ae.encode(x_norm, z_ae_mode=True, normalize_output=normalize_output)
+            out = ae.decode_z(
+                z,
+                z_ae_mode=True,
+                normalized_data=normalized_data,
+                denormalize_output=True,
+            )[0]
+            decoded.append(out.detach().cpu().numpy().astype(np.float32))
+        try:
+            ae.change_auto_batch(False)
+        except Exception:
+            pass
+    return np.concatenate(decoded, axis=0)
+
+
+def _encode_decode_return_z_variant(model_mod, ae, x_np: np.ndarray, device: str) -> np.ndarray:
+    decoded = []
+    ae.eval()
+    with torch.no_grad():
+        try:
+            ae.change_auto_batch(True)
+        except Exception:
+            pass
+        for start in range(0, len(x_np), 512):
+            x_norm = torch.from_numpy(_normalize_xy_for_model(model_mod, x_np[start : start + 512])).to(device)
+            z = ae.encode(x_norm, return_z=True, normalize_output=False)
+            out = ae.decode_z(
+                z,
+                z_ae_mode=False,
+                normalized_data=False,
+                denormalize_output=True,
+            )[0]
+            decoded.append(out.detach().cpu().numpy().astype(np.float32))
+        try:
+            ae.change_auto_batch(False)
+        except Exception:
+            pass
+    return np.concatenate(decoded, axis=0)
+
+
 def _xy_metrics(pred: np.ndarray, true: np.ndarray) -> dict:
     pred = np.asarray(pred, dtype=np.float64)
     true = np.asarray(true, dtype=np.float64)
@@ -603,6 +810,30 @@ def main() -> None:
 
         recon_target = _decode_z(model_mod, ae, z_target, device=device)
         recon_init_as_target = _decode_z(model_mod, ae, z_init, device=device)
+        forward_target = _forward_reconstruct(model_mod, ae, arrays["target"], device=device)
+        encode_decode_physical = _encode_decode_variant(
+            model_mod,
+            ae,
+            arrays["target"],
+            device=device,
+            normalize_output=False,
+            normalized_data=False,
+        )
+        encode_decode_normalized = _encode_decode_variant(
+            model_mod,
+            ae,
+            arrays["target"],
+            device=device,
+            normalize_output=True,
+            normalized_data=True,
+        )
+        encode_decode_return_z = _encode_decode_return_z_variant(model_mod, ae, arrays["target"], device=device)
+        target_te = _te_align_airfoils(arrays["target"])
+        init_te = _te_align_airfoils(arrays["init"])
+        z_target_te = model_mod.encode_airfoils(ae, target_te, device=device)
+        z_init_te = model_mod.encode_airfoils(ae, init_te, device=device)
+        recon_target_te = _decode_z(model_mod, ae, z_target_te, device=device)
+        forward_target_te = _forward_reconstruct(model_mod, ae, target_te, device=device)
         diagnostics["splits"][split] = {
             "n_pairs": int(len(z_target)),
             "n_case_nums": int(len(np.unique(arrays["case_nums"]))),
@@ -619,8 +850,14 @@ def main() -> None:
                 "target_coord_std_abs_error_vs_unit_prior": float(np.mean(np.abs(np.std(z_target, axis=0) - 1.0))),
             },
             "xy_baselines": {
+                "ae_forward_target_reconstruction": _xy_metrics(forward_target, arrays["target"]),
                 "ae_oracle_target_reconstruction": _xy_metrics(recon_target, arrays["target"]),
+                "ae_encode_decode_physical_target_reconstruction": _xy_metrics(encode_decode_physical, arrays["target"]),
+                "ae_encode_decode_normalized_target_reconstruction": _xy_metrics(encode_decode_normalized, arrays["target"]),
+                "ae_encode_decode_return_z_target_reconstruction": _xy_metrics(encode_decode_return_z, arrays["target"]),
                 "decoded_init_vs_target": _xy_metrics(recon_init_as_target, arrays["target"]),
+                "te_aligned_ae_forward_target_reconstruction": _xy_metrics(forward_target_te, target_te),
+                "te_aligned_ae_oracle_target_reconstruction": _xy_metrics(recon_target_te, target_te),
             },
         }
 
@@ -669,6 +906,12 @@ def main() -> None:
             "signal": "Generation MSE cannot beat the AE target reconstruction floor unless decoded latent lands even closer than encode/decode target.",
             "train_ae_oracle_xy_mse": diagnostics["splits"]["train"]["xy_baselines"]["ae_oracle_target_reconstruction"]["xy_mse"],
             "test_ae_oracle_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["ae_oracle_target_reconstruction"]["xy_mse"],
+            "test_ae_forward_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["ae_forward_target_reconstruction"]["xy_mse"],
+            "test_ae_encode_decode_physical_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["ae_encode_decode_physical_target_reconstruction"]["xy_mse"],
+            "test_ae_encode_decode_normalized_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["ae_encode_decode_normalized_target_reconstruction"]["xy_mse"],
+            "test_ae_encode_decode_return_z_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["ae_encode_decode_return_z_target_reconstruction"]["xy_mse"],
+            "test_te_aligned_ae_oracle_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["te_aligned_ae_oracle_target_reconstruction"]["xy_mse"],
+            "test_te_aligned_ae_forward_xy_mse": diagnostics["splits"]["test"]["xy_baselines"]["te_aligned_ae_forward_target_reconstruction"]["xy_mse"],
         },
     }
 
@@ -689,6 +932,12 @@ def main() -> None:
     print(
         "  AE floor:",
         f"test_oracle_xy_mse={fh['ae_oracle_floor']['test_ae_oracle_xy_mse']:.6e}",
+        f"test_forward_xy_mse={fh['ae_oracle_floor']['test_ae_forward_xy_mse']:.6e}",
+        f"encdec_phys={fh['ae_oracle_floor']['test_ae_encode_decode_physical_xy_mse']:.6e}",
+        f"encdec_norm={fh['ae_oracle_floor']['test_ae_encode_decode_normalized_xy_mse']:.6e}",
+        f"encdec_return_z={fh['ae_oracle_floor']['test_ae_encode_decode_return_z_xy_mse']:.6e}",
+        f"te_oracle_xy_mse={fh['ae_oracle_floor']['test_te_aligned_ae_oracle_xy_mse']:.6e}",
+        f"te_forward_xy_mse={fh['ae_oracle_floor']['test_te_aligned_ae_forward_xy_mse']:.6e}",
     )
     print(
         "  delta target:",
