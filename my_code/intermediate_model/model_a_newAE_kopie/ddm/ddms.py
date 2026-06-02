@@ -60,6 +60,7 @@ class DDM:
         opt_lr: float = 1e-3,
         opt_betas: tuple = (0.5, 0.99),
         opt_eps: float = 1e-8,
+        opt_weight_decay: float = 0.0,
         lr_scheduler: str = "None",
         ReduceLROnPlateau_mode: str = "min",
         ReduceLROnPlateau_factor: float = 0.1,
@@ -101,7 +102,7 @@ class DDM:
         self.aoas_mean_std = None
         self.latent_mean_std = latent_mean_std
 
-        self.opt = torch.optim.Adam(self.unet.parameters(), lr=opt_lr, betas=opt_betas, eps=opt_eps)
+        self.opt = torch.optim.Adam(self.unet.parameters(), lr=opt_lr, betas=opt_betas, eps=opt_eps, weight_decay=opt_weight_decay)
         self.lr_scheduler = lr_scheduler
         self.pred_mode = str(pred_mode)
         self.scheduler = self._build_scheduler(

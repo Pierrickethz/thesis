@@ -118,6 +118,7 @@ DDM_HUBER_DELTA = 0.5
 DDM_OPT_LR = 1e-3
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
+DDM_OPT_WEIGHT_DECAY = 1e-4        # L2 Regularisierung gegen Overfitting
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
@@ -150,9 +151,9 @@ DDM_PRED_MODE = "epsilon"
 UNET_CFG = {
     "N_dim": AE_LATENT_N_DIM,
     "latent_channels": AE_LATENT_CHANNELS,
-    "down_channels": [64, 128, 256],
-    "middle_channel": 256,
-    "up_channels": [256, 128, 64],
+    "down_channels": [32, 64, 128],
+    "middle_channel": 128,
+    "up_channels": [128, 64, 32],
     "time_emb_dim": 64,
     "upsampling_factor": 1,
     "kernel_size": 3,
@@ -1046,6 +1047,7 @@ def train_ddm(
         opt_lr=DDM_OPT_LR,
         opt_betas=DDM_OPT_BETAS,
         opt_eps=DDM_OPT_EPS,
+        opt_weight_decay=DDM_OPT_WEIGHT_DECAY,
         lr_scheduler=DDM_LR_SCHEDULER,
         ReduceLROnPlateau_mode=DDM_RLROP_MODE,
         ReduceLROnPlateau_factor=DDM_RLROP_FACTOR,
