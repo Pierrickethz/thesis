@@ -9,7 +9,7 @@ The regimes are counts of expensive training optimization runs, i.e. unique trai
 `case_num` values:
 
 ```text
-50, 100, 200, 300, 500, 700, full
+full, 700, 500, 300, 200, 100, 50
 ```
 
 Each regime uses three random seeds by default. For a given regime and seed, the same
@@ -27,7 +27,7 @@ Useful variants:
 ```bash
 python3 my_code/intermediate_model/dataefficiency/pipeline.py --models a
 python3 my_code/intermediate_model/dataefficiency/pipeline.py --models b
-python3 my_code/intermediate_model/dataefficiency/pipeline.py --regimes 50 100 full
+python3 my_code/intermediate_model/dataefficiency/pipeline.py --regimes full 700 50
 python3 my_code/intermediate_model/dataefficiency/pipeline.py --seeds 1 2 3
 python3 my_code/intermediate_model/dataefficiency/pipeline.py --skip-plot
 ```

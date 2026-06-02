@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 
-REGIME_SIZES: list[int | str] = [50, 100, 200, 300, 500, 700, "full"]
+REGIME_SIZES: list[int | str] = ["full", 700, 500, 300, 200, 100, 50]
 SEEDS = [1, 2, 3]
 SCRIPT_DIR = Path(__file__).resolve().parent
 INTERMEDIATE_MODEL_DIR = SCRIPT_DIR.parent
