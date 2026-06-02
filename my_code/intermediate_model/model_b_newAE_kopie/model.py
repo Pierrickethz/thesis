@@ -1768,7 +1768,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
         #           closer_frac, clamp_frac, rollout_consistency_loss,
         #           rollout_condition_preserve_loss, direction_loss, log_mag_loss]
-        totals = np.zeros(12, dtype=np.float64)
+        totals = np.zeros(13, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
