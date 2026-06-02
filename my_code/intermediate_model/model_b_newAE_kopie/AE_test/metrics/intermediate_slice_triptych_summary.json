@@ -1,0 +1,12 @@
+{
+  "split_name": "train",
+  "case_num": 52,
+  "selected_slices": [
+    1,
+    7,
+    19
+  ],
+  "selection_rule": "exclude initial=1 and final=1, then pick evenly over remaining slices",
+  "plot_file": "plots/bezier_model_b_onestep_ae_train_case052_intermediate_slice_triptych.png",
+  "checkpoint": "/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/checkpoint_ae/ae_state_dict.pt"
+}

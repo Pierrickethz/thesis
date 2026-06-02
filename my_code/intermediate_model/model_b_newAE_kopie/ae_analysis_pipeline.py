@@ -73,9 +73,7 @@ except Exception:
 FRACTION = 100
 AE_TEST_DIRNAME = "AE_test"
 CASE_SLICE_PLOT_SPECS = [
-    {"split_name": "test", "case_index": 3, "slices": [1, 3, 4, 5, 6]},
-    {"split_name": "test", "case_index": 8, "slices": [1, 2, 3, 4, 5]},
-    {"split_name": "test", "case_index": 12, "slices": [1, 3, 5, 7, 9]},
+    {"split_name": "train", "case_num": 52, "slices": None, "n_slices": 3},
 ]
 
 
@@ -158,11 +156,23 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
     ax.axis("off")
 
 
+def _select_middle_slices(case_df: pd.DataFrame, n_slices: int) -> list[int]:
+    candidates = case_df.loc[(case_df["initial"] != 1) & (case_df["final"] != 1)]
+    if candidates.empty:
+        candidates = case_df
+    slices = candidates["slice_num"].astype(int).to_numpy()
+    if len(slices) <= int(n_slices):
+        return [int(s) for s in slices]
+    pick_positions = np.linspace(0, len(slices) - 1, int(n_slices), dtype=int)
+    return [int(slices[pos]) for pos in pick_positions]
+
+
 def load_case_slice_airfoils(
     split_name: str,
-    slices: list[int],
+    slices: list[int] | None,
     case_num: int | None = None,
     case_index: int | None = None,
+    n_slices: int = 3,
 ) -> tuple[np.ndarray, list[int], int]:
     df_train, df_test, df_val = pd.read_pickle(data_pipeline.data_dir_b / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_pipeline.data_dir_b / "train_test_val_airfoils.pkl")
@@ -189,6 +199,8 @@ def load_case_slice_airfoils(
     case_num = int(case_num)
 
     case_df = df_split.loc[df_split["case_num"] == case_num].sort_values("slice_num")
+    if slices is None:
+        slices = _select_middle_slices(case_df, n_slices=n_slices)
     selected_rows = case_df.loc[case_df["slice_num"].isin([int(s) for s in slices])]
     available_slices = selected_rows["slice_num"].astype(int).tolist()
     if selected_rows.empty:
@@ -217,8 +229,8 @@ def plot_case_slice_reconstructions(
             bae_model.change_auto_batch(True)
         except Exception:
             pass
-        z = bae_model.encode(x_tensor, z_ae_mode=True, scale_input=True)
-        recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+        z = bae_model.encode(x_tensor, return_z=True, scale_input=True)
+        recon_xy, _, _ = bae_model.decode_z(z, z_ae_mode=False, denormalize_output=True, normalized_data=False)
         try:
             bae_model.change_auto_batch(old_auto_batch)
         except Exception:
@@ -234,6 +246,100 @@ def plot_case_slice_reconstructions(
         ax[row, 0].set_title(f"case {case_num} slice {int(slice_num)}")
         _plot_airfoil(ax[row, 1], recon_np[row], color="#9467bd")
         ax[row, 1].set_title("xy -> AE -> xy")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
+def plot_case_slice_triptych(
+    x_np: np.ndarray,
+    slices: list[int],
+    case_num: int,
+    bae_model,
+    device: str,
+    plot_dir: Path,
+    filename: str,
+) -> None:
+    if len(x_np) == 0:
+        return
+
+    x_tensor = torch.from_numpy(np.asarray(x_np, dtype=np.float32).copy()).to(device)
+    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        recon_xy, _, _, cp, w = bae_model.forward(x_tensor)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+
+    recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
+    cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    w_np = w.detach().cpu().numpy().astype(np.float32)
+    recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    cp_np[:, 0, :] = cp_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    cp_np[:, 1, :] = cp_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+
+    fig, ax = plt.subplots(len(x_np), 3, figsize=(12.8, 2.75 * len(x_np)))
+    if len(x_np) == 1:
+        ax = np.asarray([ax])
+
+    w_min = float(np.min(w_np))
+    w_max = float(np.max(w_np))
+    if abs(w_max - w_min) < 1e-8:
+        w_max = w_min + 1e-8
+    point_scatter = None
+
+    for row, slice_num in enumerate(slices):
+        true_xy = np.asarray(x_np[row], dtype=np.float32)
+        recon_xy_row = recon_np[row]
+        cp_row = cp_np[row]
+        w_row = w_np[row, 0]
+
+        _plot_airfoil(ax[row, 0], true_xy, color="black")
+        ax[row, 0].set_title(f"xy Airfoil\ncase {case_num}, slice {int(slice_num)}")
+
+        ax[row, 1].plot(recon_xy_row[0], recon_xy_row[1], color="#9467bd", linewidth=1.4)
+        ax[row, 1].plot(cp_row[0], cp_row[1], color="#ff7f0e", linewidth=0.9, alpha=0.8)
+        point_scatter = ax[row, 1].scatter(
+            cp_row[0],
+            cp_row[1],
+            c=w_row,
+            cmap="YlOrRd",
+            vmin=w_min,
+            vmax=w_max,
+            s=18,
+            edgecolors="none",
+            zorder=3,
+        )
+        ax[row, 1].set_xlim(-0.02, 1.02)
+        ax[row, 1].set_ylim(-0.18, 0.18)
+        ax[row, 1].set_aspect("equal")
+        ax[row, 1].axis("off")
+        ax[row, 1].set_title("bezier airfoil")
+
+        ax[row, 2].plot(true_xy[0], true_xy[1], color="black", linewidth=1.2, label="xy")
+        ax[row, 2].plot(recon_xy_row[0], recon_xy_row[1], color="#9467bd", linewidth=1.2, label="reconstruction")
+        ax[row, 2].set_xlim(-0.02, 1.02)
+        ax[row, 2].set_ylim(-0.18, 0.18)
+        ax[row, 2].set_aspect("equal")
+        ax[row, 2].axis("off")
+        ax[row, 2].set_title("xy reconstructions")
+        if row == 0:
+            ax[row, 2].legend(loc="lower left", fontsize=8, frameon=True)
+
+    if point_scatter is not None:
+        cbar = fig.colorbar(point_scatter, ax=ax[:, 1], fraction=0.035, pad=0.015)
+        cbar.set_label("Bezier weight", fontsize=8)
+        cbar.ax.tick_params(labelsize=8)
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=220)
@@ -477,6 +583,22 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
     ae_test_state_path = ae_test_checkpoint / "ae_state_dict.pt"
     ae_test_stats_path = ae_test_checkpoint / "ae_stats.json"
 
+    if model.LOADING_AE and model.AE_STATE_PATH.exists():
+        print(f"Loading shared newAE checkpoint for analysis from: {model.AE_STATE_PATH}")
+        checkpoint = torch.load(model.AE_STATE_PATH, map_location=device, weights_only=False)
+        state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+        bae_model.load_state_dict(state_dict)
+        ae_stats = {}
+        if model.AE_STATS_PATH.exists():
+            try:
+                ae_stats = torch.load(model.AE_STATS_PATH, map_location="cpu", weights_only=False)
+            except Exception:
+                ae_stats = {}
+        for param in bae_model.parameters():
+            param.requires_grad_(False)
+        bae_model.eval()
+        return bae_model, ae_stats, True, model.AE_STATE_PATH
+
     if model.LOADING_AE and ae_test_state_path.exists():
         print(f"Loading Bezier Model B AE analysis checkpoint from: {ae_test_state_path}")
         try:
@@ -605,14 +727,27 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     case_slice_plot_entries = []
     for spec in CASE_SLICE_PLOT_SPECS:
         split_name = str(spec["split_name"])
-        case_index = int(spec["case_index"])
-        requested_slices = [int(s) for s in spec["slices"]]
+        case_index = int(spec["case_index"]) if "case_index" in spec else None
+        case_num_spec = int(spec["case_num"]) if "case_num" in spec else None
+        requested_slices = None if spec.get("slices") is None else [int(s) for s in spec["slices"]]
+        n_slices = int(spec.get("n_slices", 3))
         case_xy_np, case_slices, case_num = load_case_slice_airfoils(
             split_name=split_name,
             slices=requested_slices,
+            case_num=case_num_spec,
             case_index=case_index,
+            n_slices=n_slices,
         )
         prefix = _case_plot_prefix(split_name, case_num)
+        plot_case_slice_triptych(
+            x_np=case_xy_np,
+            slices=case_slices,
+            case_num=case_num,
+            bae_model=bae_model,
+            device=device,
+            plot_dir=plot_dir,
+            filename=f"{prefix}_intermediate_slice_triptych.png",
+        )
         plot_case_slice_reconstructions(
             x_np=case_xy_np,
             slices=case_slices,
@@ -647,6 +782,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
                 "case_num": int(case_num),
                 "requested_slices": requested_slices,
                 "available_slices": [int(s) for s in case_slices],
+                "intermediate_slice_triptych_plot_file": f"plots/{prefix}_intermediate_slice_triptych.png",
                 "selected_slices_plot_file": f"plots/{prefix}_selected_slices.png",
                 "control_point_plot_file": f"plots/{prefix}_control_points_only.png",
                 "control_point_overlay_plot_file": f"plots/{prefix}_control_point_overlay.png",
@@ -686,16 +822,68 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     return output_dir
 
 
+def run_intermediate_slice_plot_only(
+    split_name: str = "train",
+    case_num: int = 52,
+    n_slices: int = 3,
+) -> Path:
+    model.set_seed(data_pipeline.seed)
+    device = model.resolve_device()
+    output_dir = ensure_dir(Path(model.OUTPUT_DIR) if model.OUTPUT_DIR else (data_pipeline.local_root / AE_TEST_DIRNAME))
+    plot_dir = ensure_dir(output_dir / "plots")
+    metrics_dir = ensure_dir(output_dir / "metrics")
+
+    bae_model = model.build_ae(device)
+    if model.AE_STATE_PATH.exists():
+        checkpoint = torch.load(model.AE_STATE_PATH, map_location=device, weights_only=False)
+        state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+        bae_model.load_state_dict(state_dict)
+    bae_model.eval()
+
+    case_xy_np, case_slices, resolved_case_num = load_case_slice_airfoils(
+        split_name=split_name,
+        slices=None,
+        case_num=case_num,
+        n_slices=n_slices,
+    )
+    prefix = _case_plot_prefix(split_name, resolved_case_num)
+    filename = f"{prefix}_intermediate_slice_triptych.png"
+    plot_case_slice_triptych(
+        x_np=case_xy_np,
+        slices=case_slices,
+        case_num=resolved_case_num,
+        bae_model=bae_model,
+        device=device,
+        plot_dir=plot_dir,
+        filename=filename,
+    )
+    summary = {
+        "split_name": split_name,
+        "case_num": int(resolved_case_num),
+        "selected_slices": [int(s) for s in case_slices],
+        "selection_rule": "exclude initial=1 and final=1, then pick evenly over remaining slices",
+        "plot_file": f"plots/{filename}",
+        "checkpoint": str(model.AE_STATE_PATH),
+    }
+    save_json(summary, metrics_dir / "intermediate_slice_triptych_summary.json")
+    print(f"Intermediate slice triptych: {plot_dir / filename}")
+    print(f"Intermediate slice summary: {metrics_dir / 'intermediate_slice_triptych_summary.json'}")
+    return plot_dir / filename
+
+
 def main(fraction: int = FRACTION) -> None:
-    prepared_b = data_pipeline.prepare_data_b()
     model.DATA_DIR = str(data_pipeline.data_dir_b)
     model.TRAIN_FRACTION = fraction
     model.OUTPUT_DIR = str(data_pipeline.local_root / AE_TEST_DIRNAME)
     model.SEED = data_pipeline.seed
     model.BATCH_SIZE = data_pipeline.batch_size
-    model.LOADING_AE = False
-    output_dir = run_ae_analysis(prepared_b, fraction=fraction)
-    print(f"model_b_onestep ae_analysis output: {output_dir}")
+    model.LOADING_AE = True
+    if "--full" in sys.argv:
+        prepared_b = data_pipeline.prepare_data_b()
+        output_dir = run_ae_analysis(prepared_b, fraction=fraction)
+        print(f"model_b_onestep ae_analysis output: {output_dir}")
+    else:
+        run_intermediate_slice_plot_only(split_name="train", case_num=52, n_slices=3)
 
 
 if __name__ == "__main__":
