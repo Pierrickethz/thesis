@@ -223,7 +223,7 @@ CHAIN_CASE_SPECS = [
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
     {"case_num": 110, "step_indices": (0, 5, 10, 15)},
 ]
-DDM_TRAIN_EPOCHS = 4500
+DDM_TRAIN_EPOCHS = 500
 DDM_LR = 1e-3
 DDM_LOSS_TYPE = "huber"
 DDM_HUBER_DELTA = 0.5

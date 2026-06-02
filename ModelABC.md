@@ -495,7 +495,7 @@ Legende:
 | **Prediction mode** | `epsilon` | `x0` clean delta | fix nötig / Ablation | Eher ja für sampler fairness | Optional B mit epsilon-delta testen; sonst methodisch erklären. |
 | DDM Loss-Typ | Huber, `delta=0.5` | Huber, `delta=0.5` | gleich | Ja | Basis-Loss gleich. |
 | DDM LR | `1e-3` | `1e-3` | gleich | Ja | Angeglichen. |
-| DDM Epochs | `4500` | `4500` | gleich | Ja | Angeglichen. |
+| DDM Epochs | `4500` | finaler Fair-Compare: `4500`; aktueller Debug-Run: `500` | temporär verschieden | Ja für finalen Vergleich | Für Debug zuerst 500 Epochen testen; danach für finale A/B-Metriken wieder auf 4500 stellen. |
 | DDM Batch | `64` | `64` | gleich | Ja | Angeglichen. |
 | Optimizer | Adam, betas `(0.9,0.99)`, eps `1e-8`, weight decay `0`, ReduceLROnPlateau | Adam, betas `(0.9,0.99)`, eps `1e-8`, weight decay `0`, ReduceLROnPlateau | gleich | Ja | Angeglichen; Scheduler stepped auf `val_total`. |
 | Zusatzloss Geometrie | Thickness, curvature, front contour, tip loss | Direction loss, log-mag loss, optional rollout consistency | ok verschieden / dokumentieren | Nein | Losses passen zu unterschiedlichen Targets. Für Backbone-Fairness separat als Ablation. |
@@ -597,4 +597,4 @@ Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` si
 
 ### Nächster Schritt
 
-`model_b_newAE_kopie` ist bereit für einen frischen DDM-Trainingslauf mit dem gemeinsamen newAE. Danach müssen die Rollout-Metriken gegen Model A auf dem gemeinsamen Testsplit ausgewertet werden.
+`model_b_newAE_kopie` ist bereit für einen frischen DDM-Trainingslauf mit dem gemeinsamen newAE. Als erster Debuglauf ist `DDM_TRAIN_EPOCHS` bewusst temporär auf `500` gesetzt, damit Pipeline, BatchNorm-UNet, Losses, Checkpoints und Rollout-Auswertung schnell geprüft werden können. Für den finalen fairen Vergleich gegen Model A muss B wieder auf `4500` Epochen gestellt werden. Danach müssen die Rollout-Metriken gegen Model A auf dem gemeinsamen Testsplit ausgewertet werden.
