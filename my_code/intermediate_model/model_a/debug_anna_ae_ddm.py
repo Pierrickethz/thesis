@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import inspect
 import json
 import sys
@@ -33,9 +34,26 @@ def _ensure_import_path(model_dir: Path) -> None:
 
 def _load_local_modules(model_dir: Path):
     _ensure_import_path(model_dir)
-    package_name = model_dir.name
-    model_mod = __import__(f"{package_name}.model", fromlist=["model"])
-    pipeline_mod = __import__(f"{package_name}.pipeline", fromlist=["pipeline"])
+    model_path = model_dir / "model.py"
+    pipeline_path = model_dir / "pipeline.py"
+    if not model_path.exists():
+        raise FileNotFoundError(f"Missing model.py in {model_dir}")
+    if not pipeline_path.exists():
+        raise FileNotFoundError(f"Missing pipeline.py in {model_dir}")
+
+    model_spec = importlib.util.spec_from_file_location("_debug_local_model", model_path)
+    if model_spec is None or model_spec.loader is None:
+        raise ImportError(f"Could not create import spec for {model_path}")
+    model_mod = importlib.util.module_from_spec(model_spec)
+    sys.modules[model_spec.name] = model_mod
+    model_spec.loader.exec_module(model_mod)
+
+    pipeline_spec = importlib.util.spec_from_file_location("_debug_local_pipeline", pipeline_path)
+    if pipeline_spec is None or pipeline_spec.loader is None:
+        raise ImportError(f"Could not create import spec for {pipeline_path}")
+    pipeline_mod = importlib.util.module_from_spec(pipeline_spec)
+    sys.modules[pipeline_spec.name] = pipeline_mod
+    pipeline_spec.loader.exec_module(pipeline_mod)
     return model_mod, pipeline_mod
 
 
