@@ -38,6 +38,11 @@ def save_json(obj: Any, path: Path) -> None:
         json.dump(obj, f, indent=2, default=_json_default)
 
 
+def load_json(path: Path) -> Any:
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def parse_regime(value: str) -> int | str:
     value = str(value).strip().lower()
     if value == "full":
@@ -65,9 +70,22 @@ def sample_case_nums(all_case_nums: np.ndarray, regime: int | str, seed: int) ->
     return np.sort(rng.choice(all_case_nums, size=size, replace=False).astype(np.int64))
 
 
-def run_model_a(regime: int | str, seed: int, train_case_nums: np.ndarray, output_dir: Path) -> dict:
+def existing_run_summary(output_dir: Path) -> dict | None:
+    summary_path = output_dir / "metrics" / "metrics_summary.json"
+    if summary_path.exists():
+        return load_json(summary_path)
+    return None
+
+
+def run_model_a(regime: int | str, seed: int, train_case_nums: np.ndarray, output_dir: Path, force: bool = False) -> dict:
     from model_a import model as model_a
     from model_a import pipeline as model_a_pipeline
+
+    if not force:
+        existing = existing_run_summary(output_dir)
+        if existing is not None:
+            print(f"[dataefficiency] Train {regime_label(regime)} Seed {seed} | model_a | existing metrics found, skipping")
+            return existing
 
     model_a.LOADING_DDM = False
     load_ae = model_a.AE_STATE_PATH.exists()
@@ -87,9 +105,15 @@ def run_model_a(regime: int | str, seed: int, train_case_nums: np.ndarray, outpu
     return summary
 
 
-def run_model_b(regime: int | str, seed: int, train_case_nums: np.ndarray, output_dir: Path) -> dict:
+def run_model_b(regime: int | str, seed: int, train_case_nums: np.ndarray, output_dir: Path, force: bool = False) -> dict:
     from model_b import model as model_b
     from model_b import pipeline as model_b_pipeline
+
+    if not force:
+        existing = existing_run_summary(output_dir)
+        if existing is not None:
+            print(f"[dataefficiency] Train {regime_label(regime)} Seed {seed} | model_b | existing metrics found, skipping")
+            return existing
 
     model_b.LOADING_DDM = False
     load_ae = model_b.AE_STATE_PATH.exists()
@@ -124,6 +148,7 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, nargs="*", default=SEEDS)
     parser.add_argument("--models", choices=["a", "b", "both"], default="both")
     parser.add_argument("--skip-plot", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Retrain even when a run metrics_summary.json already exists.")
     args = parser.parse_args()
 
     import numpy as np
@@ -166,10 +191,10 @@ def main() -> None:
             }
             run_root = RUNS_DIR / f"train{label}_seed{int(seed)}"
             if args.models in {"a", "both"}:
-                model_a_summary = run_model_a(regime, seed, train_case_nums, run_root / "model_a")
+                model_a_summary = run_model_a(regime, seed, train_case_nums, run_root / "model_a", force=args.force)
                 regime_summary["seeds"][seed_key]["models"]["model_a"] = model_a_summary
             if args.models in {"b", "both"}:
-                model_b_summary = run_model_b(regime, seed, train_case_nums, run_root / "model_b")
+                model_b_summary = run_model_b(regime, seed, train_case_nums, run_root / "model_b", force=args.force)
                 regime_summary["seeds"][seed_key]["models"]["model_b"] = model_b_summary
 
         summary_path = OUTPUT_DIR / f"metric_summary_{label}.json"

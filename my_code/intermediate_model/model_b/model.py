@@ -521,6 +521,31 @@ def build_unet_from_cfg(device: str):
     return UNET(**cfg).to(device)
 
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def unet_forward_compat(unet, x, alpha, c, x0, t, z_prev=None):
+    if z_prev is not None and _accepts_kwarg(unet.forward, "z_prev"):
+        return unet(x, alpha, c, x0, t, z_prev=z_prev)
+    return unet(x, alpha, c, x0, t)
+
+
+def unet_infer_compat(unet, x, alpha, c, x0, t, z_prev=None):
+    infer_fn = getattr(unet, "infer", None)
+    if infer_fn is not None:
+        if z_prev is not None and _accepts_kwarg(infer_fn, "z_prev"):
+            return infer_fn(x, alpha, c, x0, t, z_prev=z_prev)
+        return infer_fn(x, alpha, c, x0, t)
+    return unet_forward_compat(unet, x, alpha, c, x0, t, z_prev=z_prev)
+
+
 class BezierStepLatentDataset(Dataset):
     def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
@@ -1324,7 +1349,7 @@ def _val_sampling_diagnostic(
             if AOA_TARGET_MODE == "delta_x0":
                 alpha_input = normalize_alpha_tensor(alpha_curr, alpha_mean, alpha_scale)
                 terminal_t = torch.full((bs,), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t, z_prev=z_prev_batch)
+                delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t, z_prev=z_prev_batch)
             else:
                 alpha_input = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
                 delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_input, c, z_curr, T=sampler.T)
@@ -1437,10 +1462,10 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
                     alpha_model_input, _ = sampler.schedule_AoA.forward_diffusion_sample(
                         alpha_next_norm, t, device=device, noise_std=sampler.noise_std_alpha
                     )
-                model_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), c, z_curr, t, z_prev=z_prev_batch)
+                model_out, _ = unet_forward_compat(unet, delta_noisy, alpha_model_input.view(take, 1), c, z_curr, t, z_prev=z_prev_batch)
                 pred_norm = model_out if PRED_MODE == "x0" else reconstruct_clean_delta(delta_noisy, model_out, t, sampler.schedule_x)
                 shuffled_c = c[torch.randperm(take, device=device)] if take > 1 else c
-                shuffled_out, _ = unet(delta_noisy, alpha_model_input.view(take, 1), shuffled_c, z_curr, t, z_prev=z_prev_batch)
+                shuffled_out, _ = unet_forward_compat(unet, delta_noisy, alpha_model_input.view(take, 1), shuffled_c, z_curr, t, z_prev=z_prev_batch)
                 shuffled_norm = (
                     shuffled_out
                     if PRED_MODE == "x0"
@@ -1755,7 +1780,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         )
 
                 #predict: x0-mode outputs clean delta directly; eps-mode outputs noise
-                model_out, alpha_model_out = unet(delta_noisy, alpha_model_input.view(bs, 1), c, z_curr, t, z_prev=z_prev_batch)
+                model_out, alpha_model_out = unet_forward_compat(unet, delta_noisy, alpha_model_input.view(bs, 1), c, z_curr, t, z_prev=z_prev_batch)
 
                 #compute losses
                 if AOA_TARGET_MODE == "delta_x0":
@@ -1830,7 +1855,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     rollout_c = c[rollout_idx]
                     rollout_z_curr = z_curr[rollout_idx]
                     with torch.no_grad():
-                        rollout_seed, _ = unet(
+                        rollout_seed, _ = unet_forward_compat(
+                            unet,
                             terminal_delta_noise,
                             terminal_alpha_input,
                             rollout_c,
@@ -1853,7 +1879,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         )
                         if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0 and n_rollout > 1:
                             rollout_c_shuf = torch.roll(rollout_c, shifts=1, dims=0)
-                            rollout_seed_shuf, _ = unet(
+                            rollout_seed_shuf, _ = unet_forward_compat(
+                                unet,
                                 terminal_delta_noise,
                                 terminal_alpha_input,
                                 rollout_c_shuf,
@@ -1874,7 +1901,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                                 sqrt_alpha_t * rollout_seed_shuf.detach()
                                 + sqrt_noise_t * rollout_diffusion_noise
                             )
-                    rollout_pred, _ = unet(
+                    rollout_pred, _ = unet_forward_compat(
+                        unet,
                         rollout_noisy,
                         terminal_alpha_input,
                         rollout_c,
@@ -1884,7 +1912,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     loss_rollout_consistency = F.mse_loss(rollout_pred, delta[rollout_idx])
                     total = total + ROLLOUT_CONSISTENCY_WEIGHT * loss_rollout_consistency
                     if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0 and n_rollout > 1:
-                        rollout_pred_shuf, _ = unet(
+                        rollout_pred_shuf, _ = unet_forward_compat(
+                            unet,
                             rollout_noisy_shuf,
                             terminal_alpha_input,
                             rollout_c_shuf,
@@ -2170,7 +2199,7 @@ def rollout_cases(
             elif geometry_sampling_mode == "bootstrap_ddim_x0":
                 # Phase 1: rough estimate via single forward pass at t=T-1
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                seed_delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                seed_delta_norm, geometry_alpha_pred = unet_infer_compat(unet, noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
                 # Phase 2: re-noise to ddim_start_t, then refine with DDIM chain
                 start_t_tensor = torch.full((len(active_idx),), int(ddim_start_t), device=device, dtype=torch.long)
                 bootstrap_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
@@ -2182,7 +2211,7 @@ def rollout_cases(
                 )
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, geometry_alpha_pred = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                delta_norm, geometry_alpha_pred = unet_infer_compat(unet, noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
                 if AOA_TARGET_MODE != "delta_x0":
                     geometry_alpha_pred = torch.full_like(alpha_input, float("nan"))
             if aoa_sampling_mode == "reverse_chain" and geometry_sampling_mode != "reverse_chain":
@@ -2350,7 +2379,7 @@ def analyze_rollout_drops(
                 )
             else:  # terminal_x0
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
-                delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
+                delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
 
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
             z_prev_state[active_tensor_idx] = z_active
@@ -2875,7 +2904,7 @@ def evaluate_pair_indices(
             if PRED_MODE != "x0":
                 raise ValueError("terminal_x0 sampling is only defined for PRED_MODE='x0'.")
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
-            delta_norm, alpha_model_out = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
+            delta_norm, alpha_model_out = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t)
             alpha_pred_norm = (
                 alpha_model_out
                 if AOA_TARGET_MODE == "delta_x0"
@@ -2900,7 +2929,7 @@ def evaluate_pair_indices(
             if ddim_steps is None or ddim_start_t is None:
                 raise ValueError("ddim_steps and ddim_start_t are required for sampling_mode='bootstrap_ddim_x0'.")
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
-            seed_delta_norm, _ = unet.infer(noise_delta, alpha_input, c, z_curr, terminal_t)
+            seed_delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t)
             start_t = torch.full((len(pair_indices),), int(ddim_start_t), device=device, dtype=torch.long)
             bootstrap_delta_t, _ = sampler.schedule_x.forward_diffusion_sample(
                 seed_delta_norm,
@@ -3921,7 +3950,7 @@ def _sample_condition_probe(
         if PRED_MODE != "x0":
             raise ValueError("terminal_x0 condition probing is only defined for PRED_MODE='x0'.")
         terminal_t = torch.full((len(z_curr),), sampler.T - 1, device=z_curr.device, dtype=torch.long)
-        return unet.infer(noise, alpha_noise, c_tensor, z_curr, terminal_t)
+        return unet_infer_compat(unet, noise, alpha_noise, c_tensor, z_curr, terminal_t)
     if sampling_mode == "ddim_x0":
         if ddim_steps is None:
             raise ValueError("ddim_steps is required for sampling_mode='ddim_x0'.")
