@@ -167,6 +167,126 @@ def _select_middle_slices(case_df: pd.DataFrame, n_slices: int) -> list[int]:
     return [int(slices[pos]) for pos in pick_positions]
 
 
+def _decode_reconstruction(bae_model, x_np: np.ndarray, device: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_tensor = torch.from_numpy(np.asarray(x_np, dtype=np.float32).copy()).to(device)
+    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        recon_xy, _, _, cp, w = bae_model.forward(x_tensor)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+
+    recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
+    cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    cp_np[:, 0, :] = cp_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    cp_np[:, 1, :] = cp_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    return recon_np, cp_np, w.detach().cpu().numpy().astype(np.float32)
+
+
+def _safe_float(value) -> float:
+    value = float(value)
+    return value if np.isfinite(value) else float("nan")
+
+
+def evaluate_case_slice_reconstructions(
+    x_np: np.ndarray,
+    slices: list[int],
+    case_num: int,
+    bae_model,
+    device: str,
+) -> tuple[list[dict], dict]:
+    recon_np, _, _ = _decode_reconstruction(bae_model, x_np, device)
+    records = []
+    for idx, slice_num in enumerate(slices):
+        true_xy = np.asarray(x_np[idx], dtype=np.float32)
+        recon_xy = np.asarray(recon_np[idx], dtype=np.float32)
+        diff = recon_xy - true_xy
+        point_l2 = np.linalg.norm(diff, axis=0)
+        x_ref = true_xy[0]
+        x_min = float(np.min(x_ref))
+        x_max = float(np.max(x_ref))
+        x_chord = (x_ref - x_min) / max(x_max - x_min, 1e-8)
+        middle_mask = (x_chord >= 0.15) & (x_chord <= 0.85)
+        le_mask = x_chord <= 0.20
+        te_mask = x_chord >= 0.85
+
+        true_slope = np.diff(true_xy, axis=1)
+        recon_slope = np.diff(recon_xy, axis=1)
+        slope_l2 = np.linalg.norm(recon_slope - true_slope, axis=0)
+        slope_x = 0.5 * (x_chord[1:] + x_chord[:-1])
+        mid_slope = slope_l2[(slope_x >= 0.15) & (slope_x <= 0.85)]
+
+        true_curv = true_xy[:, 2:] - 2.0 * true_xy[:, 1:-1] + true_xy[:, :-2]
+        recon_curv = recon_xy[:, 2:] - 2.0 * recon_xy[:, 1:-1] + recon_xy[:, :-2]
+        curv_l2 = np.linalg.norm(recon_curv - true_curv, axis=0)
+        curv_x = x_chord[1:-1]
+        mid_curv = curv_l2[(curv_x >= 0.15) & (curv_x <= 0.85)]
+
+        true_y_waviness = np.abs(np.diff(true_xy[1], n=2))
+        recon_y_waviness = np.abs(np.diff(recon_xy[1], n=2))
+        waviness_abs_error = np.abs(recon_y_waviness - true_y_waviness)
+        mid_waviness = waviness_abs_error[(curv_x >= 0.15) & (curv_x <= 0.85)]
+
+        tip_idx = int(np.argmin(x_ref))
+        worst_idx = int(np.argmax(point_l2))
+        record = {
+            "case_num": int(case_num),
+            "slice_num": int(slice_num),
+            "xy_recon_mse": _safe_float(np.mean(diff**2)),
+            "xy_recon_mae": _safe_float(np.mean(np.abs(diff))),
+            "xy_recon_rmse": _safe_float(np.sqrt(np.mean(diff**2))),
+            "point_error_mean_l2": _safe_float(np.mean(point_l2)),
+            "point_error_p95_l2": _safe_float(np.percentile(point_l2, 95)),
+            "point_error_max_l2": _safe_float(np.max(point_l2)),
+            "worst_point_index": worst_idx,
+            "worst_point_x": _safe_float(true_xy[0, worst_idx]),
+            "worst_point_y": _safe_float(true_xy[1, worst_idx]),
+            "middle_band_point_error_mean_l2": _safe_float(np.mean(point_l2[middle_mask])) if np.any(middle_mask) else float("nan"),
+            "middle_band_point_error_p95_l2": _safe_float(np.percentile(point_l2[middle_mask], 95)) if np.any(middle_mask) else float("nan"),
+            "leading_edge_point_error_mean_l2": _safe_float(np.mean(point_l2[le_mask])) if np.any(le_mask) else float("nan"),
+            "trailing_edge_point_error_mean_l2": _safe_float(np.mean(point_l2[te_mask])) if np.any(te_mask) else float("nan"),
+            "tip_error_l2": _safe_float(point_l2[tip_idx]),
+            "tip_index": tip_idx,
+            "middle_band_slope_error_mean_l2": _safe_float(np.mean(mid_slope)) if mid_slope.size else float("nan"),
+            "middle_band_curvature_error_mean_l2": _safe_float(np.mean(mid_curv)) if mid_curv.size else float("nan"),
+            "y_waviness_true_mean_abs_second_diff": _safe_float(np.mean(true_y_waviness)),
+            "y_waviness_recon_mean_abs_second_diff": _safe_float(np.mean(recon_y_waviness)),
+            "y_waviness_abs_error_mean": _safe_float(np.mean(waviness_abs_error)),
+            "middle_band_y_waviness_abs_error_mean": _safe_float(np.mean(mid_waviness)) if mid_waviness.size else float("nan"),
+        }
+        records.append(record)
+
+    def _mean(key: str) -> float:
+        vals = np.asarray([row[key] for row in records], dtype=np.float64)
+        vals = vals[np.isfinite(vals)]
+        return _safe_float(np.mean(vals)) if vals.size else float("nan")
+
+    summary = {
+        "case_num": int(case_num),
+        "slices": [int(s) for s in slices],
+        "n_slices": int(len(records)),
+        "xy_recon_mse_mean": _mean("xy_recon_mse"),
+        "xy_recon_rmse_mean": _mean("xy_recon_rmse"),
+        "point_error_mean_l2_mean": _mean("point_error_mean_l2"),
+        "point_error_p95_l2_mean": _mean("point_error_p95_l2"),
+        "point_error_max_l2_max": _safe_float(np.max([row["point_error_max_l2"] for row in records])) if records else float("nan"),
+        "middle_band_point_error_mean_l2_mean": _mean("middle_band_point_error_mean_l2"),
+        "middle_band_curvature_error_mean_l2_mean": _mean("middle_band_curvature_error_mean_l2"),
+        "middle_band_y_waviness_abs_error_mean": _mean("middle_band_y_waviness_abs_error_mean"),
+        "tip_error_l2_mean": _mean("tip_error_l2"),
+    }
+    return records, summary
+
+
 def load_case_slice_airfoils(
     split_name: str,
     slices: list[int] | None,
@@ -264,29 +384,7 @@ def plot_case_slice_triptych(
     if len(x_np) == 0:
         return
 
-    x_tensor = torch.from_numpy(np.asarray(x_np, dtype=np.float32).copy()).to(device)
-    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
-    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
-
-    with torch.no_grad():
-        old_auto_batch = getattr(bae_model, "auto_batch", False)
-        try:
-            bae_model.change_auto_batch(True)
-        except Exception:
-            pass
-        recon_xy, _, _, cp, w = bae_model.forward(x_tensor)
-        try:
-            bae_model.change_auto_batch(old_auto_batch)
-        except Exception:
-            pass
-
-    recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
-    cp_np = cp.detach().cpu().numpy().astype(np.float32)
-    w_np = w.detach().cpu().numpy().astype(np.float32)
-    recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
-    recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
-    cp_np[:, 0, :] = cp_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
-    cp_np[:, 1, :] = cp_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    recon_np, cp_np, w_np = _decode_reconstruction(bae_model, x_np, device)
 
     fig, ax = plt.subplots(len(x_np), 3, figsize=(12.8, 2.75 * len(x_np)))
     if len(x_np) == 1:
@@ -857,6 +955,15 @@ def run_intermediate_slice_plot_only(
         plot_dir=plot_dir,
         filename=filename,
     )
+    slice_metric_records, slice_metric_summary = evaluate_case_slice_reconstructions(
+        x_np=case_xy_np,
+        slices=case_slices,
+        case_num=resolved_case_num,
+        bae_model=bae_model,
+        device=device,
+    )
+    metrics_csv_path = metrics_dir / "intermediate_slice_reconstruction_metrics.csv"
+    pd.DataFrame(slice_metric_records).to_csv(metrics_csv_path, index=False)
     summary = {
         "split_name": split_name,
         "case_num": int(resolved_case_num),
@@ -864,6 +971,9 @@ def run_intermediate_slice_plot_only(
         "selection_rule": "exclude initial=1 and final=1, then pick evenly over remaining slices",
         "plot_file": f"plots/{filename}",
         "checkpoint": str(model.AE_STATE_PATH),
+        "metrics_csv": f"metrics/{metrics_csv_path.name}",
+        "slice_metric_summary": slice_metric_summary,
+        "slice_metrics": slice_metric_records,
     }
     save_json(summary, metrics_dir / "intermediate_slice_triptych_summary.json")
     print(f"Intermediate slice triptych: {plot_dir / filename}")
