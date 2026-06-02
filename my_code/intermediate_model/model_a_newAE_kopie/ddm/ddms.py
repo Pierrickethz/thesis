@@ -53,6 +53,8 @@ class DDM:
         decoded_front_contour_weight: float = 0.0,
         decoded_front_contour_x: float = 0.30,
         decoded_front_contour_lower_weight: float = 1.0,
+        tip_loss_weight: float = 0.0,
+        tip_loss_n_neighbors: int = 2,
         loss_type: str = "mse",
         huber_delta: float = 1.0,
         opt_lr: float = 1e-3,
@@ -88,6 +90,8 @@ class DDM:
         self.decoded_front_contour_weight = decoded_front_contour_weight
         self.decoded_front_contour_x = decoded_front_contour_x
         self.decoded_front_contour_lower_weight = decoded_front_contour_lower_weight
+        self.tip_loss_weight = float(tip_loss_weight)
+        self.tip_loss_n_neighbors = int(tip_loss_n_neighbors)
         self.loss_type = loss_type
         self.huber_delta = huber_delta
         self.elapsed_time = 0.0
@@ -213,6 +217,22 @@ class DDM:
         std_t = torch.as_tensor(std, dtype=latent.dtype, device=latent.device)
         return latent * std_t + mean_t
 
+    def _get_x0_pred(self, x_noisy, x_noise_pred, t):
+        """Recover clean x0 estimate from epsilon prediction using the DDIM formula."""
+        if self.pred_mode == "x0":
+            return x_noise_pred
+        schedule = self.sampler.schedule_x
+        B = x_noisy.shape[0]
+        alpha_t = (
+            schedule.alphas_cumprod.to(x_noisy.device)
+            .gather(-1, t.to(schedule.alphas_cumprod.device))
+            .reshape(B, *((1,) * (len(x_noisy.shape) - 1)))
+            .to(x_noisy.device)
+        )
+        sqrt_alpha_t    = torch.sqrt(alpha_t)
+        sqrt_1m_alpha_t = torch.sqrt(1.0 - alpha_t).clamp(min=1e-8)
+        return (x_noisy - sqrt_1m_alpha_t * x_noise_pred) / sqrt_alpha_t
+
     def _compute_reg_term(self, x_noisy, x_noise_pred, t, x_target, sample_weight=None):
         need_decode = (
             self.apply_reg
@@ -220,15 +240,15 @@ class DDM:
             or self.geom_reg_weight > 0
             or self.decoded_thickness_weight > 0
             or self.decoded_front_contour_weight > 0
+            or self.tip_loss_weight > 0
         )
         if not need_decode:
             return torch.tensor(0.0, device=x_noisy.device)
 
-        if self.pred_mode == "x0":
-            x_denoised = x_noise_pred
-        else:
-            x_denoised = self.sampler.schedule_x.diffusion_step_sample(x_noise_pred, x_noisy, t, x_noisy.device)
-        target_for_geom = x_target if self.geom_reg_weight > 0 else None
+        # Use x0_pred for all geometry supervision (cleaner than DDPM posterior)
+        x_denoised = self._get_x0_pred(x_noisy, x_noise_pred, t)
+        need_target = self.geom_reg_weight > 0 or self.decoded_thickness_weight > 0 or self.decoded_front_contour_weight > 0 or self.tip_loss_weight > 0
+        target_for_geom = x_target if need_target else None
         x_decoded, target_decoded = self._decode_latent(x_denoised, target_for_geom)
 
         reg_term = torch.tensor(0.0, device=x_noisy.device)
@@ -328,6 +348,27 @@ class DDM:
             tail_term = torch.where(y_diff < 0, torch.pow(y_diff, 2), torch.zeros_like(y_diff)).mean(axis=1)
             tail_term = torch.where(t < 0.25 * self.sampler.T, tail_term, torch.zeros_like(tail_term)).mean()
             reg_term = reg_term + tail_term
+
+        if self.tip_loss_weight > 0 and target_decoded is not None:
+            # Leading-edge tip loss: penalise error at the tip point and its n_neighbors
+            # neighbours on each side (upper + lower shoulder).
+            # Applied only at low-noise steps (t < 0.15*T) where x0_pred is reliable.
+            B = x_decoded.shape[0]
+            N = x_decoded.shape[2]
+            n = self.tip_loss_n_neighbors
+            tip_idx = torch.argmin(target_decoded[:, 0, :], dim=1)  # [B]
+            # collect indices: tip ± n_neighbors, clamped to valid range
+            offsets = torch.arange(-n, n + 1, device=x_decoded.device)   # [-n,..,0,..,n]
+            tip_region = (tip_idx.unsqueeze(1) + offsets.unsqueeze(0)).clamp(0, N - 1)  # [B, 2n+1]
+            # gather x,y for tip region from both pred and target
+            idx_exp = tip_region.unsqueeze(1).expand(B, 2, 2 * n + 1)   # [B, 2, 2n+1]
+            tip_pred_pts = x_decoded.gather(2, idx_exp)       # [B, 2, 2n+1]
+            tip_true_pts = target_decoded.gather(2, idx_exp)  # [B, 2, 2n+1]
+            tip_sq_err = ((tip_pred_pts - tip_true_pts) ** 2).mean(dim=(1, 2))  # [B]
+            geom_mask = (t < 0.15 * self.sampler.T).float()
+            tip_active = torch.clamp(geom_mask.sum(), min=1.0)
+            tip_term = (tip_sq_err * geom_mask).sum() / tip_active
+            reg_term = reg_term + self.tip_loss_weight * tip_term
 
         return reg_term
 

@@ -140,6 +140,8 @@ DDM_DECODED_UPPER_CURVATURE_X = 0.75
 DDM_DECODED_FRONT_CONTOUR_WEIGHT = 0.08
 DDM_DECODED_FRONT_CONTOUR_X = 0.30
 DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
+DDM_TIP_LOSS_WEIGHT = 0.5        # Tip-Loss: penalise leading-edge error in decoded space
+DDM_TIP_LOSS_N_NEIGHBORS = 2     # Tip + 2 Nachbarn pro Seite = 5 Punkte
 DDM_STANDARDIZE_LATENTS = True
 DDM_LATENT_STD_EPS = 1e-2  # floor for near-zero-variance dims (avoids division by ~0)
 DDM_PRED_MODE = "epsilon"
@@ -177,8 +179,8 @@ SAMPLER_CFG = {
     "noise_std_x": 1.0,
     "noise_std_alpha": 1.0,
     "pred_mode": DDM_PRED_MODE,
-    "use_ddim": True,
-    "ddim_steps": 5,       # DDIM-5: wie Anna's bestes Ergebnis (ISW DDIM-5 rmse=0.00611)
+    "use_ddim": False,
+    "ddim_steps": None,
 }
 
 PARAMS_MEAN_STD = (
@@ -1037,6 +1039,8 @@ def train_ddm(
         decoded_front_contour_weight=DDM_DECODED_FRONT_CONTOUR_WEIGHT,
         decoded_front_contour_x=DDM_DECODED_FRONT_CONTOUR_X,
         decoded_front_contour_lower_weight=DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT,
+        tip_loss_weight=DDM_TIP_LOSS_WEIGHT,
+        tip_loss_n_neighbors=DDM_TIP_LOSS_N_NEIGHBORS,
         loss_type=DDM_LOSS_TYPE,
         huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
