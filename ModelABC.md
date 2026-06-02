@@ -500,7 +500,7 @@ Legende:
 | Optimizer | Adam, betas `(0.9,0.99)`, eps `1e-8`, weight decay `0`, ReduceLROnPlateau | Adam, betas `(0.9,0.99)`, eps `1e-8`, weight decay `0`, ReduceLROnPlateau | gleich | Ja | Angeglichen; Scheduler stepped auf `val_total`. |
 | Zusatzloss Geometrie | Thickness, curvature, front contour, tip loss | Direction loss, log-mag loss, optional rollout consistency | ok verschieden / dokumentieren | Nein | Losses passen zu unterschiedlichen Targets. Für Backbone-Fairness separat als Ablation. |
 | Tip-/decoded Geometry-Loss | aktiv in A-DDM | nicht äquivalent in B-DDM | ok verschieden / Ablation | Nicht zwingend | B bewertet Step-Rollout; optional decoded rollout geometry loss testen. |
-| Direction loss | nein | `1.0` | ok verschieden | Nein | B-spezifisch, weil Step-Richtung entscheidend ist. |
+| Direction loss | nein | `1.0` | ok verschieden | Nein | B-spezifisch, weil Step-Richtung entscheidend ist. Wie beim alten onestep-Fix wird der Loss auf den denormalisierten/raw Latent-Deltas gerechnet, nicht auf dem `[0,1]`-Delta. |
 | Log-magnitude loss | nein | `0.005` | ok verschieden | Nein | B-spezifisch für Step-Skalierung. |
 | Rollout consistency | nein | Default `0.0` aktuell aus | gleich praktisch | Nein | Wenn aktiviert, klar als B-Erweiterung markieren. |
 | Step compression | nicht relevant | `5` | ok verschieden | Nein | B-Trajectory-Kompression ist Teil der Step-Methode. |

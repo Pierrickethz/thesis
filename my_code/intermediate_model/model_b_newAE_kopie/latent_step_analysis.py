@@ -274,7 +274,7 @@ def run_analysis():
         "conditioning_note": {
             "model_b_onestep_c_dim": int(model.UNET_CFG["c_dim"]),
             "explanation": "model_b_onestep concatenates current and next normalized 7D conditions plus one normalized step-compression scalar, so c_dim=15.",
-            "direction_loss_definition": "mean(1 - cosine(delta_pred, delta_true)) on flattened normalized latent deltas",
+            "direction_loss_definition": "mean(1 - cosine(delta_pred_raw, delta_true_raw)) on flattened denormalized latent deltas",
         },
         "config": {
             "diffusion_target": "delta_z = z_next - z_curr",

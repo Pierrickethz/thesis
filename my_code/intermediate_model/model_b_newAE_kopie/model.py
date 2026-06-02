@@ -855,6 +855,15 @@ def raw_closer_hinge_loss(delta_pred_norm, z_curr_t, z_next_t, delta_mean_t, del
     return F.relu(relative_distance - (1.0 - RAW_CLOSER_MARGIN)).mean()
 
 
+def raw_delta_direction_loss(delta_pred_norm, delta_true_norm, delta_mean_t, delta_scale_t, sample_weights=None):
+    delta_pred_raw = denormalize_delta(delta_pred_norm, delta_mean_t, delta_scale_t).flatten(1)
+    delta_true_raw = denormalize_delta(delta_true_norm, delta_mean_t, delta_scale_t).flatten(1)
+    per_sample = 1.0 - F.cosine_similarity(delta_pred_raw, delta_true_raw, dim=1, eps=1e-8)
+    if sample_weights is not None:
+        return (sample_weights * per_sample).mean()
+    return per_sample.mean()
+
+
 def resolve_loader_batch_size(config_value, fallback: int, n_items: int) -> int:
     if isinstance(config_value, str):
         if config_value == "full":
@@ -1885,10 +1894,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
-                if _isw_w is not None:
-                    loss_direction = (_isw_w * (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1)))).mean()
-                else:
-                    loss_direction = (1.0 - F.cosine_similarity(delta_pred.flatten(1), delta.flatten(1))).mean()
+                loss_direction = raw_delta_direction_loss(
+                    delta_pred,
+                    delta,
+                    delta_mean,
+                    delta_scale,
+                    sample_weights=_isw_w,
+                )
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
                 # Center the [0,1]-normalized deltas to [-1,1] before computing norms.
                 # Without this, the 0.5 DC offset dominates the L2 (≈7.6 for shape 3×77),
