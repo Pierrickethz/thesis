@@ -218,6 +218,10 @@ RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
+# Late-step shrinkage: L1 pull toward zero when true delta is tiny (near convergence).
+# Prevents magnitude explosion at converged steps where true_delta ≈ 0.
+LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
+LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
@@ -1723,6 +1727,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_rollout_condition_preserve_loss": [],
         "train_direction_loss": [],
         "train_log_mag_loss": [],
+        "train_late_shrink_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1733,6 +1738,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_clamp_frac": [],
         "val_direction_loss": [],
         "val_log_mag_loss": [],
+        "val_late_shrink_loss": [],
         "val_pure_terminal_total": [],
         "val_pure_terminal_noise": [],
         "val_pure_terminal_alpha": [],
@@ -1912,6 +1918,17 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
+                # Late-step L1 shrinkage: shrink_weight → 1 when _true_l2 = 0,
+                # → 0 when _true_l2 ≥ LATE_STEP_L1_SHRINK_THRESHOLD.
+                if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
+                    shrink_w = torch.clamp(
+                        1.0 - _true_l2.detach() / LATE_STEP_L1_SHRINK_THRESHOLD,
+                        min=0.0,
+                    )
+                    loss_late_shrink = (shrink_w * _pred_l2).mean()
+                    total = total + LATE_STEP_L1_SHRINK_WEIGHT * loss_late_shrink
+                else:
+                    loss_late_shrink = total.new_tensor(float("nan"))
                 loss_rollout_consistency = total.new_tensor(float("nan"))
                 loss_rollout_condition_preserve = total.new_tensor(float("nan"))
                 if training and enable_rollout_consistency and ROLLOUT_CONSISTENCY_WEIGHT > 0.0:
@@ -2050,6 +2067,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         ),
                         loss_direction.item(),
                         loss_log_mag.item(),
+                        0.0 if torch.isnan(loss_late_shrink) else loss_late_shrink.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -2080,7 +2098,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(12, float("nan"), dtype=np.float64)
+            else np.full(13, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
@@ -2092,6 +2110,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_rollout_condition_preserve_loss"].append(float(train_vals[9]))
         history["train_direction_loss"].append(float(train_vals[10]))
         history["train_log_mag_loss"].append(float(train_vals[11]))
+        history["train_late_shrink_loss"].append(float(train_vals[12]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -2099,6 +2118,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             history[key].append(float(value))
         history["val_direction_loss"].append(float(val_vals[10]))
         history["val_log_mag_loss"].append(float(val_vals[11]))
+        history["val_late_shrink_loss"].append(float(val_vals[12]))
         for key, value in zip(
             (
                 "val_pure_terminal_total",
@@ -2126,7 +2146,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
-            f"logmag={val_vals[11]:.3f}, lr={opt.param_groups[0]['lr']:.2e}"
+            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}"
         )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
@@ -4742,6 +4762,86 @@ def _resolve_chain_step_list(steps, T: int):
         if v not in seen:
             seen.append(v)
     return seen
+def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> None:
+    """Print post-run diagnostic to verify late-step L1 shrinkage effect."""
+    SEP = "=" * 72
+    print(f"\n{SEP}")
+    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.3f})".format(
+        LATE_STEP_L1_SHRINK_WEIGHT, LATE_STEP_L1_SHRINK_THRESHOLD))
+    print(SEP)
+
+    # 1. Shrink loss during training
+    shrink_hist = history.get("train_late_shrink_loss", [])
+    valid_shrink = [v for v in shrink_hist if not (isinstance(v, float) and np.isnan(v))]
+    if valid_shrink:
+        first5 = "  ".join(f"{v:.4f}" for v in valid_shrink[:5])
+        last5  = "  ".join(f"{v:.4f}" for v in valid_shrink[-5:])
+        print(f"\n[1] Shrink loss (train) — first 5 epochs: {first5}")
+        print(f"                          last  5 epochs: {last5}")
+        print(f"    → Should decrease over training. If always ~0: threshold too large.")
+    else:
+        print("\n[1] Shrink loss: NaN / not active (LATE_STEP_L1_SHRINK_WEIGHT=0?)")
+
+    # 2. Magnitude ratio by step bucket
+    if not by_step_curr_records:
+        print("\n[2] No by_step_curr data.")
+    else:
+        buckets = {"early  (step 0–9)": [], "mid    (step 10–19)": [], "late   (step 20+)": []}
+        explosion_n, total_n = 0, 0
+        for row in by_step_curr_records:
+            step  = int(row.get("step_curr", -1))
+            ratio = float(row.get("delta_raw_l2_ratio_mean", 0) or 0)
+            n     = int(row.get("n_pairs", 0))
+            total_n += n
+            if ratio > 10:
+                explosion_n += n
+            if step < 10:
+                buckets["early  (step 0–9)"].append((ratio, n))
+            elif step < 20:
+                buckets["mid    (step 10–19)"].append((ratio, n))
+            else:
+                buckets["late   (step 20+)"].append((ratio, n))
+
+        print(f"\n[2] Magnitude ratio (delta_raw_l2_ratio) by step bucket:")
+        print(f"    {'Bucket':<22} {'n_pairs':>8}  {'w_mean_ratio':>13}  {'max_ratio':>12}")
+        for bname, items in buckets.items():
+            if not items:
+                continue
+            bn = sum(n for _, n in items)
+            wmean = sum(r * n for r, n in items) / max(1, bn)
+            bmax  = max(r for r, _ in items)
+            flag  = "  ← EXPLOSION" if wmean > 10 else ""
+            print(f"    {bname:<22} {bn:>8}  {wmean:>13.2f}  {bmax:>12.1f}{flag}")
+
+        pct = 100.0 * explosion_n / max(1, total_n)
+        print(f"\n    Pairs with ratio > 10: {explosion_n}/{total_n} ({pct:.1f}%)")
+        print(f"    → Target after effective shrinkage: late w_mean_ratio < 5, pct < 5%")
+
+    # 3. Top 5 worst steps
+    if by_step_curr_records:
+        worst = sorted(
+            by_step_curr_records,
+            key=lambda r: float(r.get("delta_raw_l2_ratio_mean", 0) or 0),
+            reverse=True,
+        )[:5]
+        print(f"\n[3] Top 5 steps with highest magnitude ratio:")
+        print(f"    {'step_curr':>10}  {'n_pairs':>8}  {'ratio':>10}  {'xy_mse':>10}")
+        for row in worst:
+            print(
+                f"    {int(row['step_curr']):>10}  "
+                f"{int(row.get('n_pairs', 0)):>8}  "
+                f"{float(row.get('delta_raw_l2_ratio_mean', 0)):>10.1f}  "
+                f"{float(row.get('xy_mse_mean', 0)):>10.2e}"
+            )
+
+    # 4. Val shrink loss (last epoch)
+    val_shrink = history.get("val_late_shrink_loss", [])
+    valid_val  = [v for v in val_shrink if not (isinstance(v, float) and np.isnan(v))]
+    if valid_val:
+        print(f"\n[4] Val shrink loss — last epoch: {valid_val[-1]:.4f}  (min: {min(valid_val):.4f})")
+    print(f"\n{SEP}\n")
+
+
 def main(prepared):
     set_seed(SEED)
     device = resolve_device()
@@ -5545,4 +5645,5 @@ def main(prepared):
         output_dir / "metrics" / "metrics_summary_readable.json",
     )
     print(f"Bezier Model B metrics: {output_dir / 'metrics' / 'metrics_summary.json'}")
+    _debug_late_step_shrinkage(history, by_step_curr_records)
     return summary
