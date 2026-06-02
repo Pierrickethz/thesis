@@ -225,9 +225,8 @@ class DDM:
         B = x_noisy.shape[0]
         alpha_t = (
             schedule.alphas_cumprod.to(x_noisy.device)
-            .gather(-1, t.to(schedule.alphas_cumprod.device))
+            .gather(-1, t.to(x_noisy.device))
             .reshape(B, *((1,) * (len(x_noisy.shape) - 1)))
-            .to(x_noisy.device)
         )
         sqrt_alpha_t    = torch.sqrt(alpha_t)
         sqrt_1m_alpha_t = torch.sqrt(1.0 - alpha_t).clamp(min=1e-8)
