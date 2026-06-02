@@ -63,7 +63,7 @@ class DiffusionSchedule:
 
 
 class BaselineSampler_AoA:
-    def __init__(self, T, start_x, end_x, start_alpha, end_alpha, noise_std_x=1.0, noise_std_alpha=1.0, pred_mode="epsilon"):
+    def __init__(self, T, start_x, end_x, start_alpha, end_alpha, noise_std_x=1.0, noise_std_alpha=1.0, pred_mode="epsilon", use_ddim=False, ddim_steps=None):
         betas_x = beta_schedule(T=T, start=start_x, end=end_x, scale=1.0, cosine=False, exp_biasing=False, exp_bias_factor=1.0)
         betas_aoa = beta_schedule(T=T, start=start_alpha, end=end_alpha, scale=1.0, cosine=False, exp_biasing=False, exp_bias_factor=1.0)
         self.schedule_x = DiffusionSchedule(T, betas_x)
@@ -72,6 +72,8 @@ class BaselineSampler_AoA:
         self.noise_std_x = float(noise_std_x)
         self.noise_std_alpha = float(noise_std_alpha)
         self.pred_mode = str(pred_mode)
+        self.use_ddim = bool(use_ddim)
+        self.ddim_steps = int(ddim_steps) if ddim_steps is not None else None
 
     def lossfn_builder(
         self,
@@ -152,9 +154,51 @@ class BaselineSampler_AoA:
                 model_mean_aoa + torch.sqrt(posterior_variance_aoa_t) * (self.noise_std_alpha * torch.randn_like(alpha)) * t_mask_aoa,
             )
 
+    def _ddim_step_epsilon(self, x_t: torch.Tensor, eps_pred: torch.Tensor, t: torch.Tensor, schedule) -> torch.Tensor:
+        """Deterministic DDIM step (eta=0) from x_t to x_{t-1} given epsilon prediction."""
+        alpha_t    = get_index_from_list(schedule.alphas_cumprod,      t, x_t.shape)
+        alpha_prev = get_index_from_list(schedule.alphas_cumprod_prev, t, x_t.shape)
+        sqrt_alpha_t       = torch.sqrt(alpha_t)
+        sqrt_alpha_prev    = torch.sqrt(alpha_prev)
+        sqrt_1m_alpha_t    = torch.sqrt(1.0 - alpha_t).clamp(min=1e-8)
+        sqrt_1m_alpha_prev = torch.sqrt(1.0 - alpha_prev)
+        # recover x0, then re-mix deterministically
+        x0_pred = (x_t - sqrt_1m_alpha_t * eps_pred) / sqrt_alpha_t
+        return sqrt_alpha_prev * x0_pred + sqrt_1m_alpha_prev * eps_pred
+
+    def sample_airfoil_ddim(self, model, noise_x: torch.Tensor, noise_alpha: torch.Tensor, c: torch.Tensor, x0: torch.Tensor, T=None, ddim_steps=None):
+        """Deterministic DDIM sampling for epsilon prediction (eta=0).
+        ddim_steps < T → skips timesteps, enabling fast inference (e.g. DDIM-5).
+        """
+        if T is None:
+            T = self.T
+        n_steps = ddim_steps if (ddim_steps is not None and ddim_steps < T) else T
+        # uniformly spaced timesteps in [0, T-1], descending
+        step_size = T / n_steps
+        timesteps = [int(round((n_steps - 1 - i) * step_size)) for i in range(n_steps)]
+
+        device = noise_x.device
+        batch_size = noise_x.shape[0]
+        x_t = noise_x.detach().clone().to(device)
+        alpha_t = noise_alpha.detach().clone().to(device)
+
+        with torch.no_grad():
+            for i in timesteps:
+                t = torch.full((batch_size,), i, device=device, dtype=torch.long)
+                eps_x_pred, eps_alpha_pred = model.infer(x_t, alpha_t, c, x0, t)
+                x_t     = self._ddim_step_epsilon(x_t,     eps_x_pred,     t, self.schedule_x)
+                alpha_t = self._ddim_step_epsilon(alpha_t, eps_alpha_pred, t, self.schedule_AoA)
+                if x_t.ndim == 3 and x_t.shape[-1] >= 2 and x0.shape == x_t.shape:
+                    x_t[..., 0]  = x0[..., 0]
+                    x_t[..., -1] = x0[..., -1]
+
+        return x_t, alpha_t
+
     def sample_airfoil(self, model, noise_x: torch.Tensor, noise_alpha: torch.Tensor, c: torch.Tensor, x0: torch.Tensor, T=None):
         if self.pred_mode == "x0":
             return self.sample_airfoil_x0(model, noise_x, noise_alpha, c, x0, T=T)
+        if self.use_ddim:
+            return self.sample_airfoil_ddim(model, noise_x, noise_alpha, c, x0, T=T, ddim_steps=self.ddim_steps)
         if T is None:
             T = self.T
         device = noise_x.device

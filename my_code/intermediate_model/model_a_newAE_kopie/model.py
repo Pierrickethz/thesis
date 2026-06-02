@@ -177,6 +177,8 @@ SAMPLER_CFG = {
     "noise_std_x": 1.0,
     "noise_std_alpha": 1.0,
     "pred_mode": DDM_PRED_MODE,
+    "use_ddim": True,
+    "ddim_steps": 5,       # DDIM-5: wie Anna's bestes Ergebnis (ISW DDIM-5 rmse=0.00611)
 }
 
 PARAMS_MEAN_STD = (
