@@ -598,3 +598,9 @@ Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` si
 ### Nächster Schritt
 
 `model_b_newAE_kopie` ist bereit für einen frischen DDM-Trainingslauf mit dem gemeinsamen newAE. Als erster Debuglauf ist `DDM_TRAIN_EPOCHS` bewusst temporär auf `500` gesetzt, damit Pipeline, BatchNorm-UNet, Losses, Checkpoints und Rollout-Auswertung schnell geprüft werden können. Für den finalen fairen Vergleich gegen Model A muss B wieder auf `4500` Epochen gestellt werden. Danach müssen die Rollout-Metriken gegen Model A auf dem gemeinsamen Testsplit ausgewertet werden.
+
+### Debug-Update: Direction/Closer nach 500 Epochen
+
+Der raw-Delta-Direction-Fix macht die Direction-Metrik jetzt realistisch: `dir` liegt im Debuglauf bei etwa `0.52`, passend zu einem mittleren Delta-Cosine um `0.50`. Der Lauf bleibt stabil und beide deploybaren Sampler werden weiter im Sweep ausgewertet (`terminal_x0_deltaAoA` und `ddim_5_deltaAoA`), weil DDIM-5 beim alten Model B teilweise besser war.
+
+Der Hauptfehler liegt weiterhin bei den einzelnen lokalen Delta-Schritten, besonders spät in der Trajektorie. Die Phase-Diagnostik fällt von `closer_raw=0.52` in `0-25%` auf `closer_raw=0.18` in `75-100%`; `closer_z` fällt parallel von `0.66` auf `0.49`. Deshalb wurde in `model_b_newAE_kopie` das Default-ISW von early-heavy `(2.0, 1.0, 1.0, 1.0)` auf late-aware `(1.0, 1.0, 1.5, 2.0)` geändert. Ziel ist, kleine/späte Delta-zi-Schritte stärker zu lernen, ohne den Sampler oder die globale Magnitude per Gain zu verändern.
