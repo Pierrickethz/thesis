@@ -142,7 +142,7 @@ DDM_DECODED_FRONT_CONTOUR_X = 0.30
 DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
 DDM_STANDARDIZE_LATENTS = True
 DDM_LATENT_STD_EPS = 1e-2  # floor for near-zero-variance dims (avoids division by ~0)
-DDM_PRED_MODE = "x0"
+DDM_PRED_MODE = "epsilon"
 
 #UNET hyperparameters
 UNET_CFG = {
@@ -174,10 +174,8 @@ SAMPLER_CFG = {
     "end_x": 0.02,
     "start_alpha": 1e-4,
     "end_alpha": 0.26,
-    # In x0 mode sampling is a terminal one-shot call. In epsilon mode these
-    # control posterior sampling noise during the reverse chain.
-    "noise_std_x": 0.0,
-    "noise_std_alpha": 0.0,
+    "noise_std_x": 1.0,
+    "noise_std_alpha": 1.0,
     "pred_mode": DDM_PRED_MODE,
 }
 
