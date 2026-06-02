@@ -235,20 +235,62 @@ def prepare_data_b(step: int = 5):
     }
 
 
-def main(fraction: int = 100, output_dir: str | None = None, load_ae: bool | None = None):
+def _subset_trajectory_cases(trajectory: dict, train_case_nums) -> dict:
+    if train_case_nums is None:
+        return trajectory
+    selected = np.asarray(sorted({int(c) for c in train_case_nums}), dtype=np.int64)
+    pair_case_nums = np.asarray(trajectory["pair_case_nums_np"], dtype=np.int64)
+    pair_mask = np.isin(pair_case_nums, selected)
+    case_nums = np.asarray(trajectory["case_nums_np"], dtype=np.int64)
+    case_mask = np.isin(case_nums, selected)
+    if not np.any(pair_mask):
+        raise ValueError("No model_b training pairs matched train_case_nums.")
+    if not np.any(case_mask):
+        raise ValueError("No model_b rollout cases matched train_case_nums.")
+
+    out = dict(trajectory)
+    n_pairs = len(pair_case_nums)
+    n_cases = len(case_nums)
+    for key, value in trajectory.items():
+        if key.startswith("pair_") and hasattr(value, "__len__") and len(value) == n_pairs:
+            out[key] = np.asarray(value)[pair_mask]
+        elif key.startswith("case_") and hasattr(value, "__len__") and len(value) == n_cases:
+            if isinstance(value, list):
+                out[key] = [item for item, keep in zip(value, case_mask) if keep]
+            else:
+                out[key] = np.asarray(value)[case_mask]
+    out["num_pairs"] = int(np.sum(pair_mask))
+    out["num_cases"] = int(np.sum(case_mask))
+    out["selected_train_case_nums_np"] = selected
+    return out
+
+
+def main(
+    fraction: int = 100,
+    output_dir: str | None = None,
+    load_ae: bool | None = None,
+    train_case_nums=None,
+    seed_override: int | None = None,
+):
 
     #prepared data 
     prepared_b = prepare_data_b(step=5)
-    print(f"\nRunning model_b fraction {fraction}%")
+    if train_case_nums is not None:
+        prepared_b = dict(prepared_b)
+        prepared_b["train_trajectory"] = _subset_trajectory_cases(prepared_b["train_trajectory"], train_case_nums)
+    run_fraction = 100 if train_case_nums is not None else fraction
+    run_seed = seed if seed_override is None else int(seed_override)
+    train_n = int(prepared_b["train_trajectory"]["num_cases"])
+    print(f"\nRunning model_b train_cases={train_n} seed={run_seed}")
 
     #setup and run model
     model.DATA_DIR = str(data_dir_b)
-    model.TRAIN_FRACTION = fraction
-    model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_b / f"frac{fraction}")
+    model.TRAIN_FRACTION = run_fraction
+    model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_b / f"train{train_n}_seed{run_seed}")
     if load_ae is not None:
         model.LOADING_AE = bool(load_ae)
     model.LOADING_DDM = False
-    model.SEED = seed
+    model.SEED = run_seed
     model.BATCH_SIZE = batch_size
     summary = model.main(prepared_b)
     print(f"model_b output: {Path(model.OUTPUT_DIR)}")

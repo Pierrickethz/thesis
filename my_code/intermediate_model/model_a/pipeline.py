@@ -149,15 +149,49 @@ def prepare_data_a():
     }
 
 
-def main(fraction: int = 100, output_dir: str | None = None, load_ae: bool = True):
+def _subset_prepared_train_cases(prepared: dict, train_case_nums) -> dict:
+    if train_case_nums is None:
+        return prepared
+    selected = np.asarray(sorted({int(c) for c in train_case_nums}), dtype=np.int64)
+    case_nums = np.asarray(prepared["case_nums_train_np"], dtype=np.int64)
+    mask = np.isin(case_nums, selected)
+    if not np.any(mask):
+        raise ValueError("No model_a training cases matched train_case_nums.")
+
+    out = dict(prepared)
+    for key in (
+        "init_airfoils_train_np",
+        "target_airfoils_train_np",
+        "c_train_np",
+        "alpha_train_np",
+        "area_initial_train_np",
+        "min_area_train_np",
+        "case_nums_train_np",
+    ):
+        out[key] = np.asarray(prepared[key])[mask]
+    out["selected_train_case_nums_np"] = selected
+    return out
+
+
+def main(
+    fraction: int = 100,
+    output_dir: str | None = None,
+    load_ae: bool = True,
+    train_case_nums=None,
+    seed_override: int | None = None,
+):
     prepared_a = prepare_data_a()
-    print(f"\nRunning model_a fraction {fraction}%")
+    prepared_a = _subset_prepared_train_cases(prepared_a, train_case_nums)
+    run_fraction = 100 if train_case_nums is not None else fraction
+    run_seed = seed if seed_override is None else int(seed_override)
+    train_n = len(prepared_a["case_nums_train_np"])
+    print(f"\nRunning model_a train_cases={train_n} seed={run_seed}")
     model.DATA_DIR = str(data_dir_a)
-    model.TRAIN_FRACTION = fraction
-    model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_a / f"frac{fraction}")
+    model.TRAIN_FRACTION = run_fraction
+    model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_a / f"train{train_n}_seed{run_seed}")
     model.LOADING_AE = bool(load_ae)
     model.LOADING_DDM = False
-    model.SEED = seed
+    model.SEED = run_seed
     model.BATCH_SIZE = batch_size
     summary = model.main(prepared_a)
     print(f"model_a output: {Path(model.OUTPUT_DIR)}")
