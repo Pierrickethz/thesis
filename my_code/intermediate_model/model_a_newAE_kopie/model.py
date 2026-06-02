@@ -151,9 +151,9 @@ DDM_PRED_MODE = "epsilon"
 UNET_CFG = {
     "N_dim": AE_LATENT_N_DIM,
     "latent_channels": AE_LATENT_CHANNELS,
-    "down_channels": [32, 64, 128],
-    "middle_channel": 128,
-    "up_channels": [128, 64, 32],
+    "down_channels": [64, 128, 256],
+    "middle_channel": 256,
+    "up_channels": [256, 128, 64],
     "time_emb_dim": 64,
     "upsampling_factor": 1,
     "kernel_size": 3,
