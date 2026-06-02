@@ -376,9 +376,9 @@ SHARED_AE_SOURCE_ALIAS = "model_a_newAE_kopie"
 AE_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ae"
 AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
-_LEGACY_AE_FALLBACK_DIR = LOCAL_ROOT.parent / "model_a" / "checkpoint_ae"
-MODEL_A_AE_STATE_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_state_dict.pt"
-MODEL_A_AE_STATS_PATH = _LEGACY_AE_FALLBACK_DIR / "ae_stats.pt"
+MODEL_A_NEWAE_FALLBACK_DIR = LOCAL_ROOT.parent / "model_a_newAE_kopie" / "checkpoint_ae"
+MODEL_A_AE_STATE_PATH = MODEL_A_NEWAE_FALLBACK_DIR / "ae_state_dict.pt"
+MODEL_A_AE_STATS_PATH = MODEL_A_NEWAE_FALLBACK_DIR / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
@@ -1086,7 +1086,7 @@ def build_ae(device: str):
     ).to(device)
     ensure_dir(AE_CHECKPOINT_DIR)
     if LOADING_AE and not AE_STATE_PATH.exists() and MODEL_A_AE_STATE_PATH.exists():
-        print(f"Seeding local Bezier AE checkpoint from legacy location: {MODEL_A_AE_STATE_PATH}")
+        print(f"Seeding local Bezier AE checkpoint from shared newAE location: {MODEL_A_AE_STATE_PATH}")
         shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
         if MODEL_A_AE_STATS_PATH.exists():
             shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
@@ -1097,7 +1097,24 @@ def build_ae(device: str):
         )
     if LOADING_AE:
         print(f"Loading {MODEL_ALIAS} Bezier AE checkpoint: {AE_STATE_PATH}")
-        ae.load_state_dict(torch.load(AE_STATE_PATH, map_location=device))
+        checkpoint = torch.load(AE_STATE_PATH, map_location=device)
+        state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+        try:
+            ae.load_state_dict(state_dict)
+        except RuntimeError as exc:
+            if MODEL_A_AE_STATE_PATH.exists() and AE_STATE_PATH != MODEL_A_AE_STATE_PATH:
+                print(
+                    "Local AE checkpoint is incompatible with the newAE architecture; "
+                    f"overwriting it from shared newAE location: {MODEL_A_AE_STATE_PATH}"
+                )
+                shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
+                if MODEL_A_AE_STATS_PATH.exists():
+                    shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
+                checkpoint = torch.load(AE_STATE_PATH, map_location=device)
+                state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+                ae.load_state_dict(state_dict)
+            else:
+                raise exc
     ae.eval()
     return ae
 
