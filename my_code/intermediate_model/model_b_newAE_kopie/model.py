@@ -232,6 +232,12 @@ LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
 # Threshold is in raw L2 units: overall mean ≈ 0.22, late-step mean ≈ 0.13.
 LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
 LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
+LATE_RATIO_FILTER_QUANTILE = _env_float("MODEL_B_LATE_RATIO_FILTER_QUANTILE", 0.10)
+if not 0.0 <= LATE_RATIO_FILTER_QUANTILE < 1.0:
+    raise ValueError(
+        "MODEL_B_LATE_RATIO_FILTER_QUANTILE must be in [0, 1), "
+        f"got {LATE_RATIO_FILTER_QUANTILE}."
+    )
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
@@ -1313,6 +1319,7 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "x_next": np.asarray(trajectory["pair_next_airfoils_np"][keep], dtype=np.float32),
         "c_curr": c_curr[keep],
         "c_next": c_next[keep],
+        "case_nums": np.asarray(pair_case_nums_full[keep], dtype=np.int64),
         "slice_curr": np.asarray(trajectory["pair_slice_curr_np"][keep], dtype=np.int64),
         "slice_next": np.asarray(trajectory["pair_slice_next_np"][keep], dtype=np.int64),
         "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
@@ -3447,6 +3454,8 @@ def evaluate_pair_indices(
         "latent_baseline_mse_per": latent_baseline_mse_per,
         "latent_improvement_per": latent_improvement_per,
         "delta_norm_mse_per": delta_norm_mse_per,
+        "true_delta_raw_l2_per": true_delta_raw_l2_per,
+        "pred_delta_raw_l2_per": pred_delta_raw_l2_per,
         "delta_norm_l2_ratio_per": delta_norm_l2_ratio_per,
         "delta_raw_l2_ratio_per": delta_raw_l2_ratio_per,
         "delta_cosine_per": delta_cosine_raw_per,
@@ -3501,11 +3510,25 @@ def evaluate_one_step_transitions(
         xy_improvement_ratio_per = arrays["xy_improvement_ratio_per"]
         latent_mse_per = arrays["latent_mse_per"]
         delta_norm_mse_per = arrays["delta_norm_mse_per"]
+        true_delta_raw_l2_per = arrays["true_delta_raw_l2_per"]
+        pred_delta_raw_l2_per = arrays["pred_delta_raw_l2_per"]
         delta_norm_l2_ratio_per = arrays["delta_norm_l2_ratio_per"]
         delta_raw_l2_ratio_per = arrays["delta_raw_l2_ratio_per"]
         delta_cosine_per = arrays["delta_cosine_per"]
         aoa_err_per = arrays["aoa_err_per"]
         step_next_values = pair_slice_next[pair_indices] if len(pair_slice_next) else np.full(len(pair_indices), int(step_idx + STEP_COMPRESSION))
+        ratio_valid = np.isfinite(delta_raw_l2_ratio_per) & np.isfinite(true_delta_raw_l2_per)
+        if bool(np.any(ratio_valid)):
+            ratio_floor = np.percentile(
+                true_delta_raw_l2_per[ratio_valid],
+                100.0 * LATE_RATIO_FILTER_QUANTILE,
+            )
+            ratio_filtered = delta_raw_l2_ratio_per[
+                ratio_valid & (true_delta_raw_l2_per >= ratio_floor)
+            ]
+        else:
+            ratio_floor = float("nan")
+            ratio_filtered = np.asarray([], dtype=np.float32)
 
         summaries.append(
             {
@@ -3522,6 +3545,13 @@ def evaluate_one_step_transitions(
                 "delta_norm_mse_mean": float(np.mean(delta_norm_mse_per)),
                 "delta_norm_l2_ratio_mean": float(np.mean(delta_norm_l2_ratio_per)),
                 "delta_raw_l2_ratio_mean": float(np.mean(delta_raw_l2_ratio_per)),
+                "delta_raw_l2_ratio_median": float(np.median(delta_raw_l2_ratio_per)),
+                "delta_raw_l2_ratio_filtered_mean": float(np.mean(ratio_filtered)) if ratio_filtered.size else float("nan"),
+                "delta_raw_l2_ratio_filter_floor": float(ratio_floor),
+                "true_delta_raw_l2_mean": float(np.mean(true_delta_raw_l2_per)),
+                "true_delta_raw_l2_median": float(np.median(true_delta_raw_l2_per)),
+                "pred_delta_raw_l2_mean": float(np.mean(pred_delta_raw_l2_per)),
+                "pred_delta_raw_l2_median": float(np.median(pred_delta_raw_l2_per)),
                 "delta_cosine_mean": float(np.mean(delta_cosine_per)),
                 "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
                 "aoa_bias": float(np.mean(aoa_err_per)),
@@ -4644,6 +4674,111 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
     }
 
 
+def run_split_coverage_audit(train_split, val_split, test_split) -> dict:
+    """Compare split coverage before training to separate overfit from data coverage gaps."""
+
+    splits = {"train": train_split, "val": val_split, "test": test_split}
+    raw_condition_indices = np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)
+    condition_names = list(ACTIVE_CONDITION_NAMES)
+
+    def _delta_l2(split):
+        delta = np.asarray(split["z_next"], dtype=np.float32) - np.asarray(split["z_curr"], dtype=np.float32)
+        return np.linalg.norm(delta.reshape(len(delta), -1), axis=1)
+
+    def _safe_stats(values):
+        values = np.asarray(values, dtype=np.float64)
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            return {"mean": float("nan"), "median": float("nan"), "p10": float("nan"), "p90": float("nan")}
+        return {
+            "mean": float(np.mean(values)),
+            "median": float(np.median(values)),
+            "p10": float(np.percentile(values, 10)),
+            "p90": float(np.percentile(values, 90)),
+        }
+
+    train_conditions = np.asarray(train_split["c_curr"], dtype=np.float32)[:, raw_condition_indices]
+    train_min = np.min(train_conditions, axis=0)
+    train_max = np.max(train_conditions, axis=0)
+    out = {
+        "definition": (
+            "Pre-training train/val/test coverage audit. High val/test out_of_train_range "
+            "fractions or shifted late-step delta norms support a split/coverage explanation."
+        ),
+        "condition_names": condition_names,
+        "splits": {},
+        "condition_range": [],
+    }
+    global_step_max = max(
+        int(np.max(np.asarray(split["slice_curr"], dtype=np.int64)))
+        for split in splits.values()
+        if len(split["slice_curr"])
+    )
+    phase_scale = max(1, global_step_max + 1)
+
+    for name, split in splits.items():
+        slice_curr = np.asarray(split["slice_curr"], dtype=np.int64)
+        delta_l2 = _delta_l2(split)
+        phases = {
+            "0-25%": slice_curr < 0.25 * phase_scale,
+            "25-50%": (slice_curr >= 0.25 * phase_scale) & (slice_curr < 0.50 * phase_scale),
+            "50-75%": (slice_curr >= 0.50 * phase_scale) & (slice_curr < 0.75 * phase_scale),
+            "75-100%": slice_curr >= 0.75 * phase_scale,
+        }
+        out["splits"][name] = {
+            "n_pairs": int(len(delta_l2)),
+            "n_cases": int(len(np.unique(np.asarray(split.get("case_nums", []), dtype=np.int64)))) if "case_nums" in split else None,
+            "step_min": int(np.min(slice_curr)) if len(slice_curr) else None,
+            "step_max": int(np.max(slice_curr)) if len(slice_curr) else None,
+            "delta_raw_l2": _safe_stats(delta_l2),
+            "phase_counts": {label: int(np.sum(mask)) for label, mask in phases.items()},
+            "phase_delta_raw_l2_mean": {
+                label: float(np.mean(delta_l2[mask])) if bool(np.any(mask)) else float("nan")
+                for label, mask in phases.items()
+            },
+        }
+
+    for idx, condition_name in enumerate(condition_names):
+        row = {
+            "condition": str(condition_name),
+            "train_min": float(train_min[idx]),
+            "train_max": float(train_max[idx]),
+        }
+        for split_name, split in (("val", val_split), ("test", test_split)):
+            values = np.asarray(split["c_curr"], dtype=np.float32)[:, raw_condition_indices[idx]]
+            outside = (values < train_min[idx]) | (values > train_max[idx])
+            row[f"{split_name}_out_of_train_range_frac"] = float(np.mean(outside))
+            row[f"{split_name}_mean"] = float(np.mean(values))
+            row[f"{split_name}_std"] = float(np.std(values))
+        out["condition_range"].append(row)
+    return out
+
+
+def print_split_coverage_audit(audit: dict) -> None:
+    print("\n=== Split coverage audit ===")
+    print("  split   pairs  cases  step_range   delta_l2 mean/median/p90   phase counts [0-25,25-50,50-75,75-100]")
+    for split_name in ("train", "val", "test"):
+        row = audit.get("splits", {}).get(split_name, {})
+        delta = row.get("delta_raw_l2", {})
+        counts = row.get("phase_counts", {})
+        phase_text = "/".join(str(counts.get(label, 0)) for label in ("0-25%", "25-50%", "50-75%", "75-100%"))
+        cases = row.get("n_cases")
+        cases_text = "?" if cases is None else str(cases)
+        print(
+            f"  {split_name:<5} {int(row.get('n_pairs', 0)):>6} {cases_text:>6}  "
+            f"{row.get('step_min')}..{row.get('step_max')}       "
+            f"{delta.get('mean', float('nan')):.3f}/{delta.get('median', float('nan')):.3f}/{delta.get('p90', float('nan')):.3f}          "
+            f"{phase_text}"
+        )
+    print("  condition range leaks vs train:")
+    for row in audit.get("condition_range", []):
+        val_oob = row.get("val_out_of_train_range_frac", float("nan"))
+        test_oob = row.get("test_out_of_train_range_frac", float("nan"))
+        flag = "  <-- check" if max(val_oob, test_oob) > 0.05 else ""
+        print(f"    {row['condition']:>16}  val_oob={val_oob:>5.1%}  test_oob={test_oob:>5.1%}{flag}")
+    print("=== end split coverage audit ===\n")
+
+
 def export_case_step_metrics(
     bae_model,
     unet,
@@ -4908,31 +5043,54 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
         for row in by_step_curr_records:
             step  = int(row.get("step_curr", -1))
             ratio = float(row.get("delta_raw_l2_ratio_mean", 0) or 0)
+            ratio_med = float(row.get("delta_raw_l2_ratio_median", np.nan))
+            ratio_filt = float(row.get("delta_raw_l2_ratio_filtered_mean", np.nan))
+            true_l2 = float(row.get("true_delta_raw_l2_mean", np.nan))
+            pred_l2 = float(row.get("pred_delta_raw_l2_mean", np.nan))
             n     = int(row.get("n_pairs", 0))
             total_n += n
             if ratio > 10:
                 explosion_n += n
+            item = (ratio, ratio_med, ratio_filt, true_l2, pred_l2, n)
             if step < 10:
-                buckets["early  (step 0–9)"].append((ratio, n))
+                buckets["early  (step 0–9)"].append(item)
             elif step < 20:
-                buckets["mid    (step 10–19)"].append((ratio, n))
+                buckets["mid    (step 10–19)"].append(item)
             else:
-                buckets["late   (step 20+)"].append((ratio, n))
+                buckets["late   (step 20+)"].append(item)
 
         print(f"\n[2] Magnitude ratio (delta_raw_l2_ratio) by step bucket:")
-        print(f"    {'Bucket':<22} {'n_pairs':>8}  {'w_mean_ratio':>13}  {'max_ratio':>12}")
+        print(
+            f"    {'Bucket':<22} {'n_pairs':>8}  {'w_mean':>9}  {'median':>9}  "
+            f"{'filt_mean':>9}  {'true|d|':>9}  {'pred|d|':>9}  {'max':>9}"
+        )
         for bname, items in buckets.items():
             if not items:
                 continue
-            bn = sum(n for _, n in items)
-            wmean = sum(r * n for r, n in items) / max(1, bn)
-            bmax  = max(r for r, _ in items)
+            bn = sum(n for *_, n in items)
+            wmean = sum(r * n for r, _, _, _, _, n in items) / max(1, bn)
+            med_vals = [r_med for _, r_med, _, _, _, _ in items if np.isfinite(r_med)]
+            filt_vals = [(r_filt, n) for _, _, r_filt, _, _, n in items if np.isfinite(r_filt)]
+            true_vals = [(v, n) for _, _, _, v, _, n in items if np.isfinite(v)]
+            pred_vals = [(v, n) for _, _, _, _, v, n in items if np.isfinite(v)]
+            bmed = float(np.median(med_vals)) if med_vals else float("nan")
+            bfilt = sum(v * n for v, n in filt_vals) / max(1, sum(n for _, n in filt_vals)) if filt_vals else float("nan")
+            btrue = sum(v * n for v, n in true_vals) / max(1, sum(n for _, n in true_vals)) if true_vals else float("nan")
+            bpred = sum(v * n for v, n in pred_vals) / max(1, sum(n for _, n in pred_vals)) if pred_vals else float("nan")
+            bmax  = max(r for r, _, _, _, _, _ in items)
             flag  = "  ← EXPLOSION" if wmean > 10 else ""
-            print(f"    {bname:<22} {bn:>8}  {wmean:>13.2f}  {bmax:>12.1f}{flag}")
+            print(
+                f"    {bname:<22} {bn:>8}  {wmean:>9.2f}  {bmed:>9.2f}  "
+                f"{bfilt:>9.2f}  {btrue:>9.4f}  {bpred:>9.4f}  {bmax:>9.1f}{flag}"
+            )
 
         pct = 100.0 * explosion_n / max(1, total_n)
         print(f"\n    Pairs with ratio > 10: {explosion_n}/{total_n} ({pct:.1f}%)")
-        print(f"    → Target after effective shrinkage: late w_mean_ratio < 5, pct < 5%")
+        print(
+            f"    Filtered ratio drops the smallest {100.0 * LATE_RATIO_FILTER_QUANTILE:.0f}% "
+            "true|delta| rows per step before averaging."
+        )
+        print(f"    → Target after effective shrinkage: late filtered_mean < 5, pct < 5%")
 
     # 3. Top 5 worst steps
     if by_step_curr_records:
@@ -4942,12 +5100,18 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
             reverse=True,
         )[:5]
         print(f"\n[3] Top 5 steps with highest magnitude ratio:")
-        print(f"    {'step_curr':>10}  {'n_pairs':>8}  {'ratio':>10}  {'xy_mse':>10}")
+        print(
+            f"    {'step_curr':>10}  {'n_pairs':>8}  {'ratio':>10}  "
+            f"{'filt':>10}  {'true|d|':>10}  {'pred|d|':>10}  {'xy_mse':>10}"
+        )
         for row in worst:
             print(
                 f"    {int(row['step_curr']):>10}  "
                 f"{int(row.get('n_pairs', 0)):>8}  "
                 f"{float(row.get('delta_raw_l2_ratio_mean', 0)):>10.1f}  "
+                f"{float(row.get('delta_raw_l2_ratio_filtered_mean', np.nan)):>10.1f}  "
+                f"{float(row.get('true_delta_raw_l2_mean', np.nan)):>10.4f}  "
+                f"{float(row.get('pred_delta_raw_l2_mean', np.nan)):>10.4f}  "
                 f"{float(row.get('xy_mse_mean', 0)):>10.2e}"
             )
 
@@ -5010,6 +5174,8 @@ def main(prepared):
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
     }
+    split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
+    print_split_coverage_audit(split_coverage_audit)
     condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
     audit_models = condition_signal_audit.get("models", {})
     if audit_models:
@@ -5718,6 +5884,7 @@ def main(prepared):
                 "selected_cases": selected_case_step_metrics["selected_cases"],
             },
             "condition_signal_audit": condition_signal_audit,
+            "split_coverage_audit": split_coverage_audit,
             "fixed_t_denoising_audit": fixed_t_audit,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,

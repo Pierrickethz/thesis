@@ -646,3 +646,88 @@ Erfolgskriterien fuer den naechsten Run:
 - Anteil der Paare mit raw ratio `> 10` soll von `9.6%` auf unter `5%` fallen.
 - terminal-x0 und DDIM-5 sollten im deploybaren Rollout beide besser werden.
 - Besonders wichtig sind `xy_mse_rollout`, `xy_rmse_rollout`, `close_z`, late-phase `closer_z` und AoA-MAE.
+
+### Ergebnis des Prior-Target/Raw-Shrink Runs
+
+Der neue 500-Epochen-Run mit `PURE_TERMINAL_FRACTION=0.05` und raw-space Late-Step-Shrink hat die zentrale Hypothese teilweise bestaetigt: Der Deployable-Prior-Gap war real, und das explizite Prior-Target-Training hilft der generierten Trajektorie sichtbar.
+
+Vergleich gegen den vorherigen 500-Epochen-Run:
+
+| Rollout-Sampler | vorher `xy_rmse` | neuer Run `xy_rmse` | Interpretation |
+|---|---:|---:|---|
+| `terminal_x0_deltaAoA_g1.00` | `0.0126` | `0.0096` | deutlich besser |
+| `ddim_5_deltaAoA` | `0.0118` | `0.0093` | deutlich besser |
+
+Auch die Rollout-Drift wurde kleiner: Im DDIM-5-Dropout-Report sank die spaete `z-Drift` von etwa `0.215` auf etwa `0.193`. Es gab weiterhin keine invaliden Geometrien oder Drops. Das spricht dafuer, dass das Modell nach dem Prior-Target-Training deploybarer ist, auch wenn die einzelne Step-Richtung noch nicht gut genug ist.
+
+Wie wir es entdeckt haben:
+
+1. Der Fixed-t-Audit sah besser aus als die echte Inferenz, weil `q(true_delta,t)` noch Zielsignal enthaelt.
+2. Der deploybare Sampler startet aber aus freiem Gaussian Noise.
+3. Deshalb wurde das Training um pure terminal-prior Samples erweitert.
+4. Danach haben wir das Epoch-Logging zerlegt (`TRAIN_PARTS`, `VAL_PARTS`, `PURE_TERMINAL`), um zu sehen, welcher Loss wirklich dominiert.
+
+Das neue Logging war entscheidend. Es zeigte, dass `val_total` fast komplett vom Direction-Loss dominiert wird:
+
+- `VAL_PARTS`: `dir` liegt meist um `0.52`.
+- `noise/delta` liegt nur um `1.0e-02`.
+- `logmag` traegt wegen Gewicht `0.005` nur ca. `0.004` zum Total bei.
+- `shrink` traegt wegen Gewicht `0.01` nur ca. `0.0009` zum Total bei.
+
+Die wichtigste neue Beobachtung ist die massive Train-vs-Val-Luecke:
+
+| Metrik | Train | Val |
+|---|---:|---:|
+| `dir` | ca. `0.09` | ca. `0.52` |
+| `noise/delta` | ca. `4.5e-03` | ca. `1.0e-02` |
+| `closer` | ca. `0.73` | ca. `0.54` |
+| `mag` | ca. `1.04-1.06` | ca. `1.8-2.1` |
+
+Diese Luecke ist zu gross, um sie als normale Schwankung zu behandeln. Es gibt zwei wahrscheinliche Erklaerungen:
+
+- echtes Overfit auf den Trainingssplit
+- oder ein `BatchNorm1d` train/eval Problem im UNet
+
+Der BatchNorm-Verdacht ist stark, weil das UNet aktuell `BatchNorm1d` in den Conv-Bloecken nutzt. Im Training wird mit Batch-Statistiken gerechnet; in Validation/Rollout mit Running-Statistiken. Wenn diese Running-Statistiken fuer die Diffusionstimesteps, FiLM-Conditioning oder den mixed prior/teacher-forced Input nicht gut passen, kann genau so eine Luecke entstehen: `train dir` sieht gut aus, aber `val dir` bleibt schlecht.
+
+Der raw-space Shrink-Fix wurde ebenfalls bestaetigt, aber als Haupthebel war er zu schwach:
+
+- `shrink` ist nicht mehr `0.000`, sondern aktiv.
+- Train-Shrink fiel von ca. `0.217` am Anfang auf ca. `0.091` am Ende.
+- Val-Shrink lag am Ende bei ca. `0.0866`.
+- Trotzdem blieb die late raw-delta-ratio fast unveraendert hoch.
+
+Late-Step-Debug:
+
+| Bucket | Ratio vorher | Ratio neuer Run |
+|---|---:|---:|
+| early | ca. `1.12` | ca. `1.06` |
+| mid | ca. `1.37` | ca. `1.30` |
+| late | ca. `1528.91` | ca. `1459.53` |
+| pairs `>10` | `9.6%` | `9.6%` |
+
+Interpretation: Der Shrink-Loss ist jetzt korrekt aktiv, aber mit Gewicht `0.01` zu klein, um die spaete Magnitude-Explosion zu loesen. Er hilft leicht, aber der dominante Fehler bleibt die Richtung bzw. die Train/Eval-Generalisierung.
+
+### Naechster Run: Train-Eval-Diagnose
+
+Vor groesseren Architekturentscheidungen soll der naechste Run klaeren, ob die Luecke durch BatchNorm oder echtes Overfit kommt. Dafuer wurde ein neues periodisches Logging eingebaut:
+
+- `TRAIN_EVAL_PARTS[...]`
+- laeuft auf dem Train-Loader, aber im `eval()` Modus
+- wird bei Epoche `1`, alle `50` Epochen und am Ende geloggt
+
+Interpretation fuer den naechsten Run:
+
+| Beobachtung | Bedeutung |
+|---|---|
+| `TRAIN dir` niedrig, `TRAIN_EVAL dir` hoch | starkes BatchNorm train/eval Problem |
+| `TRAIN_EVAL dir` niedrig, `VAL dir` hoch | echtes Overfit oder Split-/Distribution-Problem |
+| `TRAIN_EVAL dir` und `VAL dir` beide hoch | Training-Log war wegen train-mode/ISW/Prior-Mix zu optimistisch |
+
+Der naechste Run soll deshalb mit demselben Setup erneut gestartet werden, aber mit dem neuen `TRAIN_EVAL_PARTS`-Logging. Wenn der BatchNorm-Verdacht bestaetigt wird, ist die naechste Ablation wahrscheinlich:
+
+- BatchNorm durch GroupNorm/InstanceNorm ersetzen
+- oder Norm in den UNet-Bloecken deaktivieren
+- danach denselben Prior-Target/Raw-Shrink Run wiederholen
+
+Wichtig: Den Prior-Target-Ansatz behalten. Er hat den Rollout verbessert. Der naechste Engpass ist nicht mehr die Frage, ob Prior-Target hilft, sondern warum die Direction im Eval/Rollout nicht so gut wird wie im Train-Mode.
