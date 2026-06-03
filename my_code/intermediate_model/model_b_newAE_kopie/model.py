@@ -3177,6 +3177,51 @@ def select_best_rollout_sampler_metrics(audit: dict, metric_name: str = "xy_rmse
     return label, selected
 
 
+def rollout_config_from_sampler_label(label: str | None) -> dict | None:
+    if not label:
+        return None
+    if label.startswith("ddim_"):
+        parts = label.split("_")
+        if len(parts) >= 2:
+            try:
+                steps = int(parts[1])
+            except ValueError:
+                steps = int(ROLLOUT_DDIM_CANDIDATE_STEPS)
+        else:
+            steps = int(ROLLOUT_DDIM_CANDIDATE_STEPS)
+        return {
+            "geometry_sampling_mode": "ddim_x0",
+            "geometry_delta_gain": 1.0,
+            "ddim_steps": steps,
+            "aoa_sampling_mode": "same",
+        }
+    if label.startswith("terminal_x0"):
+        gain = 1.0
+        marker = "_g"
+        if marker in label:
+            gain_text = label.split(marker, 1)[1].split("_", 1)[0]
+            try:
+                gain = float(gain_text)
+            except ValueError:
+                gain = 1.0
+        return {
+            "geometry_sampling_mode": "terminal_x0",
+            "geometry_delta_gain": gain,
+            "ddim_steps": int(ROLLOUT_DDIM_CANDIDATE_STEPS),
+            "aoa_sampling_mode": "reverse_chain" if label.endswith("_revAoA") else "same",
+        }
+    return None
+
+
+def default_rollout_config() -> dict:
+    return {
+        "geometry_sampling_mode": ROLLOUT_GEOMETRY_SAMPLING_MODE,
+        "geometry_delta_gain": float(ROLLOUT_GEOMETRY_DELTA_GAIN),
+        "ddim_steps": int(ROLLOUT_GEOMETRY_DDIM_STEPS),
+        "aoa_sampling_mode": ROLLOUT_AOA_SAMPLING_MODE,
+    }
+
+
 def evaluate_pair_indices(
     bae_model,
     unet,
@@ -5349,6 +5394,8 @@ def main(prepared):
     print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
 
+    selected_rollout_label = None
+    selected_rollout_config = default_rollout_config()
     if active_conditions_are_deployable():
         print(
             "Generated-trajectory geometry sampler: "
@@ -5365,27 +5412,12 @@ def main(prepared):
             test_traj,
             norm_stats,
             device,
-            plot_dir,
+            plot_dir=None,
             geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
             geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
             ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
             ddim_start_t=BOOTSTRAP_DDIM_START_T,
             aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
-        )
-        # Dropout-Analyse: warum und wann werden Cases invalid?
-        set_seed(SEED)
-        analyze_rollout_drops(
-            bae_model=bae_model,
-            unet=unet,
-            sampler=sampler,
-            trajectory=test_traj,
-            norm_stats=norm_stats,
-            device=device,
-            geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
-            ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
-            plot_dir=plot_dir,
-            output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
-            seed=SEED,
         )
     else:
         test_metrics = {
@@ -5438,10 +5470,53 @@ def main(prepared):
             )
             if selected_metrics is not None:
                 test_metrics = selected_metrics
+                selected_rollout_label = selected_label
+                selected_rollout_config = rollout_config_from_sampler_label(selected_label) or selected_rollout_config
                 print(
                     f"Selected rollout generation_metrics from sweep: {selected_label} "
                     f"({ROLLOUT_SELECTION_METRIC}={selected_metrics[ROLLOUT_SELECTION_METRIC]:.4g})"
                 )
+        if active_conditions_are_deployable():
+            print(
+                "Rendering selected generated-trajectory plots: "
+                f"label={selected_rollout_label or 'configured'}, "
+                f"mode={selected_rollout_config['geometry_sampling_mode']}, "
+                f"ddim_steps={selected_rollout_config['ddim_steps']}"
+            )
+            set_seed(SEED)
+            test_metrics = evaluate_generation(
+                bae_model,
+                unet,
+                sampler,
+                test_traj,
+                norm_stats,
+                device,
+                plot_dir,
+                geometry_sampling_mode=selected_rollout_config["geometry_sampling_mode"],
+                geometry_delta_gain=selected_rollout_config["geometry_delta_gain"],
+                ddim_steps=selected_rollout_config["ddim_steps"],
+                ddim_start_t=BOOTSTRAP_DDIM_START_T,
+                aoa_sampling_mode=selected_rollout_config["aoa_sampling_mode"],
+            )
+            if selected_rollout_label is not None:
+                test_metrics["rollout_selection_label"] = str(selected_rollout_label)
+                test_metrics["rollout_selection_metric"] = str(ROLLOUT_SELECTION_METRIC)
+                test_metrics["rollout_selection_metric_value"] = float(test_metrics[ROLLOUT_SELECTION_METRIC])
+            # Dropout-Analyse: warum und wann werden Cases invalid?
+            set_seed(SEED)
+            analyze_rollout_drops(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=test_traj,
+                norm_stats=norm_stats,
+                device=device,
+                geometry_sampling_mode=selected_rollout_config["geometry_sampling_mode"],
+                ddim_steps=selected_rollout_config["ddim_steps"],
+                plot_dir=plot_dir,
+                output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
+                seed=SEED,
+            )
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
