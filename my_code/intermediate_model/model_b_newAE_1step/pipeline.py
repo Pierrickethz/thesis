@@ -274,7 +274,7 @@ def main(
 ):
 
     #prepared data 
-    prepared_b = prepare_data_b(step=5)
+    prepared_b = prepare_data_b(step=model.STEP_COMPRESSION)  # uses STEP_COMPRESSION from model.py (=1 for 1step variant)
     if train_case_nums is not None:
         prepared_b = dict(prepared_b)
         prepared_b["train_trajectory"] = _subset_trajectory_cases(prepared_b["train_trajectory"], train_case_nums)

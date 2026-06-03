@@ -732,6 +732,75 @@ Der naechste Run soll deshalb mit demselben Setup erneut gestartet werden, aber 
 
 Wichtig: Den Prior-Target-Ansatz behalten. Er hat den Rollout verbessert. Der naechste Engpass ist nicht mehr die Frage, ob Prior-Target hilft, sondern warum die Direction im Eval/Rollout nicht so gut wird wie im Train-Mode.
 
+## model_a_newAE_kopie: Stand und bestes Ergebnis (2026-06-04)
+
+### Bestes Ergebnis
+
+| Metrik | Wert |
+|--------|------|
+| xy_mse (generation) | **3.858e-05** |
+| xy_rmse (generation) | **0.00621** |
+| AE-Floor (140 Cases) | 0.00191 |
+| DDM-Index | **3.25×** |
+| AE xy_recon_mse (global) | 6.26e-06 |
+| n_test | 140 Cases, 0 dropped |
+
+### Konfiguration die zum besten Ergebnis geführt hat
+
+| Parameter | Wert | Notiz |
+|-----------|------|-------|
+| pred_mode | epsilon | x0 kollapierte (t-unabhängig) |
+| T | 1000 | DDPM |
+| end_x | 0.02 | Standard |
+| UNet down | [64, 128, 256] | |
+| UNet middle | 256 | |
+| upsampling_factor | 2 | von Anna's Code übernommen |
+| block_norms | [True, True, True] | BatchNorm1d |
+| c_dim | 4 | Mach, Reynolds, Cl_target, area_min |
+| DDM_LR | 1e-3 | ReduceLROnPlateau, patience=600 |
+| weight_decay | 0.0 | wd=1e-4 kollabierte |
+| DDM_TRAIN_EPOCHS | 4500 | best_epoch=4288 (fast am Ende) |
+| Tip-Loss | 0.5, 2 Nachbarn | decoded-space LE-Loss |
+| noise_std_x | 1.0 | |
+
+**Ablations-Chronologie** (was zu diesem Ergebnis führte):
+1. x0 → epsilon: +7% (x0 ignoriert t, lernt nur Mittelwert)
+2. epsilon + DDIM-5: katastrophal (-458%) — DDPM-Training nicht kompatibel
+3. + Tip-Loss 0.5: +1.4%
+4. + 4500 Epochs + upsampling_factor=2: **+8%** — Haupthebel
+5. best_epoch_smooth=4288/4500 → Modell verbessert sich fast bis zum Ende
+
+### Was gut läuft
+
+- AE-Rekonstruktion: 6.26e-06 MSE — 14× besser als alter AE
+- Generation stabiler als model_b (DDM-Index 3.25 vs 4.45)
+- 0 dropped cases im Rollout
+- Condition-Signal vorhanden
+
+### Was noch nicht gut aussieht
+
+1. **DDM-Index 3.25×** — noch weit vom Floor (0.00191). Theoretisches Optimum
+   waere xy_rmse=0.0019. Aktuell 0.00621 = 3.25× darueber. Der DDM nutzt die
+   bessere AE-Qualitaet noch nicht aus.
+
+2. **Anna's Ziel 2e-05 nicht erreicht** — aktuell 3.858e-05, das ist 1.93×
+   ueber dem Ziel. best_epoch=4288/4500 deutet darauf hin, dass mehr Epochen
+   noch helfen koennten.
+
+3. **Tip-Fehler** — AE tip_error_l2=0.011 ist schlechter als der alte AE
+   (0.007). Der neue AE hat keine explizite Tip/Tail-Struktur. Tip-Loss im DDM
+   hilft etwas, loest das grundlegende AE-Problem aber nicht.
+
+4. **BatchNorm1d** — model_b_newAE_kopie hat gezeigt, dass GroupNorm den
+   Train/Eval-Gap eliminiert. model_a nutzt noch BatchNorm1d. Da model_a nicht
+   mehr geaendert werden soll, bleibt das ein bekannter Unterschied.
+
+5. **best_epoch=4288/4500** — das Modell verbesserte sich fast bis zum Ende.
+   Mit 6000+ Epochen koennte es noch besser werden, aber der Gewinn wird
+   abnehmend.
+
+---
+
 ## Systemvergleich: {model_a, model_b} vs {model_a_newAE_kopie, model_b_newAE_kopie}
 
 ### Das AE-Floor-Konzept
