@@ -219,9 +219,12 @@ RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
 # Late-step shrinkage: L1 pull toward zero when true delta is tiny (near convergence).
-# Prevents magnitude explosion at converged steps where true_delta ≈ 0.
+# Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
+# to normal-sized normalized ones, so shrinkage in normalized space has no effect.
+# Threshold is in raw L2 units: overall mean ≈ 0.22, late-step mean ≈ 0.13.
+# Default 0.05 ≈ steps where true raw L2 < 1/4 of late-step mean → near-converged.
 LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
-LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
+LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.05)
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
@@ -1918,14 +1921,21 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
-                # Late-step L1 shrinkage: shrink_weight → 1 when _true_l2 = 0,
-                # → 0 when _true_l2 ≥ LATE_STEP_L1_SHRINK_THRESHOLD.
+                # Late-step L1 shrinkage in RAW (unnormalized) latent space.
+                # Normalized space doesn't work: normalization inflates tiny raw deltas
+                # to normal-sized normalized ones (delta_norm_l2_ratio ≈ 1 even when
+                # delta_raw_l2_ratio = 16000). We compute the actual raw delta magnitudes
+                # and shrink the prediction toward zero when true raw step is tiny.
                 if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
+                    _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
+                    _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
+                    _pred_l2_raw = _pred_raw.flatten(1).norm(dim=1)
+                    _true_l2_raw = _true_raw.detach().flatten(1).norm(dim=1)
                     shrink_w = torch.clamp(
-                        1.0 - _true_l2.detach() / LATE_STEP_L1_SHRINK_THRESHOLD,
+                        1.0 - _true_l2_raw / LATE_STEP_L1_SHRINK_THRESHOLD,
                         min=0.0,
                     )
-                    loss_late_shrink = (shrink_w * _pred_l2).mean()
+                    loss_late_shrink = (shrink_w * _pred_l2_raw).mean()
                     total = total + LATE_STEP_L1_SHRINK_WEIGHT * loss_late_shrink
                 else:
                     loss_late_shrink = total.new_tensor(float("nan"))
@@ -4766,7 +4776,7 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
     """Print post-run diagnostic to verify late-step L1 shrinkage effect."""
     SEP = "=" * 72
     print(f"\n{SEP}")
-    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.3f})".format(
+    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} RAW-SPACE)".format(
         LATE_STEP_L1_SHRINK_WEIGHT, LATE_STEP_L1_SHRINK_THRESHOLD))
     print(SEP)
 
