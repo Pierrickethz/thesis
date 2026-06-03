@@ -865,7 +865,10 @@ def predicted_alpha_delta_to_next(pred_norm_t, alpha_curr_t, delta_mean_t, delta
 def compute_delta_normalization(z_curr_np, z_next_np):
     delta = np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)
     mean = delta.mean(axis=0).astype(np.float32)
-    scale = np.maximum(np.abs(delta - mean.reshape(1, *mean.shape)).max(axis=0), 1e-6).astype(np.float32)
+    # 4-sigma std: robust against outliers; maps ~99.99% of per-element deltas into [-1,1]
+    # before the 0.5*(centered+1) shift. ~0.27% per-element clamp vs 0% for max-abs,
+    # but max-abs was distorted by single outlier pairs inflating the scale.
+    scale = np.maximum(delta.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
     return mean, scale
 
 def true_delta_from_z(z_curr_t, z_next_t):
