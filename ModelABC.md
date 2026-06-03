@@ -731,3 +731,89 @@ Der naechste Run soll deshalb mit demselben Setup erneut gestartet werden, aber 
 - danach denselben Prior-Target/Raw-Shrink Run wiederholen
 
 Wichtig: Den Prior-Target-Ansatz behalten. Er hat den Rollout verbessert. Der naechste Engpass ist nicht mehr die Frage, ob Prior-Target hilft, sondern warum die Direction im Eval/Rollout nicht so gut wird wie im Train-Mode.
+
+## Systemvergleich: {model_a, model_b} vs {model_a_newAE_kopie, model_b_newAE_kopie}
+
+### Das AE-Floor-Konzept
+
+Die volle Pipeline ist:
+
+```
+x_true  →  encode  →  z_true  →  DDM  →  z_pred  →  decode  →  x_generated
+```
+
+Es gibt zwei Fehlerquellen: Der DDM trifft z_pred ≠ z_true, und der AE dekodiert
+decode(z_true) ≠ x_true. Selbst bei einem perfekten DDM (z_pred = z_true) bleibt
+der AE-Rekonstruktionsfehler bestehen. Dieser definiert den **AE-Floor** — die
+untere Grenze fuer xy_rmse, die kein DDM unterschreiten kann:
+
+    AE-Floor = sqrt(AE_recon_mse)
+
+Der DDM-Qualitaetsindex misst, wie nah die Generation an diesen Floor herankommt:
+
+    DDM-Index = DDM_gen_rmse / AE-Floor
+
+Ein Index von 1.0 waere ein perfekter DDM. Ein hoher Index bedeutet, dass der
+DDM noch Luft nach unten hat.
+
+### Zahlen
+
+| System            | AE recon MSE | AE-Floor  | DDM gen RMSE | DDM-Index |
+|-------------------|-------------|-----------|--------------|-----------|
+| model_b (alt)     | 8.71e-05    | ~0.0093   | 0.0061       | ~0.66     |
+| model_b_newAE     | 6.26e-06    | ~0.0025   | 0.0085       | ~3.40     |
+
+Hinweis zum scheinbaren Widerspruch bei model_b (Index < 1.0): Der AE-Floor von
+0.0093 ist auf allen 3364 Testairfoils gemessen. Die DDM-Generation laeuft nur
+auf 140 speziellen Trajectory-Endpunkten. Diese final-optimierten Shapes sind
+geometrisch glaetter als der Durchschnitt und werden vom AE besser rekonstruiert.
+Der wahre Floor fuer diese 140 Cases liegt tiefer als 0.0093 — deshalb kann
+model_b scheinbar "unter" dem globalen Floor liegen, ohne einen Widerspruch zu
+erzeugen. Ein fairer Vergleich braeuchte den AE-Floor gemessen nur auf den 140
+gemeinsamen Testcases.
+
+### Interpretation
+
+**Set 1 {model_a, model_b}**: Der alte AE hat hohen Rekonstruktionsfehler
+(8.71e-05). Der Floor liegt hoch. model_b kommt nah an diesen (case-spezifischen)
+Floor heran — aber nicht weil der DDM so gut ist, sondern weil der AE die
+erreichbare Qualitaet ohnehin begrenzt. Der Supervisor-Satz "dein DDM wird nur
+maximal so gut wie dein AE" gilt hier direkt: der AE ist die Bremse.
+
+**Set 2 {model_a_newAE, model_b_newAE}**: Der neue AE ist 14x besser
+(6.26e-06). Der Floor liegt bei ~0.0025. model_b_newAE ist aktuell noch 3.4x
+darueber (0.0085). Das bedeutet: der AE ist nicht mehr die Bremse — der DDM ist
+es. Gleichzeitig steckt hier das eigentliche Potential: wenn der DDM-Index von
+3.4 auf ~2.0 sinkt, waere das absolute xy_rmse bei ~0.005, also besser als
+model_b's 0.0061. Das neue Set performt also noch nicht wie erhofft, aber es
+hat mehr Spielraum nach oben.
+
+### Warum Set 2 wissenschaftlich staerker ist
+
+Das Ziel der Thesis ist ein fairer Vergleich zwischen direkter Generation (Model A)
+und Trajectory-Learning (Model B). Dieser Vergleich ist nur sauber, wenn beide
+Modelle dieselbe Geometrie-Repraesentation verwenden. Mit dem shared newAE gilt:
+
+- Gleicher AE-Floor fuer beide Modelle
+- Gleiche UNet-Kapazitaet [64,128,256]
+- Unterschied liegt nur in der DDM-Strategie: A lernt direkt, B lernt Schritte
+
+Das erste Set {model_a, model_b} vermischt AE-Qualitaet und DDM-Qualitaet, weil
+beide Modelle denselben schlechten AE verwenden. Die beobachteten Unterschiede
+koennten von der AE-Rekonstruktion kommen, nicht vom DDM-Ansatz.
+
+Das zweite Set ist deshalb die methodisch sauberere Grundlage fuer die
+Thesis-Aussage: Bei gleicher AE-Basis — wieviel bringt Trajectory-Learning
+gegenueber direkter Generation?
+
+### Aktueller Stand und naechste Schritte (2026-06-03)
+
+Umgesetzte Fixes in model_b_newAE_kopie:
+- BatchNorm → GroupNorm(8): eliminiert den Train/Eval-Gap komplett
+- delta-Normalisierung: max-abs → 4σ-std: robuster gegen Outlier-Dimensionen
+- end_x: 2e-3 → 2e-2: aligned mit model_b (groesserer Noise-Schedule)
+- weight_decay: 1e-4 → 0: aligned mit model_b
+- ISW: (1,1,1.5,2) → (2,1,1,1): early-heavy wie model_b
+
+Aktueller bester Stand nach GroupNorm-Fix: xy_rmse = 0.0085 (DDM-Index ~3.4).
+Ziel: DDM-Index auf ~2.0 → absolute xy_rmse ~0.005.

@@ -1377,6 +1377,15 @@ def main(prepared):
 
         #test the AE reconstructions and save metrics and plots
         ae_test_metrics = evaluate_bezier_autoencoder(bae_model, all_airfoils_test_np, device=device)
+
+        # AE-Floor auf den gemeinsamen Testcases (target + init) — fairer DDM-Index
+        print(f"[metrics] evaluating AE floor on {len(target_airfoils_test_np)} target (final) test airfoils …")
+        ae_floor_target_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
+        print(f"[metrics] evaluating AE floor on {len(init_airfoils_test_np)} init test airfoils …")
+        ae_floor_init_metrics   = evaluate_bezier_autoencoder(bae_model, init_airfoils_test_np,   device=device)
+        _a_floor_mse  = ae_floor_target_metrics.get("xy_recon_mse", float("nan"))
+        _a_floor_rmse = float(_a_floor_mse ** 0.5) if _a_floor_mse == _a_floor_mse else float("nan")
+        print(f"[AE-Floor model_a] target recon rmse={_a_floor_rmse:.5f}")
         ae_train_loss = as_list(ae_stats.get("train_loss", []))
         ae_test_loss = as_list(ae_stats.get("test_loss", []))
         ae_test_epochs = list(range(len(ae_test_loss)))
@@ -1555,6 +1564,24 @@ def main(prepared):
                 "test_metrics": ae_test_metrics,
                 "plateau": ae_plateau,
                 "history": ae_history_meta,
+            },
+            "AE_floor": {
+                "description": (
+                    "AE reconstruction on target/init test-split airfoils only "
+                    f"(n_target={len(target_airfoils_test_np)}, n_init={len(init_airfoils_test_np)}). "
+                    "Use ae_floor_target_xy_recon_rmse as the fair lower bound for DDM generation."
+                ),
+                "ae_floor_target_n":            len(target_airfoils_test_np),
+                "ae_floor_target_xy_recon_mse":  ae_floor_target_metrics.get("xy_recon_mse"),
+                "ae_floor_target_xy_recon_rmse": _a_floor_rmse,
+                "ae_floor_target_xy_recon_mae":  ae_floor_target_metrics.get("xy_recon_mae"),
+                "ae_floor_init_n":               len(init_airfoils_test_np),
+                "ae_floor_init_xy_recon_mse":    ae_floor_init_metrics.get("xy_recon_mse"),
+                "ae_floor_init_xy_recon_rmse":   float(ae_floor_init_metrics.get("xy_recon_mse", float("nan")) ** 0.5),
+                "note": (
+                    "Global AE test uses all_airfoils_test_np (includes intermediate shapes); "
+                    "this floor uses only the direct input/output pairs of model_a's task."
+                ),
             },
             "DDM": {
                 "test_noise_metrics": test_metrics,

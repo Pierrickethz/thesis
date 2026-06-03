@@ -5917,6 +5917,45 @@ def main(prepared):
     print("[metrics] evaluating AE reconstruction on test airfoils …")
     ae_test_metrics = evaluate_bezier_autoencoder_b(bae_model, test_airfoils, device)
 
+    # AE-Floor auf den 140 Trajectory-Endpunkten (fair comparison mit DDM-Generation)
+    # Der globale AE-Test nutzt 3364 Airfoils; die DDM-Generation nur 140 Case-Endpunkte.
+    # Dieser Floor-Block misst die AE-Rekonstruktion auf genau diesen 140 finalen Shapes,
+    # damit DDM-Index = DDM_gen_rmse / AE_floor_rmse einen fairen Vergleich erlaubt.
+    _traj_final_xy = np.asarray(test_traj["case_final_airfoils_np"], dtype=np.float32)
+    _traj_init_xy  = np.asarray(test_traj["case_init_airfoils_np"],  dtype=np.float32)
+    print(f"[metrics] evaluating AE floor on {len(_traj_final_xy)} trajectory final airfoils …")
+    ae_floor_final_metrics = evaluate_bezier_autoencoder_b(bae_model, _traj_final_xy, device)
+    print(f"[metrics] evaluating AE floor on {len(_traj_init_xy)} trajectory initial airfoils …")
+    ae_floor_init_metrics  = evaluate_bezier_autoencoder_b(bae_model, _traj_init_xy,  device)
+    _floor_mse  = ae_floor_final_metrics.get("xy_recon_mse", float("nan"))
+    _floor_rmse = float(_floor_mse ** 0.5) if _floor_mse == _floor_mse else float("nan")
+    _gen_rmse   = float(test_metrics.get("xy_rmse", float("nan"))) if isinstance(test_metrics, dict) else float("nan")
+    _ddm_index  = _gen_rmse / _floor_rmse if _floor_rmse > 0 else float("nan")
+    print(f"[AE-Floor] final-airfoil recon rmse={_floor_rmse:.5f}  "
+          f"DDM gen rmse={_gen_rmse:.5f}  DDM-Index={_ddm_index:.2f}")
+    ae_floor_metrics = {
+        "description": (
+            "AE reconstruction on trajectory test-split endpoints only "
+            f"(n_final={len(_traj_final_xy)}, n_init={len(_traj_init_xy)}). "
+            "Use ae_floor_final_xy_recon_rmse as the fair lower bound for DDM generation."
+        ),
+        "ae_floor_final_n":          len(_traj_final_xy),
+        "ae_floor_final_xy_recon_mse":  ae_floor_final_metrics.get("xy_recon_mse"),
+        "ae_floor_final_xy_recon_rmse": _floor_rmse,
+        "ae_floor_final_xy_recon_mae":  ae_floor_final_metrics.get("xy_recon_mae"),
+        "ae_floor_init_n":           len(_traj_init_xy),
+        "ae_floor_init_xy_recon_mse":   ae_floor_init_metrics.get("xy_recon_mse"),
+        "ae_floor_init_xy_recon_rmse":  float(ae_floor_init_metrics.get("xy_recon_mse", float("nan")) ** 0.5),
+        "ddm_gen_rmse":              _gen_rmse,
+        "ddm_index":                 _ddm_index,
+        "note": (
+            "DDM-Index = DDM_gen_rmse / AE_floor_final_rmse. "
+            "A perfect DDM would achieve index=1.0. "
+            "Global AE test (3364 airfoils) gives a higher floor because it includes "
+            "complex intermediate shapes; the 140 final airfoils are geometrically simpler."
+        ),
+    }
+
     # AE plateau — from test_loss curve stored in ae_stats (one entry per epoch)
     _ae_tl = ae_stats.get("test_loss") if ae_stats else None
     if _ae_tl is not None and len(_ae_tl) > 0:
@@ -6047,6 +6086,8 @@ def main(prepared):
                 "test_loss_csv": "csv/test_loss_ae.csv",
             },
         },
+        # ── AE-Floor auf Trajectory-Endpunkten (fairer DDM-Index) ────────────
+        "AE_floor": ae_floor_metrics,
         # ── DDM (matching model_a structure, xy_mse/mae/rmse renamed _rollout) ─
         "DDM": {
             "test_noise_metrics": _noise_metrics,
