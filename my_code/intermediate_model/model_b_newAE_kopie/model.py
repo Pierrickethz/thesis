@@ -257,6 +257,14 @@ DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
 DDM_RLROP_PATIENCE = 600  # > N_EPOCHS → never triggers; matches ISW baseline
+DDM_EARLY_STOP_ENABLED = _env_bool("MODEL_B_EARLY_STOP_ENABLED", True)
+DDM_EARLY_STOP_MONITOR = os.environ.get("MODEL_B_EARLY_STOP_MONITOR", "val_total").strip()
+DDM_EARLY_STOP_PATIENCE = int(os.environ.get("MODEL_B_EARLY_STOP_PATIENCE", "75"))
+DDM_EARLY_STOP_MIN_EPOCHS = int(os.environ.get("MODEL_B_EARLY_STOP_MIN_EPOCHS", "50"))
+DDM_EARLY_STOP_MIN_DELTA = _env_float("MODEL_B_EARLY_STOP_MIN_DELTA", 0.0)
+if DDM_EARLY_STOP_PATIENCE < 1:raise ValueError(f"MODEL_B_EARLY_STOP_PATIENCE must be positive, got {DDM_EARLY_STOP_PATIENCE}.")
+if DDM_EARLY_STOP_MIN_EPOCHS < 1:raise ValueError(f"MODEL_B_EARLY_STOP_MIN_EPOCHS must be positive, got {DDM_EARLY_STOP_MIN_EPOCHS}.")
+if DDM_EARLY_STOP_MIN_DELTA < 0.0:raise ValueError(f"MODEL_B_EARLY_STOP_MIN_DELTA must be non-negative, got {DDM_EARLY_STOP_MIN_DELTA}.")
 DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", "50"))
 if DDM_CHECKPOINT_INTERVAL < 1:raise ValueError(f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}.")
 DDM_DIAG_SAMPLE_EVERY = 50
@@ -1648,7 +1656,7 @@ def print_fixed_t_denoising_audit(audit):
     print("=== end fixed-t audit ===\n")
 
 
-def _save_ddm_checkpoint(unet, history, completed_epochs: int) -> None:
+def _save_ddm_checkpoint(unet, history, completed_epochs: int, selected_info: dict | None = None) -> None:
     ensure_dir(DDM_CHECKPOINT_DIR)
     state_tmp = DDM_STATE_PATH.with_name(f"{DDM_STATE_PATH.name}.tmp")
     stats_tmp = DDM_STATS_PATH.with_name(f"{DDM_STATS_PATH.name}.tmp")
@@ -1659,6 +1667,7 @@ def _save_ddm_checkpoint(unet, history, completed_epochs: int) -> None:
             "completed_epochs": int(completed_epochs),
             "variant_tag_full": build_variant_tag(),
             "state_checkpoint": str(DDM_STATE_PATH),
+            "selected_info": selected_info or {},
         },
         stats_tmp,
     )
@@ -1700,6 +1709,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"ROLLOUT_CONSISTENCY_WARMUP_EPOCHS={ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}, "
         f"ROLLOUT_CONDITION_PRESERVE_WEIGHT={ROLLOUT_CONDITION_PRESERVE_WEIGHT}, "
         f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
+        f"EARLY_STOP={DDM_EARLY_STOP_ENABLED}"
+        f"(monitor={DDM_EARLY_STOP_MONITOR}, patience={DDM_EARLY_STOP_PATIENCE}, "
+        f"min_epochs={DDM_EARLY_STOP_MIN_EPOCHS}, min_delta={DDM_EARLY_STOP_MIN_DELTA}), "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
@@ -1794,7 +1806,24 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "smpl_xy_rmse": [],
         "smpl_decoded_thick": [],
         "smpl_decoded_camber": [],
+        "best_epoch_so_far": [],
+        "best_monitor_so_far": [],
+        "epochs_since_best": [],
     }
+
+    if DDM_EARLY_STOP_MONITOR not in history:
+        raise ValueError(
+            f"MODEL_B_EARLY_STOP_MONITOR='{DDM_EARLY_STOP_MONITOR}' is not a known history key. "
+            f"Known keys: {sorted(history.keys())}"
+        )
+
+    best_monitor_value = float("inf")
+    best_epoch = 0
+    epochs_since_best = 0
+    best_state_dict = None
+    stopped_early = False
+    stop_epoch = None
+    stop_reason = ""
 
 
     def run_epoch(
@@ -2209,12 +2238,27 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         )
         for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
             history[key].append(float(smpl.get(key, float("nan"))))
+        monitor_value = float(history[DDM_EARLY_STOP_MONITOR][-1])
+        if np.isfinite(monitor_value) and monitor_value < (best_monitor_value - DDM_EARLY_STOP_MIN_DELTA):
+            best_monitor_value = monitor_value
+            best_epoch = int(epoch)
+            epochs_since_best = 0
+            best_state_dict = {
+                key: value.detach().cpu().clone()
+                for key, value in unet.state_dict().items()
+            }
+        else:
+            epochs_since_best += 1
+        history["best_epoch_so_far"].append(int(best_epoch))
+        history["best_monitor_so_far"].append(float(best_monitor_value))
+        history["epochs_since_best"].append(int(epochs_since_best))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
-            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}"
+            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}, "
+            f"best_{DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e}@{best_epoch}"
         )
         print(
             f"  TRAIN_PARTS[{epoch}] "
@@ -2278,7 +2322,42 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
             _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
             print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")
+        if (
+            DDM_EARLY_STOP_ENABLED
+            and epoch >= DDM_EARLY_STOP_MIN_EPOCHS
+            and epochs_since_best >= DDM_EARLY_STOP_PATIENCE
+        ):
+            stopped_early = True
+            stop_epoch = int(epoch)
+            stop_reason = (
+                f"{DDM_EARLY_STOP_MONITOR} did not improve by at least "
+                f"{DDM_EARLY_STOP_MIN_DELTA:.3e} for {DDM_EARLY_STOP_PATIENCE} epochs"
+            )
+            print(
+                f"  EARLY_STOP[{epoch}] {stop_reason}; "
+                f"restoring best epoch {best_epoch} ({DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e})."
+            )
+            break
 
+    selected_info = {
+        "early_stop_enabled": bool(DDM_EARLY_STOP_ENABLED),
+        "stopped_early": bool(stopped_early),
+        "stop_epoch": None if stop_epoch is None else int(stop_epoch),
+        "stop_reason": stop_reason,
+        "selected_epoch": int(best_epoch) if best_epoch else int(history["epoch"][-1]),
+        "monitor": DDM_EARLY_STOP_MONITOR,
+        "best_monitor_value": float(best_monitor_value),
+        "patience": int(DDM_EARLY_STOP_PATIENCE),
+        "min_epochs": int(DDM_EARLY_STOP_MIN_EPOCHS),
+        "min_delta": float(DDM_EARLY_STOP_MIN_DELTA),
+    }
+    if best_state_dict is not None:
+        unet.load_state_dict({key: value.to(device) for key, value in best_state_dict.items()})
+        _save_ddm_checkpoint(unet, history, completed_epochs=int(history["epoch"][-1]), selected_info=selected_info)
+        print(
+            f"  BEST_CHECKPOINT saved: epoch {selected_info['selected_epoch']} "
+            f"({DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e}) -> {DDM_STATE_PATH.name}"
+        )
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
     return unet, history, False
 
@@ -5819,6 +5898,16 @@ def main(prepared):
     }
 
     _noise_metrics = {k: v for k, v in ddm_test_noise_metrics.items() if k != "note"}
+    _selected_epoch = (
+        int(history["best_epoch_so_far"][-1])
+        if history.get("best_epoch_so_far")
+        else (int(history["epoch"][-1]) if history.get("epoch") else None)
+    )
+    _selected_monitor = (
+        float(history["best_monitor_so_far"][-1])
+        if history.get("best_monitor_so_far")
+        else None
+    )
 
     #summary for metrics summary readable
     summary = {
@@ -5846,6 +5935,9 @@ def main(prepared):
                 "training_history_csv": "csv/training_history_bezier_model_b.csv",
                 "train_loss_csv": "csv/training_history_bezier_model_b.csv",
                 "test_loss_csv":  "csv/training_history_bezier_model_b.csv",
+                "selected_epoch": _selected_epoch,
+                "selection_monitor": DDM_EARLY_STOP_MONITOR,
+                "selection_monitor_value": _selected_monitor,
             },
         },
         # ── one_step: local per-index performance ─────────────────────────────
@@ -5891,6 +5983,16 @@ def main(prepared):
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "loaded_from_checkpoint": bool(loaded_ddm),
+            "early_stopping": {
+                "enabled": bool(DDM_EARLY_STOP_ENABLED),
+                "monitor": DDM_EARLY_STOP_MONITOR,
+                "patience": int(DDM_EARLY_STOP_PATIENCE),
+                "min_epochs": int(DDM_EARLY_STOP_MIN_EPOCHS),
+                "min_delta": float(DDM_EARLY_STOP_MIN_DELTA),
+                "selected_epoch": _selected_epoch,
+                "selected_monitor_value": _selected_monitor,
+                "last_epoch_ran": int(history["epoch"][-1]) if history.get("epoch") else None,
+            },
             "history_csv": "csv/training_history_bezier_model_b.csv",
             "rollout_sampler_sweep": rollout_sampler_sweep,
             "terminal_x0_metrics_summary": terminal_x0_summary,
