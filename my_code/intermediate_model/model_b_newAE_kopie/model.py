@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_j018_ex0p002_d1_zdel_base_s42_newAE_gn8")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p02_d1_zdel_s42_newAE_gn8")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -252,7 +252,7 @@ DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
-DDM_OPT_WEIGHT_DECAY = _env_float("MODEL_B_DDM_WEIGHT_DECAY", 1e-4)
+DDM_OPT_WEIGHT_DECAY = _env_float("MODEL_B_DDM_WEIGHT_DECAY", 0.0)    # model_b uses 0; wd=1e-4 caused collapse in model_a
 if DDM_OPT_WEIGHT_DECAY < 0.0:raise ValueError(f"MODEL_B_DDM_WEIGHT_DECAY must be non-negative, got {DDM_OPT_WEIGHT_DECAY}.")
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
@@ -308,7 +308,7 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-3,
+    "end_x": 2.0e-2,          # aligned with model_b (was 2e-3 / j018 tuning for old AE)
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
     "noise_std_x": 1.0,       
@@ -328,7 +328,7 @@ if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERM
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
 ISW_ENABLED = _env_bool("MODEL_B_ISW_ENABLED", True)  # Exp.4: ISW aktiv
-ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (1.0, 1.0, 1.5, 2.0))  # late-aware: stärkeres Gewicht für kleine/späte Delta-Schritte
+ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0, 1.0))  # aligned with model_b: early-heavy (most pairs are early phase)
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
