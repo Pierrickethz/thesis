@@ -205,6 +205,14 @@ USE_PROGRESS_CONDITION = False  # progress is selected through the preset, not a
 CONDITION_NORM_MEAN = None
 CONDITION_NORM_STD = None
 MAX_INFERENCE_STEPS = 80
+# Rollout convergence controls (deployment-side, no retraining needed).
+# Early stop: halt a case when predicted raw-latent step L2 drops below this.
+# Set to 0.0 to disable.  Typical step L2 ~ 0.22; near-converged < 0.05.
+ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD", 0.0)
+# Delta clip: cap per-step raw-latent delta L2 at this value to prevent
+# magnitude explosions at late steps.  Set to 0.0 to disable.
+# Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.0)
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
@@ -2342,7 +2350,33 @@ def rollout_cases(
             else:
                 alpha_pred = geometry_alpha_pred
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            raw_delta = z_next_base - z_active  # (batch, latent_channels, N_dim)
+            # Per-sample L2 of the predicted raw latent step.
+            step_l2 = raw_delta.flatten(1).norm(dim=1)  # (batch,)
+
+            # ── Delta clipping ─────────────────────────────────────────────
+            # Cap step magnitude to prevent late-step magnitude explosions.
+            if ROLLOUT_DELTA_CLIP > 0.0:
+                clip_scale = torch.clamp(
+                    ROLLOUT_DELTA_CLIP / (step_l2 + 1e-9), max=1.0
+                ).view(-1, *([1] * (raw_delta.ndim - 1)))
+                raw_delta = raw_delta * clip_scale
+                z_next_base = z_active + raw_delta
+                step_l2 = raw_delta.flatten(1).norm(dim=1)  # recompute after clip
+
             z_next_active = z_active + float(geometry_delta_gain) * (z_next_base - z_active)
+
+            # ── Early stopping ─────────────────────────────────────────────
+            # If the predicted step is already tiny the airfoil has converged;
+            # mark those cases as done so the rollout doesn't keep running.
+            if ROLLOUT_EARLY_STOP_THRESHOLD > 0.0:
+                converged_local = (step_l2 < ROLLOUT_EARLY_STOP_THRESHOLD).cpu().numpy()
+                for loc_i, conv in enumerate(converged_local):
+                    if conv:
+                        case_i = int(active_idx[loc_i])
+                        # Truncate: this step will be the last for this case.
+                        n_steps_per_case[case_i] = step_idx + 1
+
             # Update z_prev_state to current z_active *before* the move (trajectory momentum)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_active
@@ -4778,6 +4812,8 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
     print(f"\n{SEP}")
     print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} RAW-SPACE)".format(
         LATE_STEP_L1_SHRINK_WEIGHT, LATE_STEP_L1_SHRINK_THRESHOLD))
+    print("ROLLOUT CONTROLS: early_stop={:.4f}, delta_clip={:.4f}".format(
+        ROLLOUT_EARLY_STOP_THRESHOLD, ROLLOUT_DELTA_CLIP))
     print(SEP)
 
     # 1. Shrink loss during training
