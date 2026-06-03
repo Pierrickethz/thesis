@@ -604,3 +604,45 @@ Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` si
 Der raw-Delta-Direction-Fix macht die Direction-Metrik jetzt realistisch: `dir` liegt im Debuglauf bei etwa `0.52`, passend zu einem mittleren Delta-Cosine um `0.50`. Der Lauf bleibt stabil und beide deploybaren Sampler werden weiter im Sweep ausgewertet (`terminal_x0_deltaAoA` und `ddim_5_deltaAoA`), weil DDIM-5 beim alten Model B teilweise besser war.
 
 Der Hauptfehler liegt weiterhin bei den einzelnen lokalen Delta-Schritten, besonders spät in der Trajektorie. Die Phase-Diagnostik fällt von `closer_raw=0.52` in `0-25%` auf `closer_raw=0.18` in `75-100%`; `closer_z` fällt parallel von `0.66` auf `0.49`. Deshalb wurde in `model_b_newAE_kopie` das Default-ISW von early-heavy `(2.0, 1.0, 1.0, 1.0)` auf late-aware `(1.0, 1.0, 1.5, 2.0)` geändert. Ziel ist, kleine/späte Delta-zi-Schritte stärker zu lernen, ohne den Sampler oder die globale Magnitude per Gain zu verändern.
+
+### Neuer Ansatz: Prior-Target-Training gegen den Deployable Gap
+
+Der letzte 500-Epochen-Run zeigt, dass der AE nicht mehr der Hauptfehler ist. Die AE-Rekonstruktion ist stark (`xy_recon_mse=6.26e-06`), waehrend die DDM-One-Step- und Rollout-Fehler deutlich hoeher bleiben. Besonders wichtig ist die Diskrepanz zwischen teacher-forced Denoising und deploybarer Inferenz:
+
+- Fixed-t Denoising nutzt `q(true_delta, t)`, also eine verrauschte Version des echten Ziel-Deltas.
+- Deploybare Inferenz startet dagegen aus dem freien Prior, also aus zufaelligem Gaussian Noise.
+- Bei `t=999` ist im aktuellen Schedule noch echtes Signal im teacher-forced Input enthalten (`alpha_bar` ca. `0.35`), deshalb ist der Fixed-t-Audit optimistischer als der echte Sampler.
+- Pure DDIM mit mehr Schritten verbessert kaum: 1, 5, 10, 25 und 50 Schritte liegen alle um `xy_rmse ~= 0.0082`.
+
+Die neue Hypothese ist deshalb: Model B muss nicht nur `q(true_delta,t) -> true_delta` lernen, sondern explizit auch `prior noise -> true_delta`. Das ist der Vorschlag vom Supervisor und adressiert direkt den Deployable-Prior-Gap.
+
+Umgesetzt in `model_b_newAE_kopie`:
+
+- `MODEL_B_PURE_TERMINAL_FRACTION` Default wurde von `0.0` auf `0.05` gesetzt.
+- Damit werden ca. 5% der Trainingssamples als pure terminal-prior Samples trainiert.
+- Diese Samples starten bei `t = T-1` aus freiem Gaussian Noise und behalten trotzdem das echte normalisierte Delta als Target.
+- Ziel ist, dass der terminal-x0 Sampler und DDIM-5 nicht nur teacher-forced Denoising koennen, sondern den echten Deployable-Fall im Training sehen.
+
+Parallel wurde der Late-Step-Shrink-Loss korrigiert. Die Debug-Ausgabe zeigte zwar `LATE_STEP_L1_SHRINK_WEIGHT=0.0100`, aber `shrink=0.000` ueber alle Epochen. Ursache: Der Shrink-Loss wurde versehentlich im normalisierten Delta-Raum berechnet, obwohl Kommentar und Debug-Interpretation raw latent delta space meinten. Der Threshold `0.5` war dadurch praktisch immer zu gross, weshalb der Loss nie aktiv wurde.
+
+Korrigierter Ansatz:
+
+- predicted und true Delta werden zuerst mit `denormalize_delta(...)` in raw latent space gebracht.
+- `pred_l2_raw` und `true_l2_raw` werden dort gemessen.
+- der Shrink-Gate bleibt `1 - true_l2_raw / threshold`.
+- kleine echte Late-Step-Deltas sollen dadurch grosse vorhergesagte Roh-Deltas bestrafen.
+
+Warum das wichtig ist: Im letzten Run explodierten spaete raw Delta Ratios massiv. Early lag der gewichtete Ratio-Mittelwert bei ca. `1.12`, Mid bei `1.37`, Late aber bei ca. `1528.91`, mit Top-Ratios bis ueber `20000`. Das erklaert, warum spaete Schritte trotz kleiner XY-MSE instabil und fuer Rollout gefaehrlich sind.
+
+Der naechste Trainingslauf sollte deshalb diese zwei Aenderungen gemeinsam testen:
+
+1. `PURE_TERMINAL_FRACTION=0.05` gegen den Prior-Distribution-Gap.
+2. raw-space Late-Step-Shrink gegen spaete Delta-Magnitude-Explosion.
+
+Erfolgskriterien fuer den naechsten Run:
+
+- `shrink` darf nicht mehr dauerhaft `0.000` bleiben.
+- Late weighted raw-delta-ratio soll deutlich unter dem bisherigen Wert liegen, Ziel zuerst `< 5`.
+- Anteil der Paare mit raw ratio `> 10` soll von `9.6%` auf unter `5%` fallen.
+- terminal-x0 und DDIM-5 sollten im deploybaren Rollout beide besser werden.
+- Besonders wichtig sind `xy_mse_rollout`, `xy_rmse_rollout`, `close_z`, late-phase `closer_z` und AoA-MAE.

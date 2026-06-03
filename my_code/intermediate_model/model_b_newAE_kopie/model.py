@@ -1762,6 +1762,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_pure_terminal_mag_ratio": [],
         "val_pure_terminal_closer_frac": [],
         "val_pure_terminal_clamp_frac": [],
+        "val_pure_terminal_direction_loss": [],
+        "val_pure_terminal_log_mag_loss": [],
+        "val_pure_terminal_late_shrink_loss": [],
         "smpl_cos": [],
         "smpl_mag": [],
         "smpl_closer": [],
@@ -2153,6 +2156,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             pure_terminal_val_vals,
         ):
             history[key].append(float(value))
+        history["val_pure_terminal_direction_loss"].append(float(pure_terminal_val_vals[10]))
+        history["val_pure_terminal_log_mag_loss"].append(float(pure_terminal_val_vals[11]))
+        history["val_pure_terminal_late_shrink_loss"].append(float(pure_terminal_val_vals[12]))
 
         smpl = _val_sampling_diagnostic(
             bae_model, unet, sampler, val_loader, delta_mean, delta_scale, alpha_mean, alpha_scale, device,
@@ -2168,11 +2174,34 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
             f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}"
         )
+        print(
+            f"  TRAIN_PARTS[{epoch}] "
+            f"noise={train_vals[1]:.3e}, alpha={train_vals[2]:.3e}, delta={train_vals[3]:.3e}, "
+            f"dir={train_vals[10]:.3e}, logmag={train_vals[11]:.3e}, shrink={train_vals[12]:.3e}, "
+            f"mag={train_vals[5]:.2f}, closer={train_vals[6]:.3f}, clamp={train_vals[7]:.3f}, "
+            f"weighted=noise {train_vals[1]:.3e} + alpha {ALPHA_NEXT_LOSS_WEIGHT * train_vals[2]:.3e} "
+            f"+ dir {DIRECTION_LOSS_WEIGHT * train_vals[10]:.3e} "
+            f"+ logmag {LOG_MAG_LOSS_WEIGHT * train_vals[11]:.3e} "
+            f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * train_vals[12]:.3e}"
+        )
+        print(
+            f"  VAL_PARTS[{epoch}] "
+            f"noise={val_vals[1]:.3e}, alpha={val_vals[2]:.3e}, delta={val_vals[3]:.3e}, "
+            f"dir={val_vals[10]:.3e}, logmag={val_vals[11]:.3e}, shrink={val_vals[12]:.3e}, "
+            f"mag={val_vals[5]:.2f}, closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, "
+            f"weighted=noise {val_vals[1]:.3e} + alpha {ALPHA_NEXT_LOSS_WEIGHT * val_vals[2]:.3e} "
+            f"+ dir {DIRECTION_LOSS_WEIGHT * val_vals[10]:.3e} "
+            f"+ logmag {LOG_MAG_LOSS_WEIGHT * val_vals[11]:.3e} "
+            f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * val_vals[12]:.3e}"
+        )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
                 f"  PURE_TERMINAL[{epoch}] loss={pure_terminal_val_vals[0]:.2e}, "
-                f"delta={pure_terminal_val_vals[3]:.2e}, mag={pure_terminal_val_vals[5]:.2f}, "
-                f"closer={pure_terminal_val_vals[6]:.3f}, clamp={pure_terminal_val_vals[7]:.3f}"
+                f"noise={pure_terminal_val_vals[1]:.2e}, alpha={pure_terminal_val_vals[2]:.2e}, "
+                f"delta={pure_terminal_val_vals[3]:.2e}, dir={pure_terminal_val_vals[10]:.3f}, "
+                f"logmag={pure_terminal_val_vals[11]:.3f}, shrink={pure_terminal_val_vals[12]:.3f}, "
+                f"mag={pure_terminal_val_vals[5]:.2f}, closer={pure_terminal_val_vals[6]:.3f}, "
+                f"clamp={pure_terminal_val_vals[7]:.3f}"
             )
         if rollout_consistency_active:
             print(
