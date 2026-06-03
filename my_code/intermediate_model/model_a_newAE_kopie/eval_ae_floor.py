@@ -28,7 +28,16 @@ all_xy    = np.asarray(prepared["all_airfoils_test_np"],     dtype=np.float32)
 device = "cpu"
 print(f"Test shapes: all={len(all_xy)}, target={len(target_xy)}, init={len(init_xy)}")
 
-new_bae = model_a.build_ae(device)
+# model_a: build_ae() hat kein device-Argument; Checkpoint wird separat geladen
+import torch
+new_bae = model_a.build_ae().to(device)
+_ckpt_path = LOCAL / "checkpoint_ae" / "ae_state_dict.pt"
+_ckpt = torch.load(_ckpt_path, map_location=device)
+_state = _ckpt.get("model_state_dict", _ckpt) if isinstance(_ckpt, dict) else _ckpt
+new_bae.load_state_dict(_state)
+new_bae.eval()
+print(f"  Checkpoint geladen: {_ckpt_path}")
+
 print("\n[neuer AE] evaluiere ...")
 m_new_all    = model_a.evaluate_bezier_autoencoder(new_bae, all_xy,    device)
 m_new_target = model_a.evaluate_bezier_autoencoder(new_bae, target_xy, device)
