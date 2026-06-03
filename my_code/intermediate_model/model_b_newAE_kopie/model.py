@@ -252,7 +252,8 @@ DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
-DDM_OPT_WEIGHT_DECAY = 0.0
+DDM_OPT_WEIGHT_DECAY = _env_float("MODEL_B_DDM_WEIGHT_DECAY", 1e-4)
+if DDM_OPT_WEIGHT_DECAY < 0.0:raise ValueError(f"MODEL_B_DDM_WEIGHT_DECAY must be non-negative, got {DDM_OPT_WEIGHT_DECAY}.")
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
@@ -284,6 +285,8 @@ ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
     "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
     DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE,
 ).strip().lower()
+ROLLOUT_AUTO_SELECT_BEST_SAMPLER = _env_bool("MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER", True)
+ROLLOUT_SELECTION_METRIC = os.environ.get("MODEL_B_ROLLOUT_SELECTION_METRIC", "xy_rmse").strip()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
@@ -495,7 +498,12 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}"
+    weight_decay_tag = (
+        f"_wd{DDM_OPT_WEIGHT_DECAY:.0e}".replace("+", "")
+        if DDM_OPT_WEIGHT_DECAY > 0.0
+        else ""
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1721,7 +1729,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
         f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}, "
-        f"lr={DDM_LR}, scheduler={DDM_LR_SCHEDULER}, "
+        f"lr={DDM_LR}, weight_decay={DDM_OPT_WEIGHT_DECAY}, scheduler={DDM_LR_SCHEDULER}, "
         f"deployable_conditions={active_conditions_are_deployable()}."
     )
 
@@ -3147,6 +3155,26 @@ def print_rollout_sampler_sweep(audit) -> None:
     else:
         print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
     print("=== end generated multi-step rollout sampler sweep ===\n")
+
+
+def select_best_rollout_sampler_metrics(audit: dict, metric_name: str = "xy_rmse") -> tuple[str | None, dict | None]:
+    rows = audit.get("rows_by_sampler", {}) if isinstance(audit, dict) else {}
+    valid_rows = []
+    for label, metrics in rows.items():
+        try:
+            metric_value = float(metrics.get(metric_name, float("nan")))
+        except (TypeError, ValueError):
+            metric_value = float("nan")
+        if np.isfinite(metric_value):
+            valid_rows.append((metric_value, label, metrics))
+    if not valid_rows:
+        return None, None
+    _, label, metrics = min(valid_rows, key=lambda item: item[0])
+    selected = dict(metrics)
+    selected["rollout_selection_label"] = str(label)
+    selected["rollout_selection_metric"] = str(metric_name)
+    selected["rollout_selection_metric_value"] = float(metrics[metric_name])
+    return label, selected
 
 
 def evaluate_pair_indices(
@@ -5403,6 +5431,17 @@ def main(prepared):
         )
         rollout_sampler_sweep["available"] = True
         print_rollout_sampler_sweep(rollout_sampler_sweep)
+        if ROLLOUT_AUTO_SELECT_BEST_SAMPLER:
+            selected_label, selected_metrics = select_best_rollout_sampler_metrics(
+                rollout_sampler_sweep,
+                metric_name=ROLLOUT_SELECTION_METRIC,
+            )
+            if selected_metrics is not None:
+                test_metrics = selected_metrics
+                print(
+                    f"Selected rollout generation_metrics from sweep: {selected_label} "
+                    f"({ROLLOUT_SELECTION_METRIC}={selected_metrics[ROLLOUT_SELECTION_METRIC]:.4g})"
+                )
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
@@ -5870,6 +5909,10 @@ def main(prepared):
     _tm = test_metrics if isinstance(test_metrics, dict) and test_metrics.get("available", True) else {}
     _gen_metrics = {
         "metric_definition": "model b — full iterative rollout",
+        "rollout_selection_label": _tm.get("rollout_selection_label"),
+        "rollout_selection_metric": _tm.get("rollout_selection_metric"),
+        "geometry_sampling_mode": _tm.get("geometry_sampling_mode"),
+        "ddim_steps": _tm.get("ddim_steps"),
         "generated_samples":      _tm.get("generated_cases"),
         "dropped_invalid_samples": _tm.get("dropped_invalid_cases"),
         "xy_mse_rollout":         _tm.get("xy_mse"),
@@ -5983,6 +6026,12 @@ def main(prepared):
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "loaded_from_checkpoint": bool(loaded_ddm),
+            "rollout_selection": {
+                "auto_select_best_sampler": bool(ROLLOUT_AUTO_SELECT_BEST_SAMPLER),
+                "selection_metric": ROLLOUT_SELECTION_METRIC,
+                "selected_label": _tm.get("rollout_selection_label"),
+                "selected_metric_value": _tm.get("rollout_selection_metric_value"),
+            },
             "early_stopping": {
                 "enabled": bool(DDM_EARLY_STOP_ENABLED),
                 "monitor": DDM_EARLY_STOP_MONITOR,
