@@ -212,7 +212,7 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.0)
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.5)
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
@@ -230,9 +230,8 @@ LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
 # Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
 # to normal-sized normalized ones, so shrinkage in normalized space has no effect.
 # Threshold is in raw L2 units: overall mean ≈ 0.22, late-step mean ≈ 0.13.
-# Default 0.05 ≈ steps where true raw L2 < 1/4 of late-step mean → near-converged.
 LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
-LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.05)
+LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
@@ -251,7 +250,7 @@ DDM_OPT_WEIGHT_DECAY = 0.0
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
-DDM_RLROP_PATIENCE = 600
+DDM_RLROP_PATIENCE = 600  # > N_EPOCHS → never triggers; matches ISW baseline
 DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", "50"))
 if DDM_CHECKPOINT_INTERVAL < 1:raise ValueError(f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}.")
 DDM_DIAG_SAMPLE_EVERY = 50
@@ -1929,21 +1928,17 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
-                # Late-step L1 shrinkage in RAW (unnormalized) latent space.
-                # Normalized space doesn't work: normalization inflates tiny raw deltas
-                # to normal-sized normalized ones (delta_norm_l2_ratio ≈ 1 even when
-                # delta_raw_l2_ratio = 16000). We compute the actual raw delta magnitudes
-                # and shrink the prediction toward zero when true raw step is tiny.
+                # Late-step L1 shrinkage in normalized latent space.
+                # shrink_w > 0 when true normalized delta L2 < threshold (0.5),
+                # i.e. the optimizer step is already small → push prediction toward zero.
                 if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
-                    _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
-                    _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
-                    _pred_l2_raw = _pred_raw.flatten(1).norm(dim=1)
-                    _true_l2_raw = _true_raw.detach().flatten(1).norm(dim=1)
+                    _pred_l2_norm = delta_pred.flatten(1).norm(dim=1)
+                    _true_l2_norm = delta.detach().flatten(1).norm(dim=1)
                     shrink_w = torch.clamp(
-                        1.0 - _true_l2_raw / LATE_STEP_L1_SHRINK_THRESHOLD,
+                        1.0 - _true_l2_norm / LATE_STEP_L1_SHRINK_THRESHOLD,
                         min=0.0,
                     )
-                    loss_late_shrink = (shrink_w * _pred_l2_raw).mean()
+                    loss_late_shrink = (shrink_w * _pred_l2_norm).mean()
                     total = total + LATE_STEP_L1_SHRINK_WEIGHT * loss_late_shrink
                 else:
                     loss_late_shrink = total.new_tensor(float("nan"))
@@ -4810,7 +4805,7 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
     """Print post-run diagnostic to verify late-step L1 shrinkage effect."""
     SEP = "=" * 72
     print(f"\n{SEP}")
-    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} RAW-SPACE)".format(
+    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} NORM-SPACE)".format(
         LATE_STEP_L1_SHRINK_WEIGHT, LATE_STEP_L1_SHRINK_THRESHOLD))
     print("ROLLOUT CONTROLS: early_stop={:.4f}, delta_clip={:.4f}".format(
         ROLLOUT_EARLY_STOP_THRESHOLD, ROLLOUT_DELTA_CLIP))
