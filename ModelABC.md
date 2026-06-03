@@ -758,35 +758,64 @@ DDM noch Luft nach unten hat.
 
 ### Zahlen
 
-| System            | AE recon MSE | AE-Floor  | DDM gen RMSE | DDM-Index |
-|-------------------|-------------|-----------|--------------|-----------|
-| model_b (alt)     | 8.71e-05    | ~0.0093   | 0.0061       | ~0.66     |
-| model_b_newAE     | 6.26e-06    | ~0.0025   | 0.0085       | ~3.40     |
+Gemessene Werte (eval_ae_floor.py, 140 gemeinsame Testcases, 2026-06-04):
 
-Hinweis zum scheinbaren Widerspruch bei model_b (Index < 1.0): Der AE-Floor von
-0.0093 ist auf allen 3364 Testairfoils gemessen. Die DDM-Generation laeuft nur
-auf 140 speziellen Trajectory-Endpunkten. Diese final-optimierten Shapes sind
-geometrisch glaetter als der Durchschnitt und werden vom AE besser rekonstruiert.
-Der wahre Floor fuer diese 140 Cases liegt tiefer als 0.0093 — deshalb kann
-model_b scheinbar "unter" dem globalen Floor liegen, ohne einen Widerspruch zu
-erzeugen. Ein fairer Vergleich braeuchte den AE-Floor gemessen nur auf den 140
-gemeinsamen Testcases.
+| Modell               | AE global RMSE | AE-Floor (140 Cases) | DDM gen RMSE | DDM-Index  |
+|----------------------|---------------|----------------------|--------------|------------|
+| model_a (alt)        | 0.00871       | ~0.00638*            | 0.00517      | **~0.81x** |
+| model_b (alt)        | 0.00933       | 0.00638              | 0.00611      | **0.96x**  |
+| model_a_newAE_kopie  | 0.00250       | 0.00191              | 0.00621      | **3.25x**  |
+| model_b_newAE_kopie  | 0.00250       | 0.00191              | 0.00850      | **4.45x**  |
+
+*model_a (alt) benutzt einen leicht anderen AE als model_b (MSE 7.59e-05 statt
+8.71e-05). Der Floor fuer die 140 Cases wurde nur fuer model_b's AE gemessen;
+fuer model_a ist er ungefaehr gleich.
+
+Gemessen mit eval_ae_floor.py auf den exakt gleichen 140 Testcases (2026-06-04):
+
+| Metrik                  | Alter AE (80CP) | Neuer AE (32CP) |
+|-------------------------|-----------------|-----------------|
+| Global all_test RMSE    | 0.00933         | 0.00250         |
+| Target (final) RMSE     | 0.00638         | 0.00191         |
+| Init   (start) RMSE     | 0.00910         | 0.00171         |
+| Global all_test MSE     | 8.71e-05        | 6.26e-06        |
+| Target (final) MSE      | 4.08e-05        | 3.64e-06        |
+
+Der globale Floor (3364 Airfoils) schien einen Widerspruch zu erzeugen weil
+model_b's DDM (0.00611) darunter lag. Die Aufloesung: die 140 finalen
+Trajectory-Airfoils sind geometrisch einfacher als der Durchschnitt und werden
+deutlich besser rekonstruiert (0.00638 statt 0.00933). Auf diesen 140 Cases
+ist der faire Floor 0.00638.
 
 ### Interpretation
 
-**Set 1 {model_a, model_b}**: Der alte AE hat hohen Rekonstruktionsfehler
-(8.71e-05). Der Floor liegt hoch. model_b kommt nah an diesen (case-spezifischen)
-Floor heran — aber nicht weil der DDM so gut ist, sondern weil der AE die
-erreichbare Qualitaet ohnehin begrenzt. Der Supervisor-Satz "dein DDM wird nur
-maximal so gut wie dein AE" gilt hier direkt: der AE ist die Bremse.
+**Set 1 {model_a, model_b}**: Beide Modelle sind bei DDM-Index ≤ 1.0, also
+am oder unter dem AE-Floor. Das bedeutet: die DDMs haben das Maximum aus dem
+alten AE rausgeholt. Der Supervisor-Satz "dein DDM wird nur maximal so gut wie
+dein AE" gilt hier wortwoertlich — der AE war die Bremse. Dieses Set hat sein
+Potential ausgeschoepft. Besser wird es nicht mehr ohne besseren AE.
 
-**Set 2 {model_a_newAE, model_b_newAE}**: Der neue AE ist 14x besser
-(6.26e-06). Der Floor liegt bei ~0.0025. model_b_newAE ist aktuell noch 3.4x
-darueber (0.0085). Das bedeutet: der AE ist nicht mehr die Bremse — der DDM ist
-es. Gleichzeitig steckt hier das eigentliche Potential: wenn der DDM-Index von
-3.4 auf ~2.0 sinkt, waere das absolute xy_rmse bei ~0.005, also besser als
-model_b's 0.0061. Das neue Set performt also noch nicht wie erhofft, aber es
-hat mehr Spielraum nach oben.
+**Set 2 {model_a_newAE, model_b_newAE}**: Beide Modelle sind weit ueber dem
+Floor (3.25x und 4.45x). Der neue AE ist 3.3x besser im Floor, aber die DDMs
+nutzen ihn kaum aus. Das ist kein Problem des AE — der ist gut. Es ist ein
+offenes Trainingsproblem beim DDM. Der Supervisor hat recht: der AE ist nicht
+mehr die Bremse, aber das DDM muss jetzt auf einen viel besseren Latent Space
+trainiert werden, was schwieriger ist.
+
+Realistisches Ziel: Index 2.0 fuer model_b_newAE → xy_rmse ≈ 0.0038,
+besser als das komplette alte Set. Theoretisches Optimum (Index 1.0): 0.0019.
+
+Konsistentes Muster ueber beide Sets: model_a ist in beiden Faellen naeher am
+Floor als model_b. Das bedeutet nicht, dass model_b schlechter konzipiert ist —
+sondern dass die Aufgaben verschieden schwer sind:
+
+- model_a trainiert auf 748 init→final Paaren: direkte, einfache Aufgabe.
+- model_b trainiert auf 14346 Trajectory-Paaren: kleine Deltas, spaete Schritte
+  schwer, kumulierter Rollout-Fehler. Datenvorteil (20× mehr Paare), aber
+  hoehere Aufgabenkomplexitaet.
+
+Die Thesis-Frage lautet deshalb: rechtfertigt der Datenvorteil von model_b
+den Qualitaetspreis pro Schritt? Das ist eine saubere, messbare Forschungsfrage.
 
 ### Warum Set 2 wissenschaftlich staerker ist
 
@@ -815,5 +844,58 @@ Umgesetzte Fixes in model_b_newAE_kopie:
 - weight_decay: 1e-4 → 0: aligned mit model_b
 - ISW: (1,1,1.5,2) → (2,1,1,1): early-heavy wie model_b
 
-Aktueller bester Stand nach GroupNorm-Fix: xy_rmse = 0.0085 (DDM-Index ~3.4).
-Ziel: DDM-Index auf ~2.0 → absolute xy_rmse ~0.005.
+### Wie nah sind model_a_newAE_kopie und model_b_newAE_kopie am Floor? (2026-06-04)
+
+AE-Floor (beide Modelle, shared newAE, gemessen auf 140 finalen Testcases): **0.00191 RMSE**
+
+| Modell              | AE-Floor | DDM aktuell | DDM-Index | Abstand zum Floor | Ziel bei Index 2.0 |
+|---------------------|----------|-------------|-----------|-------------------|--------------------|
+| model_a_newAE_kopie | 0.00191  | 0.00621     | 3.25×     | +0.00430          | 0.00382            |
+| model_b_newAE_kopie | 0.00191  | 0.00850     | 4.45×     | +0.00659          | 0.00382            |
+
+Beide liegen noch deutlich ueber dem Floor. model_a ist naeher dran (3.25×
+gegenueber 4.45×). Das Ziel ist Index 2.0 fuer beide — also xy_rmse ≈ 0.0038.
+Das waere in absoluten Zahlen besser als das komplette alte Set (model_b alt: 0.0061,
+model_a alt: 0.0052).
+
+Theoretisches Optimum (Index 1.0, perfekter DDM): xy_rmse = 0.0019.
+
+Naechste Konfiguration fuer model_b_newAE_kopie:
+end_x=2e-3, wd=0, ISW=(2,1,1,1), GroupNorm(8), 4σ-Normalisierung.
+
+---
+
+### Komponentenvergleich: model_a_newAE_kopie vs model_b_newAE_kopie
+
+| Komponente                 | model_a_newAE_kopie     | model_b_newAE_kopie     | Status         |
+|----------------------------|-------------------------|-------------------------|----------------|
+| **AE Architektur**         | 32CP, [64,32], [3,32]   | 32CP, [64,32], [3,32]   | gleich ✓       |
+| **AE Checkpoint**          | shared newAE            | shared newAE            | gleich ✓       |
+| **UNet down_channels**     | [64, 128, 256]          | [64, 128, 256]          | gleich ✓       |
+| **UNet middle_channel**    | 256                     | 256                     | gleich ✓       |
+| **UNet upsampling_factor** | 2                       | 2                       | gleich ✓       |
+| **UNet N_dim**             | 32                      | 32                      | gleich ✓       |
+| **T (Diffusionsschritte)** | 1000                    | 1000                    | gleich ✓       |
+| **start_x**                | 1e-4                    | 1e-4                    | gleich ✓       |
+| **Batch-Grösse**           | 64                      | 64                      | gleich ✓       |
+| **LR**                     | 1e-3                    | 1e-3                    | gleich ✓       |
+| **weight_decay**           | 0.0                     | 0.0                     | gleich ✓       |
+| **Norm-Layer**             | **BatchNorm1d**         | **GroupNorm(8)**        | **verschieden** |
+| **pred_mode**              | **epsilon**             | **x0**                  | **verschieden** |
+| **end_x**                  | **0.02**                | **0.002**               | **verschieden** |
+| **end_alpha**              | 0.26                    | 2.3e-4                  | verschieden (ok)|
+| **Konditionierung**        | Mach,Re,Cl,area (c=4)   | +progress,margin (c=6)  | verschieden (ok)|
+| **FiLM + z_prev**          | nein                    | ja                      | verschieden (ok)|
+| **DDM-Ziel**               | finales Latent z_final  | Delta z_next − z_curr   | verschieden (ok)|
+| **Trainingspaare**         | 748                     | 14346                   | verschieden (ok)|
+| **Epochs**                 | 4500                    | 500 + early stop        | **muss gleich** |
+| **ISW**                    | nein                    | (2,1,1,1)               | ok verschieden  |
+
+**Muss gleich sein und ist noch nicht gleich:**
+1. **Norm-Layer**: model_a hat BatchNorm1d, model_b hat GroupNorm(8). Fuer einen
+   fairen Vergleich sollte model_a auch auf GroupNorm umgestellt werden — oder
+   beide bleiben bei BatchNorm (dann aber mit bekanntem train/eval-Gap).
+2. **end_x**: model_a 0.02, model_b 0.002. Das ist ein fundamentaler Unterschied
+   im Noise-Schedule der nicht durch den Task erklaert wird.
+3. **Epochs**: model_a laeuft 4500 Epochen, model_b stoppt frueh. Fuer den
+   finalen Vergleich muessen beide unter gleichen Bedingungen trainiert werden.
