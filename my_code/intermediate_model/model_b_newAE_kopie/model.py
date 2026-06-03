@@ -271,9 +271,13 @@ DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45))
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
-ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","ddim_x0",).strip().lower()   # Exp.4: DDIM-5 ist jetzt Standard-Deployment
+DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE = "terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "ddim_x0"
+ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
+    "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
+    DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE,
+).strip().lower()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
-ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))   # 5 Schritte = bestes Rollout-Ergebnis (0.0059)
+ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
@@ -3041,15 +3045,24 @@ def print_rollout_sampler_sweep(audit) -> None:
     print("\n=== Generated multi-step rollout sampler sweep (deployable geometry) ===")
     print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_err  camber_err  AoA_MAE")
     print("  ------------------------------------------------------------------------------------------------")
+    valid_rows = [
+        (label, metrics)
+        for label, metrics in audit.get("rows_by_sampler", {}).items()
+        if np.isfinite(float(metrics.get("xy_rmse", float("nan"))))
+    ]
+    best_label = min(valid_rows, key=lambda item: float(item[1]["xy_rmse"]))[0] if valid_rows else None
     for label, metrics in audit.get("rows_by_sampler", {}).items():
         stats = metrics.get("airfoil_statistics_generated_vs_true", {})
         aoa_label = f"{metrics['aoa_mae']:.4f}" if metrics.get("aoa_available", False) else "n/a"
+        marker = "*" if label == best_label else " "
         print(
-            f"  {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
+            f"{marker} {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
             f"{metrics['latent_mse']:>10.4e}  {metrics['latent_closer_frac']:>7.2f}  "
             f"{stats.get('max_thickness_error', float('nan')):>9.4f}  "
             f"{stats.get('max_camber_abs_error', float('nan')):>10.4f}  {aoa_label:>7}"
         )
+    if best_label is not None:
+        print(f"  * best xy_rmse in this sweep: {best_label}")
     if AOA_TARGET_MODE == "delta_x0":
         print("  AoA_MAE measures accumulated predicted delta_alpha; DDIM keeps observed alpha_curr as context.")
     else:
@@ -5078,7 +5091,14 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
             btrue = sum(v * n for v, n in true_vals) / max(1, sum(n for _, n in true_vals)) if true_vals else float("nan")
             bpred = sum(v * n for v, n in pred_vals) / max(1, sum(n for _, n in pred_vals)) if pred_vals else float("nan")
             bmax  = max(r for r, _, _, _, _, _ in items)
-            flag  = "  ← EXPLOSION" if wmean > 10 else ""
+            if wmean > 10 and np.isfinite(bfilt) and bfilt <= 5:
+                flag = "  ← tiny-target artifact"
+            elif np.isfinite(bfilt) and bfilt > 5:
+                flag = "  ← true over-mag"
+            elif wmean > 10:
+                flag = "  ← check"
+            else:
+                flag = ""
             print(
                 f"    {bname:<22} {bn:>8}  {wmean:>9.2f}  {bmed:>9.2f}  "
                 f"{bfilt:>9.2f}  {btrue:>9.4f}  {bpred:>9.4f}  {bmax:>9.1f}{flag}"
@@ -5090,7 +5110,7 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
             f"    Filtered ratio drops the smallest {100.0 * LATE_RATIO_FILTER_QUANTILE:.0f}% "
             "true|delta| rows per step before averaging."
         )
-        print(f"    → Target after effective shrinkage: late filtered_mean < 5, pct < 5%")
+        print(f"    → Target after effective shrinkage: late filtered_mean < 5; high raw w_mean alone is not actionable.")
 
     # 3. Top 5 worst steps
     if by_step_curr_records:
