@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_j018_ex0p002_d1_zdel_base_s42_newAE")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_j018_ex0p002_d1_zdel_base_s42_newAE_gn8")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
