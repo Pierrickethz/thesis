@@ -255,6 +255,8 @@ DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", 
 if DDM_CHECKPOINT_INTERVAL < 1:raise ValueError(f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}.")
 DDM_DIAG_SAMPLE_EVERY = 50
 DDM_DIAG_SAMPLE_BATCH = 32
+DDM_TRAIN_EVAL_DIAG_EVERY = int(os.environ.get("MODEL_B_TRAIN_EVAL_DIAG_EVERY", "50"))
+if DDM_TRAIN_EVAL_DIAG_EVERY < 1:raise ValueError(f"MODEL_B_TRAIN_EVAL_DIAG_EVERY must be positive, got {DDM_TRAIN_EVAL_DIAG_EVERY}.")
 DDIM_AUDIT_STEPS = (1, 5, 10, 25, 50)
 DDIM_ALPHA_PROBE_STEPS = (5, 50)
 DDIM_ALPHA_PROBE_MODES = ("propagate", "freeze_terminal", "zero_after_start")
@@ -1743,6 +1745,15 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_direction_loss": [],
         "train_log_mag_loss": [],
         "train_late_shrink_loss": [],
+        "train_eval_total": [],
+        "train_eval_noise": [],
+        "train_eval_alpha": [],
+        "train_eval_delta_clean": [],
+        "train_eval_mag_ratio": [],
+        "train_eval_closer_frac": [],
+        "train_eval_direction_loss": [],
+        "train_eval_log_mag_loss": [],
+        "train_eval_late_shrink_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -2118,6 +2129,11 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         val_vals = run_epoch(val_loader, training=False)
         if lr_scheduler is not None:
             lr_scheduler.step(float(val_vals[0]))
+        train_eval_vals = (
+            run_epoch(train_loader, training=False)
+            if (epoch == 1 or epoch % DDM_TRAIN_EVAL_DIAG_EVERY == 0 or epoch == DDM_TRAIN_EPOCHS)
+            else np.full(13, float("nan"), dtype=np.float64)
+        )
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
@@ -2134,6 +2150,21 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_direction_loss"].append(float(train_vals[10]))
         history["train_log_mag_loss"].append(float(train_vals[11]))
         history["train_late_shrink_loss"].append(float(train_vals[12]))
+        for key, value in zip(
+            (
+                "train_eval_total",
+                "train_eval_noise",
+                "train_eval_alpha",
+                "train_eval_delta_clean",
+                "train_eval_mag_ratio",
+                "train_eval_closer_frac",
+            ),
+            (train_eval_vals[0], train_eval_vals[1], train_eval_vals[2], train_eval_vals[3], train_eval_vals[5], train_eval_vals[6]),
+        ):
+            history[key].append(float(value))
+        history["train_eval_direction_loss"].append(float(train_eval_vals[10]))
+        history["train_eval_log_mag_loss"].append(float(train_eval_vals[11]))
+        history["train_eval_late_shrink_loss"].append(float(train_eval_vals[12]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -2194,6 +2225,15 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"+ logmag {LOG_MAG_LOSS_WEIGHT * val_vals[11]:.3e} "
             f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * val_vals[12]:.3e}"
         )
+        if not np.isnan(train_eval_vals[0]):
+            print(
+                f"  TRAIN_EVAL_PARTS[{epoch}] "
+                f"loss={train_eval_vals[0]:.3e}, noise={train_eval_vals[1]:.3e}, "
+                f"alpha={train_eval_vals[2]:.3e}, delta={train_eval_vals[3]:.3e}, "
+                f"dir={train_eval_vals[10]:.3e}, logmag={train_eval_vals[11]:.3e}, "
+                f"shrink={train_eval_vals[12]:.3e}, mag={train_eval_vals[5]:.2f}, "
+                f"closer={train_eval_vals[6]:.3f}, clamp={train_eval_vals[7]:.3f}"
+            )
         if PURE_TERMINAL_FRACTION > 0.0:
             print(
                 f"  PURE_TERMINAL[{epoch}] loss={pure_terminal_val_vals[0]:.2e}, "
@@ -4841,7 +4881,7 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
     """Print post-run diagnostic to verify late-step L1 shrinkage effect."""
     SEP = "=" * 72
     print(f"\n{SEP}")
-    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} NORM-SPACE)".format(
+    print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} RAW-SPACE)".format(
         LATE_STEP_L1_SHRINK_WEIGHT, LATE_STEP_L1_SHRINK_THRESHOLD))
     print("ROLLOUT CONTROLS: early_stop={:.4f}, delta_clip={:.4f}".format(
         ROLLOUT_EARLY_STOP_THRESHOLD, ROLLOUT_DELTA_CLIP))
