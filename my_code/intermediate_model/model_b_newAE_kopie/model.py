@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p02_d1_zdel_s42_newAE_gn8")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -308,7 +308,7 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-2,          # aligned with model_b (was 2e-3 / j018 tuning for old AE)
+    "end_x": 2.0e-3,           # 2e-2 zu aggressiv: noise_amp=0.69 bei t=250, early stop @44
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
     "noise_std_x": 1.0,       
