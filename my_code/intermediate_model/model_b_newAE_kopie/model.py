@@ -300,7 +300,7 @@ INFERENCE_AVERAGE_STEPS = False
 DEFAULT_NOISE_AUG_SIGMA_FACTOR = 0.0  # Exp.1 clean: NoiseAug deaktiviert
 NOISE_AUG_SIGMA_FACTOR = _env_float("MODEL_B_NOISE_AUG_SIGMA_FACTOR", DEFAULT_NOISE_AUG_SIGMA_FACTOR)
 if NOISE_AUG_SIGMA_FACTOR < 0.0:raise ValueError(f"MODEL_B_NOISE_AUG_SIGMA_FACTOR must be non-negative, got {NOISE_AUG_SIGMA_FACTOR}.")
-PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.0)  # Exp.1 clean: PTF deaktiviert
+PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.05)
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
@@ -464,13 +464,18 @@ def build_variant_tag() -> str:
         if ROLLOUT_CONDITION_PRESERVE_WEIGHT > 0.0
         else ""
     )
+    shrink_tag = (
+        f"_rawshrink{LATE_STEP_L1_SHRINK_WEIGHT:.3f}thr{LATE_STEP_L1_SHRINK_THRESHOLD:.2f}"
+        if LATE_STEP_L1_SHRINK_WEIGHT > 0.0
+        else ""
+    )
     aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
     isw_tag = (
         f"_isw{'-'.join(f'{w:.0f}' for w in ISW_PHASE_WEIGHTS)}"
         if ISW_ENABLED
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{aoa_tag}{isw_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1928,17 +1933,19 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
-                # Late-step L1 shrinkage in normalized latent space.
-                # shrink_w > 0 when true normalized delta L2 < threshold (0.5),
-                # i.e. the optimizer step is already small → push prediction toward zero.
+                # Late-step L1 shrinkage in raw latent space.
+                # shrink_w > 0 when the true raw delta L2 is already small,
+                # i.e. the optimizer step is near convergence.
                 if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
-                    _pred_l2_norm = delta_pred.flatten(1).norm(dim=1)
-                    _true_l2_norm = delta.detach().flatten(1).norm(dim=1)
+                    _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
+                    _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
+                    _pred_l2_raw = _pred_raw.flatten(1).norm(dim=1)
+                    _true_l2_raw = _true_raw.flatten(1).norm(dim=1)
                     shrink_w = torch.clamp(
-                        1.0 - _true_l2_norm / LATE_STEP_L1_SHRINK_THRESHOLD,
+                        1.0 - _true_l2_raw / LATE_STEP_L1_SHRINK_THRESHOLD,
                         min=0.0,
                     )
-                    loss_late_shrink = (shrink_w * _pred_l2_norm).mean()
+                    loss_late_shrink = (shrink_w * _pred_l2_raw).mean()
                     total = total + LATE_STEP_L1_SHRINK_WEIGHT * loss_late_shrink
                 else:
                     loss_late_shrink = total.new_tensor(float("nan"))
