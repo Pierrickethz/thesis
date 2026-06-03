@@ -44,7 +44,8 @@ m_new_target = model_a.evaluate_bezier_autoencoder(new_bae, target_xy, device)
 m_new_init   = model_a.evaluate_bezier_autoencoder(new_bae, init_xy,   device)
 
 # ─── alter AE laden ───────────────────────────────────────────────────────────
-sys.path = [p for p in sys.path if str(LOCAL) not in p]
+# model_b braucht seinen eigenen bezier_ae — alle model_a Pfade raus, model_b vorne rein
+sys.path = [p for p in sys.path if str(LOCAL) not in p and "model_a" not in p]
 sys.path.insert(0, str(OLD_AE))
 
 import importlib.util
