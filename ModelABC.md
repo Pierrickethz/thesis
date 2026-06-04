@@ -1260,7 +1260,41 @@ mit ratio=5.6× zwischen Cases bestaetigt haben), passt das Profil nicht. Eine
 per-case Normierung wuerde dieses Problem loesen: jeder Case normiert seine
 eigenen Deltas mit seiner eigenen mittleren Schrittgroesse.
 
-**Naechster Schritt (2026-06-05)**: Per-case Traj-Normierung implementieren —
+### Vollständige Experiment-Chronologie model_b_newAE (2026-06-05)
+
+| Konfiguration | xy_rmse | DDM-Index | Sampler | Notiz |
+|---|---|---|---|---|
+| GroupNorm (Baseline) | 0.0085 | 4.45 | ddim_5 | GroupNorm fix |
+| + ISW(2,1,1,1) + wd=0 | 0.0074 | 3.88 | t_x0 | NaN-z 99% |
+| + delta_clip=0.1 | 0.0074 | 3.88 | t_x0 | NaN-z 0% |
+| + traj_norm | 0.0072 | 3.78 | ddim_5 | 0 NaN-z |
+| **casescale (fixed mean)** | **0.0070** | **3.68** | ddim_5 | **Bestes** |
+| casescale + reg (val+test pred) | 0.0074 | 3.86 | t_x0 | schlechter |
+| casescale + reg (val true, test pred) | 0.0072 | 3.79 | t_x0 | schlechter |
+
+**Bestes Ergebnis: model_b_newAE_casescale mit fixem Training-Mean = 0.0070**
+Code: `model_b_newAE_casescale/`, flag `USE_CASE_SCALE_CONDITION=True`,
+`CASE_SCALE_INFERENCE_DEFAULT=training_mean≈0.199`, Regression deaktiviert.
+
+### Regression-Experiment: case_scale Inferenz-Schätzung
+
+**Idee**: Statt fixem Training-Mean eine Ridge-Regression trainieren:
+`f(z_init, c_init) → predicted_case_scale`
+R² auf Training-Daten: **0.239** (schwach)
+
+**Ergebnis**: Regression schadet konsequent:
+- terminal_x0 Magnitude: verbessert (0.83× → 0.95-1.09×)
+- DDIM-5 Magnitude: verschlechtert (0.87× → 1.29-1.34×)
+- Ursache: 76% der case_scale-Varianz ist nicht aus (z_init, c_init)
+  erklärbar. Der verbleibende Noise stört die iterative DDIM-5 Chain mehr
+  als der 24% Verbesserungssignal hilft.
+
+**Fazit für Thesis**: Die case_scale Condition mit fixem Training-Mean
+funktioniert gut. Eine bessere Inferenz-Schätzung ist Future Work und
+erfordert R² > 0.5 oder zusätzliche Informationsquellen (z.B. erste
+beobachtete Optimizer-Schritte, die erste Systemantwort).
+
+### Naechster Schritt (2026-06-05)**: Per-case Traj-Normierung implementieren —
 statt globalem Profil E[||δ||](progress) eine Case-spezifische Skala nutzen,
 die ZUSAETZLICH zur traj_norm angewendet wird.
 

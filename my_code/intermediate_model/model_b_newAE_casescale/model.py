@@ -5603,21 +5603,11 @@ def main(prepared):
         print(f"[case_scale] train mean={CASE_SCALE_NORM_MEAN:.4f}  "
               f"std4σ={CASE_SCALE_NORM_STD:.4f}")
 
-        # Fit regression: (z_init, c_init) → case_scale
-        # Training: case_scale = TRUE per-case mean ||δ|| (learning signal)
-        # Val/Test:  case_scale = PREDICTED via regression (simulates inference)
-        print("[case_scale_reg] fitting Ridge regression on training cases ...")
-        _cs_reg = fit_case_scale_regression(train_split)
-        # Val keeps TRUE case_scale (for reliable training signal / early stopping).
-        # Test gets PREDICTED case_scale (simulates deployment with no ground truth).
-        # Rollout uses regression predictions for both val and test rollout cases.
-        test_split["case_scale"] = predict_case_scale_for_split(
-            test_split, _cs_reg, fallback=CASE_SCALE_NORM_MEAN
-        )
-        print(f"[case_scale_reg] test pred range "
-              f"[{test_split['case_scale'].min():.4f}, {test_split['case_scale'].max():.4f}]")
-        print(f"[case_scale_reg] val keeps TRUE case_scale "
-              f"(mean={float(np.mean(val_split['case_scale'])):.4f})")
+        # Regression approach tested but R²=0.24 too low — noise hurts DDIM-5 chain.
+        # Best result uses fixed training mean as inference default.
+        # Future work: improve regression features to achieve R² > 0.5.
+        _cs_reg = None   # disabled — store None so rollout uses CASE_SCALE_INFERENCE_DEFAULT
+        print("[case_scale_reg] disabled (R²=0.24 too noisy) — using fixed training mean")
 
     #delta normalization + optional trajectory-aware normalization
     if TRAJ_NORM_ENABLED:
