@@ -1612,7 +1612,7 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
             true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
             mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
             n_done = 0
-            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
+            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch, _traj_scale_ignored in loader:
                 if n_done >= max_samples:
                     break
                 take = min(int(z_curr.shape[0]), max_samples - n_done)
