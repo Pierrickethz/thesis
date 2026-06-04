@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -226,10 +226,16 @@ RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
-# Late-step shrinkage: L1 pull toward zero when true delta is tiny (near convergence).
-# Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
-# to normal-sized normalized ones, so shrinkage in normalized space has no effect.
-# Threshold is in raw L2 units: overall mean ≈ 0.22, late-step mean ≈ 0.13.
+# Trajectory-aware normalization: divide each delta by the expected mean ||δ|| at its
+# trajectory position before the global 4σ normalization. This removes the 3.3× early→late
+# magnitude decay so the model sees a uniform-scale target throughout the trajectory.
+# At rollout, the traj_scale is multiplied back. Profile is computed from training data.
+TRAJ_NORM_ENABLED = _env_bool("MODEL_B_TRAJ_NORM_ENABLED", True)
+TRAJ_NORM_N_BINS   = 50  # resolution of the trajectory scale profile
+
+# Late-step shrinkage: L1 pull toward zero when true delta is tiny.
+# With TRAJ_NORM, deltas are traj-scaled (mean ≈ 1.0 everywhere), so the threshold
+# is now in traj-scaled L2 units. 0.5 ≈ bottom ~30% of the traj-scaled distribution.
 LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
 LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
 LATE_RATIO_FILTER_QUANTILE = _env_float("MODEL_B_LATE_RATIO_FILTER_QUANTILE", 0.10)
@@ -604,7 +610,7 @@ def unet_infer_compat(unet, x, alpha, c, x0, t, z_prev=None):
 
 
 class BezierStepLatentDataset(Dataset):
-    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None):
+    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None, traj_scale=None):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
         self.z_next = np.asarray(z_next, dtype=np.float32)
         self.x_curr = np.asarray(x_curr, dtype=np.float32)
@@ -612,12 +618,16 @@ class BezierStepLatentDataset(Dataset):
         self.c_input = np.asarray(c_input, dtype=np.float32)
         self.alpha_curr = np.asarray(alpha_curr, dtype=np.float32).reshape(-1, 1)
         self.alpha_next = np.asarray(alpha_next, dtype=np.float32).reshape(-1, 1)
-        # z_prev: latent of the step preceding z_curr in the same trajectory.
-        # For the first step of each trajectory z_prev == z_curr (no prior momentum).
         if z_prev is None:
             self.z_prev = self.z_curr.copy()
         else:
             self.z_prev = np.asarray(z_prev, dtype=np.float32)
+        # traj_scale: per-pair scalar that removes within-trajectory magnitude decay.
+        # 1.0 = no scaling (disabled). Set from norm_stats["traj_scale_profile"].
+        if traj_scale is None:
+            self.traj_scale = np.ones(len(self.z_curr), dtype=np.float32)
+        else:
+            self.traj_scale = np.asarray(traj_scale, dtype=np.float32)
 
     def __len__(self):
         return int(self.z_curr.shape[0])
@@ -632,6 +642,7 @@ class BezierStepLatentDataset(Dataset):
             torch.from_numpy(self.alpha_curr[idx].copy()),
             torch.from_numpy(self.alpha_next[idx].copy()),
             torch.from_numpy(self.z_prev[idx].copy()),
+            torch.tensor(self.traj_scale[idx], dtype=torch.float32),
         )
 
 
@@ -870,6 +881,55 @@ def compute_delta_normalization(z_curr_np, z_next_np):
     # but max-abs was distorted by single outlier pairs inflating the scale.
     scale = np.maximum(delta.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
     return mean, scale
+
+def compute_traj_scale_profile(z_curr_np, z_next_np, slice_curr_np, slice_next_np, max_slice: int, n_bins: int = 50):
+    """Compute mean ||δ_raw|| per normalized trajectory-position bin from training data.
+    Returns (profile_centers, profile_means) as float32 numpy arrays of length n_bins.
+    Used to remove the 3.3× early→late magnitude decay before 4σ normalization.
+    """
+    delta_l2 = np.linalg.norm(
+        (np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)).reshape(len(z_curr_np), -1),
+        axis=1,
+    )
+    # max_slice per pair: use slice_next (the target slice) as upper bound
+    sn = np.asarray(slice_next_np, dtype=np.float64)
+    sc = np.asarray(slice_curr_np, dtype=np.float64)
+    ms = float(max(max_slice, 1))
+    progress = sc / ms  # use global max_slice for consistency with conditions
+
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    centers = 0.5 * (bins[:-1] + bins[1:])
+    means   = np.full(n_bins, np.nan, dtype=np.float32)
+    for k in range(n_bins):
+        mask = (progress >= bins[k]) & (progress < bins[k + 1])
+        if mask.sum() > 2:
+            means[k] = float(np.mean(delta_l2[mask]))
+    # Fill NaN bins by interpolation / forward-fill so every bin has a value
+    valid = np.where(~np.isnan(means))[0]
+    if len(valid) == 0:
+        means[:] = float(np.mean(delta_l2)) if len(delta_l2) > 0 else 1.0
+    else:
+        means = np.interp(centers, centers[valid], means[valid]).astype(np.float32)
+    # Clamp to avoid division by near-zero
+    means = np.maximum(means, 1e-4)
+    return centers.astype(np.float32), means
+
+
+def lookup_traj_scale_np(progress_arr: np.ndarray, profile_centers: np.ndarray, profile_means: np.ndarray) -> np.ndarray:
+    """Numpy: per-pair traj_scale from progress array via linear interpolation."""
+    return np.interp(np.asarray(progress_arr, dtype=np.float32), profile_centers, profile_means).astype(np.float32)
+
+
+def lookup_traj_scale_torch(progress_t: torch.Tensor, profile_centers_t: torch.Tensor, profile_means_t: torch.Tensor) -> torch.Tensor:
+    """Torch: per-pair traj_scale from progress tensor via linear interpolation."""
+    p = progress_t.float().clamp(0.0, 1.0)
+    # Simple torch linear interp
+    idxf = p * (len(profile_centers_t) - 1)
+    idx0 = idxf.long().clamp(0, len(profile_centers_t) - 2)
+    idx1 = (idx0 + 1).clamp(0, len(profile_centers_t) - 1)
+    frac = (idxf - idx0.float()).clamp(0.0, 1.0)
+    return profile_means_t[idx0] * (1.0 - frac) + profile_means_t[idx1] * frac
+
 
 def true_delta_from_z(z_curr_t, z_next_t):
     return z_next_t - z_curr_t
@@ -1334,6 +1394,10 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         if _prev_key in _zprev_lookup:
             z_prev[_i] = z_curr[_zprev_lookup[_prev_key]]
 
+    # traj_scale per pair — filled later in main() once the profile is available
+    # Placeholder: all ones (identity). Replaced by apply_traj_scale_to_split().
+    traj_scale_placeholder = np.ones(int(keep.sum()), dtype=np.float32)
+
     return {
         "z_curr": z_curr[keep],
         "z_next": z_next[keep],
@@ -1348,6 +1412,7 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
+        "traj_scale": traj_scale_placeholder,  # updated in main() if TRAJ_NORM_ENABLED
         "kept_pairs": int(keep.sum()),
         "dropped_pairs": int((~keep).sum()),
     }
@@ -1368,7 +1433,8 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice, step_compressions_np=split.get("step_compressions")),
         split["alpha_curr"],
         split["alpha_next"],
-        z_prev=split.get("z_prev"),  # None → dataset falls back to z_curr (first-step behaviour)
+        z_prev=split.get("z_prev"),
+        traj_scale=split.get("traj_scale"),  # None → 1.0 (no traj norm)
     )
     sampler = None
     if phase_balanced:
@@ -1433,7 +1499,7 @@ def _val_sampling_diagnostic(
     n_done = 0
 
     with torch.no_grad():
-        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in val_loader:
+        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, traj_scale_batch in val_loader:
             if n_done >= max_samples:
                 break
             z_curr = z_curr.to(device).float()
@@ -1852,7 +1918,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
-            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
+            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, traj_scale_batch in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
                 z_prev_batch = z_prev_batch.to(device).float()
@@ -1899,7 +1965,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
                 #get delta (using possibly-augmented z_curr)
                 delta_raw = true_delta_from_z(z_curr, z_next)
-                delta = normalize_delta(delta_raw, delta_mean, delta_scale)
+                # Trajectory normalization: divide by expected scale at this position.
+                # Removes the 3.3× early→late magnitude decay so the model sees a
+                # uniform-scale target. traj_scale_batch is a (bs,) scalar tensor.
+                ts = traj_scale_batch.to(device).float().view(bs, *([1] * (delta_raw.ndim - 1)))
+                delta_raw_for_model = delta_raw / ts
+                delta = normalize_delta(delta_raw_for_model, delta_mean, delta_scale)
 
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 pure_terminal_mask = torch.zeros(bs, device=device, dtype=torch.bool)
@@ -1998,9 +2069,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
-                # Late-step L1 shrinkage in raw latent space.
-                # shrink_w > 0 when the true raw delta L2 is already small,
-                # i.e. the optimizer step is near convergence.
+                # Late-step L1 shrinkage.
+                # With TRAJ_NORM, denormalize_delta returns traj-scaled delta.
+                # Threshold 0.5 is in traj-scaled space (mean ≈ 1.0 everywhere).
                 if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
                     _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
                     _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
@@ -2415,6 +2486,10 @@ def rollout_cases(
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    # Trajectory normalization profile (None → identity)
+    _traj_norm_on = bool(norm_stats.get("traj_norm_enabled", False))
+    _traj_centers_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device) if _traj_norm_on else None
+    _traj_means_t   = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"],   dtype=np.float32)).to(device) if _traj_norm_on else None
     alpha_mean = norm_stats["alpha_mean"]
     alpha_scale = norm_stats["alpha_scale"]
     alpha_mean_t = torch.from_numpy(np.asarray(alpha_mean, dtype=np.float32)).to(device).view(1, 1)
@@ -2521,8 +2596,16 @@ def rollout_cases(
                     alpha_pred[final_local_tensor_idx] = final_alpha_pred
             else:
                 alpha_pred = geometry_alpha_pred
+            # Denormalize to traj-scaled delta, then unscale to physical delta
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
-            raw_delta = z_next_base - z_active  # (batch, latent_channels, N_dim)
+            raw_delta = z_next_base - z_active  # traj-scaled if TRAJ_NORM enabled
+            if _traj_norm_on:
+                # current progress for each active case
+                _curr_slices = np.array([slice_paths[int(i)][step_idx] for i in active_idx], dtype=np.float32)
+                _progress_active = torch.from_numpy(_curr_slices / max(float(max_slice), 1.0)).to(device)
+                _ts = lookup_traj_scale_torch(_progress_active, _traj_centers_t, _traj_means_t)
+                raw_delta = raw_delta * _ts.view(-1, *([1] * (raw_delta.ndim - 1)))
+                z_next_base = z_active + raw_delta
             # Per-sample L2 of the predicted raw latent step.
             step_l2 = raw_delta.flatten(1).norm(dim=1)  # (batch,)
 
@@ -2612,6 +2695,9 @@ def analyze_rollout_drops(
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
     alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+    _traj_norm_on = bool(norm_stats.get("traj_norm_enabled", False))
+    _traj_centers_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device) if _traj_norm_on else None
+    _traj_means_t   = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"],   dtype=np.float32)).to(device) if _traj_norm_on else None
 
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
@@ -2698,6 +2784,13 @@ def analyze_rollout_drops(
                 delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
 
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            if _traj_norm_on:
+                _curr_slices_d = np.array([slice_paths[int(i)][step_idx] for i in active_idx], dtype=np.float32)
+                _progress_d = torch.from_numpy(_curr_slices_d / max(float(max_slice), 1.0)).to(device)
+                _ts_d = lookup_traj_scale_torch(_progress_d, _traj_centers_t, _traj_means_t)
+                raw_delta_d = z_next_base - z_active
+                raw_delta_d = raw_delta_d * _ts_d.view(-1, *([1] * (raw_delta_d.ndim - 1)))
+                z_next_base = z_active + raw_delta_d
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
 
@@ -5334,8 +5427,33 @@ def main(prepared):
     condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
     set_condition_norm_stats(condition_mean, condition_std)
 
-    #delta normalization
-    delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
+    #delta normalization + optional trajectory-aware normalization
+    if TRAJ_NORM_ENABLED:
+        # 1. Compute trajectory scale profile from training pairs
+        traj_profile_centers, traj_profile_means = compute_traj_scale_profile(
+            train_split["z_curr"], train_split["z_next"],
+            train_split["slice_curr"], train_split["slice_next"],
+            max_slice, n_bins=TRAJ_NORM_N_BINS,
+        )
+        print(f"[traj_norm] profile: mean_scale range [{traj_profile_means.min():.4f}, {traj_profile_means.max():.4f}], "
+              f"ratio={traj_profile_means.max()/traj_profile_means.min():.1f}×")
+        # 2. Apply traj_scale to all splits
+        for _split_name, _split in [("train", train_split), ("val", val_split), ("test", test_split)]:
+            _prog = np.asarray(_split["slice_curr"], dtype=np.float32) / max(float(max_slice), 1.0)
+            _split["traj_scale"] = lookup_traj_scale_np(_prog, traj_profile_centers, traj_profile_means)
+        # 3. Compute delta_mean/scale on traj-scaled training deltas
+        _z_c, _z_n = train_split["z_curr"], train_split["z_next"]
+        _ts = train_split["traj_scale"].reshape(-1, 1, 1)  # (N,1,1) for broadcasting
+        _delta_scaled = (_z_n - _z_c) / _ts
+        delta_mean, delta_scale = compute_delta_normalization(
+            _z_c, _z_c + _delta_scaled,  # pass z_curr + scaled_delta as "z_next"
+        )
+        print(f"[traj_norm] delta_scale on traj-scaled data: mean={delta_scale.mean():.4f}")
+    else:
+        traj_profile_centers = np.array([0.5], dtype=np.float32)
+        traj_profile_means   = np.array([1.0], dtype=np.float32)
+        delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
+
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     alpha_delta_mean, alpha_delta_scale = compute_alpha_delta_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
@@ -5348,6 +5466,9 @@ def main(prepared):
         "alpha_delta_mean": alpha_delta_mean,
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
+        "traj_norm_enabled": bool(TRAJ_NORM_ENABLED),
+        "traj_profile_centers": traj_profile_centers,
+        "traj_profile_means": traj_profile_means,
     }
     split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
     print_split_coverage_audit(split_coverage_audit)

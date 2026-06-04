@@ -1053,9 +1053,172 @@ Die per-Case normalisierten Plots zeigen: nach Normierung liegt die
 Early/Late-Ratio immer noch bei ~1.3× (nicht 3.3×), d.h. per-Case-Norm
 reduziert das Within-Trajectory-Problem deutlich.
 
+### Implementierung: Trajectory-Aware Normalisierung (2026-06-04)
+
+Implementiert in `model_b_newAE_kopie/model.py`. Flag: `TRAJ_NORM_ENABLED=True`.
+RUN_VARIANT_TAG: `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn`
+
+**Idee:** Statt global zu normalisieren, teilen wir jeden Delta durch den
+erwarteten ||δ|| an dieser Trajektorie-Position:
+
+    δ_model = δ_raw / E[||δ||](progress)
+
+Das Modell lernt dann ein "normalisiertes Delta" mit Mean≈1.0 an jeder
+Position statt einer 11× abfallenden Kurve.
+
+**Implementierung (10 Änderungsstellen):**
+
+1. `TRAJ_NORM_ENABLED` Flag + `TRAJ_NORM_N_BINS=50` Konfiguration
+2. `compute_traj_scale_profile(z_curr, z_next, slice_curr, slice_next, max_slice)`:
+   Berechnet E[||δ||] pro Progress-Bin aus Trainingsdaten. Smoke-Test:
+   ratio early/late = 16.3× (raw), means von 0.278 (früh) bis 0.017 (spät).
+3. `lookup_traj_scale_np / lookup_traj_scale_torch`: Interpolation der Profile.
+4. `build_latent_split`: Fügt `traj_scale`-Placeholder (1.0) pro Pair hinzu.
+5. `BezierStepLatentDataset`: Neues `traj_scale`-Feld, als 9. Tuple-Element.
+6. `make_loader`: Gibt `traj_scale` an Dataset weiter.
+7. `main()`: Berechnet Profil → setzt `traj_scale` in allen Splits →
+   berechnet `delta_mean/scale` auf traj-skalierten Deltas.
+8. Training-Loop: `delta_raw_for_model = delta_raw / traj_scale` vor Normalize.
+   Shrinkage-Threshold 0.5 gilt jetzt in traj-skaliertem Raum (Mean≈1.0).
+9. `rollout_cases`: Nach `predicted_delta_to_z_next` → `raw_delta *= traj_scale`
+   um zurück zu physikalischen Deltas zu konvertieren.
+10. `analyze_rollout_drops`: Gleiche Änderung wie rollout_cases.
+
+**Was sich am Modell ändert:**
+- Das Modell lernt jetzt Deltas mit Mean≈1.0 an jeder Position (nicht 11×
+  abfallend). Die Varianz (CV=0.5 früh, CV=1.7 spät) bleibt bestehen.
+- Die 4σ-Normalisierung wird auf traj-skalierten Deltas berechnet → andere
+  delta_mean/scale Werte im Checkpoint.
+- Shrinkage-Loss: Threshold 0.5 jetzt in traj-skaliertem Raum (nicht raw).
+- Rollout: traj_scale wird bei jedem Schritt aus dem Progress-Profil gelesen
+  und auf das vorhergesagte Delta angewendet.
+
+**Nicht geloest durch diese Aenderung:**
+- CV=1.72 bei spaeten Schritten bleibt (Within-Bin-Varianz wird nicht reduziert).
+- Between-Case-Variation 2.3-2.8× bleibt.
+- Phase-Imbalance 91.6% frueh bleibt.
+
 **Naechster Schritt (vom Supervisor vorgeschlagen)**: Lengthscale-Plot
 wie Gabe Fig. 4.6 — mean ± std von ||δ|| ueber normalisierte Trajektorie-
 Position, mit und ohne Ausreisser-Filterung.
+
+### Plot-Analyse (diag_lengthscale.py, 2026-06-04)
+
+Alle Plots in:
+`my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_lengthscale/`
+
+---
+
+**plot1_percase_range_{train|test}.png** — Per-Case Range MIT Ausreissern
+
+Zeigt die rohe Verteilung der per-Case mittleren Schrittgroesse inkl. dem
+near-zero Ausreisser im Training (ratio=85'209×). Wichtig fuer die Thesis
+um das volle Ausmass der Heterogenitaet zu zeigen.
+
+---
+
+**plot1b_percase_range_filtered_{train|test}.png** — Per-Case Range OHNE Ausreisser (p5–p95)
+
+Nach Entfernung der Extremwerte: ratio=2.8× (train) und 2.3× (test).
+Die Histogramme sind annaehernd normalverteilt um mean≈0.236.
+
+Wichtigste Beobachtung aus dem RECHTEN Plot (Range pro Case, sortiert):
+Selbst fuer "typische" Cases mit mean≈0.25 reicht die min-max-Spannbreite
+pro Case von ~0 bis 0.6–1.0. Das Problem liegt also nicht nur ZWISCHEN
+Cases, sondern genauso stark INNERHALB jedes einzelnen Cases — fruehe
+Schritte sind gross, spaete winzig. Die Between-Case-Varianz (2.3–2.8×)
+ist eigentlich das kleinere Problem.
+
+---
+
+**plot2_lengthscale_trajectory_{train|test}.png** — ||δ|| vs Trajektorie-Position (wie Gabe Fig. 4.6)
+
+Das ist der wichtigste Plot. Zwei Subplots pro Split:
+
+**Links: Global (alle Cases zusammen)**
+
+Die mean-Kurve faellt monoton von ~0.32 (Position 0.03) auf ~0.03
+(Position 0.97). Das ist ein Faktor **11×** von frueh zu spaat, identisch
+zu Gabes Befund fuer FFD-Punkte (Fig 4.6).
+
+Kritisch ist der Variationskoeffizient CV = std/mean:
+- Position 0.03: mean=0.318, std=0.166 → CV=0.52  (halbwegs vorhersagbar)
+- Position 0.75: mean=0.097, std=0.113 → CV=1.16  (schon unzuverlaessig)
+- Position 0.97: mean=0.029, std=0.050 → CV=1.72  (nahezu zufaellig)
+
+Spaete Schritte sind nicht nur klein — sie sind in ihrer Magnitude
+**extrem unvorhersagbar**. Das DDM steht bei Position >0.75 vor einer
+strukturell schwierigen Aufgabe: das Signal ist kleiner als das Rauschen.
+
+**Rechts: Per-Case normalisiert (÷ case-mean scale)**
+
+Nach Normalisierung durch die case-spezifische mittlere Schrittgroesse
+sollte die Kurve bei 1.0 liegen wenn die Normalisierung das Problem loest.
+Stattdessen: die Kurve faellt immer noch von ~1.43× (frueh) auf ~0.28×
+(spaat) — Faktor **~5×** bleibt bestehen. Per-Case-Normalisierung loest
+das Between-Case-Problem, aber nicht das Within-Trajectory-Decay-Problem.
+
+Dazu: normalisierte std bei Position 0.03 = 1.82 (groesser als der
+Mittelwert!). CV>1 auch nach Normalisierung. Das Modell hat keine stabile
+Zielgroesse auf die es sich stuetzen kann.
+
+**Test vs. Train (Plot 4 vs. Plot 3):**
+
+Train und Test zeigen sehr aehnliche mittlere Verteilungen — kein
+systematischer Split-Fehler. Aber Test hat weniger extreme spaete
+Konvergenz (Early/Late ratio: 2.1× test vs. 3.3× train). Das Modell
+lernt auf sehr extremen Train-Trajektorien, sieht auf Val/Test aber
+etwas weniger extreme Verlaeufe — ein Beitrag zum val_mag-Gap.
+
+---
+
+### Kernbefund: Spaete Schritte sind strukturell unvorhersagbar
+
+Plots: `plot2_lengthscale_trajectory_train.png` (links) und JSON `bin_data`
+
+Der Variationskoeffizient CV = std/mean — das Mass fuer relative Unvorhersagbarkeit —
+explodiert in der spaeten Trajektorie:
+
+| Trajektorie-Position | mean ||δ|| | std ||δ|| | CV = std/mean | Interpretation |
+|----------------------|-----------|-----------|---------------|----------------|
+| 0.03 (sehr frueh)    | 0.318     | 0.166     | **0.52**      | halbwegs vorhersagbar |
+| 0.25 (25%-Marke)     | 0.224     | 0.139     | **0.62**      | noch lernbar |
+| 0.50 (Mitte)         | 0.178     | 0.145     | **0.81**      | grenzwertig |
+| 0.75                 | 0.097     | 0.113     | **1.16**      | Signal < Rauschen |
+| 0.90                 | 0.052     | 0.087     | **1.67**      | nahezu zufaellig |
+| 0.97                 | 0.029     | 0.050     | **1.72**      | Magnitude unvorhersagbar |
+
+Ab Position ~0.75 ist CV > 1: das bedeutet, die natuerliche Streuung der
+Schrittgroesse ist groesser als ihr Mittelwert. Das Modell koennte hier selbst mit
+perfekter z_curr + Conditions-Information die Magnitude nicht sicher vorhersagen,
+weil sie keine deterministische Funktion des Zustands ist — sie haengt von
+optimizer-internen Zustaenden ab die nicht im Latent-Space oder in den Conditions
+sichtbar sind.
+
+Konkret: **Das DDM steht bei Position >0.75 vor einer strukturell unmoeglich
+praezisen Aufgabe.** Es gibt keine Information im Input die reliabel bestimmt,
+ob der naechste Schritt ||δ||=0.03 oder ||δ||=0.15 sein wird.
+
+Das erklaert direkt die Beobachtungen:
+- late-phase `closer_raw=0.14–0.18` (kaum besser als random)
+- late-phase `mag_filt=1.77–2.03` (Magnitude systematisch ueberschaetzt)
+- `val_mag ≈ 2× train_mag` (Magnitude generalisiert nicht)
+
+**Zusammenfassung: Was schadet dem Modell**
+
+| Problem | Wert | Erkennbar an |
+|---------|------|--------------|
+| Within-Trajectory Decay | **11×** frueh→spaat | Plot 2/3 links, mean-Kurve |
+| CV spaeter Schritte | **CV=1.72** (Position >0.9) | Plot 2/3 links, std/mean |
+| Per-Case Norm unzureichend | **5×** Restdecay | Plot 2/3 rechts, mean-Kurve |
+| norm_std > mean frueh | std=1.82 @ pos 0.03 | Plot 2/3 rechts, σ-Band |
+| Train/Test Decay Differenz | 3.3× vs 2.1× | Plot 3 vs Plot 4 Vergleich |
+| 1 near-zero Case (train) | ratio 85'209× | Plot 1 train, Ausreisser |
+
+**Was gut ist:** Train/Test mittlere Verteilungen sind sehr aehnlich.
+Kein systematischer Distribution-Shift. Die Decay-Form ist glatt und
+monoton — das hat eine Struktur die das Modell prinzipiell lernen koennte,
+wenn es genuegend spaete Pairs saehe (aber es hat nur 0.1% davon).
 
 ### Praezisierung: Was wirklich schadet
 
