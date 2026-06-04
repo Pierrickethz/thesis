@@ -934,37 +934,51 @@ end_x=2e-3, wd=0, ISW=(2,1,1,1), GroupNorm(8), 4σ-Normalisierung.
 
 ---
 
+### Vergleich Resultate (Stand 2026-06-04)
+
+| Metrik | model_a_newAE_kopie | model_b_newAE_kopie |
+|--------|--------------------|--------------------|
+| **AE xy_recon_mse (global, 3364)** | 6.26e-06 | 6.26e-06 |
+| **AE-Floor RMSE (140 finale Cases)** | 0.00191 | 0.00191 |
+| **DDM gen xy_mse** | **3.858e-05** | 5.47e-05 |
+| **DDM gen xy_rmse** | **0.00621** | 0.00740 |
+| **DDM-Index (gen/floor)** | **3.25×** | 3.88× |
+| dropped cases | 0 | 0 |
+| AoA_MAE | — | 0.904 |
+
+---
+
 ### Komponentenvergleich: model_a_newAE_kopie vs model_b_newAE_kopie
 
-| Komponente                 | model_a_newAE_kopie     | model_b_newAE_kopie     | Status         |
-|----------------------------|-------------------------|-------------------------|----------------|
-| **AE Architektur**         | 32CP, [64,32], [3,32]   | 32CP, [64,32], [3,32]   | gleich ✓       |
-| **AE Checkpoint**          | shared newAE            | shared newAE            | gleich ✓       |
-| **UNet down_channels**     | [64, 128, 256]          | [64, 128, 256]          | gleich ✓       |
-| **UNet middle_channel**    | 256                     | 256                     | gleich ✓       |
-| **UNet upsampling_factor** | 2                       | 2                       | gleich ✓       |
-| **UNet N_dim**             | 32                      | 32                      | gleich ✓       |
-| **T (Diffusionsschritte)** | 1000                    | 1000                    | gleich ✓       |
-| **start_x**                | 1e-4                    | 1e-4                    | gleich ✓       |
-| **Batch-Grösse**           | 64                      | 64                      | gleich ✓       |
-| **LR**                     | 1e-3                    | 1e-3                    | gleich ✓       |
-| **weight_decay**           | 0.0                     | 0.0                     | gleich ✓       |
-| **Norm-Layer**             | **BatchNorm1d**         | **GroupNorm(8)**        | **verschieden** |
-| **pred_mode**              | **epsilon**             | **x0**                  | **verschieden** |
-| **end_x**                  | **0.02**                | **0.002**               | **verschieden** |
-| **end_alpha**              | 0.26                    | 2.3e-4                  | verschieden (ok)|
-| **Konditionierung**        | Mach,Re,Cl,area (c=4)   | +progress,margin (c=6)  | verschieden (ok)|
-| **FiLM + z_prev**          | nein                    | ja                      | verschieden (ok)|
-| **DDM-Ziel**               | finales Latent z_final  | Delta z_next − z_curr   | verschieden (ok)|
-| **Trainingspaare**         | 748                     | 14346                   | verschieden (ok)|
-| **Epochs**                 | 4500                    | 500 + early stop        | **muss gleich** |
-| **ISW**                    | nein                    | (2,1,1,1)               | ok verschieden  |
+| Komponente | model_a_newAE_kopie | model_b_newAE_kopie | Gleich? |
+|---|---|---|---|
+| **AE Architektur** | 32CP, [64,32], latent [3,32] | 32CP, [64,32], latent [3,32] | ✓ gleich |
+| **AE Checkpoint** | shared newAE | shared newAE (kopiert) | ✓ gleich |
+| **UNet down_channels** | [64, 128, 256] | [64, 128, 256] | ✓ gleich |
+| **UNet middle_channel** | 256 | 256 | ✓ gleich |
+| **UNet upsampling_factor** | 2 | 2 | ✓ gleich |
+| **UNet N_dim** | 32 | 32 | ✓ gleich |
+| **UNet c_dim_latent** | 16 | 16 | ✓ gleich |
+| **T (Diffusionsschritte)** | 1000 | 1000 | ✓ gleich |
+| **start_x** | 1e-4 | 1e-4 | ✓ gleich |
+| **Batch-Grösse** | 64 | 64 | ✓ gleich |
+| **LR** | 1e-3 | 1e-3 | ✓ gleich |
+| **weight_decay** | 0.0 | 0.0 | ✓ gleich |
+| **block_norms** | [True,True,True] | [True,True,True] | ✓ gleich |
+| **Norm-Layer** | BatchNorm1d | **GroupNorm(8)** | ✗ verschieden |
+| **pred_mode** | epsilon | **x0** | ✗ verschieden (methodisch ok) |
+| **end_x (beta)** | **0.02** | **0.002** | ✗ verschieden |
+| **Epochs / Stopp** | 4500 epochs | **500 + early stop (@57)** | ✗ verschieden |
+| **DDM-Ziel** | finales z_final | **Delta z_next − z_curr** | ✗ ok (Aufgabe) |
+| **Trainingspaare** | 748 (init→final) | **14346** (Trajectory-Steps) | ✗ ok (Aufgabe) |
+| **Konditionierung** | Mach,Re,Cl,area (c=4) | **+progress,area_margin (c=6)** | ✗ ok (B braucht State) |
+| **FiLM + z_prev** | nein | **ja** | ✗ ok (B-spezifisch) |
+| **Direction Loss** | nein | **1.0** | ✗ ok (Step-Richtung) |
+| **Log-Mag Loss** | nein | **0.005** | ✗ ok (Step-Grösse) |
+| **ISW** | nein | **(2,1,1,1)** | ✗ ok (Phasen-Balance) |
+| **Pure Terminal Fraction** | nein | **0.05** | ✗ ok (Prior-Gap Fix) |
+| **Rollout delta_clip** | — | **0.1** | ✗ ok (Rollout-Stabilität) |
+| **end_alpha** | 0.26 | 2.3e-4 | ✗ ok (AoA-Scale) |
 
-**Muss gleich sein und ist noch nicht gleich:**
-1. **Norm-Layer**: model_a hat BatchNorm1d, model_b hat GroupNorm(8). Fuer einen
-   fairen Vergleich sollte model_a auch auf GroupNorm umgestellt werden — oder
-   beide bleiben bei BatchNorm (dann aber mit bekanntem train/eval-Gap).
-2. **end_x**: model_a 0.02, model_b 0.002. Das ist ein fundamentaler Unterschied
-   im Noise-Schedule der nicht durch den Task erklaert wird.
-3. **Epochs**: model_a laeuft 4500 Epochen, model_b stoppt frueh. Fuer den
-   finalen Vergleich muessen beide unter gleichen Bedingungen trainiert werden.
+**Legende:** ✓ gleich = bewusst angeglichen für fairen Vergleich |
+✗ verschieden = methodisch begründet (ok) oder noch anzugleichen
