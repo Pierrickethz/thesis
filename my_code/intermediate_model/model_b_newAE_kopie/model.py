@@ -212,7 +212,7 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.30)  # traj_norm: model predicts phys. delta ~0.9, clip=0.1 was too aggressive; 0.3 ≈ p75 of true delta distribution
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # traj_norm best: model predicts phys. ~0.9, clip=0.1 acts as implicit magnitude limiter; 0.3 caused NaN-z
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
