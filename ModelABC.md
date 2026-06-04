@@ -982,3 +982,110 @@ end_x=2e-3, wd=0, ISW=(2,1,1,1), GroupNorm(8), 4σ-Normalisierung.
 
 **Legende:** ✓ gleich = bewusst angeglichen für fairen Vergleich |
 ✗ verschieden = methodisch begründet (ok) oder noch anzugleichen
+
+---
+
+## Warum model_b so schwer zu lernen ist: Length-Scale Problem (2026-06-04)
+
+### Befund aus diag_lengthscale.py
+
+Analyse der rohen Latent-Delta-L2-Werte (||z_next - z_curr||) ueber alle
+Trainingspaare (step=5):
+
+**1. Per-Case Lengthscale-Varianz (ZWISCHEN Trajektorien)**
+
+| Metrik | Train (748 Cases) | Test (139 Cases) |
+|--------|-------------------|------------------|
+| min Case mean ||δ|| | ~0.0000 (Ausreisser!) | 0.0798 |
+| mean Case mean ||δ|| | 0.237 | 0.238 |
+| max Case mean ||δ|| | 0.650 | 0.445 |
+| **ratio max/min** | **87'268×** | **5.6×** |
+
+Das ratio von 87'268× im Training ist kein Fehler — es zeigt einen echten
+Ausreisser: mindestens 1 Case im Trainings-Set hat eine mittlere Schrittgroesse
+von nahezu 0 (der Optimizer hat sich von Anfang an kaum bewegt). Solche Fälle
+koexistieren mit Cases die 650× groessere Schritte machen.
+
+Das Test-Ratio von 5.6× ist repraesentativ fuer "normale" Varianz zwischen Cases.
+
+**2. Early vs. Late Lengthscale (INNERHALB Trajektorien)**
+
+| | Train | Test |
+|-|-------|------|
+| Early (0-25%) mean ||δ|| | 0.263 | 0.268 |
+| Late (75%+) mean ||δ|| | 0.080 | 0.125 |
+| **Early/Late ratio** | **3.3×** | **2.1×** |
+
+Die Schrittgroesse INNERHALB einer Trajektorie schrumpft im Durchschnitt um
+Faktor 3.3× von frueh nach spät (Gabe Fig. 4.6 zeigt dasselbe fuer FFD-Points).
+
+### Warum das das Lernen so schwer macht
+
+Das DDM muss GLEICHZEITIG lernen:
+
+1. **Verschiedene absolute Scales** (87'268×): Dasselbe UNet-Gewicht muss
+   Deltas von 0.0001 UND Deltas von 0.65 korrekt vorhersagen. Bei globaler
+   Normalisierung (4σ-std, data-driven) werden extreme Ausreisser-Cases die
+   Scale dominieren. Kleine Cases werden auf ~0.5 (Mittelwert) normalisiert
+   und verlieren Information.
+
+2. **Variierende Scale innerhalb einer Trajectory** (3.3×): Fruehere Schritte
+   sind groesser als spaetere. Das Modell muss lernen, die Schrittgroesse ueber
+   den Verlauf der Trajektorie anzupassen. Mit ISW (2,1,1,1) werden spaete
+   Schritte bewusst weniger stark gewichtet, aber das loest das grundlegende
+   Scale-Problem nicht.
+
+3. **Supervisor-Analogie (Physical Generative Models)**: In physikalischen
+   generativen Modellen spricht man von "length scale": wenn ein Modell
+   gleichzeitig grosse UND kleine Strukturen lernen muss, leidet die Qualitaet
+   auf beiden Skalen. Hier ist die "length scale" die typische Schrittgroesse —
+   und sie variiert ueber 4-5 Groessenordnungen zwischen Cases.
+
+### Konsequenz fuer model_b
+
+Die globale Delta-Normalisierung (aktuell: 4σ-std ueber alle Pairs) ist eine
+pragmatische Loesung, behandelt aber alle Pairs mit demselben Scale. Eine
+per-Case Normalisierung wuerde jeden Case auf seine eigene Lengthscale
+normieren — aber dann bräuchte das Modell bei der Inferenz die Case-Scale
+als zusaetzlichen Input (oder muss sie aus z_init und c schatzen).
+
+Die per-Case normalisierten Plots zeigen: nach Normierung liegt die
+Early/Late-Ratio immer noch bei ~1.3× (nicht 3.3×), d.h. per-Case-Norm
+reduziert das Within-Trajectory-Problem deutlich.
+
+**Naechster Schritt (vom Supervisor vorgeschlagen)**: Lengthscale-Plot
+wie Gabe Fig. 4.6 — mean ± std von ||δ|| ueber normalisierte Trajektorie-
+Position, mit und ohne Ausreisser-Filterung.
+
+### Praezisierung: Was wirklich schadet
+
+Die erste Intuition war, dass die Ausreisser (87'268×) das Training
+hauptsaechlich verschlechtern, weil wir verschiedene Std in den Distributions
+haben. Das stimmt teilweise, muss aber praezisiert werden:
+
+**Der Ausreisser selbst ist nicht der Haupttaeter.** Der eine near-zero Case
+traegt nur ca. 19 Pairs bei (0.13% aller Trainingspaare). Das Modell sieht
+ihn so selten, dass sein direkter Einfluss auf die globale Performance marginal
+ist.
+
+**Was wirklich schadet sind zwei Dinge zusammen:**
+
+1. **Between-Case-Variation (~5.6×, ohne Ausreisser)**: Das Modell lernt
+   case-spezifische Schrittgroessen — "Case X hat typisch grosse Schritte,
+   Case Y hat typisch kleine Schritte". Diese Zuordnung ist implizit im
+   Training gespeichert, generalisiert aber nicht auf Val-Cases (neue Cases
+   mit anderen Schrittgroessen). Das erklaert direkt warum
+   val_mag ≈ 2× train_mag: das Modell weiss nicht wie gross die Schritte
+   fuer ungesehene Cases sein sollen.
+
+2. **Within-Trajectory-Decay (3.3×) kombiniert mit Phase-Imbalance (91.6%)**:
+   Fast alle Trainingspaare zeigen grosse fruehe Schritte. Spaete kleine
+   Schritte (0.1% der Pairs) werden strukturell unterrepraesentiert. Das
+   Modell kann spaete Schritte gar nicht lernen, weil es sie kaum sieht —
+   unabhaengig von der Normalisierung.
+
+**Zusammenfassung fuer die Thesis:** Das Length-Scale Problem hat zwei
+Dimensionen: Between-Case-Variation verhindert Generalisierung auf neue Cases
+(Val-Mag-Gap). Within-Trajectory-Decay kombiniert mit extremem Phase-Imbalance
+verhindert dass spaete Schritte ueberhaupt gelernt werden koennen. Beide
+zusammen — nicht der einzelne Ausreisser — erklaeren die DDM-Performance-Grenze.

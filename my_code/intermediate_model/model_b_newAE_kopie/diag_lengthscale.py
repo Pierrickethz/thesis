@@ -43,20 +43,23 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
     slice_next = np.asarray(traj["pair_slice_next_np"], dtype=np.int64)
 
     # ── Normalisierte Trajektorie-Position pro Pair ──────────────────────────
-    # progress = slice_curr / max_slice_in_that_case
+    # max_slice_per_case = maximaler slice_next pro Case, NUR aus den Pairs.
+    # Rollout_slices_list NICHT verwenden — der Rollout geht über die letzten Pairs
+    # hinaus und würde max_slice künstlich aufblasen → zu kleine progress-Werte.
     max_slice_per_case: dict = {}
-    for case_num, case_df_rows in zip(case_nums, slice_curr):
-        pass  # fill below
-
-    # Baue max_slice lookup aus dem rollout_slices_list
-    for i, cnum in enumerate(traj["case_nums_np"]):
-        slices = traj["case_rollout_slices_list"][i]
-        max_slice_per_case[int(cnum)] = int(np.max(slices))
+    for i in range(len(case_nums)):
+        c = int(case_nums[i])
+        s = int(slice_next[i])
+        if c not in max_slice_per_case or s > max_slice_per_case[c]:
+            max_slice_per_case[c] = s
 
     progress = np.array([
         slice_curr[i] / max(max_slice_per_case.get(int(case_nums[i]), 1), 1)
         for i in range(len(case_nums))
     ], dtype=np.float32)
+
+    print(f"  progress range: {progress.min():.3f} – {progress.max():.3f}"
+          f"  (pairs >0.75: {(progress>0.75).sum()}, >0.5: {(progress>0.5).sum()})")
 
     # ── 2. Per-Case Statistiken ───────────────────────────────────────────────
     unique_cases = np.unique(case_nums)
@@ -64,7 +67,7 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
     case_std_l2   = []
     case_max_l2   = []
     case_min_l2   = []
-    case_scale    = {}   # case_num -> mean_l2 (= lengthscale)
+    case_scale    = {}   # case_num -> mean_l2 (= lengthscale); minimum 1e-4
 
     for c in unique_cases:
         mask = case_nums == c
@@ -74,7 +77,7 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
         case_std_l2.append(float(np.std(vals)))
         case_max_l2.append(float(np.max(vals)))
         case_min_l2.append(float(np.min(vals)))
-        case_scale[int(c)] = mu
+        case_scale[int(c)] = max(mu, 1e-4)  # Minimum 1e-4 damit ratio nicht explodiert
 
     case_mean_l2 = np.array(case_mean_l2)
     case_std_l2  = np.array(case_std_l2)
@@ -114,6 +117,36 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
     print(f"  → {OUT}/plot1_percase_range_{split_name}.png")
     print(f"     case mean_l2: min={case_mean_l2.min():.4f}  mean={case_mean_l2.mean():.4f}  max={case_mean_l2.max():.4f}")
     print(f"     ratio max/min case scale: {case_mean_l2.max()/max(case_mean_l2.min(),1e-9):.1f}×")
+
+    # ── Plot 1b: Gefiltert (p5-p95, ohne Ausreisser) ─────────────────────────
+    p5,  p95 = np.percentile(case_mean_l2, 5),  np.percentile(case_mean_l2, 95)
+    keep_filt = (case_mean_l2 >= p5) & (case_mean_l2 <= p95)
+    cm_filt   = case_mean_l2[keep_filt]
+    cs_filt   = case_std_l2[keep_filt]
+    ratio_filt = cm_filt.max() / max(cm_filt.min(), 1e-9)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    fig.suptitle(f"Per-Case Delta-L2 Range — GEFILTERT p5–p95  [{split_name}]"
+                 f"  (n={keep_filt.sum()}/{len(unique_cases)} cases)", fontsize=11)
+    ax = axes[0]
+    ax.hist(cm_filt, bins=25, color="steelblue", edgecolor="white", alpha=0.85)
+    ax.axvline(np.mean(cm_filt), color="red", lw=1.5, label=f"mean={np.mean(cm_filt):.4f}")
+    ax.set_xlabel("Per-Case Mean  ||δ||₂  (ohne Ausreisser)")
+    ax.set_ylabel("Anzahl Cases")
+    ax.set_title(f"Verteilung (p5–p95)  ratio={ratio_filt:.1f}×")
+    ax.legend()
+    ax = axes[1]
+    x_f = np.arange(len(cm_filt))
+    si  = np.argsort(cm_filt)
+    ax.fill_between(x_f, case_min_l2[keep_filt][si], case_max_l2[keep_filt][si],
+                    alpha=0.3, color="steelblue", label="min–max range")
+    ax.plot(x_f, cm_filt[si], color="steelblue", lw=1.2, label="mean per case")
+    ax.set_xlabel("Cases (sortiert)"); ax.set_ylabel("||δ||₂")
+    ax.set_title(f"Range pro Case  (p5–p95)  ratio={ratio_filt:.1f}×"); ax.legend(fontsize=8)
+    plt.tight_layout()
+    plt.savefig(OUT / f"plot1b_percase_range_filtered_{split_name}.png", dpi=150)
+    plt.close()
+    print(f"  → {OUT}/plot1b_percase_range_filtered_{split_name}.png  (ratio={ratio_filt:.1f}×)")
 
     # ── Plot 2: Lengthscale über Trajektorie (Gabe-Style Fig 4.6) ─────────────
     N_BINS = 50
@@ -199,7 +232,10 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
             "mean":  float(case_mean_l2.mean()),
             "std":   float(case_mean_l2.std()),
             "max":   float(case_mean_l2.max()),
-            "ratio_max_min": float(case_mean_l2.max() / max(case_mean_l2.min(), 1e-9)),
+            "ratio_max_min":    float(case_mean_l2.max() / max(case_mean_l2.min(), 1e-9)),
+            "ratio_p95_p5":    float(np.percentile(case_mean_l2, 95) / max(np.percentile(case_mean_l2, 5), 1e-9)),
+            "ratio_p90_p10":   float(np.percentile(case_mean_l2, 90) / max(np.percentile(case_mean_l2, 10), 1e-9)),
+            "n_near_zero_cases": int(np.sum(case_mean_l2 < 0.01)),
         },
         "early_25pct_mean_l2":    float(np.mean(delta_l2[progress < 0.25])),
         "late_75pct_plus_mean_l2": float(np.mean(delta_l2[progress > 0.75])),
