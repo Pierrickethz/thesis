@@ -1,15 +1,15 @@
 """
 Diagnostics: DDIM-5 Predictions vs terminal_x0 Magnitude-Kalibrierung
 
-Kernfrage: Verbessert DDIM-5 die Magnitude-Kalibrierung gegenüber terminal_x0?
-- terminal_x0: 1 UNet-Call bei t=T-1 → underprediziert physikalisch (0.2-0.9×)
-- DDIM-5:      5 iterative Reverse-Steps t=999→799→599→399→199→0
-  → Hypothesis: näher an traj-normalisierter L2=1.0 nach Refinierung
+Core question: Does DDIM-5 improve magnitude calibration over terminal_x0?
+- terminal_x0: 1 UNet call at t=T-1 → underpredicts physically (0.2-0.9x)
+- DDIM-5:      5 iterative reverse steps t=999->799->599->399->199->0
+  -> Hypothesis: closer to traj-normalized L2=1.0 after iterative refinement
 
 Plots:
-  plot_ddim5_vs_terminal_magnitude.png  — Direktvergleich Magnitude-Ratio
-  plot_ddim5_traj_normalized.png        — DDIM-5 traj-normalisierte L2 über Position
-  plot_ddim5_vs_terminal_direction.png  — Cosine-Ähnlichkeit DDIM-5 vs terminal_x0
+  plot_ddim5_vs_terminal_magnitude.png  -- Direct comparison magnitude ratio
+  plot_ddim5_traj_normalized.png        -- DDIM-5 traj-normalized L2 over position
+  plot_ddim5_vs_terminal_direction.png  -- Cosine similarity DDIM-5 vs terminal_x0
 
 Run: python3 diag_predictions_ddim5.py
 Output: outputs/diag_predictions/
@@ -33,10 +33,10 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 device = "cpu"
 N_BINS = 35
-MAX_PAIRS = 1500  # Limit für Rechenzeit (DDIM-5 ist 5× langsamer)
+MAX_PAIRS = 1500  # Limit for compute time (DDIM-5 is 5x slower than terminal_x0)
 
 # ── 0. Setup ───────────────────────────────────────────────────────────────────
-print("Lade Daten und Modell ...")
+print("Loading data and model ...")
 prepared = pipe.prepare_data_b(step=5)
 bae = m.build_ae(device)
 
@@ -82,9 +82,9 @@ unet = m.build_unet_from_cfg(device)
 ckpt = m.DDM_STATE_PATH
 if ckpt and Path(str(ckpt)).exists():
     unet.load_state_dict(torch.load(str(ckpt), map_location=device))
-    print(f"Checkpoint geladen: {Path(str(ckpt)).name[:80]}")
+    print(f"Checkpoint loaded: {Path(str(ckpt)).name[:80]}")
 else:
-    print("WARNUNG: Kein Checkpoint — zufällige Gewichte")
+    print("WARNING: No checkpoint found — random weights")
 unet.eval()
 
 sampler = m.BaselineSampler_AoA(**m.SAMPLER_CFG)
@@ -95,8 +95,8 @@ tm_t = torch.from_numpy(traj_means).to(device)
 alpha_mean_t  = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).view(1,1)
 alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).view(1,1)
 
-# ── 1. Sammle Predictions: terminal_x0 UND ddim_5 ─────────────────────────────
-print(f"\n[1] Sammle Predictions (max {MAX_PAIRS} Pairs) ...")
+# ── 1. Collect predictions: terminal_x0 AND ddim_5 ───────────────────────────
+print(f"\n[1] Collecting predictions (max {MAX_PAIRS} pairs) ...")
 
 results = {
     "progress":        [],
@@ -167,9 +167,9 @@ with torch.no_grad():
         results["d5_cos"].extend(d5_cos.cpu().numpy().tolist())
         n_done += bs
         if n_done % 200 == 0:
-            print(f"  {n_done}/{MAX_PAIRS} Pairs ...")
+            print(f"  {n_done}/{MAX_PAIRS} pairs ...")
 
-print(f"  Fertig: {n_done} Pairs")
+print(f"  Done: {n_done} pairs")
 for k in results:
     results[k] = np.array(results[k])
 
@@ -206,36 +206,36 @@ v = ~np.isnan(true_phys)
 
 # Plot A: Physical Magnitude Ratio
 fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-fig.suptitle("DDIM-5 vs terminal_x0: Magnitude-Kalibrierung  [test]", fontsize=11)
+fig.suptitle("DDIM-5 vs terminal_x0: Magnitude Calibration  [test]", fontsize=11)
 
 ax = axes[0]
 ax.plot(centers[v], true_phys[v], 'b-', lw=1.5, label='True ||δ|| physical')
 ax.plot(centers[v], t1_phys[v],  'r--', lw=1.5, label='terminal_x0')
 ax.plot(centers[v], d5_phys[v],  'g-.',  lw=1.5, label='DDIM-5')
-ax.axvline(0.25, color='gray', lw=0.7, ls='--', alpha=0.6)
-ax.set_xlabel("Normalisierte Trajektorie-Position")
+ax.axvline(0.25, color='gray', lw=0.7, ls='--', alpha=0.6, label='25%')
+ax.set_xlabel("Normalized Trajectory Position")
 ax.set_ylabel("||δ||₂ (physical)")
 ax.set_title("Physical Delta L2")
 ax.legend(fontsize=8)
 
 ax = axes[1]
-ax.axhline(1.0, color='gray', lw=0.8, ls='--', label='Target=1.0')
+ax.axhline(1.0, color='gray', lw=0.8, ls='--', label='Target = 1.0')
 ax.plot(centers[v], true_traj[v], 'b-',  lw=1.5, label='True traj-scaled')
 ax.plot(centers[v], t1_traj[v],  'r--',  lw=1.5, label='terminal_x0 traj-scaled')
 ax.plot(centers[v], d5_traj[v],  'g-.',   lw=1.5, label='DDIM-5 traj-scaled')
 ax.axvline(0.25, color='gray', lw=0.7, ls='--', alpha=0.6)
-ax.set_xlabel("Normalisierte Trajektorie-Position")
+ax.set_xlabel("Normalized Trajectory Position")
 ax.set_ylabel("||δ||₂ (traj-normalized)")
-ax.set_title("Traj-Normalized Delta L2\n(target=1.0)")
+ax.set_title("Traj-Normalized Delta L2\n(model should predict ≈ 1.0)")
 ax.legend(fontsize=8)
 
 ax = axes[2]
-ax.axhline(1.0, color='green', lw=0.8, ls='--', label='Perfect ratio=1')
+ax.axhline(1.0, color='green', lw=0.8, ls='--', label='Perfect (ratio = 1)')
 ax.plot(centers[v], t1_ratio[v], 'r--', lw=1.5, label=f'terminal_x0 (mean={np.nanmean(t1_ratio[v]):.2f}×)')
 ax.plot(centers[v], d5_ratio[v], 'g-.',  lw=1.5, label=f'DDIM-5       (mean={np.nanmean(d5_ratio[v]):.2f}×)')
 ax.axvline(0.25, color='gray', lw=0.7, ls='--', alpha=0.6)
-ax.set_xlabel("Normalisierte Trajektorie-Position")
-ax.set_ylabel("pred / true (physical, excl. near-zero)")
+ax.set_xlabel("Normalized Trajectory Position")
+ax.set_ylabel("pred / true  (physical, excl. near-zero)")
 ax.set_title("Magnitude Ratio pred/true\n(pairs with true > 0.01 only)")
 ax.legend(fontsize=8)
 ax.set_ylim(0, 3)
@@ -249,16 +249,16 @@ print(f"     DDIM-5       ratio (excl. near-zero): {np.nanmean(d5_ratio[v]):.3f}
 
 # Plot B: Direction (Cosine Similarity)
 fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-fig.suptitle("DDIM-5 vs terminal_x0: Cosine-Ähnlichkeit  [test]", fontsize=11)
+fig.suptitle("DDIM-5 vs terminal_x0: Direction Quality  [test]", fontsize=11)
 
 ax = axes[0]
 ax.plot(centers[v], t1_cos[v], 'r--', lw=1.5, label=f'terminal_x0 (mean={np.nanmean(t1_cos[v]):.3f})')
 ax.plot(centers[v], d5_cos[v], 'g-.',  lw=1.5, label=f'DDIM-5       (mean={np.nanmean(d5_cos[v]):.3f})')
 ax.axhline(0, color='gray', lw=0.7, ls='--')
 ax.axvline(0.25, color='gray', lw=0.7, ls='--', alpha=0.6)
-ax.set_xlabel("Normalisierte Trajektorie-Position")
+ax.set_xlabel("Normalized Trajectory Position")
 ax.set_ylabel("Cosine Similarity (pred, true)")
-ax.set_title("Richtungsqualität über Trajektorie")
+ax.set_title("Direction Quality over Trajectory")
 ax.legend(fontsize=9)
 
 ax = axes[1]
@@ -266,8 +266,8 @@ ax.hist(results["t1_cos"], bins=40, alpha=0.6, color='red',   label=f'terminal_x
 ax.hist(results["d5_cos"], bins=40, alpha=0.6, color='green', label=f'DDIM-5       (μ={np.mean(results["d5_cos"]):.3f})', density=True)
 ax.axvline(0, color='gray', lw=0.7)
 ax.set_xlabel("Cosine Similarity")
-ax.set_ylabel("Dichte")
-ax.set_title("Verteilung Cosine Similarity")
+ax.set_ylabel("Density")
+ax.set_title("Distribution of Cosine Similarity")
 ax.legend(fontsize=9)
 
 plt.tight_layout()
@@ -300,10 +300,10 @@ summary = {
 with open(OUT / "ddim5_vs_terminal_summary.json", "w") as f:
     json.dump(summary, f, indent=2)
 print(f"  → ddim5_vs_terminal_summary.json")
-print(f"\nZusammenfassung:")
+print(f"\nSummary:")
 print(f"  True physical mean:      {summary['true']['mean_phys_l2']:.4f}")
 print(f"  terminal_x0 phys mean:   {summary['terminal_x0']['mean_phys_l2']:.4f}  (ratio {summary['terminal_x0']['mean_phys_l2']/summary['true']['mean_phys_l2']:.2f}×)")
 print(f"  DDIM-5       phys mean:  {summary['ddim_5']['mean_phys_l2']:.4f}  (ratio {summary['ddim_5']['mean_phys_l2']/summary['true']['mean_phys_l2']:.2f}×)")
 print(f"  terminal_x0 cosine:      {summary['terminal_x0']['mean_cosine']:.4f}")
 print(f"  DDIM-5       cosine:     {summary['ddim_5']['mean_cosine']:.4f}")
-print(f"\nOutputs in: {OUT}")
+print(f"\nAll outputs in: {OUT}")
