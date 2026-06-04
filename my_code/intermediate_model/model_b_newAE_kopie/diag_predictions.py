@@ -119,7 +119,7 @@ def predict_batch(split, max_n=2000):
             delta_norm = m.normalize_delta(delta_raw_traj, dm_t, ds_t)
             # Predict: single terminal_x0 call
             terminal_t = torch.full((bs,), sampler.T - 1, dtype=torch.long)
-            noise = m.sampler.noise_std_x * torch.randn_like(z_curr)
+            noise = sampler.noise_std_x * torch.randn_like(z_curr)
             alpha_curr_norm = m.normalize_alpha_tensor(
                 alpha_curr.float(),
                 torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).view(1,1),
