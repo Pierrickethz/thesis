@@ -5608,17 +5608,16 @@ def main(prepared):
         # Val/Test:  case_scale = PREDICTED via regression (simulates inference)
         print("[case_scale_reg] fitting Ridge regression on training cases ...")
         _cs_reg = fit_case_scale_regression(train_split)
-        # Apply to val and test: replace case_scale with regression predictions
-        for _sp_name, _sp in [("val", val_split), ("test", test_split)]:
-            _sp["case_scale"] = predict_case_scale_for_split(
-                _sp, _cs_reg, fallback=CASE_SCALE_NORM_MEAN
-            )
-            _true = np.asarray(
-                [float(np.mean(_sp["case_scale"][_sp["case_nums"] == c]))
-                 for c in np.unique(_sp["case_nums"])], dtype=np.float32
-            )
-            print(f"[case_scale_reg] {_sp_name}: pred range "
-                  f"[{_sp['case_scale'].min():.4f}, {_sp['case_scale'].max():.4f}]")
+        # Val keeps TRUE case_scale (for reliable training signal / early stopping).
+        # Test gets PREDICTED case_scale (simulates deployment with no ground truth).
+        # Rollout uses regression predictions for both val and test rollout cases.
+        test_split["case_scale"] = predict_case_scale_for_split(
+            test_split, _cs_reg, fallback=CASE_SCALE_NORM_MEAN
+        )
+        print(f"[case_scale_reg] test pred range "
+              f"[{test_split['case_scale'].min():.4f}, {test_split['case_scale'].max():.4f}]")
+        print(f"[case_scale_reg] val keeps TRUE case_scale "
+              f"(mean={float(np.mean(val_split['case_scale'])):.4f})")
 
     #delta normalization + optional trajectory-aware normalization
     if TRAJ_NORM_ENABLED:
