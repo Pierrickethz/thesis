@@ -1098,6 +1098,55 @@ Position statt einer 11× abfallenden Kurve.
 - Between-Case-Variation 2.3-2.8× bleibt.
 - Phase-Imbalance 91.6% frueh bleibt.
 
+### Ergebnisse und Erkenntnisse aus den Experimenten (2026-06-04)
+
+**Experiment-Tabelle:**
+
+| Konfiguration | xy_rmse | DDM-Index | NaN-z | Sampler | Anmerkung |
+|---|---|---|---|---|---|
+| GroupNorm (kein traj_norm) | 0.0085 | 4.45 | 0% | ddim_5 | Baseline |
+| + ISW(2,1,1,1) + wd=0 | 0.0074 | 3.88 | 99.3% | terminal_x0 | NaN-z Problem |
+| + delta_clip=0.1 | 0.0074 | 3.88 | 0% | terminal_x0 | NaN-z gelöst |
+| + traj_norm, clip=0.1 | **0.0072** | **3.78** | **0%** | ddim_5 | **Bestes Ergebnis** |
+| + traj_norm, clip=0.3 | 0.0115 | 6.02 | 99.3% | — | NaN-z zurück |
+
+**Hauptbefund: Magnitude-Überschätzung mit traj_norm**
+
+Mit traj_norm prediziert das Modell physikalische Deltas von ~0.9 statt der
+wahren ~0.2 (4-5× Überschätzung). Grund: Das Modell lernt traj-normalisierte
+Deltas mit L2≈1.0, aber in der normalisierten [0,1]-Darstellung entspricht
+"1.0 traj-skaliert" nach Rückskalierung dem 4-5-fachen der wahren Grösse.
+
+**Warum clip=0.1 funktioniert (und clip=0.3 nicht):**
+- clip=0.3 überschiesst: physikalischer Schritt 0.3 vs wahres Mittel 0.2 →
+  Latent driftet aus dem Decoder-Bereich → NaN-z
+- clip=0.1 ist konservativ (Schritt 0.1 vs wahres Mittel 0.2, also 50% zu klein)
+  → Latent stabil, aber jeder Schritt zu klein
+- DDIM-5 kompensiert die zu kleinen Schritte durch iterative Verfeinerung →
+  akkumulierter Rollout trifft dennoch guten Endpunkt
+- Der clip=0.1 wirkt als implizite Magnitude-Begrenzung
+
+**Fazit für die Thesis:**
+traj_norm verbessert die Richtungsvorhersage (Direction-Loss sinkt) und die
+Normalisierung ist prinzipienbasiert korrekt. Die Magnitude-Überschätzung im
+traj-normalisierten Raum ist ein Trainings-Problem (das Modell konvergiert zu
+grossen traj-normalisierten Vorhersagen), das mit clip=0.1 pragmatisch behandelt
+wird. Eine vollständige Lösung wäre ein Magnitude-Loss direkt in traj-normalisiertem
+Raum (z.B. MSE auf ||δ_traj_norm|| → 1.0), was future work ist.
+
+Aktuell bestes Ergebnis: **xy_rmse=0.0072, DDM-Index=3.78, 0 NaN-z, ddim_5**.
+
+### Plots — nach traj_norm + clip=0.1 (beste Konfiguration)
+
+<!-- TODO: Plots vom Cluster kopieren und Pfade eintragen -->
+<!-- Erwartete Plots aus diag_lengthscale.py nach nochmaligem Run mit traj_norm:
+     - plot1_percase_range_train_trajnorm.png
+     - plot2_lengthscale_trajectory_train_trajnorm.png
+     (zeigen ob per-case normalisierte Kurve flacher geworden ist)
+-->
+
+*Plots folgen nach dem naechsten diag_lengthscale-Run auf dem Cluster.*
+
 **Naechster Schritt (vom Supervisor vorgeschlagen)**: Lengthscale-Plot
 wie Gabe Fig. 4.6 — mean ± std von ||δ|| ueber normalisierte Trajektorie-
 Position, mit und ohne Ausreisser-Filterung.
@@ -1109,7 +1158,12 @@ Alle Plots in:
 
 ---
 
+### Plots — vor traj_norm (rohe Verteilung)
+
 **plot1_percase_range_{train|test}.png** — Per-Case Range MIT Ausreissern
+
+![Per-Case Range Train](my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_lengthscale/plot1_percase_range_train.png)
+![Per-Case Range Test](my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_lengthscale/plot1_percase_range_test.png)
 
 Zeigt die rohe Verteilung der per-Case mittleren Schrittgroesse inkl. dem
 near-zero Ausreisser im Training (ratio=85'209×). Wichtig fuer die Thesis
@@ -1132,6 +1186,9 @@ ist eigentlich das kleinere Problem.
 ---
 
 **plot2_lengthscale_trajectory_{train|test}.png** — ||δ|| vs Trajektorie-Position (wie Gabe Fig. 4.6)
+
+![Lengthscale Trajectory Train](my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_lengthscale/plot2_lengthscale_trajectory_train.png)
+![Lengthscale Trajectory Test](my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_lengthscale/plot2_lengthscale_trajectory_test.png)
 
 Das ist der wichtigste Plot. Zwei Subplots pro Split:
 
