@@ -1136,6 +1136,28 @@ Raum (z.B. MSE auf ||δ_traj_norm|| → 1.0), was future work ist.
 
 Aktuell bestes Ergebnis: **xy_rmse=0.0072, DDM-Index=3.78, 0 NaN-z, ddim_5**.
 
+### Qualitative Beobachtung: DDIM-Chain zeigt erstmals kohärente Geometrie
+
+Plot: `outputs/train748_seed42/plots/chainplot_inference.png`
+
+Mit traj_norm zeigt die DDIM-Reverse-Chain (5 Schritte, lila) zum ersten Mal
+**airfoilähnliche Zwischenzustände** statt inkohärentem Rauschen:
+
+- `rev start t=999`: noch chaotisch (reines Rauschen im Delta-Raum)
+- `rev t=749`: erste geometrische Struktur erkennbar (wellige Formen)
+- `rev t=250`: schon klare Airfoil-aehnliche Kontur
+- `ddim_5s x_k`: sauberer finaler Schritt
+
+Das bedeutet: Das Modell hat gelernt, **zeitabhaengige Denoising-Pfade** zu
+gehen — genau das was ein funktionierendes Diffusionsmodell tun soll. Der
+t-Parameter wird jetzt tatsaechlich genutzt. Vorher (ohne traj_norm) war die
+Reverse-Chain inkohaerent, weil das Modell den t-Input ignorierte und einfach
+den konditionierten Mittelwert vorhersagte.
+
+Das erklaert auch direkt warum DDIM-5 jetzt besser ist als terminal_x0:
+Die iterativen Chain-Schritte nutzen die kohaerent gelernte Denoising-Bahn
+aus und verfeinern sowohl Richtung als auch Magnitude schrittweise.
+
 ### Plots — nach traj_norm + clip=0.1 (beste Konfiguration)
 
 <!-- TODO: Plots vom Cluster kopieren und Pfade eintragen -->
