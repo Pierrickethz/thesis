@@ -765,6 +765,84 @@ def normalize_progress(slice_np, max_slice: int) -> np.ndarray:
     return np.clip(np.asarray(slice_np, dtype=np.float32).reshape(-1, 1) / denom, 0.0, 1.0).astype(np.float32)
 
 
+def _case_scale_features(split: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Per-case initial features: [z_init_flat | c_init_raw] and unique case_nums.
+    Uses the FIRST pair of each case (slice_curr minimal) as the initial state."""
+    case_nums = np.asarray(split["case_nums"], dtype=np.int64)
+    slice_curr = np.asarray(split["slice_curr"], dtype=np.int64)
+    unique_cases = np.unique(case_nums)
+    feat_list = []
+    for c in unique_cases:
+        mask = case_nums == c
+        # First pair = smallest slice_curr
+        idxs = np.where(mask)[0]
+        first = idxs[np.argmin(slice_curr[idxs])]
+        z = split["z_curr"][first].flatten().astype(np.float32)    # 96 dims
+        raw_c = split["c_curr"][first].astype(np.float32)           # 6 raw conditions
+        feat_list.append(np.concatenate([z, raw_c]))
+    return np.array(feat_list, dtype=np.float32), unique_cases
+
+
+def fit_case_scale_regression(train_split: dict) -> dict:
+    """Fit Ridge regression: initial (z_init, c_init) → case_scale.
+    Returns dict with coef, intercept, x_mean, x_std for portable inference."""
+    from sklearn.linear_model import Ridge
+    X, unique_cases = _case_scale_features(train_split)
+    case_nums = np.asarray(train_split["case_nums"], dtype=np.int64)
+    y = np.array([
+        float(np.mean(train_split["case_scale"][case_nums == c]))
+        for c in unique_cases
+    ], dtype=np.float32)
+
+    # Standardize input features (important for Ridge with mixed scales)
+    x_mean = X.mean(axis=0)
+    x_std  = np.maximum(X.std(axis=0), 1e-8)
+    X_scaled = (X - x_mean) / x_std
+
+    reg = Ridge(alpha=1.0)
+    reg.fit(X_scaled, y)
+
+    train_r2 = float(reg.score(X_scaled, y))
+    print(f"[case_scale_reg] R²={train_r2:.3f}  "
+          f"pred range [{reg.predict(X_scaled).min():.4f}, {reg.predict(X_scaled).max():.4f}]  "
+          f"true range [{y.min():.4f}, {y.max():.4f}]")
+    return {
+        "coef":      reg.coef_.astype(np.float32),
+        "intercept": float(reg.intercept_),
+        "x_mean":    x_mean.astype(np.float32),
+        "x_std":     x_std.astype(np.float32),
+        "train_r2":  train_r2,
+    }
+
+
+def predict_case_scale_for_split(split: dict, reg_params: dict,
+                                  fallback: float = 0.237) -> np.ndarray:
+    """Apply regression to predict case_scale for every pair in the split."""
+    X, unique_cases = _case_scale_features(split)
+    X_scaled = (X - reg_params["x_mean"]) / reg_params["x_std"]
+    preds = (X_scaled @ reg_params["coef"] + reg_params["intercept"]).astype(np.float32)
+    preds = np.maximum(preds, 1e-4)
+
+    case_nums = np.asarray(split["case_nums"], dtype=np.int64)
+    result = np.full(len(case_nums), float(fallback), dtype=np.float32)
+    for c, p in zip(unique_cases, preds):
+        result[case_nums == c] = float(p)
+    return result
+
+
+def predict_case_scale_single(z_init_np: np.ndarray, c_init_raw_np: np.ndarray,
+                               reg_params: dict, fallback: float = 0.237) -> float:
+    """Predict case_scale for a single case from its initial latent + conditions.
+    Used inside rollout_cases for online inference."""
+    feat = np.concatenate([
+        z_init_np.flatten().astype(np.float32),
+        c_init_raw_np.flatten().astype(np.float32),
+    ])
+    feat_scaled = (feat - reg_params["x_mean"]) / reg_params["x_std"]
+    pred = float(np.dot(feat_scaled, reg_params["coef"]) + reg_params["intercept"])
+    return max(pred, 1e-4)
+
+
 def normalize_case_scale(case_scale_np: np.ndarray) -> np.ndarray:
     """Normalize per-case mean ||δ|| to [0, 1] using training stats.
     Falls back to a fixed default if stats not yet set (e.g. at inference)."""
@@ -2553,6 +2631,24 @@ def rollout_cases(
     alpha_delta_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_mean"], dtype=np.float32)).to(device).view(1, 1)
     alpha_delta_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_scale"], dtype=np.float32)).to(device).view(1, 1)
 
+    # Case-scale regression: predict per-case scale from z_init + initial conditions
+    _cs_reg = norm_stats.get("case_scale_reg")
+    _cs_fallback = float(norm_stats.get("case_scale_inference_default", 0.237))
+    if USE_CASE_SCALE_CONDITION and _cs_reg is not None:
+        _rollout_case_scales = np.array([
+            predict_case_scale_single(
+                z_curr[i],
+                condition_paths[i][0],   # initial raw conditions for case i
+                _cs_reg,
+                fallback=_cs_fallback,
+            )
+            for i in range(len(z_curr))
+        ], dtype=np.float32)
+        print(f"[rollout case_scale] range [{_rollout_case_scales.min():.4f}, "
+              f"{_rollout_case_scales.max():.4f}]  mean={_rollout_case_scales.mean():.4f}")
+    else:
+        _rollout_case_scales = np.full(len(z_curr), _cs_fallback, dtype=np.float32)
+
     z = torch.from_numpy(z_curr).to(device).float()
     # z_prev tracks the latent from the previous rollout step (trajectory momentum).
     # Initialised to z_init so the first step sees "no prior movement" (z_prev == z_curr).
@@ -2590,6 +2686,7 @@ def rollout_cases(
                         slice_paths[int(i)][step_idx : step_idx + 1],
                         slice_paths[int(i)][step_idx + 1 : step_idx + 2],
                         max_slice=max_slice,
+                        case_scale_np=np.array([_rollout_case_scales[int(i)]], dtype=np.float32),
                     )
                     for local_idx, i in enumerate(active_idx)
                 ],
@@ -2755,6 +2852,18 @@ def analyze_rollout_drops(
     _traj_centers_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device) if _traj_norm_on else None
     _traj_means_t   = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"],   dtype=np.float32)).to(device) if _traj_norm_on else None
 
+    # Case-scale regression for analyze_rollout_drops
+    _cs_reg_d = norm_stats.get("case_scale_reg")
+    _cs_fallback_d = float(norm_stats.get("case_scale_inference_default", 0.237))
+    if USE_CASE_SCALE_CONDITION and _cs_reg_d is not None:
+        _drop_case_scales = np.array([
+            predict_case_scale_single(z_curr_np[i], condition_paths[i][0],
+                                      _cs_reg_d, fallback=_cs_fallback_d)
+            for i in range(len(z_curr_np))
+        ], dtype=np.float32)
+    else:
+        _drop_case_scales = np.full(len(z_curr_np), _cs_fallback_d, dtype=np.float32)
+
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
     z_prev_state = z.clone()
@@ -2821,6 +2930,7 @@ def analyze_rollout_drops(
                         slice_paths[int(i)][step_idx:step_idx + 1],
                         slice_paths[int(i)][step_idx + 1:step_idx + 2],
                         max_slice=max_slice,
+                        case_scale_np=np.array([_drop_case_scales[int(i)]], dtype=np.float32),
                     )
                     for li, i in enumerate(active_idx)
                 ],
@@ -5483,17 +5593,32 @@ def main(prepared):
     condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
     set_condition_norm_stats(condition_mean, condition_std)
 
-    # case_scale normalization: compute mean and 4σ-std from training case scales
+    # case_scale normalization + regression preprocessor
     if USE_CASE_SCALE_CONDITION:
-        global CASE_SCALE_NORM_MEAN, CASE_SCALE_NORM_STD
+        global CASE_SCALE_NORM_MEAN, CASE_SCALE_NORM_STD, CASE_SCALE_INFERENCE_DEFAULT
         _cs_train = np.asarray(train_split["case_scale"], dtype=np.float32)
         CASE_SCALE_NORM_MEAN = float(np.mean(_cs_train))
         CASE_SCALE_NORM_STD  = float(max(np.std(_cs_train) * 4.0, 1e-6))
-        # Update inference default to training mean
-        global CASE_SCALE_INFERENCE_DEFAULT
         CASE_SCALE_INFERENCE_DEFAULT = CASE_SCALE_NORM_MEAN
-        print(f"[case_scale] train mean={CASE_SCALE_NORM_MEAN:.4f}  std4σ={CASE_SCALE_NORM_STD:.4f}  "
-              f"inference_default={CASE_SCALE_INFERENCE_DEFAULT:.4f}")
+        print(f"[case_scale] train mean={CASE_SCALE_NORM_MEAN:.4f}  "
+              f"std4σ={CASE_SCALE_NORM_STD:.4f}")
+
+        # Fit regression: (z_init, c_init) → case_scale
+        # Training: case_scale = TRUE per-case mean ||δ|| (learning signal)
+        # Val/Test:  case_scale = PREDICTED via regression (simulates inference)
+        print("[case_scale_reg] fitting Ridge regression on training cases ...")
+        _cs_reg = fit_case_scale_regression(train_split)
+        # Apply to val and test: replace case_scale with regression predictions
+        for _sp_name, _sp in [("val", val_split), ("test", test_split)]:
+            _sp["case_scale"] = predict_case_scale_for_split(
+                _sp, _cs_reg, fallback=CASE_SCALE_NORM_MEAN
+            )
+            _true = np.asarray(
+                [float(np.mean(_sp["case_scale"][_sp["case_nums"] == c]))
+                 for c in np.unique(_sp["case_nums"])], dtype=np.float32
+            )
+            print(f"[case_scale_reg] {_sp_name}: pred range "
+                  f"[{_sp['case_scale'].min():.4f}, {_sp['case_scale'].max():.4f}]")
 
     #delta normalization + optional trajectory-aware normalization
     if TRAJ_NORM_ENABLED:
@@ -5537,11 +5662,12 @@ def main(prepared):
         "traj_norm_enabled": bool(TRAJ_NORM_ENABLED),
         "traj_profile_centers": traj_profile_centers,
         "traj_profile_means": traj_profile_means,
-        # case_scale condition
-        "use_case_scale_condition": bool(USE_CASE_SCALE_CONDITION),
-        "case_scale_norm_mean": float(CASE_SCALE_NORM_MEAN) if CASE_SCALE_NORM_MEAN is not None else 0.237,
-        "case_scale_norm_std":  float(CASE_SCALE_NORM_STD)  if CASE_SCALE_NORM_STD  is not None else 0.25,
+        # case_scale condition + regression
+        "use_case_scale_condition":     bool(USE_CASE_SCALE_CONDITION),
+        "case_scale_norm_mean":         float(CASE_SCALE_NORM_MEAN) if CASE_SCALE_NORM_MEAN is not None else 0.237,
+        "case_scale_norm_std":          float(CASE_SCALE_NORM_STD)  if CASE_SCALE_NORM_STD  is not None else 0.25,
         "case_scale_inference_default": float(CASE_SCALE_INFERENCE_DEFAULT),
+        "case_scale_reg":               _cs_reg if USE_CASE_SCALE_CONDITION else None,
     }
     split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
     print_split_coverage_audit(split_coverage_audit)

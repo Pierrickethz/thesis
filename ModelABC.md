@@ -1264,6 +1264,41 @@ eigenen Deltas mit seiner eigenen mittleren Schrittgroesse.
 statt globalem Profil E[||δ||](progress) eine Case-spezifische Skala nutzen,
 die ZUSAETZLICH zur traj_norm angewendet wird.
 
+### model_b_newAE_casescale: Ergebnis + Diagnose (2026-06-05)
+
+Neues bestes Ergebnis: **xy_rmse=0.0070, DDM-Index=3.68, 0 NaN-z, ddim_5**.
+
+Plots: `model_b_newAE_casescale/outputs/diag_predictions/`
+- `plot_ddim5_vs_terminal_magnitude.png`
+- `plot_ddim5_vs_terminal_direction.png`
+
+**Magnitude-Vergleich: kopie (traj_norm) vs casescale**
+
+| Metrik | kopie (traj_norm) | casescale | Veraenderung |
+|--------|-------------------|-----------|--------------|
+| terminal_x0 ratio | 0.84× | 0.83× | ~gleich |
+| **DDIM-5 ratio** | **1.25×** | **0.87×** | **dramatisch besser** |
+| DDIM-5 cosine | 0.508 | 0.519 | leicht besser |
+| terminal_x0 cosine | 0.580 | 0.557 | leicht schlechter |
+| xy_rmse | 0.0072 | **0.0070** | besser |
+
+**Erklaerung**: Die case_scale Condition hat hauptsaechlich DDIM-5 verbessert —
+von 1.25× Ueberpraediktion auf 0.87× (fast kalibriert). Das Modell lernt mit
+case_scale "wenn case_scale klein, nimm kleine Schritte" und verfeinert die
+Magnitude in der iterativen DDIM-Chain genauer. terminal_x0 (single shot)
+profitiert weniger weil es keine Iterationen hat.
+
+**Verbleibende Probleme:**
+
+1. **Late-Trajectory Underpraediktion** (ratio 0.3-0.4 nach Position 0.5):
+   Die wahren traj-normalisierten Werte steigen im Test-Split auf 2.0-2.3 nach
+   Position 0.25 (Profil-Mismatch). Das Modell prediziert ~0.5-0.9, macht also
+   ratio=0.25-0.45. Ursache: zwischen Train- und Test-Lengthscale-Profile.
+
+2. **25%-Transition** (Cosine-Dip bei Position 0.25): Beide Methoden zeigen
+   einen Cosine-Einbruch nahe 0 bei Position 0.25-0.30, wo die groessten
+   Aenderungen passieren. Das Modell ist dort am schlechtesten kalibriert.
+
 **plot3_ratio_vs_lengthscale_{train|test}.png**
 
 - Pearson r = -0.232 (schwache negative Korrelation)
