@@ -1196,6 +1196,74 @@ Prediction iterativ und erreicht eine bessere Magnitude-Kalibrierung.
 → Nächste Diagnose: diag_predictions_ddim5.py — zeigt Magnitude-Kalibrierung
   für DDIM-5 Predictions (Frage: sind die näher an 1.0 traj-skaliert?)
 
+### Diagnose-Ergebnisse: diag_predictions_ddim5.py (2026-06-05)
+
+Plots: `outputs/diag_predictions/`
+- `plot_ddim5_vs_terminal_magnitude.png`
+- `plot_ddim5_vs_terminal_direction.png`
+- `ddim5_vs_terminal_summary.json`
+
+**Magnitude-Kalibrierung (plot_ddim5_vs_terminal_magnitude.png):**
+
+| Metrik | terminal_x0 | DDIM-5 |
+|--------|-------------|--------|
+| Phys. Ratio excl. near-zero | **0.84×** (under) | **1.25×** (over, closer to 1) |
+| Mean traj-norm pred L2 | ~0.75-0.85 | ~1.0-1.5 |
+| Trend über Position | fällt von 1.3× auf 0.3× | fällt von 1.7× auf 0.5-1.5× |
+
+terminal_x0 underprediziert physikalisch (0.84×), DDIM-5 overprediziert leicht
+(1.25×). DDIM-5 ist im Mittel näher an ratio=1.0 und damit besser kalibriert.
+
+**Richtungsqualität (plot_ddim5_vs_terminal_direction.png):**
+
+| Metrik | terminal_x0 | DDIM-5 |
+|--------|-------------|--------|
+| Mean Cosine (single call) | **0.580** | 0.508 |
+| Trend | 0.65→0.3 (gut früh) | 0.55→0.15 (fällt stärker) |
+
+Paradox: terminal_x0 hat BESSERE Richtung, DDIM-5 hat bessere Magnitude.
+Trotzdem gewinnt DDIM-5 im Rollout (0.0072 vs 0.0075 xy_rmse). Erklaerung:
+Im akkumulierten Rollout kompensiert die bessere Magnitude von DDIM-5 die
+schlechtere Einzelschritt-Richtung.
+
+**Kritischer Befund: Traj-Profil-Mismatch**
+
+Die wahren traj-normalisierten Werte im TEST-Split sind NICHT 1.0 ueberall:
+- Position 0.0-0.1: ≈ 1.0 (Profil passt)
+- Position 0.25:   Spike auf **3.2×** (Profil unterschaetzt massiv)
+- Position 0.3-1.0: steigt von 2.0 auf 2.3
+
+Das Profil wurde aus TRAINING-Daten berechnet. Die TEST-Cases haben bei
+Position 0.25+ deutlich groessere Schritte als das Training-Profil erwartet.
+Das ist die Between-Case-Variation (5.6×) und die Early/Late-Ratio (3.3× train
+vs 2.1× test) die wir frueher gemessen haben — Test-Cases haben eine andere
+Lengthscale-Charakteristik als Train-Cases.
+
+**Konkrete Zahlen zum Lengthscale-Problem:**
+
+Aus `diag_lengthscale.py` (2026-06-04):
+- Train per-case mean ||δ||: min=7.6e-6, mean=0.237, max=0.650, ratio=85'209×
+- Test  per-case mean ||δ||: min=0.080, mean=0.238, max=0.445, ratio=5.6×
+- Train early (0-25%) mean ||δ||: 0.263
+- Train late  (75%+) mean ||δ||: 0.080  → ratio 3.3×
+- Test  early (0-25%) mean ||δ||: 0.268
+- Test  late  (75%+) mean ||δ||: 0.125  → ratio 2.1×
+
+Das Traj-Profil (berechnet auf Training) nimmt an, dass bei Position 0.25+
+ein mittlerer ||δ|| von ca. 0.13-0.22 erwartet wird. Im Test-Split ist der
+tatsaechliche Wert aber 3.2× groesser (Spike), weil die Test-Cases an dieser
+Stelle mehr Variation haben.
+
+**Ursache**: Das Traj-Profil ist ein GLOBALES Mittel ueber alle Training-Cases.
+Wenn Train- und Test-Cases unterschiedliche Lengthscale-Profile haben (was wir
+mit ratio=5.6× zwischen Cases bestaetigt haben), passt das Profil nicht. Eine
+per-case Normierung wuerde dieses Problem loesen: jeder Case normiert seine
+eigenen Deltas mit seiner eigenen mittleren Schrittgroesse.
+
+**Naechster Schritt (2026-06-05)**: Per-case Traj-Normierung implementieren —
+statt globalem Profil E[||δ||](progress) eine Case-spezifische Skala nutzen,
+die ZUSAETZLICH zur traj_norm angewendet wird.
+
 **plot3_ratio_vs_lengthscale_{train|test}.png**
 
 - Pearson r = -0.232 (schwache negative Korrelation)
