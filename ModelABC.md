@@ -1158,6 +1158,50 @@ Das erklaert auch direkt warum DDIM-5 jetzt besser ist als terminal_x0:
 Die iterativen Chain-Schritte nutzen die kohaerent gelernte Denoising-Bahn
 aus und verfeinern sowohl Richtung als auch Magnitude schrittweise.
 
+### Diagnose-Ergebnisse: diag_predictions.py (2026-06-05)
+
+Plots: `outputs/diag_predictions/`
+
+**plot1_pred_vs_true_magnitude_{train|test}.png**
+
+Kernbefunde:
+
+1. **Modell underprediziert physikalische Magnitude** bei terminal_x0 (t=T-1):
+   - Frühe Position (0.0-0.1): pred ≈ 90% von true (fast korrekt)
+   - Ab Position 0.1+: pred sinkt auf 20-30% von true
+   - Global ratio Test: 124× (dominiert von near-zero-Outliers)
+   - Ohne Outliers: typischer ratio 0.2-0.9× (Underprediction)
+
+2. **delta_clip=0.1 clippt nichts**: Die physikalischen Predictions von terminal_x0
+   sind bereits 0.01-0.10 (unter dem Clip). Der Clip ist für den terminal_x0-Modus
+   kein aktiver Begrenzer.
+
+3. **Traj-Profil fehlkalibriert bei Position ~0.25**: Die wahren traj-skalierten
+   Werte steigen im Test-Split auf 3.3× statt der erwarteten 1.0. Das Profil wurde
+   auf den Trainings-Pairs berechnet, aber die Test-Cases haben dort andere
+   Schrittgrössen (Between-Case-Variation: 2.3×).
+
+4. **Korrektur der früheren Fehlinterpretation**: Die `mag=4.9` in der Training-
+   Loop-Metrik ist in [0,1]-normalisiertem [–1,1]-zentriertem Raum gemessen, NICHT
+   physikalisch. Das Modell "überprediziert" nur in diesem abstrakten Raum. Im
+   physikalischen Raum ist es das Gegenteil: Underprediction.
+
+**Warum funktioniert DDIM-5 trotzdem besser als terminal_x0?**
+
+Hypothese: Die 5 iterativen Reverse-Diffusions-Schritte (t=999→799→...→0) verfeinern
+bei jedem Schritt sowohl Richtung als auch Magnitude. Der einzelne terminal_x0-Call
+(t=999 direkt) gibt eine konservative, zu kleine Schätzung. DDIM-5 "refiniert" die
+Prediction iterativ und erreicht eine bessere Magnitude-Kalibrierung.
+
+→ Nächste Diagnose: diag_predictions_ddim5.py — zeigt Magnitude-Kalibrierung
+  für DDIM-5 Predictions (Frage: sind die näher an 1.0 traj-skaliert?)
+
+**plot3_ratio_vs_lengthscale_{train|test}.png**
+
+- Pearson r = -0.232 (schwache negative Korrelation)
+- Cases mit grösserem true Lengthscale haben proportional kleineren Fehler
+- Extremwerte (ratio 5000+) ausschliesslich near-zero Cases
+
 ### Plots — nach traj_norm + clip=0.1 (beste Konfiguration)
 
 <!-- TODO: Plots vom Cluster kopieren und Pfade eintragen -->
