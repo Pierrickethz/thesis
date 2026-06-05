@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_nanfix_tn_cs")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -222,7 +222,7 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # 0.1 = stable (37% step loss)
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # 0.1 = stable, enables DDIM-5 chain
 # Latent clamping: attempted alternative to delta_clip, but NaN-z persists in batch rollout
 # despite all guard logic. Root cause: Float32 batch instability not reproducible in single-case tests.
 # Conclusion: delta_clip=0.1 is a necessary stability constraint for this model.

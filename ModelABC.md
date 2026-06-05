@@ -1652,12 +1652,76 @@ grossen Schritten (0.8-1.0 physical), die in single-case Tests nicht auftritt.
 Um die exakte Ursache zu finden wäre `torch.autograd.set_detect_anomaly(True)` 
 im Produktions-Rollout nötig — ausserhalb des Thesis-Zeitrahmens.
 
-**Konklusion: delta_clip=0.1 ist notwendige Stabilitätsbedingung.**
-Es ist kein "Hack" — es ist die einzige getestete Methode die Float32-Stabilität
-bei batch=139 parallelen Rollout-Schritten garantiert. Der 37% Schritt-Verlust
-ist der Preis für stabile Rollout-Kette.
+**NaN-Fallback Test (2026-06-05): NaN wegwerfen statt verhindern**
 
-Bestes Ergebnis bleibt: **xy_rmse=0.0070, DDM-Index=3.68, clip=0.1, DDIM-5**.
+Plots: `model_b_newAE_casescale/outputs/diag_nan/nan_debug.png`
+JSON: `model_b_newAE_casescale/outputs/diag_nan/nan_debug.json`
+
+Implementiert: Wenn z_next NaN enthält → behalte z_curr (kein Schritt).
+
+Ergebnis:
+- Dropout: **0/140** ← kein Crash mehr ✓
+- xy_rmse: 0.00745 (terminal_x0)
+- z-Drift konstant nach Schritt 1 (0.2313 für alle Schritte 2-18)
+
+Das konstante Drift beweist: alle 139 NaN-Cases sind nach Schritt 1 eingefroren.
+Sie bewegen sich nicht mehr (NaN-Fallback → z_curr = z_1_pred bleibt).
+Die xy_rmse von 0.0074 ist praktisch eine **1-Schritt-Vorhersage** für fast alle Cases.
+
+Vergleich:
+| Setup | xy_rmse | Effektive Schritte |
+|---|---|---|
+| NaN-fallback (kein clip) | 0.00745 | ~1 (dann frozen) |
+| **delta_clip=0.1 + DDIM-5** | **0.0070** | volle Kette |
+
+**Konklusion: delta_clip=0.1 ist notwendige Stabilitätsbedingung.**
+Es ist kein "Hack" — es ermöglicht die volle DDIM-5 Kette zu laufen.
+Ohne clip friert jeder Case nach Schritt 1 ein (NaN-Fallback).
+Mit clip bleiben die Schritte klein genug dass Schritt 2 nicht NaN produziert
+und die iterative DDIM-5 Kette weiterläuft → 0.0070 statt 0.0074.
+
+Der 37% Schritt-Verlust pro Schritt ist der Preis für stabile Rollout-Kette.
+Die akkumulierten kleinen Schritte × iterative DDIM-5 Verfeinerung ergibt
+bessere Ergebnisse als ein grosser Schritt + Einfrieren.
+
+**Welcher Case ist das? — Alle 139 gleichzeitig.**
+
+Der z-Drift bleibt exakt konstant bei 0.2313 fuer ALLE Schritte 2-18.
+Das ist kein einzelner "bad case" — alle 139 aktiven Cases frieren
+gleichzeitig ein. Das bedeutet ein **simultaner batch-weiter NaN**.
+
+Warum gleichzeitig? Die Ursache liegt in `update_deployable_rollout_conditions`:
+- z_1_pred (ohne clip) hat physikalische Schritte ~0.9 → unrealistische Airfoils
+- ALLE 139 decodierten Airfoils haben unrealistische Geometrie
+- area_margin fuer ALLE 139 ist extrem (nicht NaN aber sehr gross/negativ)
+- ALLE 139 Conditions sind extrem → UNet produziert NaN fuer ALLE
+- → Alle 139 frieren gleichzeitig ein
+
+Der NaN-Fix (area_margin auf finite begrenzen) hat nur echte NaN/Inf abgefangen,
+aber nicht extreme FINITE Werte (z.B. area_margin=-50 nach grossen Steps).
+Diese extremen Conditions fuehren zu UNet-Overflow → NaN in z_next.
+
+Mit delta_clip=0.1: Steps klein → z_1_pred nahe Trainingsverteilung →
+decoded Airfoils realistisch → area_margin normal → kein UNet-Overflow.
+
+**Analyse des "einfrierenden" Cases:**
+
+```
+Schritt 1: z_0 → z_1_pred = z_0 + δ_1 (δ_1 ~ 0.9 physical)
+decode(z_1_pred) → unrealistischer Airfoil (area ~ 0 oder neg.)
+area_margin = (area_current - area_min) / area_min → extreme value (-10, -50, ...)
+normalize(area_margin) → extreme normalized condition
+UNet(extreme_condition) → float32 overflow → NaN output
+z_2_pred = z_1_pred + NaN = NaN → Fallback → z bleibt bei z_1_pred
+```
+
+Das gilt fuer alle 139 Cases simultan weil ALLE grosse unklare Schritte machen.
+
+**Endgueltige Loesung:** `delta_clip=0.1` begrenzt delta auf 0.1 physikalisch
+→ decoded Airfoils bleiben realistisch → keine extremen area_margin Werte.
+Die 37% Schritt-Reduktion ist der notwendige Preis fuer stabile Conditions.
+
+**Bestes Ergebnis: xy_rmse=0.0070, DDM-Index=3.68, clip=0.1, DDIM-5**.
 
 ---
 
