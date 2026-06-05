@@ -95,17 +95,71 @@ z_train_std  = z_train_flat.std(axis=0) + 1e-8
 
 print(f"\n[setup] Training latent: mean.mean={z_train_mean.mean():.4f}  std.mean={z_train_std.mean():.4f}")
 
-# ── Pick a failing case ───────────────────────────────────────────────────────
-# Find cases with MULTIPLE trajectory steps (>3 steps = will fail at step 2)
-print("\nFinding cases with multiple steps ...")
+# ── Test ALL cases to find which ones produce NaN at step 2 ──────────────────
+print("\nTesting ALL cases to find which fail at step 2 ...")
+failing_cases = []
+passing_cases = []
 for ci in range(len(test_traj["case_nums_np"])):
     n_steps = len(test_traj["case_rollout_slices_list"][ci]) - 1
-    if n_steps >= 3:
-        case_idx = ci
-        print(f"  → Using case_idx={ci} (case_num={test_traj['case_nums_np'][ci]}, n_steps={n_steps})")
-        break
+    if n_steps < 2:
+        continue
+    # Quick test: just run step 1 → step 2 silently
+    z_ci = m.encode_airfoils(bae, test_traj["case_init_airfoils_np"][ci:ci+1], device)
+    cond_ci   = np.asarray(test_traj["case_rollout_conditions_list"][ci], dtype=np.float32)
+    slice_ci  = np.asarray(test_traj["case_rollout_slices_list"][ci], dtype=np.int64)
+    alpha_ci  = np.asarray(test_traj["case_alpha_np"][ci:ci+1], dtype=np.float32)
+
+    def _quick_step(z_np, s_idx):
+        sl_c, sl_n = int(slice_ci[s_idx]), int(slice_ci[s_idx+1])
+        prog = float(sl_c)/ms; ts = float(np.interp(prog, tc, tm))
+        raw_c = cond_ci[s_idx:s_idx+1].copy()
+        raw_c = m.update_deployable_rollout_conditions(raw_c, z_np, bae, device)
+        c_in = torch.from_numpy(m.build_condition_inputs(
+            raw_c, cond_ci[s_idx+1:s_idx+2],
+            np.array([sl_c]), np.array([sl_n]), ms,
+            case_scale_np=np.array([m.CASE_SCALE_INFERENCE_DEFAULT]))).float()
+        if torch.isnan(c_in).any():
+            return None, "c_NaN"
+        z_t = torch.from_numpy(z_np).float()
+        alph = m.normalize_alpha_tensor(torch.from_numpy(alpha_ci).float(), am_t, as_t)
+        noise = sampler.noise_std_x * torch.randn_like(z_t)
+        t_term = torch.full((1,), sampler.T-1, dtype=torch.long)
+        with torch.no_grad():
+            pred_norm, _ = m.unet_infer_compat(unet, noise, alph, c_in, z_t, t_term, z_prev=z_t)
+        if torch.isnan(pred_norm).any() or torch.isinf(pred_norm).any():
+            return None, "pred_NaN"
+        pred_t = m.denormalize_delta(pred_norm.clamp(0,1), dm_t, ds_t)
+        pred_p = pred_t * ts
+        z_next = (z_t + pred_p).detach().numpy()
+        if np.isnan(z_next).any():
+            return None, "z_NaN"
+        return z_next, "ok"
+
+    z1, s1 = _quick_step(z_ci, 0)
+    if z1 is None:
+        failing_cases.append((ci, int(test_traj["case_nums_np"][ci]), "step1_"+s1, n_steps))
+        continue
+    z2, s2 = _quick_step(z1, 1)
+    if z2 is None:
+        failing_cases.append((ci, int(test_traj["case_nums_np"][ci]), "step2_"+s2, n_steps))
+    else:
+        passing_cases.append(ci)
+
+print(f"\n  Failing: {len(failing_cases)}/{len(failing_cases)+len(passing_cases)} tested cases")
+print(f"  Passing: {len(passing_cases)}")
+if failing_cases:
+    print(f"  First 5 failing: {failing_cases[:5]}")
 else:
-    case_idx = 5  # fallback
+    print("  NO cases fail in diagnostic — NaN must come from batch-level rollout interaction!")
+
+# Use first failing case for detailed analysis, or case with most steps if none fail
+if failing_cases:
+    case_idx = failing_cases[0][0]
+    print(f"\n→ Detailed analysis on FAILING case_idx={case_idx}")
+else:
+    case_idx = max(range(len(test_traj["case_nums_np"])),
+                   key=lambda i: len(test_traj["case_rollout_slices_list"][i]))
+    print(f"\n→ No failing cases found. Using longest trajectory: case_idx={case_idx}")
 z_init = m.encode_airfoils(bae, test_traj["case_init_airfoils_np"][case_idx:case_idx+1], device)
 cond_path  = np.asarray(test_traj["case_rollout_conditions_list"][case_idx], dtype=np.float32)
 slice_path = np.asarray(test_traj["case_rollout_slices_list"][case_idx], dtype=np.int64)
