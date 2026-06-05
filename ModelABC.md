@@ -1344,7 +1344,7 @@ kann cos nahe 0 sein.
 
 ---
 
-### Bottleneck 2 — 25%-Transition-Dip 🔍 OFFEN (zu debuggen)
+### Bottleneck 2 — 25%-Transition-Dip 🔍 IN ARBEIT (wird untersucht)
 
 **Symptom:** Cosine-Similarity beider Sampler faellt bei Position ~0.25-0.30
 auf nahezu 0 ab — genau dort wo die groessten Optimizer-Schritte passieren
@@ -1434,21 +1434,20 @@ Training-Profil erwartet), KEIN Rauschen das man wegglättten kann.
 Das Training-Profil kommt aus Training-Daten — Smoothing davon heilt den
 Mismatch mit Test-Daten nicht.
 
-**Konklusion: Smoothing revertiert (σ=0)**
+**σ=4 gescheitert — σ=2 wird getestet (2026-06-05)**
 
-Das beste Ergebnis bleibt 0.0070 (Baseline ohne Smoothing).
-Der 25%-Transition-Dip ist durch Profil-Glaettung NICHT loesbar.
+σ=4 war zu aggressiv. Es folgt σ=2 als Kompromiss:
+- Early (0.01): 0.2784 → 0.2473 (-11%, moderater als -25% bei σ=4)
+- Position 0.25: 0.0396 → 0.0432 (+9%)
 
-**Bottleneck 2 Status-Update:**
-- Ursache verstanden: Normalisierungs-Artefakt (nicht Multi-Modalitaet)
-- Loesungsansatz Smoothing getestet: funktioniert nicht (Distribution Shift)
-- Offen: Ansaetze die Distribution Shift addressieren wuerden:
-  1. Online-Estimation der Case-Scale waehrend Rollout (beobachte ersten Schritt)
-  2. Mehr diverse Test-Cases im Training (aber Datensatz ist fix)
-  3. Adaptives Profil pro Case (zu komplex fuer aktuelle Thesis-Phase)
-→ Bottleneck 2 bleibt offen, ist aber gut verstanden.
+Tag: `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm2`
+Nach dem Run: `diag_25pct_transition.py` und `diag_predictions_ddim5.py` laufen.
 
-**Checkpoint-Tag baseline:** `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs`
+**Bottleneck 2 Status: 🔍 IN ARBEIT**
+- Ursache: Normalisierungs-Artefakt (PCA 62% kohaerent → loesbar!)
+- σ=4: gescheitert (zu aggressiv, fruehe Targets 34% groesser → NaN-z)
+- σ=2: wird getestet
+- Ob loesbar: noch offen — σ=2 Ergebnis entscheidet
 
 ---
 
