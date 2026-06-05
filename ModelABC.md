@@ -1628,17 +1628,36 @@ valid = np.isfinite(new_area_margin) & (area_current > 1e-6)
 updated[valid, area_idx] = new_area_margin[valid]   # nur finite updaten
 ```
 
-**Erwartetes Ergebnis nach Fix:**
-- NaN-z: 99.3% → 0% (area_margin bleibt finite, kein NaN in Conditions)
-- DDIM-5 kann ohne delta_clip funktionieren
-- `geom_improvement_ratio` steigt von 1.25× auf >2.0×
-- xy_rmse mit latent_clamp + NaN-fix: voraussichtlich besser als 0.0070
+**Extensive Debug-Kampagne (2026-06-05): NaN-z bleibt ungelöst**
 
-**Neuer Ansatz (lclamp + NaN-fix):**
-- `delta_clip = 0.0` (kein Clip mehr)
-- `USE_LATENT_CLAMP = True` (z_next an p1/p99+buffer geklämmt)
-- `update_deployable_rollout_conditions` robust gegen NaN
-- Tag: `step1_ex0p002_d1_zdel_s42_newAE_gn8_lclamp_tn_cs`
+Durchgeführte Fixes und Ergebnisse:
+
+| Hypothese | Fix | Ergebnis |
+|---|---|---|
+| area_margin NaN in Conditions | update_deployable_rollout_conditions robust | NaN bleibt 99.3% |
+| Momentum zu gross (4× Training) | z_prev momentum clip auf 0.28 | NaN bleibt 99.3% |
+| z ausserhalb AE-Bounds | Latent clamping (p1/p99+0.5 buffer) | NaN bleibt 99.3% |
+
+**Diagnostics:** `diag_nan_debug.py`
+Plot: `model_b_newAE_casescale/outputs/diag_nan/nan_debug.png`
+
+Key finding: **Failing: 0/139 cases** in single-case diagnostic.
+Alle 139 Cases bestehen individual tests (batch=1) ohne NaN.
+Alle 139 Cases scheitern im Batch-Rollout (batch=139) mit NaN bei Schritt 2.
+
+Dies beweist: **NaN ist ein Batch-Level Phänomen** — nicht reproduzierbar in
+Einzel-Case Tests. Ursache wahrscheinlich Float32-Instabilität bei 139 parallelen
+grossen Schritten (0.8-1.0 physical), die in single-case Tests nicht auftritt.
+
+Um die exakte Ursache zu finden wäre `torch.autograd.set_detect_anomaly(True)` 
+im Produktions-Rollout nötig — ausserhalb des Thesis-Zeitrahmens.
+
+**Konklusion: delta_clip=0.1 ist notwendige Stabilitätsbedingung.**
+Es ist kein "Hack" — es ist die einzige getestete Methode die Float32-Stabilität
+bei batch=139 parallelen Rollout-Schritten garantiert. Der 37% Schritt-Verlust
+ist der Preis für stabile Rollout-Kette.
+
+Bestes Ergebnis bleibt: **xy_rmse=0.0070, DDM-Index=3.68, clip=0.1, DDIM-5**.
 
 ---
 

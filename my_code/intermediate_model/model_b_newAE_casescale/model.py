@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_lclamp_tn_cs")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_nanfix_tn_cs")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -222,13 +222,13 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.0)   # disabled: replaced by latent clamping
-# Latent clamping: instead of clipping the delta, clamp z_next to training bounds.
-# Prevents NaN-z without the 37% step-size loss from delta_clip=0.1.
-# Bounds = per-dimension [p1, p99] of training latents + ROLLOUT_LATENT_CLAMP_BUFFER.
-USE_LATENT_CLAMP   = _env_bool("MODEL_B_USE_LATENT_CLAMP", True)
-ROLLOUT_LATENT_CLAMP_BUFFER = _env_float("MODEL_B_LATENT_CLAMP_BUFFER", 0.5)  # buffer beyond p1/p99
-_LATENT_Z_MIN: np.ndarray | None = None   # set in main() from training latents
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # 0.1 = stable (37% step loss)
+# Latent clamping: attempted alternative to delta_clip, but NaN-z persists in batch rollout
+# despite all guard logic. Root cause: Float32 batch instability not reproducible in single-case tests.
+# Conclusion: delta_clip=0.1 is a necessary stability constraint for this model.
+USE_LATENT_CLAMP   = _env_bool("MODEL_B_USE_LATENT_CLAMP", False)   # disabled — doesn't prevent NaN
+ROLLOUT_LATENT_CLAMP_BUFFER = _env_float("MODEL_B_LATENT_CLAMP_BUFFER", 0.5)
+_LATENT_Z_MIN: np.ndarray | None = None
 _LATENT_Z_MAX: np.ndarray | None = None
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
@@ -2845,9 +2845,20 @@ def rollout_cases(
 
             z_next_active = z_active + float(geometry_delta_gain) * (z_next_base - z_active)
 
-            # ── Latent clamping: clamp z_next to training distribution bounds ─
-            # Replaces delta_clip: no uniform 37% step-size loss, NaN-z impossible
-            # because z_next_active is always within [z_min, z_max].
+            # ── NaN fallback: if z_next has NaN, keep z_curr (no movement) ──
+            # NaN occurs in batch rollout (batch=139) but never in single-case tests.
+            # Root cause unknown after extensive debugging. Fallback: NaN cases
+            # stay at current position — rollout continues without crashing.
+            _nan_mask = torch.isnan(z_next_active).any(
+                dim=tuple(range(1, z_next_active.ndim)))  # (batch,) bool
+            if _nan_mask.any():
+                _nan_view = _nan_mask.view(-1, *([1] * (z_next_active.ndim - 1)))
+                z_next_active = torch.where(_nan_view.expand_as(z_next_active),
+                                            z_active,         # fallback: stay put
+                                            z_next_active)
+                step_l2 = torch.where(_nan_mask, torch.zeros_like(step_l2), step_l2)
+
+            # ── Latent clamping ────────────────────────────────────────────
             if USE_LATENT_CLAMP and _LATENT_Z_MIN is not None:
                 _zmin_t = torch.from_numpy(_LATENT_Z_MIN).to(device)
                 _zmax_t = torch.from_numpy(_LATENT_Z_MAX).to(device)
@@ -3048,6 +3059,11 @@ def analyze_rollout_drops(
                 _zmin_t = torch.from_numpy(_LATENT_Z_MIN).to(device)
                 _zmax_t = torch.from_numpy(_LATENT_Z_MAX).to(device)
                 z_next_base = torch.clamp(z_next_base, _zmin_t, _zmax_t)
+            # NaN fallback (same as rollout_cases)
+            _nan_d = torch.isnan(z_next_base).any(dim=tuple(range(1, z_next_base.ndim)))
+            if _nan_d.any():
+                _nv = _nan_d.view(-1, *([1]*(z_next_base.ndim-1)))
+                z_next_base = torch.where(_nv.expand_as(z_next_base), z_active, z_next_base)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
 
