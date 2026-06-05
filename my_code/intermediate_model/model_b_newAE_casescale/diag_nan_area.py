@@ -104,10 +104,34 @@ for scale in [0.10, 0.30, 0.50, 0.70, 1.00]:
         area_margin_new = (area_curr - area_min) / max(abs(area_min), 1e-8)
         area_margins_after_step1.append(area_margin_new)
 
-    # Now batch step 2 with extreme area_margin conditions
+    # Step 2: simulate accumulated AoA state (KEY difference vs diagnostic!)
     z_1_batch = torch.from_numpy(np.stack(z_1_pred_list)).float()
 
-    # Build batch conditions WITH update (simulating rollout)
+    # Get accumulated alpha after step 1 (this is what analyze_rollout_drops does)
+    alpha_1_list = []
+    for ci in range(len(z_1_pred_list)):
+        cp = np.asarray(test_traj["case_rollout_conditions_list"][ci], dtype=np.float32)
+        sp = np.asarray(test_traj["case_rollout_slices_list"][ci], dtype=np.int64)
+        if len(sp) < 2: continue
+        sl_c, sl_n = int(sp[0]), int(sp[1])
+        prog = float(sl_c)/ms; ts_v = float(np.interp(prog, tc, tm))
+        raw_c = cp[0:1].copy()
+        c_in = torch.from_numpy(m.build_condition_inputs(raw_c, cp[1:2],
+            np.array([sl_c]), np.array([sl_n]), ms,
+            case_scale_np=np.array([m.CASE_SCALE_INFERENCE_DEFAULT]))).float()
+        z_t = z_all[ci:ci+1]; alph = m.normalize_alpha_tensor(alpha_all[ci:ci+1], am_t, as_t)
+        noise = sampler.noise_std_x * torch.randn_like(z_t)
+        t_term = torch.full((1,), sampler.T-1, dtype=torch.long)
+        with torch.no_grad():
+            _, alpha_pred = m.unet_infer_compat(unet, noise, alph, c_in, z_t, t_term, z_prev=z_t)
+        # Accumulate alpha delta (as rollout does)
+        alpha_next = m.predicted_alpha_delta_to_next(alpha_pred, alpha_all[ci:ci+1], adm_t, ads_t)
+        alpha_1_list.append(alpha_next.detach().numpy()[0])
+
+    alpha_1_batch = torch.from_numpy(np.stack(alpha_1_list)).float()
+    alpha_1_stats = alpha_1_batch.numpy()
+
+    # Build conditions for step 2
     c_list = []
     for ci in range(len(z_1_pred_list)):
         cp = np.asarray(test_traj["case_rollout_conditions_list"][ci], dtype=np.float32)
@@ -124,32 +148,41 @@ for scale in [0.10, 0.30, 0.50, 0.70, 1.00]:
     c_batch = torch.from_numpy(np.concatenate(c_list, axis=0)).float()
     bs = len(c_list)
     z_b = z_1_batch[:bs]
-    alph_b = m.normalize_alpha_tensor(alpha_all[:bs], am_t, as_t)
+
+    # Test A: initial alpha (as in broken diagnostic)
+    alph_init = m.normalize_alpha_tensor(alpha_all[:bs], am_t, as_t)
+    # Test B: accumulated alpha after step 1 (as in actual rollout)
+    alph_accum = m.normalize_alpha_tensor(alpha_1_batch[:bs], am_t, as_t)
+
     noise_b = sampler.noise_std_x * torch.randn_like(z_b)
     t_b = torch.full((bs,), sampler.T-1, dtype=torch.long)
 
     with torch.no_grad():
-        pred_norm_b, _ = m.unet_infer_compat(unet, noise_b, alph_b, c_batch, z_b, t_b, z_prev=z_b)
+        pred_init,  _ = m.unet_infer_compat(unet, noise_b, alph_init,  c_batch, z_b, t_b, z_prev=z_b)
+        pred_accum, _ = m.unet_infer_compat(unet, noise_b, alph_accum, c_batch, z_b, t_b, z_prev=z_b)
 
-    n_nan_pred = int(torch.isnan(pred_norm_b).any(dim=tuple(range(1,pred_norm_b.ndim))).sum())
+    n_nan_init  = int(torch.isnan(pred_init).any( dim=tuple(range(1,pred_init.ndim))).sum())
+    n_nan_accum = int(torch.isnan(pred_accum).any(dim=tuple(range(1,pred_accum.ndim))).sum())
     area_margins = np.array(area_margins_after_step1)
-    extreme = np.sum(np.abs(area_margins) > 2.0)
 
-    print(f"  scale={scale:.2f}: extreme_area_margins(>2)={extreme}/{bs}  "
-          f"UNet_NaN_outputs={n_nan_pred}/{bs}  "
-          f"area_margin range=[{area_margins.min():.2f}, {area_margins.max():.2f}]")
+    alpha_range = f"[{alpha_1_stats.min():.3f}, {alpha_1_stats.max():.3f}]"
+    print(f"  scale={scale:.2f}: "
+          f"NaN(init_alpha)={n_nan_init}  NaN(accum_alpha)={n_nan_accum}  "
+          f"alpha_accum={alpha_range}  area=[{area_margins.min():.2f},{area_margins.max():.2f}]")
 
     results[scale] = {
-        "n_extreme_area": int(extreme),
-        "n_nan_unet": int(n_nan_pred),
+        "n_nan_init_alpha": int(n_nan_init),
+        "n_nan_accum_alpha": int(n_nan_accum),
+        "alpha_accum_min": float(alpha_1_stats.min()),
+        "alpha_accum_max": float(alpha_1_stats.max()),
         "area_margin_min": float(area_margins.min()),
         "area_margin_max": float(area_margins.max()),
-        "area_margin_mean": float(area_margins.mean()),
     }
 
 with open(OUT / "nan_area_analysis.json", "w") as f:
     json.dump(results, f, indent=2)
 print(f"\n→ {OUT}/nan_area_analysis.json")
 print("\nConclusion:")
-print("  If n_nan_unet > 0 at scale > 0.1 → extreme area_margin causes UNet NaN")
-print("  If n_nan_unet = 0 → NaN source is elsewhere in rollout")
+print("  NaN(init_alpha) > 0 at any scale  → NOT alpha accumulation")
+print("  NaN(accum_alpha) > 0 at scale>0.1 → CONFIRMED: accumulated AoA causes NaN")
+print("  Both = 0                            → NaN source still unknown")
