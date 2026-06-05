@@ -1272,6 +1272,128 @@ eigenen Deltas mit seiner eigenen mittleren Schrittgroesse.
 | casescale + reg (val+test pred) | 0.0074 | 3.86 | t_x0 | schlechter |
 | casescale + reg (val true, test pred) | 0.0072 | 3.79 | t_x0 | schlechter |
 
+---
+
+## Fundamentale Bottlenecks model_b_newAE (Stand 2026-06-05)
+
+### Bottleneck 1 — Late-Trajectory Underprediction ❌ NICHT LÖSBAR (aktuell)
+
+**Symptom:** Magnitude Ratio fällt nach Position 0.5 auf 0.3-0.4. Beide
+Sampler predizieren zu kleine physikalische Schritte für die spaeteren
+Trajektorie-Positionen.
+
+**Ursache (verstanden):** Das Traj-Profil (aus Training) unterschaetzt die
+wahren Skalenwerte im Test-Split nach Position 0.25. Die wahren traj-
+normalisierten Werte steigen im Test von 2.0 auf 2.3, waehrend das Training-
+Profil ~1.0 erwartet. Das ist der Between-Case Distribution Shift — die
+Test-Cases haben strukturell andere Lengthscale-Profile als die Training-Cases.
+
+**Versuche (alle gescheitert oder nur marginal):**
+- Traj-Norm (global profile): Spike bleibt
+- Per-case casescale: verbessert Gesamtmittel aber nicht Late-Position
+- Ridge Regression case_scale: R²=0.24 — 76% nicht erklaerbar, schadet DDIM-5
+
+**Warum unloesbar:** Der Test-Split hat systematisch andere spätphasige
+Lengthscales als der Training-Split (2.1× vs 3.3× Early/Late Ratio). Das
+ist eine fundamentale Eigenschaft der Daten-Aufteilung in Cases, nicht ein
+Modell- oder Normalisierungsproblem. Ohne mehr diverse Training-Cases oder
+Online-Schätzung der Case-Scale bleibt diese Lücke bestehen.
+
+**Messung:** Magnitude Ratio Plots in `outputs/diag_predictions/`
+
+---
+
+### Was ist Cosine Similarity und was bedeutet der Dip?
+
+**Definition:**
+Die Cosine Similarity zwischen zwei Vektoren a und b ist:
+
+    cos(θ) = (a · b) / (||a|| × ||b||)
+
+Sie misst NUR die RICHTUNG — nicht die Grösse. Werte:
+- cos = +1.0 → perfekte Richtungsübereinstimmung (0° Winkel)
+- cos =  0.0 → senkrecht (90° Winkel) — keine gemeinsame Richtungskomponente
+- cos = -1.0 → exakt entgegengesetzte Richtung (180° Winkel)
+
+**Wie wir es berechnen:**
+Für jedes Trainings/Test-Paar vergleichen wir:
+- `pred` = vorhergesagter physikalischer Delta-Vektor des Modells (shape [3, 32] = 96 dims)
+- `true` = wahrer physikalischer Delta-Vektor (z_next - z_curr)
+
+    cos = dot(pred.flatten(), true.flatten()) / (||pred|| × ||true||)
+
+**Was bedeutet cos ≈ 0 bei Position 0.25?**
+Das Modell weiss an dieser Stelle nicht wohin es gehen soll. Die
+vorhergesagte Richtung ist zufällig relativ zur wahren Richtung. Das kann
+zwei Ursachen haben:
+
+1. **Multi-Modalität**: Bei Position 0.25 gehen verschiedene Cases in sehr
+   verschiedene Richtungen. Das Modell mittelt ueber alle Richtungen und
+   trifft im Durchschnitt die senkrechte. (Beispiel: 50% der Cases gehen
+   Nord, 50% Sued → Mittelwert ist Null → cos=0 fuer alle)
+
+2. **Normalisierungsartefakt**: Das Traj-Profil hat bei 0.25 einen Spike
+   (3.2×). Wenn die Skalierung falsch ist, kann das Modell die korrekte
+   normalisierten Targets nicht lernen, auch wenn die Richtungen kohaerent
+   waeren.
+
+**Wichtig:** cos=0 bedeutet NICHT unbedingt falsches Vorzeichen — es bedeutet
+einfach "kein Signal". Selbst wenn das Modell die richtige Richtung mit
+kleiner Amplitude prediziert und eine grosse senkrechte Komponente hat,
+kann cos nahe 0 sein.
+
+---
+
+### Bottleneck 2 — 25%-Transition-Dip 🔍 OFFEN (zu debuggen)
+
+**Symptom:** Cosine-Similarity beider Sampler faellt bei Position ~0.25-0.30
+auf nahezu 0 ab — genau dort wo die groessten Optimizer-Schritte passieren
+(Gabes Fig. 4.6 zeigt dasselbe fuer Cd-Konvergenz).
+
+**Ursache (unklar):** Drei Hypothesen:
+1. Normalisierungs-Artefakt: Der Traj-Profil-Spike bei 0.25 bricht die
+   Skalierung fuer das Modell
+2. Multi-Modal-Problem: Bei 25% divergieren manche Cases stark (grosser
+   Schritt) und andere kaum — das Modell mittelt und trifft nichts
+3. AoA-Korrelation: An dieser Stelle aendert sich der AoA stark; das
+   Geometrie-Delta und das AoA-Delta sind korreliert und das Modell
+   verwechselt die Quellen
+
+**Geplanter Debug-Ansatz:** `diag_25pct_transition.py`
+- Per-Case: Zeigt JEDER Case den Dip oder nur bestimmte?
+- PCA der wahren Delta-Vektoren bei Position 0.24-0.26: Sind sie
+  kohaerent (eine Richtung) oder multi-modal (viele Richtungen)?
+- Vergleich Position 0.10 (gut, cos~0.6) vs Position 0.27 (schlecht, cos~0)
+- AoA-Korrelation: Ist der Dip correliert mit grossen AoA-Aenderungen?
+
+---
+
+### Bottleneck 3 — Phase-Imbalance ❌ NICHT LÖSBAR (aktuell)
+
+**Symptom:** 91.6% der Trainingspaare sind in Phase 0-25%. Nur 9 Pairs (0.1%)
+in Phase 75-100%. Das Modell kann spaete Schritte strukturell nicht lernen.
+
+**Ursache (verstanden):** Das ist eine Eigenschaft der Daten selbst. Der
+Adjoint-Optimizer macht den Grossteil seiner Arbeit in den ersten 25% der
+Iteration — das ist physikalisch korrekt und nicht veraenderbar. Spaete
+Schritte sind inhaerent selten, klein, und unvorhersagbar (CV=1.72).
+
+**Versuche (alle unzureichend):**
+- ISW (2,1,1,1): Gewichtet fruehe Schritte staerker, hilft nicht spaeten
+- step=1 (1-step Compression): Mehr spaete Pairs, aber Near-Zero-Delta
+  Katastrophe (ratio 40 Mrd.×) macht es schlimmer
+- Shrinkage-Loss: Zu schwach fuer spaete Schritte
+
+**Warum unloesbar:** Die Optimizer-Dynamik erzeugt fundamentales Phase-
+Imbalance. Ohne anders aufgestellte Training-Daten (z.B. gezielt Trajectories
+mit laengerer Konvergenz, oder andere Sampling-Strategie) ist das 0.1%
+spaeter Pairs nicht zu aendern. Dies ist im Daten-Generierungsprozess
+verankert, nicht im Modell.
+
+**Messung:** Split Coverage Audit (13140/1003/194/9 Pairs in 0-25/25-50/50-75/75-100%)
+
+---
+
 **Bestes Ergebnis: model_b_newAE_casescale mit fixem Training-Mean = 0.0070**
 Code: `model_b_newAE_casescale/`, flag `USE_CASE_SCALE_CONDITION=True`,
 `CASE_SCALE_INFERENCE_DEFAULT=training_mean≈0.199`, Regression deaktiviert.
