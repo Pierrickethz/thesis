@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_zpclip_tn_cs")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -222,7 +222,13 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # 0.1 = stable, enables DDIM-5 chain
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.0)    # disabled: momentum clip alone prevents NaN
+# z_prev momentum clip: limits z_curr - z_prev to training range to prevent
+# GroupNorm/FILM overflow in the UNet. ROOT CAUSE of NaN-z: UNet uses raw z_prev
+# channels; at rollout step 2 z_prev=z_0 while z_curr=z_1_pred → gap 4.9× training max.
+# Must be set to ~training-step-max (traj_profile_means[0] ≈ 0.28).
+# Completely independent from delta_clip — does NOT reduce step size.
+ROLLOUT_ZPREV_MOMENTUM_CLIP = _env_float("MODEL_B_ROLLOUT_ZPREV_MOMENTUM_CLIP", 0.30)
 # Latent clamping: attempted alternative to delta_clip, but NaN-z persists in batch rollout
 # despite all guard logic. Root cause: Float32 batch instability not reproducible in single-case tests.
 # Conclusion: delta_clip=0.1 is a necessary stability constraint for this model.
@@ -2737,8 +2743,7 @@ def rollout_cases(
             _momentum = z_active - z_prev_raw
             _mom_l2 = _momentum.flatten(1).norm(dim=1, keepdim=True).view(
                 -1, *([1] * (z_active.ndim - 1)))
-            _mom_max = float(ROLLOUT_DELTA_CLIP) if ROLLOUT_DELTA_CLIP > 0 else float(
-                norm_stats.get("traj_profile_means", [0.28])[0])  # ≈ training step max
+            _mom_max = float(ROLLOUT_ZPREV_MOMENTUM_CLIP)  # independent of delta_clip
             _mom_scale = torch.clamp(_mom_max / (_mom_l2 + 1e-9), max=1.0)
             z_prev_active = z_active - _momentum * _mom_scale
             raw_curr = np.concatenate(
@@ -3009,8 +3014,7 @@ def analyze_rollout_drops(
             # Momentum clip (same fix as rollout_cases)
             _mom_d = z_active - z_prev_raw_d
             _ml2_d = _mom_d.flatten(1).norm(dim=1, keepdim=True).view(-1, *([1]*(z_active.ndim-1)))
-            _mm_d = float(ROLLOUT_DELTA_CLIP) if ROLLOUT_DELTA_CLIP > 0 else float(
-                norm_stats.get("traj_profile_means", [0.28])[0])
+            _mm_d = float(ROLLOUT_ZPREV_MOMENTUM_CLIP)  # independent of delta_clip
             z_prev_active = z_active - _mom_d * torch.clamp(_mm_d / (_ml2_d + 1e-9), max=1.0)
 
             raw_curr = np.concatenate(
