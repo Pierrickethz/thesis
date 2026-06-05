@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_lclamp_tn_cs")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -222,7 +222,14 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # traj_norm best: model predicts phys. ~0.9, clip=0.1 acts as implicit magnitude limiter; 0.3 caused NaN-z
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.0)   # disabled: replaced by latent clamping
+# Latent clamping: instead of clipping the delta, clamp z_next to training bounds.
+# Prevents NaN-z without the 37% step-size loss from delta_clip=0.1.
+# Bounds = per-dimension [p1, p99] of training latents + ROLLOUT_LATENT_CLAMP_BUFFER.
+USE_LATENT_CLAMP   = _env_bool("MODEL_B_USE_LATENT_CLAMP", True)
+ROLLOUT_LATENT_CLAMP_BUFFER = _env_float("MODEL_B_LATENT_CLAMP_BUFFER", 0.5)  # buffer beyond p1/p99
+_LATENT_Z_MIN: np.ndarray | None = None   # set in main() from training latents
+_LATENT_Z_MAX: np.ndarray | None = None
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
@@ -2796,17 +2803,25 @@ def rollout_cases(
             # Per-sample L2 of the predicted raw latent step.
             step_l2 = raw_delta.flatten(1).norm(dim=1)  # (batch,)
 
-            # ── Delta clipping ─────────────────────────────────────────────
-            # Cap step magnitude to prevent late-step magnitude explosions.
+            # ── Delta clipping (legacy, usually disabled) ──────────────────
             if ROLLOUT_DELTA_CLIP > 0.0:
                 clip_scale = torch.clamp(
                     ROLLOUT_DELTA_CLIP / (step_l2 + 1e-9), max=1.0
                 ).view(-1, *([1] * (raw_delta.ndim - 1)))
                 raw_delta = raw_delta * clip_scale
                 z_next_base = z_active + raw_delta
-                step_l2 = raw_delta.flatten(1).norm(dim=1)  # recompute after clip
+                step_l2 = raw_delta.flatten(1).norm(dim=1)
 
             z_next_active = z_active + float(geometry_delta_gain) * (z_next_base - z_active)
+
+            # ── Latent clamping: clamp z_next to training distribution bounds ─
+            # Replaces delta_clip: no uniform 37% step-size loss, NaN-z impossible
+            # because z_next_active is always within [z_min, z_max].
+            if USE_LATENT_CLAMP and _LATENT_Z_MIN is not None:
+                _zmin_t = torch.from_numpy(_LATENT_Z_MIN).to(device)
+                _zmax_t = torch.from_numpy(_LATENT_Z_MAX).to(device)
+                z_next_active = torch.clamp(z_next_active, _zmin_t, _zmax_t)
+                step_l2 = (z_next_active - z_active).flatten(1).norm(dim=1)
 
             # ── Early stopping ─────────────────────────────────────────────
             # If the predicted step is already tiny the airfoil has converged;
@@ -2991,6 +3006,11 @@ def analyze_rollout_drops(
                 raw_delta_d = z_next_base - z_active
                 raw_delta_d = raw_delta_d * _ts_d.view(-1, *([1] * (raw_delta_d.ndim - 1)))
                 z_next_base = z_active + raw_delta_d
+            # Latent clamping (analyze_rollout_drops)
+            if USE_LATENT_CLAMP and _LATENT_Z_MIN is not None:
+                _zmin_t = torch.from_numpy(_LATENT_Z_MIN).to(device)
+                _zmax_t = torch.from_numpy(_LATENT_Z_MAX).to(device)
+                z_next_base = torch.clamp(z_next_base, _zmin_t, _zmax_t)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
 
@@ -5621,6 +5641,21 @@ def main(prepared):
     train_split = build_latent_split(bae_model, train_traj, device, filter_small_steps=True)
     val_split = build_latent_split(bae_model, val_traj, device, filter_small_steps=False)
     test_split = build_latent_split(bae_model, test_traj, device, filter_small_steps=False)
+
+    # Latent clamping bounds: p1/p99 of all training latents + buffer
+    # Replaces delta_clip — prevents NaN-z without the 37% step-size loss
+    if USE_LATENT_CLAMP:
+        global _LATENT_Z_MIN, _LATENT_Z_MAX
+        _z_all = np.concatenate([
+            train_split["z_curr"], train_split["z_next"],
+            prepared["airfoils_val_np"].shape,  # placeholder — use encoded below
+        ], axis=0) if False else np.concatenate([
+            train_split["z_curr"], train_split["z_next"],
+        ], axis=0)
+        _LATENT_Z_MIN = (np.percentile(_z_all, 1, axis=0) - ROLLOUT_LATENT_CLAMP_BUFFER).astype(np.float32)
+        _LATENT_Z_MAX = (np.percentile(_z_all, 99, axis=0) + ROLLOUT_LATENT_CLAMP_BUFFER).astype(np.float32)
+        print(f"[latent_clamp] bounds: z_min.mean={_LATENT_Z_MIN.mean():.3f}  "
+              f"z_max.mean={_LATENT_Z_MAX.mean():.3f}  buffer={ROLLOUT_LATENT_CLAMP_BUFFER}")
     max_slice = int(max(np.max(train_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),np.max(val_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),np.max(test_traj.get("pair_slice_next_np", np.asarray([1], dtype=np.int64))),))
 
     #condition normalization
@@ -5691,6 +5726,8 @@ def main(prepared):
         "case_scale_norm_std":          float(CASE_SCALE_NORM_STD)  if CASE_SCALE_NORM_STD  is not None else 0.25,
         "case_scale_inference_default": float(CASE_SCALE_INFERENCE_DEFAULT),
         "case_scale_reg":               _cs_reg if USE_CASE_SCALE_CONDITION else None,
+        "latent_z_min":  _LATENT_Z_MIN.tolist() if _LATENT_Z_MIN is not None else None,
+        "latent_z_max":  _LATENT_Z_MAX.tolist() if _LATENT_Z_MAX is not None else None,
     }
     split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
     print_split_coverage_audit(split_coverage_audit)
