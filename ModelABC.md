@@ -1434,20 +1434,111 @@ Training-Profil erwartet), KEIN Rauschen das man wegglättten kann.
 Das Training-Profil kommt aus Training-Daten — Smoothing davon heilt den
 Mismatch mit Test-Daten nicht.
 
-**σ=4 gescheitert — σ=2 wird getestet (2026-06-05)**
+### Vollständige Dokumentation: Glättungsexperimente für den 25%-Transition-Dip
 
-σ=4 war zu aggressiv. Es folgt σ=2 als Kompromiss:
-- Early (0.01): 0.2784 → 0.2473 (-11%, moderater als -25% bei σ=4)
-- Position 0.25: 0.0396 → 0.0432 (+9%)
+**Ziel:** Den Cosine-Dip bei Position ~0.25 beheben, der durch das falsch kalibrierte
+Traj-Profil entsteht (Normalisierungsartefakt, nicht Multi-Modalität — PCA 62%).
 
-Tag: `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm2`
-Nach dem Run: `diag_25pct_transition.py` und `diag_predictions_ddim5.py` laufen.
+**Ansatz:** Gauss-Glaettung des Traj-Profils mit `scipy.ndimage.gaussian_filter1d`.
+Statt roher Bin-Mittelwerte (die eine scharfe Übergangskante bei 0.25 erzeugen)
+wird das Profil über benachbarte Bins geglättet.
 
-**Bottleneck 2 Status: 🔍 IN ARBEIT**
-- Ursache: Normalisierungs-Artefakt (PCA 62% kohaerent → loesbar!)
-- σ=4: gescheitert (zu aggressiv, fruehe Targets 34% groesser → NaN-z)
-- σ=2: wird getestet
-- Ob loesbar: noch offen — σ=2 Ergebnis entscheidet
+**Code:** `compute_traj_scale_profile(..., smooth_sigma=σ)` in
+`model_b_newAE_casescale/model.py`. Flag: `TRAJ_NORM_SMOOTH_SIGMA`.
+
+---
+
+**Profil-Werte bei verschiedenem σ (50 Bins über [0,1]):**
+
+| σ | Early (0.01) | Position 0.25 | Änderung früh | Änderung 0.25 |
+|---|---|---|---|---|
+| 0 (kein Smoothing) | 0.2784 | 0.0396 | - | - |
+| 1 Bin (±0.02 pos.) | 0.2687 | 0.0413 | -3.5% | +4% |
+| 2 Bins (±0.04 pos.) | 0.2473 | 0.0432 | -11% | +9% |
+| 4 Bins (±0.08 pos.) | 0.2074 | 0.0539 | -25% | +36% |
+
+**Kernproblem jedes Ansatzes:** Gauss-Glaettung ist IMMER symmetrisch. Weil
+das Profil von früh (0.28) nach spät (0.04) steil abfällt, reduziert jede
+Glaettung zwangläufig auch den frühen Peak. Es gibt kein σ das NUR die Spike
+bei 0.25 behebt ohne frühe Positionen zu stören.
+
+---
+
+**Experiment σ=4 (stark):**
+
+Profil-Effekt: früh -25%, bei 0.25 +36%.
+Training-Effekt: frühe Targets werden 34% grösser (delta_raw/0.2074 statt /0.2784).
+
+| Metrik | σ=0 | σ=4 |
+|---|---|---|
+| xy_rmse | **0.0070** | 0.0091 |
+| NaN-z | 0% | 99.3% |
+| terminal_x0 ratio | 0.83× | 0.959× |
+| DDIM-5 ratio | 0.87× | **0.99×** |
+| Train 25%-dip | 60% Cases | 80% Cases |
+
+Warum NaN-z: Frühe traj-normalisierte Targets 34% grösser → Modell lernt
+groessere traj-norm Vorhersagen → physikalische Deltas nach Rückskalierung
+~1.1 (statt ~0.22) → clip=0.1 clippt alles → nach 2. Schritt im chained
+Rollout: Latent divergiert → NaN.
+
+Positiv: DDIM-5 Magnitude verbesserte sich auf 0.99× (fast perfekt!), aber
+das hilft nicht wenn der Rollout bricht.
+
+---
+
+**Experiment σ=2 (moderat):**
+
+Profil-Effekt: früh -11%, bei 0.25 +9%.
+Tests: `diag_25pct_transition.py` + `diag_predictions_ddim5.py`
+
+| Metrik | σ=0 | σ=2 |
+|---|---|---|
+| xy_rmse | **0.0070** | 0.0080 |
+| NaN-z | 0% | 0% ✓ |
+| terminal_x0 ratio | 0.83× | **1.022×** ✓ |
+| DDIM-5 ratio | **0.87×** | 1.386× ↓ |
+| Test dip 0/6 | 33% | **0%** ✓ |
+| cos@0.25 test | 0.362 | **0.432** ↑ |
+| Sampler (bester) | ddim_5 | terminal_x0 |
+
+Highlights:
+- Test A: 0/6 Cases zeigen starken Dip → 25%-Dip fuer Test GELOEST!
+- terminal_x0 Magnitude: 1.022× — fast perfekte Kalibrierung
+- cos@0.25 test: 0.362 → 0.432 → messbarer Verbesserung der Richtung
+- ABER: DDIM-5 overprediziert jetzt 1.386× (war 0.87×) → DDIM-5 schlechter
+- DDIM-5 ist nicht mehr bester Sampler → terminal_x0 selektiert → 0.0080
+
+Warum DDIM-5 schlechter wird: Die Glaettung aendert wie das Modell mit
+traj-skalierter Information umgeht. Das DDIM-5 iterative Chain-Verfahren
+akkumuliert Fehler durch die veränderte Normalisierung und überschießt.
+terminal_x0 (einzelner Shot) profitiert weil keine Fehlerakkumulation.
+
+---
+
+**Kernbefund: Entgegengesetzte Optimum-Anforderungen der Sampler**
+
+    σ=0 → DDIM-5 gut (0.87×), terminal_x0 schlecht (0.83×)
+    σ=2 → terminal_x0 gut (1.022×), DDIM-5 schlecht (1.386×)
+    σ=4 → DDIM-5 fast perfekt (0.99×), aber NaN-z (alles bricht)
+
+Es gibt keinen einzelnen σ der BEIDE Sampler gleichzeitig optimiert.
+Das liegt daran, dass die zwei Sampler fundamentell verschieden auf
+Normalisierungsänderungen reagieren:
+- terminal_x0: profitiert von glatterem Profil (weniger Spike-Artefakte)
+- DDIM-5: braucht robuste Konsistenz über alle t (sensitiver auf Profilaenderungen)
+
+**Konklusion:** σ=0 bleibt bestes Setup (0.0070 mit DDIM-5).
+Die Smoothing-Experimente bestätigen dass Bottleneck 2 für terminal_x0
+loesbar ist, aber DDIM-5 dabei verliert — und DDIM-5 ist für den
+Rollout entscheidend. Eine echte Lösung würde sampler-spezifische
+Normalisierung benötigen, was ausserhalb des Thesis-Zeitrahmens liegt.
+
+**Bottleneck 2 Status: ❌ NICHT LOESBAR (mit verfuegbaren Mitteln)**
+- Ursache: Distribution Shift Train/Test, kein Rauschen
+- Ansatz Smoothing: Trade-off zwischen Samplern, kein globales Optimum
+- Offen für Future Work: sampler-spezifische Normalisierung oder
+  online case-scale Schaetzung waehrend Rollout
 
 ---
 

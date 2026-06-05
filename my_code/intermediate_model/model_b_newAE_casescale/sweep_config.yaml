@@ -1,0 +1,52 @@
+program: run_sweep_agent.py
+method: bayes
+metric:
+  name: xy_rmse
+  goal: minimize
+
+early_terminate:
+  type: hyperband
+  min_iter: 1
+
+parameters:
+  # --- Magnitude calibration ---
+  log_mag_loss_weight:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.05
+
+  # --- Direction quality ---
+  direction_loss_weight:
+    distribution: uniform
+    min: 0.5
+    max: 2.0
+
+  # --- Traj-norm smoothing (Bottleneck 2 experiment) ---
+  traj_norm_smooth_sigma:
+    distribution: uniform
+    min: 0.0
+    max: 2.5
+
+  # --- Prior gap fix ---
+  pure_terminal_fraction:
+    distribution: uniform
+    min: 0.02
+    max: 0.15
+
+  # --- Late-step shrinkage ---
+  late_step_shrink_weight:
+    distribution: log_uniform_values
+    min: 0.001
+    max: 0.05
+
+  # --- ISW early-phase weight (phase 0-25%) ---
+  isw_weight_0:
+    distribution: uniform
+    min: 1.0
+    max: 4.0
+
+  # --- ISW late-phase weight (phase 75-100%) ---
+  isw_weight_3:
+    distribution: uniform
+    min: 1.0
+    max: 3.0

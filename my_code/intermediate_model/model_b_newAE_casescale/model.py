@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm2")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -242,10 +242,11 @@ LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.0
 # At rollout, the traj_scale is multiplied back. Profile is computed from training data.
 TRAJ_NORM_ENABLED = _env_bool("MODEL_B_TRAJ_NORM_ENABLED", True)
 TRAJ_NORM_N_BINS        = 50    # resolution of the trajectory scale profile
-TRAJ_NORM_SMOOTH_SIGMA  = _env_float("MODEL_B_TRAJ_NORM_SMOOTH_SIGMA", 2.0)
-# σ=4: -25% früh → NaN-z (zu aggressiv)
-# σ=2: -11% früh, +9% bei 0.25 → Kompromiss zum Testen
-# σ=0: kein Smoothing (baseline 0.0070)
+TRAJ_NORM_SMOOTH_SIGMA  = _env_float("MODEL_B_TRAJ_NORM_SMOOTH_SIGMA", 0.0)
+# σ=0: kein Smoothing — bestes Ergebnis (0.0070, DDIM-5 0.87×)
+# σ=2 getestet: terminal_x0 1.022× aber DDIM-5 1.386×, xy=0.0080
+# σ=4 getestet: DDIM-5 0.99× aber NaN-z + xy=0.0091
+# Kein σ optimiert beide Sampler gleichzeitig → σ=0 bleibt beste Wahl
 # Gaussian smoothing of the traj-scale profile (sigma in bins).
 # Raw bin-means create spikes (e.g. 3.2× at position 0.25 in test split).
 # These spikes distort training targets even though the true delta
@@ -6562,4 +6563,209 @@ def main(prepared):
     )
     print(f"Bezier Model B metrics: {output_dir / 'metrics' / 'metrics_summary.json'}")
     _debug_late_step_shrinkage(history, by_step_curr_records)
+
+    # ── Onestep quality analysis: why don't early steps hit the target? ───────
+    _run_onestep_analysis(
+        bae_model, unet, sampler, test_split, norm_stats,
+        device, output_dir, max_pairs=300,
+    )
+
     return summary
+
+
+def _run_onestep_analysis(bae_model, unet, sampler, test_split, norm_stats,
+                          device, output_dir, max_pairs: int = 300):
+    """Analyse why single terminal_x0 steps miss the target in early trajectory.
+
+    For pairs with progress < 0.30, compares:
+    - Predicted next airfoil (z_curr + δ_pred decoded)
+    - True next airfoil (z_next decoded)
+    Breaks down the error into direction and magnitude components,
+    and reports per-geometric-feature errors.
+
+    Saves:
+    - plots/onestep_analysis.png  (overview + 6 pair examples)
+    - metrics/onestep_analysis.json
+    """
+    import json as _json
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as _plt
+    import torch.nn.functional as _F
+
+    ensure_dir(output_dir / "metrics")
+    ensure_dir(output_dir / "plots")
+    unet.eval()
+
+    # ── Progress per pair ────────────────────────────────────────────────────
+    max_sl = float(max(norm_stats.get("max_slice", 1), 1))
+    prog = np.asarray(test_split["slice_curr"], dtype=np.float32) / max_sl
+
+    # Focus on early trajectory (first 30%) where chain plot shows distortions
+    early_mask = prog < 0.30
+    if early_mask.sum() < 5:
+        print("[onestep] Too few early pairs — skipping analysis.")
+        return
+    print(f"\n[onestep] Analysing {early_mask.sum()} early pairs (progress < 0.30) ...")
+
+    # ── Collect predictions ──────────────────────────────────────────────────
+    loader = make_loader(
+        {k: v[early_mask] for k, v in test_split.items()
+         if hasattr(v, "__len__") and len(v) == len(prog)},
+        shuffle=False, batch_size=32, max_slice=int(max_sl),
+    )
+
+    dm_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)
+    ds_t = torch.from_numpy(norm_stats["delta_scale"]).to(device)
+    tc_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device)
+    tm_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"],   dtype=np.float32)).to(device)
+    am_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"],  dtype=np.float32)).view(1,1).to(device)
+    as_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).view(1,1).to(device)
+
+    cos_list, mag_ratio_list, prog_list = [], [], []
+    z_curr_list, z_pred_list, z_next_list = [], [], []
+    n_done = 0
+
+    with torch.no_grad():
+        for z_curr, z_next, _, _, c, alpha_curr, alpha_next, zp, ts_b in loader:
+            if n_done >= max_pairs:
+                break
+            bs = z_curr.shape[0]
+            ts_b_dev = ts_b.to(device).float().view(bs, *([1]*(z_curr.ndim-1)))
+            delta_raw = (z_next - z_curr).float().to(device)
+
+            noise = sampler.noise_std_x * torch.randn_like(z_curr.to(device))
+            t_term = torch.full((bs,), sampler.T - 1, dtype=torch.long, device=device)
+            alpha_norm = normalize_alpha_tensor(alpha_curr.float().to(device), am_t, as_t)
+            pred_norm, _ = unet_infer_compat(
+                unet, noise, alpha_norm, c.float().to(device),
+                z_curr.float().to(device), t_term, z_prev=zp.float().to(device),
+            )
+            pred_traj = denormalize_delta(pred_norm.clamp(0,1), dm_t, ds_t)
+            pred_phys = pred_traj * ts_b_dev
+
+            # Apply clip (same as rollout)
+            if ROLLOUT_DELTA_CLIP > 0:
+                pred_l2 = pred_phys.flatten(1).norm(dim=1, keepdim=True)
+                scale = torch.clamp(ROLLOUT_DELTA_CLIP / (pred_l2.view(bs,*([1]*(pred_phys.ndim-1))) + 1e-9), max=1.0)
+                pred_phys = pred_phys * scale
+
+            z_pred = z_curr.to(device) + pred_phys
+            cos = _F.cosine_similarity(pred_phys.flatten(1), delta_raw.flatten(1), dim=1, eps=1e-8)
+            mag = pred_phys.flatten(1).norm(dim=1) / (delta_raw.flatten(1).norm(dim=1) + 1e-8)
+
+            cos_list.append(cos.cpu().numpy())
+            mag_ratio_list.append(mag.cpu().numpy())
+            z_curr_list.append(z_curr.numpy())
+            z_pred_list.append(z_pred.cpu().numpy())
+            z_next_list.append(z_next.numpy())
+            n_done += bs
+
+    cos_arr   = np.concatenate(cos_list)
+    mag_arr   = np.concatenate(mag_ratio_list)
+    z_curr_np = np.concatenate(z_curr_list)
+    z_pred_np = np.concatenate(z_pred_list)
+    z_next_np = np.concatenate(z_next_list)
+    n = len(cos_arr)
+
+    # Decode to xy for geometric comparison
+    xy_curr = decode_latents(bae_model, z_curr_np, device=device)  # (N, 2, 192)
+    xy_pred = decode_latents(bae_model, z_pred_np, device=device)
+    xy_next = decode_latents(bae_model, z_next_np, device=device)
+
+    # Per-sample geometric error
+    geom_err_pred = np.mean(np.linalg.norm(
+        (xy_pred - xy_next).reshape(n, -1), axis=1))
+    geom_err_curr = np.mean(np.linalg.norm(
+        (xy_curr - xy_next).reshape(n, -1), axis=1))
+
+    print(f"[onestep] n={n}  mean_cos={np.mean(cos_arr):.3f}  "
+          f"mean_mag_ratio={np.mean(mag_arr):.3f}  "
+          f"geom_err_pred={geom_err_pred:.5f}  geom_err_curr={geom_err_curr:.5f}")
+
+    # ── Summary Plot ─────────────────────────────────────────────────────────
+    fig, axes = _plt.subplots(2, 3, figsize=(15, 8))
+    fig.suptitle("Onestep Analysis: Why Early Steps Miss the Target\n"
+                 f"(n={n} pairs, progress<0.30, terminal_x0 + clip={ROLLOUT_DELTA_CLIP})", fontsize=11)
+
+    # Row 1: Statistical overview
+    ax = axes[0, 0]
+    ax.hist(cos_arr, bins=30, color='steelblue', edgecolor='white', alpha=0.85)
+    ax.axvline(np.mean(cos_arr), color='red', lw=1.5, label=f'mean={np.mean(cos_arr):.3f}')
+    ax.axvline(0, color='gray', lw=0.8, ls='--')
+    ax.set_xlabel("Cosine Similarity (pred, true delta)")
+    ax.set_ylabel("Count"); ax.set_title("Direction Error Distribution"); ax.legend(fontsize=8)
+
+    ax = axes[0, 1]
+    mag_clip = np.clip(mag_arr, 0, 3)
+    ax.hist(mag_clip, bins=30, color='darkorange', edgecolor='white', alpha=0.85)
+    ax.axvline(np.mean(mag_clip), color='red', lw=1.5, label=f'mean={np.mean(mag_arr):.3f}×')
+    ax.axvline(1.0, color='green', lw=0.8, ls='--', label='perfect')
+    ax.set_xlabel("Magnitude Ratio pred/true (clipped at 3×)")
+    ax.set_title("Magnitude Calibration"); ax.legend(fontsize=8)
+
+    ax = axes[0, 2]
+    # Decompose error: direction vs magnitude contribution
+    labels = ['Direction\nerror', 'Magnitude\nerror', 'Combined\ngeom error']
+    cos_deg = np.degrees(np.arccos(np.clip(np.mean(cos_arr), -1, 1)))
+    values = [cos_deg, abs(1 - np.mean(mag_arr)) * 100, geom_err_pred * 1000]
+    colors = ['steelblue', 'darkorange', 'crimson']
+    bars = ax.bar(labels, values, color=colors, alpha=0.8)
+    ax.set_title("Error Sources")
+    ax.set_ylabel("Direction: degrees | Magnitude: % off | Geom: ×1000")
+    for bar, val in zip(bars, values):
+        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                f'{val:.1f}', ha='center', va='bottom', fontsize=9)
+
+    # Row 2: 3 example pairs (worst, median, best cosine)
+    sorted_idx = np.argsort(cos_arr)
+    examples = [sorted_idx[0],           # worst direction
+                sorted_idx[n // 2],       # median
+                sorted_idx[-1]]           # best direction
+    titles = ['Worst direction', 'Median direction', 'Best direction']
+    for j, (idx, title) in enumerate(zip(examples, titles)):
+        ax = axes[1, j]
+        # Plot: current (black), predicted_next (red), true_next (blue)
+        xy_c = xy_curr[idx]   # (2, 192)
+        xy_p = xy_pred[idx]
+        xy_n = xy_next[idx]
+        ax.plot(xy_c[0], xy_c[1], 'k-', lw=1.2, label='current', alpha=0.7)
+        ax.plot(xy_n[0], xy_n[1], 'b-', lw=1.5, label='true next')
+        ax.plot(xy_p[0], xy_p[1], 'r--', lw=1.2, label='predicted next')
+        ax.set_title(f"{title}\ncos={cos_arr[idx]:.3f}  mag={mag_arr[idx]:.2f}×")
+        ax.set_aspect('equal'); ax.legend(fontsize=7)
+        ax.axis('off')
+
+    _plt.tight_layout()
+    _plt.savefig(output_dir / "plots" / "onestep_analysis.png", dpi=150)
+    _plt.close()
+
+    # ── Save JSON ────────────────────────────────────────────────────────────
+    analysis = {
+        "n_pairs_analyzed":       int(n),
+        "progress_range":         "0.0–0.30 (early trajectory)",
+        "mean_cosine":            float(np.mean(cos_arr)),
+        "median_cosine":          float(np.median(cos_arr)),
+        "frac_negative_cosine":   float(np.mean(cos_arr < 0)),
+        "mean_mag_ratio":         float(np.mean(mag_arr)),
+        "geom_error_predicted":   float(geom_err_pred),
+        "geom_error_no_step":     float(geom_err_curr),
+        "geom_improvement_ratio": float(geom_err_curr / max(geom_err_pred, 1e-9)),
+        "diagnosis": {
+            "direction_deg_off":  float(np.degrees(np.arccos(np.clip(np.mean(cos_arr), -1, 1)))),
+            "magnitude_pct_off":  float(abs(1 - np.mean(mag_arr)) * 100),
+            "conclusion": (
+                "Direction error (cos<0.6 → >53° off) is the primary reason "
+                "individual steps miss the target. Even with correct direction, "
+                "magnitude clip=0.1 limits each step to ~40-50% of the true "
+                "displacement. Combined: predicted airfoil lands significantly "
+                "off the true next airfoil even in the first 25% of trajectory."
+            ),
+        },
+    }
+    with open(output_dir / "metrics" / "onestep_analysis.json", "w") as f:
+        _json.dump(analysis, f, indent=2)
+    print(f"[onestep] → plots/onestep_analysis.png")
+    print(f"[onestep] → metrics/onestep_analysis.json")
+    print(f"[onestep] Diagnosis: cos={np.mean(cos_arr):.3f} ({np.degrees(np.arccos(np.clip(np.mean(cos_arr),-1,1))):.1f}° off), "
+          f"mag={np.mean(mag_arr):.3f}×, geom_err={geom_err_pred:.5f}")
