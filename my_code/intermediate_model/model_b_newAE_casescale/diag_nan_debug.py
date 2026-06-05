@@ -96,8 +96,16 @@ z_train_std  = z_train_flat.std(axis=0) + 1e-8
 print(f"\n[setup] Training latent: mean.mean={z_train_mean.mean():.4f}  std.mean={z_train_std.mean():.4f}")
 
 # ── Pick a failing case ───────────────────────────────────────────────────────
-# Use first test case (all fail at step 2)
-case_idx = 0
+# Find cases with MULTIPLE trajectory steps (>3 steps = will fail at step 2)
+print("\nFinding cases with multiple steps ...")
+for ci in range(len(test_traj["case_nums_np"])):
+    n_steps = len(test_traj["case_rollout_slices_list"][ci]) - 1
+    if n_steps >= 3:
+        case_idx = ci
+        print(f"  → Using case_idx={ci} (case_num={test_traj['case_nums_np'][ci]}, n_steps={n_steps})")
+        break
+else:
+    case_idx = 5  # fallback
 z_init = m.encode_airfoils(bae, test_traj["case_init_airfoils_np"][case_idx:case_idx+1], device)
 cond_path  = np.asarray(test_traj["case_rollout_conditions_list"][case_idx], dtype=np.float32)
 slice_path = np.asarray(test_traj["case_rollout_slices_list"][case_idx], dtype=np.int64)

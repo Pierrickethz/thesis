@@ -925,7 +925,12 @@ def _polygon_area_batch(xy_batch: np.ndarray) -> np.ndarray:
 
 
 def update_deployable_rollout_conditions(raw_conditions: np.ndarray, z_curr, bae_model, device: str) -> np.ndarray:
-    """Recompute geometry-only conditions from the generated current airfoil at rollout time."""
+    """Recompute geometry-only conditions from the generated current airfoil at rollout time.
+
+    NaN-z root-cause fix: if the decoded airfoil is invalid (NaN/Inf/near-zero area),
+    keep the previous area_margin value instead of propagating NaN into the condition
+    vector which would cause the UNet to output NaN and break the rollout chain.
+    """
     updated = np.asarray(raw_conditions, dtype=np.float32).copy()
     if "area_margin" not in ACTIVE_CONDITION_NAMES:
         return updated
@@ -935,10 +940,24 @@ def update_deployable_rollout_conditions(raw_conditions: np.ndarray, z_curr, bae
         z_curr_np = z_curr.detach().cpu().numpy().astype(np.float32)
     else:
         z_curr_np = np.asarray(z_curr, dtype=np.float32)
+
+    # Guard: if z_curr itself has NaN, skip update to avoid propagating NaN
+    if np.isnan(z_curr_np).any():
+        return updated
+
     decoded_xy = decode_latents(bae_model, z_curr_np, device=device)
+
+    # Guard: if decoded airfoil has NaN or Inf, keep previous area_margin
+    if np.isnan(decoded_xy).any() or np.isinf(decoded_xy).any():
+        return updated
+
     area_current = _polygon_area_batch(decoded_xy)
     area_min = updated[:, area_min_idx]
-    updated[:, area_idx] = (area_current - area_min) / np.maximum(np.abs(area_min), 1e-8)
+    new_area_margin = (area_current - area_min) / np.maximum(np.abs(area_min), 1e-8)
+
+    # Guard: only update where new value is finite (keep previous otherwise)
+    valid = np.isfinite(new_area_margin) & (area_current > 1e-6)
+    updated[valid, area_idx] = new_area_margin[valid].astype(np.float32)
     return updated
 
 
