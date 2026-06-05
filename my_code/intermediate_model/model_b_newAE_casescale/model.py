@@ -2728,7 +2728,19 @@ def rollout_cases(
                 continue
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
-            z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+            z_prev_raw = z_prev_state.index_select(0, active_tensor_idx)
+            # Clip momentum (z_active - z_prev) to training range.
+            # ROOT CAUSE OF NaN-z WITHOUT delta_clip:
+            # Without clip, physical steps ~0.8 → momentum 4× training max (~0.2).
+            # UNet was never trained with such large z_prev offsets → Float32 overflow → NaN.
+            # Fix: limit momentum to ROLLOUT_MOMENTUM_CLIP (default = training-step max).
+            _momentum = z_active - z_prev_raw
+            _mom_l2 = _momentum.flatten(1).norm(dim=1, keepdim=True).view(
+                -1, *([1] * (z_active.ndim - 1)))
+            _mom_max = float(ROLLOUT_DELTA_CLIP) if ROLLOUT_DELTA_CLIP > 0 else float(
+                norm_stats.get("traj_profile_means", [0.28])[0])  # ≈ training step max
+            _mom_scale = torch.clamp(_mom_max / (_mom_l2 + 1e-9), max=1.0)
+            z_prev_active = z_active - _momentum * _mom_scale
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx : step_idx + 1] for i in active_idx],
                 axis=0,
@@ -2982,7 +2994,13 @@ def analyze_rollout_drops(
                 break
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
-            z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+            z_prev_raw_d = z_prev_state.index_select(0, active_tensor_idx)
+            # Momentum clip (same fix as rollout_cases)
+            _mom_d = z_active - z_prev_raw_d
+            _ml2_d = _mom_d.flatten(1).norm(dim=1, keepdim=True).view(-1, *([1]*(z_active.ndim-1)))
+            _mm_d = float(ROLLOUT_DELTA_CLIP) if ROLLOUT_DELTA_CLIP > 0 else float(
+                norm_stats.get("traj_profile_means", [0.28])[0])
+            z_prev_active = z_active - _mom_d * torch.clamp(_mm_d / (_ml2_d + 1e-9), max=1.0)
 
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx:step_idx + 1] for i in active_idx], axis=0
