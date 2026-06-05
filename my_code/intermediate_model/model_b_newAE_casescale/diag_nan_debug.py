@@ -111,15 +111,22 @@ cond_path  = np.asarray(test_traj["case_rollout_conditions_list"][case_idx], dty
 slice_path = np.asarray(test_traj["case_rollout_slices_list"][case_idx], dtype=np.int64)
 alpha_init = np.asarray(test_traj["case_alpha_np"][case_idx:case_idx+1], dtype=np.float32)
 
-def run_step(z_curr_np, step_idx, scale=1.0):
-    """Run one terminal_x0 step. Returns z_next_np, has_nan_unet, has_nan_decode."""
+def run_step(z_curr_np, step_idx, scale=1.0, use_area_update=True):
+    """Run one terminal_x0 step. Returns z_next_np, has_nan_unet, has_nan_decode, area_margin_val."""
     z_t = torch.from_numpy(z_curr_np).float()
     sl_c = slice_path[step_idx]; sl_n = slice_path[step_idx+1]
     prog = float(sl_c) / ms
     traj_s = float(np.interp(prog, tc, tm))
 
-    raw_c = cond_path[step_idx:step_idx+1]
-    raw_n = cond_path[step_idx+1:step_idx+2]
+    raw_c = cond_path[step_idx:step_idx+1].copy()
+    raw_n = cond_path[step_idx+1:step_idx+2].copy()
+
+    # Simulate what rollout_cases does: update area_margin from current z
+    area_margin_before = raw_c[0, m.CONDITION_COLUMN_NAMES_FULL.index("area_margin")] if "area_margin" in m.ACTIVE_CONDITION_NAMES else float('nan')
+    if use_area_update and "area_margin" in m.ACTIVE_CONDITION_NAMES:
+        raw_c = m.update_deployable_rollout_conditions(raw_c, z_curr_np, bae, device)
+    area_margin_after = raw_c[0, m.CONDITION_COLUMN_NAMES_FULL.index("area_margin")] if "area_margin" in m.ACTIVE_CONDITION_NAMES else float('nan')
+
     c = torch.from_numpy(
         m.build_condition_inputs(raw_c, raw_n,
             np.array([sl_c]), np.array([sl_n]), ms,
@@ -135,10 +142,13 @@ def run_step(z_curr_np, step_idx, scale=1.0):
     with torch.no_grad():
         pred_norm, _ = m.unet_infer_compat(unet, noise, alpha_norm, c, z_t, t_term, z_prev=z_prev)
 
+    has_nan_c = bool(torch.isnan(c).any() or torch.isinf(c).any())
     has_nan_unet = bool(torch.isnan(pred_norm).any())
+    has_inf_unet = bool(torch.isinf(pred_norm).any())
     pred_traj = m.denormalize_delta(pred_norm.clamp(0,1), dm_t, ds_t)
     pred_phys = pred_traj * traj_s * scale
     z_next = z_t + pred_phys
+    has_nan_z = bool(torch.isnan(z_next).any())
 
     try:
         xy = m.decode_latents(bae, z_next.detach().numpy(), device)
@@ -146,7 +156,11 @@ def run_step(z_curr_np, step_idx, scale=1.0):
     except Exception:
         has_nan_decode = True
 
-    return z_next.detach().numpy(), has_nan_unet, has_nan_decode, pred_phys.norm().item(), traj_s
+    print(f"    area_margin: {area_margin_before:.4f} → {area_margin_after:.4f} "
+          f"  c_NaN={has_nan_c}  UNet_NaN={has_nan_unet}  UNet_Inf={has_inf_unet}"
+          f"  z_NaN={has_nan_z}  AE_NaN={has_nan_decode}")
+
+    return z_next.detach().numpy(), has_nan_unet or has_nan_c, has_nan_decode, pred_phys.norm().item(), traj_s
 
 # ── TEST A & B & C: per step ───────────────────────────────────────────────────
 print("\n[Tests A+B+C] Step-by-step NaN analysis ...")
@@ -158,7 +172,7 @@ for step_i in range(min(3, len(slice_path)-1)):
     z_l2_from_mean = float(np.linalg.norm(z_flat - z_train_mean))
     z_l2_from_train_nearest = float(np.min(np.linalg.norm(z_train_flat - z_flat, axis=1)))
 
-    z_next, nan_unet, nan_decode, step_norm, ts = run_step(z_curr, step_i)
+    z_next, nan_unet, nan_decode, step_norm, ts = run_step(z_curr, step_i, use_area_update=True)
 
     row = {
         "step": step_i,

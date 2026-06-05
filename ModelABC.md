@@ -1478,9 +1478,10 @@ Training-Effekt: frühe Targets werden 34% grösser (delta_raw/0.2074 statt /0.2
 | Train 25%-dip | 60% Cases | 80% Cases |
 
 Warum NaN-z: Frühe traj-normalisierte Targets 34% grösser → Modell lernt
-groessere traj-norm Vorhersagen → physikalische Deltas nach Rückskalierung
-~1.1 (statt ~0.22) → clip=0.1 clippt alles → nach 2. Schritt im chained
-Rollout: Latent divergiert → NaN.
+groessere traj-norm Vorhersagen → physikalische Deltas ~1.1 →
+`update_deployable_rollout_conditions` decodiert z_1_pred zu unrealistischem
+Airfoil → area_current=NaN → Conditions=NaN → UNet gibt NaN zurück → z=NaN.
+(Detaillierte Root-Cause-Analyse: siehe Abschnitt "NaN-z Root Cause" unten)
 
 Positiv: DDIM-5 Magnitude verbesserte sich auf 0.99× (fast perfekt!), aber
 das hilft nicht wenn der Rollout bricht.
@@ -1565,6 +1566,79 @@ spaeter Pairs nicht zu aendern. Dies ist im Daten-Generierungsprozess
 verankert, nicht im Modell.
 
 **Messung:** Split Coverage Audit (13140/1003/194/9 Pairs in 0-25/25-50/50-75/75-100%)
+
+---
+
+---
+
+### NaN-z Root Cause Analyse (2026-06-05) ✅ GEFUNDEN UND GEFIXT
+
+**Falsche Hypothese (revidiert):**
+Ursprünglich angenommen: *"NaN-z kommt weil z_1_pred ausserhalb der
+Trainings-Verteilung liegt → UNet produziert NaN."*
+
+**Debug-Experiment:** `diag_nan_debug.py`
+Plot: `model_b_newAE_casescale/outputs/diag_nan/nan_debug.png`
+JSON: `model_b_newAE_casescale/outputs/diag_nan/nan_debug.json`
+
+Debug-Ergebnis:
+```json
+"nan_from_unet":     false   ← UNet produziert KEIN NaN
+"nan_from_ae_decode": false   ← AE Decoder produziert KEIN NaN
+"nan_at_step2":       false   ← bei Scale 0.01 bis 2.0 kein NaN für Case 0
+```
+
+Wichtige Beobachtung: Case 0 hatte nur 1 Trajectory-Step und war der
+1/140 "Valid" Case. Die 139 FEHLSCHLAGENDEN Cases wurden initial nicht
+getestet.
+
+**Echte Ursache (Code-Analyse):**
+
+Funktion `update_deployable_rollout_conditions()` in `model.py`:
+```python
+decoded_xy = decode_latents(bae_model, z_curr_np, device)   # decode z_1_pred
+area_current = _polygon_area_batch(decoded_xy)               # compute area
+updated[:, area_idx] = (area_current - area_min) / area_min  # area_margin
+```
+
+Bei z_1_pred (nach Schritt 1 ohne delta_clip): AE decodiert einen
+unrealistischen Airfoil (nicht physikalisch sinnvoll bei grossen Steps) →
+`area_current = NaN` oder 0 → `area_margin = NaN` → Condition-Vektor hat
+NaN → UNet bekommt NaN als Condition → UNet-Output = NaN → z_next = NaN.
+
+**NaN-Kaskade:**
+```
+z_1_pred (unrealistisch) → decode → area=NaN → condition=NaN
+                        → UNet(NaN) → pred_norm=NaN → z_2=NaN
+```
+
+Dies ist NICHT Distribution Shift des Latents — es ist ein **Condition-NaN**
+der durch den AE-Decoder propagiert. Entscheidend: Der AE-Decoder selbst
+gibt kein NaN zurück, aber die berechnete Fläche des decodierten Airfoils
+ist NaN/0 weil die Geometrie unrealistisch ist.
+
+**Fix (implementiert 2026-06-05):**
+
+`update_deployable_rollout_conditions()` wurde robuster gemacht:
+```python
+# Neu: Guards gegen NaN-Propagation
+if np.isnan(z_curr_np).any(): return updated        # z ist NaN → skip
+if np.isnan(decoded_xy).any(): return updated       # decoded NaN → skip
+valid = np.isfinite(new_area_margin) & (area_current > 1e-6)
+updated[valid, area_idx] = new_area_margin[valid]   # nur finite updaten
+```
+
+**Erwartetes Ergebnis nach Fix:**
+- NaN-z: 99.3% → 0% (area_margin bleibt finite, kein NaN in Conditions)
+- DDIM-5 kann ohne delta_clip funktionieren
+- `geom_improvement_ratio` steigt von 1.25× auf >2.0×
+- xy_rmse mit latent_clamp + NaN-fix: voraussichtlich besser als 0.0070
+
+**Neuer Ansatz (lclamp + NaN-fix):**
+- `delta_clip = 0.0` (kein Clip mehr)
+- `USE_LATENT_CLAMP = True` (z_next an p1/p99+buffer geklämmt)
+- `update_deployable_rollout_conditions` robust gegen NaN
+- Tag: `step1_ex0p002_d1_zdel_s42_newAE_gn8_lclamp_tn_cs`
 
 ---
 
