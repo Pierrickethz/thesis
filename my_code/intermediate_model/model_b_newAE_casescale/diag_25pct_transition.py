@@ -121,10 +121,12 @@ def get_pairs_in_zone(split, zone):
 
 
 def predict_terminal_x0(pairs, max_n=300):
-    """terminal_x0 predictions for pairs subset."""
+    """terminal_x0 predictions for pairs subset.
+    Returns cos, true_dirs, pred_dirs, aoa_deltas, case_nums_processed."""
     loader = m.make_loader(pairs, shuffle=False, batch_size=32, max_slice=max_slice)
-    cos_list, true_dir_list, pred_dir_list = [], [], []
-    alpha_delta_list = []
+    cos_list, true_dir_list, pred_dir_list, alpha_delta_list, case_num_list = [], [], [], [], []
+    # Build a flat list of case_nums in loader order (same as dataset order)
+    case_nums_flat = np.asarray(pairs["case_nums"])
     n = 0
     with torch.no_grad():
         for z_curr, z_next, _, _, c, alpha_curr, alpha_next, zp, ts_b in loader:
@@ -133,7 +135,6 @@ def predict_terminal_x0(pairs, max_n=300):
             bs = z_curr.shape[0]
             ts_b = ts_b.float().view(bs, *([1]*(z_curr.ndim-1)))
             delta_raw = (z_next - z_curr).float()
-            delta_raw_traj = delta_raw / ts_b
             noise = sampler.noise_std_x * torch.randn_like(z_curr)
             t_term = torch.full((bs,), sampler.T - 1, dtype=torch.long)
             alpha_norm = m.normalize_alpha_tensor(alpha_curr.float(), am_t, as_t)
@@ -145,11 +146,12 @@ def predict_terminal_x0(pairs, max_n=300):
             cos_list.append(cos.cpu().numpy())
             true_dir_list.append(delta_raw.flatten(1).cpu().numpy())
             pred_dir_list.append(pred_phys.flatten(1).cpu().numpy())
-            # AoA delta
             alpha_delta_list.append((alpha_next - alpha_curr).abs().cpu().numpy().ravel())
+            case_num_list.append(case_nums_flat[n:n+bs])
             n += bs
     return (np.concatenate(cos_list), np.concatenate(true_dir_list),
-            np.concatenate(pred_dir_list), np.concatenate(alpha_delta_list))
+            np.concatenate(pred_dir_list), np.concatenate(alpha_delta_list),
+            np.concatenate(case_num_list))
 
 
 # ── TEST A: Per-Case Cosine Dip ──────────────────────────────────────────────
@@ -166,8 +168,7 @@ for split_name, split in [("test", test_split), ("train", train_split)]:
         zone_pairs = get_pairs_in_zone(split, zone)
         if len(zone_pairs.get("z_curr", [])) < 5:
             continue
-        cos_z, true_d, pred_d, aoa_d = predict_terminal_x0(zone_pairs, max_n=500)
-        case_nums_z = zone_pairs["case_nums"]
+        cos_z, true_d, pred_d, aoa_d, case_nums_z = predict_terminal_x0(zone_pairs, max_n=500)
         for c in np.unique(case_nums_z):
             cmask = case_nums_z == c
             if cmask.sum() < 2:
@@ -287,7 +288,7 @@ for split_name, split in [("test", test_split)]:
         n = len(zone_pairs.get("z_curr", []))
         if n < 5:
             continue
-        cos_z, _, _, aoa_d = predict_terminal_x0(zone_pairs, max_n=300)
+        cos_z, _, _, aoa_d, _ = predict_terminal_x0(zone_pairs, max_n=300)
         corr = float(np.corrcoef(aoa_d[:len(cos_z)], cos_z)[0, 1])
         ax.scatter(aoa_d[:len(cos_z)], cos_z, alpha=0.5, s=15, color="steelblue")
         z = np.polyfit(aoa_d[:len(cos_z)], cos_z, 1)
