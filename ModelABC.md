@@ -1359,12 +1359,64 @@ auf nahezu 0 ab — genau dort wo die groessten Optimizer-Schritte passieren
    Geometrie-Delta und das AoA-Delta sind korreliert und das Modell
    verwechselt die Quellen
 
-**Geplanter Debug-Ansatz:** `diag_25pct_transition.py`
-- Per-Case: Zeigt JEDER Case den Dip oder nur bestimmte?
-- PCA der wahren Delta-Vektoren bei Position 0.24-0.26: Sind sie
-  kohaerent (eine Richtung) oder multi-modal (viele Richtungen)?
-- Vergleich Position 0.10 (gut, cos~0.6) vs Position 0.27 (schlecht, cos~0)
-- AoA-Korrelation: Ist der Dip correliert mit grossen AoA-Aenderungen?
+**Debug-Ergebnisse: `diag_25pct_transition.py` (2026-06-05)**
+
+Plots: `model_b_newAE_casescale/outputs/diag_25pct/`
+
+Test A — Per-Case Dip (`testA_percase_dip_{train|test}.png`):
+- Test:  33% Cases zeigen starken Dip  → borderline
+- Train: 60% Cases zeigen starken Dip  → Normalisierungsartefakt
+
+Test B — PCA der wahren Delta-Richtungen (`testB_pca_directions_test.png`):
+- Control (0.10): PCA Varianz = 52.4%  → kohaerent ✓
+- Transition (0.25): PCA Varianz = **62.2%**  → kohaerent ✓ (HOEHER als 0.10!)
+
+Das ist der Schluessel-Befund: Die wahren Delta-Richtungen bei Position 0.25
+sind sogar KOHAERENTER als bei 0.10. Das Modell KOENNTE die Richtung lernen —
+es ist KEIN Multi-Modalitaets-Problem!
+
+Test C — AoA-Korrelation (`testC_aoa_correlation_test.png`):
+- Control (0.10):    r = +0.027  → keine AoA-Korrelation
+- Transition (0.25): r = +0.032  → keine AoA-Korrelation
+
+**Schlussfolgerung: Normalisierungs-Artefakt**
+
+Der Dip ist KEIN fundamentales Lernproblem — die wahren Richtungen sind
+lernbar (PCA 62%). Das Problem ist: Das Traj-Profil hat bei Position 0.25
+einen Spike (wahre traj-normalisierte Werte = 3.2× statt 1.0). Das Modell
+wird mit verzerrten Targets trainiert weil das Profil an dieser Stelle
+falsch kalibriert ist. Konsequenz: Predictions bei 0.25 sind zufaellig
+relativ zur wahren Richtung — obwohl die wahren Richtungen kohaerent sind.
+
+**Loesungsansatz: Gauss-Glaettung des Traj-Profils**
+
+Implementiert in `model_b_newAE_casescale/model.py`:
+- Neuer Parameter `TRAJ_NORM_SMOOTH_SIGMA` (default=4.0 Bins)
+- `compute_traj_scale_profile` wendet nach den Bin-Mitteln eine
+  Gauss-Glaettung (scipy.ndimage.gaussian_filter1d) an
+- σ=4 Bins = Glaettungsfenster von ~8 Bins = ~0.16 in normalisierter Position
+- Effekt bei 0.25: traj_scale steigt von 0.0396 auf 0.0539 (+36%)
+  → Training-Targets bei 0.25 werden weniger verzerrt
+  → Modell sieht kohaerente Targets nahe dem 25%-Uebergang
+
+**Warum Glaettung hilft:**
+Die rohen Bin-Mittelwerte enthalten Rauschen durch die endliche Anzahl von
+Training-Pairs pro Bin. An der 25%-Transition haben manche Bins zufaellig
+groessere oder kleinere mittlere Deltas, was zu einem scharfen Spike fuehrt.
+Die Glaettung entfernt dieses Rauschen ohne die globale Abfallstruktur
+(0.28 → 0.03 von frueh nach spaat) zu aendern.
+
+**Test-Plan:**
+1. Training neu starten: `rm checkpoint_ddm/*.pt && python3 run_pipeline.py`
+2. Re-run `diag_25pct_transition.py` → pruefe ob:
+   - Cosine bei 0.25 steigt (war ~0.36, Ziel >0.45)
+   - Test B PCA Varianz unveraendert (62% — die Kohaerenz war schon gut)
+3. Re-run `diag_predictions_ddim5.py` → pruefe ob:
+   - Traj-normalisiertes True-Delta bei 0.25 weniger Spike (Profil ist glaetter)
+   - DDIM-5 Magnitude naher an 1.0 bleibt
+4. Finales xy_rmse und DDM-Index vergleichen mit Baseline (0.0070 / 3.68)
+
+**Checkpoint-Tag:** `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm4`
 
 ---
 

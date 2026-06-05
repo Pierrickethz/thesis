@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm4")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -241,7 +241,16 @@ LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.0
 # magnitude decay so the model sees a uniform-scale target throughout the trajectory.
 # At rollout, the traj_scale is multiplied back. Profile is computed from training data.
 TRAJ_NORM_ENABLED = _env_bool("MODEL_B_TRAJ_NORM_ENABLED", True)
-TRAJ_NORM_N_BINS   = 50  # resolution of the trajectory scale profile
+TRAJ_NORM_N_BINS        = 50    # resolution of the trajectory scale profile
+TRAJ_NORM_SMOOTH_SIGMA  = _env_float("MODEL_B_TRAJ_NORM_SMOOTH_SIGMA", 4.0)
+# Gaussian smoothing of the traj-scale profile (sigma in bins).
+# Raw bin-means create spikes (e.g. 3.2× at position 0.25 in test split).
+# These spikes distort training targets even though the true delta
+# directions at 0.25 are coherent (PCA 62%). Smoothing removes the spike
+# without changing the overall profile shape.
+# sigma=0  → no smoothing (original behaviour)
+# sigma=4  → smooth window ~8 bins ≈ 0.16 in normalised position
+# sigma=8  → very wide smooth, removes fine structure
 
 # Late-step shrinkage: L1 pull toward zero when true delta is tiny.
 # With TRAJ_NORM, deltas are traj-scaled (mean ≈ 1.0 everywhere), so the threshold
@@ -997,20 +1006,31 @@ def compute_delta_normalization(z_curr_np, z_next_np):
     scale = np.maximum(delta.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
     return mean, scale
 
-def compute_traj_scale_profile(z_curr_np, z_next_np, slice_curr_np, slice_next_np, max_slice: int, n_bins: int = 50):
+def compute_traj_scale_profile(z_curr_np, z_next_np, slice_curr_np, slice_next_np,
+                                max_slice: int, n_bins: int = 50,
+                                smooth_sigma: float | None = None):
     """Compute mean ||δ_raw|| per normalized trajectory-position bin from training data.
     Returns (profile_centers, profile_means) as float32 numpy arrays of length n_bins.
     Used to remove the 3.3× early→late magnitude decay before 4σ normalization.
+
+    smooth_sigma (in bins): Gaussian smoothing of raw bin means.
+    Removes spike artefacts (e.g. 3.2× at position 0.25) that break training
+    even though the underlying directions are learnable (PCA 62% at 0.25).
+    smooth_sigma=None → use TRAJ_NORM_SMOOTH_SIGMA global setting.
+    smooth_sigma=0    → no smoothing (original behaviour).
     """
+    from scipy.ndimage import gaussian_filter1d
+
+    if smooth_sigma is None:
+        smooth_sigma = float(TRAJ_NORM_SMOOTH_SIGMA)
+
     delta_l2 = np.linalg.norm(
         (np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)).reshape(len(z_curr_np), -1),
         axis=1,
     )
-    # max_slice per pair: use slice_next (the target slice) as upper bound
-    sn = np.asarray(slice_next_np, dtype=np.float64)
     sc = np.asarray(slice_curr_np, dtype=np.float64)
     ms = float(max(max_slice, 1))
-    progress = sc / ms  # use global max_slice for consistency with conditions
+    progress = sc / ms
 
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     centers = 0.5 * (bins[:-1] + bins[1:])
@@ -1019,13 +1039,23 @@ def compute_traj_scale_profile(z_curr_np, z_next_np, slice_curr_np, slice_next_n
         mask = (progress >= bins[k]) & (progress < bins[k + 1])
         if mask.sum() > 2:
             means[k] = float(np.mean(delta_l2[mask]))
-    # Fill NaN bins by interpolation / forward-fill so every bin has a value
+
+    # Fill NaN bins by interpolation
     valid = np.where(~np.isnan(means))[0]
     if len(valid) == 0:
         means[:] = float(np.mean(delta_l2)) if len(delta_l2) > 0 else 1.0
     else:
         means = np.interp(centers, centers[valid], means[valid]).astype(np.float32)
-    # Clamp to avoid division by near-zero
+
+    # Gaussian smoothing to remove spike artefacts at transition zones (e.g. 0.25)
+    if smooth_sigma > 0:
+        means_raw = means.copy()
+        means = gaussian_filter1d(means.astype(np.float64), sigma=smooth_sigma).astype(np.float32)
+        spike_reduction = float(means_raw.max() / max(means.max(), 1e-8))
+        print(f"[traj_profile] Gaussian smooth σ={smooth_sigma:.1f} bins  "
+              f"peak before={means_raw.max():.4f}  after={means.max():.4f}  "
+              f"spike_reduction={spike_reduction:.2f}×")
+
     means = np.maximum(means, 1e-4)
     return centers.astype(np.float32), means
 
