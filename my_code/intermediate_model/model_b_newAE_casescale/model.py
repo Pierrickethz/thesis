@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm2")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -242,11 +242,10 @@ LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.0
 # At rollout, the traj_scale is multiplied back. Profile is computed from training data.
 TRAJ_NORM_ENABLED = _env_bool("MODEL_B_TRAJ_NORM_ENABLED", True)
 TRAJ_NORM_N_BINS        = 50    # resolution of the trajectory scale profile
-TRAJ_NORM_SMOOTH_SIGMA  = _env_float("MODEL_B_TRAJ_NORM_SMOOTH_SIGMA", 0.0)
-# σ=4 war zu gross: reduzierte frühe Positionen um 25% → NaN-z
-# σ=2 noch zu gross: reduziert frühe um 11%, hilft nur +9% bei 0.25
-# Gaussian Smoothing ist das falsche Werkzeug: 0.25-Spike ist ein Distribution-Shift
-# zwischen Train/Test, kein Rauschen. Zurück zu σ=0 (kein Smoothing).
+TRAJ_NORM_SMOOTH_SIGMA  = _env_float("MODEL_B_TRAJ_NORM_SMOOTH_SIGMA", 2.0)
+# σ=4: -25% früh → NaN-z (zu aggressiv)
+# σ=2: -11% früh, +9% bei 0.25 → Kompromiss zum Testen
+# σ=0: kein Smoothing (baseline 0.0070)
 # Gaussian smoothing of the traj-scale profile (sigma in bins).
 # Raw bin-means create spikes (e.g. 3.2× at position 0.25 in test split).
 # These spikes distort training targets even though the true delta

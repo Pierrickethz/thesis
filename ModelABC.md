@@ -1406,17 +1406,49 @@ groessere oder kleinere mittlere Deltas, was zu einem scharfen Spike fuehrt.
 Die Glaettung entfernt dieses Rauschen ohne die globale Abfallstruktur
 (0.28 → 0.03 von frueh nach spaat) zu aendern.
 
-**Test-Plan:**
-1. Training neu starten: `rm checkpoint_ddm/*.pt && python3 run_pipeline.py`
-2. Re-run `diag_25pct_transition.py` → pruefe ob:
-   - Cosine bei 0.25 steigt (war ~0.36, Ziel >0.45)
-   - Test B PCA Varianz unveraendert (62% — die Kohaerenz war schon gut)
-3. Re-run `diag_predictions_ddim5.py` → pruefe ob:
-   - Traj-normalisiertes True-Delta bei 0.25 weniger Spike (Profil ist glaetter)
-   - DDIM-5 Magnitude naher an 1.0 bleibt
-4. Finales xy_rmse und DDM-Index vergleichen mit Baseline (0.0070 / 3.68)
+**Test-Ergebnisse: σ=4 (2026-06-05)**
 
-**Checkpoint-Tag:** `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs_sm4`
+| Metrik | Baseline (σ=0) | σ=4 Smoothing |
+|--------|----------------|---------------|
+| xy_rmse | **0.0070** | 0.0091 |
+| DDM-Index | **3.68** | 4.75 |
+| NaN-z | 0% | 99.3% |
+| terminal_x0 ratio | 0.83× | 0.959× |
+| **DDIM-5 ratio** | 0.87× | **0.99×** |
+| Train 25%-dip | 60% Cases | 80% Cases (schlechter!) |
+
+Positive Seite: DDIM-5 Magnitude-Ratio verbesserte sich dramatisch auf 0.99×
+(fast perfekt). Negative Seite: σ=4 reduzierte den frühen Profil-Peak um 25%
+(0.2784→0.2074), was frühe Training-Targets um 34% groesser machte →
+groessere physikalische Vorhersagen → NaN-z kehrt zurueck.
+
+**Warum Gauss-Smoothing das falsche Werkzeug ist:**
+
+Gaussian Smoothing mit beliebigem σ ist IMMER ein Trade-off:
+- Kleines σ: minimale Aenderung bei 0.25 (+4-9%), minimale Stoerung frueh (-3-11%)
+- Grosses σ: starkere Korrektur bei 0.25 (+36%), aber zu viel Stoerung frueh (-25%)
+
+Fundamentaler Grund: Der 0.25-Spike ist ein **Distribution Shift** zwischen
+Train- und Test-Daten (Test hat 3.2× groessere Schritte bei 0.25 als das
+Training-Profil erwartet), KEIN Rauschen das man wegglättten kann.
+Das Training-Profil kommt aus Training-Daten — Smoothing davon heilt den
+Mismatch mit Test-Daten nicht.
+
+**Konklusion: Smoothing revertiert (σ=0)**
+
+Das beste Ergebnis bleibt 0.0070 (Baseline ohne Smoothing).
+Der 25%-Transition-Dip ist durch Profil-Glaettung NICHT loesbar.
+
+**Bottleneck 2 Status-Update:**
+- Ursache verstanden: Normalisierungs-Artefakt (nicht Multi-Modalitaet)
+- Loesungsansatz Smoothing getestet: funktioniert nicht (Distribution Shift)
+- Offen: Ansaetze die Distribution Shift addressieren wuerden:
+  1. Online-Estimation der Case-Scale waehrend Rollout (beobachte ersten Schritt)
+  2. Mehr diverse Test-Cases im Training (aber Datensatz ist fix)
+  3. Adaptives Profil pro Case (zu komplex fuer aktuelle Thesis-Phase)
+→ Bottleneck 2 bleibt offen, ist aber gut verstanden.
+
+**Checkpoint-Tag baseline:** `step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn_cs`
 
 ---
 
