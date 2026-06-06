@@ -538,7 +538,7 @@ def build_variant_tag() -> str:
     )
     aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
     isw_tag = (
-        f"_isw{'-'.join(f'{w:.0f}' for w in ISW_PHASE_WEIGHTS)}"
+        f"_isw{'-'.join(_format_tag_float(w) for w in ISW_PHASE_WEIGHTS)}"
         if ISW_ENABLED
         else ""
     )
@@ -548,6 +548,10 @@ def build_variant_tag() -> str:
         else ""
     )
     return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+
+
+def _format_tag_float(value: float) -> str:
+    return f"{float(value):.3g}".replace(".", "p").replace("-", "m")
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -577,6 +581,80 @@ def refresh_checkpoint_paths() -> None:
     variant = _checkpoint_variant_for_filename(build_variant_tag())
     DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_unet_state_dict.pt"
     DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_stats.pt"
+
+
+def _ddm_stats_path_for_state_path(state_path: Path) -> Path:
+    name = state_path.name
+    if name.endswith("_unet_state_dict.pt"):
+        return state_path.with_name(name.replace("_unet_state_dict.pt", "_stats.pt"))
+    return state_path.with_name(f"{state_path.stem}_stats.pt")
+
+
+def _env_path(name: str) -> Path | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    return Path(raw).expanduser()
+
+
+def resolve_existing_ddm_checkpoint(unet=None, device: str = "cpu") -> tuple[Path, Path, str]:
+    """Resolve an existing DDM checkpoint for evaluation-only runs.
+
+    Priority:
+      1. Explicit MODEL_B_DDM_STATE_PATH / MODEL_B_DDM_STATS_PATH.
+      2. Exact current variant filename.
+      3. Newest loadable checkpoint in checkpoint_ddm/.
+
+    The fallback keeps MODEL_B_LOAD_DDM=1 usable after evaluation-only code changes
+    or variant-name churn, while still refusing to train from scratch silently.
+    """
+    explicit_state = _env_path("MODEL_B_DDM_STATE_PATH")
+    explicit_stats = _env_path("MODEL_B_DDM_STATS_PATH")
+    if explicit_state is not None:
+        stats_path = explicit_stats or _ddm_stats_path_for_state_path(explicit_state)
+        if not explicit_state.exists() or not stats_path.exists():
+            raise FileNotFoundError(
+                "[LOADING_DDM=True] Explicit checkpoint path missing:\n"
+                f"  state : {explicit_state}\n"
+                f"  stats : {stats_path}"
+            )
+        return explicit_state, stats_path, "explicit-env"
+
+    if DDM_STATE_PATH.exists() and DDM_STATS_PATH.exists():
+        return DDM_STATE_PATH, DDM_STATS_PATH, "exact-variant"
+
+    candidates = sorted(
+        DDM_CHECKPOINT_DIR.glob("ddm_model_b_*_unet_state_dict.pt"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    attempted = []
+    for state_path in candidates:
+        stats_path = _ddm_stats_path_for_state_path(state_path)
+        if not stats_path.exists():
+            attempted.append(f"{state_path.name} (missing stats)")
+            continue
+        if unet is None:
+            return state_path, stats_path, "latest-existing"
+        try:
+            state = torch.load(state_path, map_location=device)
+            unet.load_state_dict(state)
+        except Exception as exc:
+            attempted.append(f"{state_path.name} ({exc.__class__.__name__})")
+            continue
+        return state_path, stats_path, "latest-loadable"
+
+    attempted_msg = "\n  ".join(attempted[:8]) if attempted else "none found"
+    raise FileNotFoundError(
+        f"\n\n[LOADING_DDM=True] No loadable DDM checkpoint found.\n"
+        f"  expected state : {DDM_STATE_PATH}\n"
+        f"  expected stats : {DDM_STATS_PATH}\n"
+        f"  search dir     : {DDM_CHECKPOINT_DIR}\n"
+        f"  attempted      :\n  {attempted_msg}\n\n"
+        "Either copy the cluster checkpoint into checkpoint_ddm/ or set:\n"
+        "  MODEL_B_DDM_STATE_PATH=/path/to/..._unet_state_dict.pt\n"
+        "  MODEL_B_DDM_STATS_PATH=/path/to/..._stats.pt\n"
+    )
 
 
 def set_condition_preset(preset: str) -> None:
@@ -1991,19 +2069,23 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     #Load if existing checkpoint and set to True
     if LOADING_DDM:
-        if not DDM_STATE_PATH.exists() or not DDM_STATS_PATH.exists():
-            raise FileNotFoundError(
-                f"\n\n[LOADING_DDM=True] Checkpoint-Dateien nicht gefunden!\n"
-                f"  state : {DDM_STATE_PATH}\n"
-                f"  stats : {DDM_STATS_PATH}\n\n"
-                f"Kopiere die beiden .pt-Dateien vom Cluster in das lokale Verzeichnis:\n"
-                f"  {DDM_CHECKPOINT_DIR}/\n\n"
-                f"Beispiel:\n"
-                f"  scp cluster:/path/to/checkpoint_ddm/*.pt {DDM_CHECKPOINT_DIR}/\n"
+        state_path, stats_path, load_reason = resolve_existing_ddm_checkpoint(unet=unet, device=device)
+        print(
+            "Loading Bezier Model B One-Step DDM checkpoint "
+            f"({load_reason}): {state_path}"
+        )
+        if load_reason != "latest-loadable":
+            unet.load_state_dict(torch.load(state_path, map_location=device))
+        stats = torch.load(stats_path, map_location=device)
+        expected_variant = build_variant_tag()
+        loaded_variant = stats.get("variant_tag_full")
+        if loaded_variant and loaded_variant != expected_variant:
+            print(
+                "[LOADING_DDM=True] NOTE: loaded checkpoint variant differs from current config.\n"
+                f"  loaded : {loaded_variant}\n"
+                f"  current: {expected_variant}\n"
+                "  This is allowed for evaluation-only code changes; verify config changes intentionally."
             )
-        print(f"Loading Bezier Model B One-Step DDM checkpoint: {DDM_STATE_PATH}")
-        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
-        stats = torch.load(DDM_STATS_PATH, map_location=device)
         return unet, stats.get("history", {"train_total": [], "val_total": []}), True
 
     print(

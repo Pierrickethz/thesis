@@ -42,11 +42,13 @@ def main():
     if LOAD_DDM:
         import model as M
         M.refresh_checkpoint_paths()
-        print(f"[run_pipeline] LOAD_DDM=True  → lade: {M.DDM_STATE_PATH}")
-        print(f"[run_pipeline] LOAD_DDM=True  → stats: {M.DDM_STATS_PATH}")
-        if not M.DDM_STATE_PATH.exists():
-            print(f"  WARNING: Checkpoint-Datei nicht gefunden! "
-                  f"Stelle sicher dass der Cluster-Checkpoint lokal kopiert wurde.")
+        try:
+            state_path, stats_path, reason = M.resolve_existing_ddm_checkpoint()
+            print(f"[run_pipeline] LOAD_DDM=True  → lade ({reason}): {state_path}")
+            print(f"[run_pipeline] LOAD_DDM=True  → stats: {stats_path}")
+        except FileNotFoundError as exc:
+            print(str(exc))
+            raise
     else:
         print("[run_pipeline] LOAD_DDM=False → Training startet von Null")
 
