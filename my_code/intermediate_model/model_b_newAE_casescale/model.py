@@ -1121,6 +1121,34 @@ def predicted_delta_to_z_next(pred_norm, z_curr_t, delta_mean_t, delta_scale_t):
     return z_curr_t + delta_raw
 
 
+def apply_traj_scale_to_delta(z_delta_t, traj_scale_t):
+    """Map a traj-normalized latent delta back to physical latent step units."""
+    if traj_scale_t is None:
+        return z_delta_t
+    ts = traj_scale_t.to(z_delta_t.device).float()
+    return z_delta_t * ts.view(-1, *([1] * (z_delta_t.ndim - 1)))
+
+
+def pair_traj_scale_tensor(norm_stats: dict, slice_curr_np, max_slice: int, device: str):
+    if not bool(norm_stats.get("traj_norm_enabled", False)):
+        return None
+    progress = np.asarray(slice_curr_np, dtype=np.float32) / max(float(max_slice), 1.0)
+    centers_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device)
+    means_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"], dtype=np.float32)).to(device)
+    return lookup_traj_scale_torch(torch.from_numpy(progress).to(device), centers_t, means_t)
+
+
+def normalize_physical_delta(delta_raw_t, delta_mean_t, delta_scale_t, traj_scale_t=None):
+    if traj_scale_t is not None:
+        delta_raw_t = delta_raw_t / traj_scale_t.view(-1, *([1] * (delta_raw_t.ndim - 1)))
+    return normalize_delta(delta_raw_t, delta_mean_t, delta_scale_t)
+
+
+def denormalized_delta_to_physical(pred_norm_t, delta_mean_t, delta_scale_t, traj_scale_t=None):
+    delta_raw_t = denormalize_delta(torch.clamp(pred_norm_t, 0.0, 1.0), delta_mean_t, delta_scale_t)
+    return apply_traj_scale_to_delta(delta_raw_t, traj_scale_t)
+
+
 def normalize_delta(delta_raw, mean, scale):
     centered = (delta_raw - mean) / scale
     return torch.clamp(0.5 * (centered + 1.0), 0.0, 1.0)
@@ -1713,6 +1741,7 @@ def _val_sampling_diagnostic(
                 z_curr = z_curr[:take]
                 z_next = z_next[:take]
                 z_prev_batch = z_prev_batch[:take]
+                traj_scale_batch = traj_scale_batch[:take]
                 c = c[:take]
                 alpha_curr = alpha_curr[:take]
                 x_next_true = x_next_true[:take]
@@ -1727,6 +1756,10 @@ def _val_sampling_diagnostic(
                 alpha_input = sampler.noise_std_alpha * torch.randn((bs, 1), device=device)
                 delta_norm, _ = _sample_reverse(unet, sampler, noise_delta, alpha_input, c, z_curr, T=sampler.T)
             z_pred_next = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
+            z_pred_next = z_curr + apply_traj_scale_to_delta(
+                z_pred_next - z_curr,
+                traj_scale_batch.to(device).float(),
+            )
             delta_raw = z_pred_next - z_curr
 
             true_delta_raw = z_next - z_curr
@@ -1812,18 +1845,19 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
             true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
             mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
             n_done = 0
-            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch, _traj_scale_ignored in loader:
+            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch, traj_scale_batch in loader:
                 if n_done >= max_samples:
                     break
                 take = min(int(z_curr.shape[0]), max_samples - n_done)
                 z_curr = z_curr[:take].to(device).float()
                 z_next = z_next[:take].to(device).float()
                 z_prev_batch = z_prev_batch[:take].to(device).float()
+                traj_scale_batch = traj_scale_batch[:take].to(device).float()
                 c = c_input[:take].to(device).float()
                 alpha_curr = alpha_curr[:take].to(device).float()
                 alpha_next = alpha_next[:take].to(device).float()
                 delta_raw = z_next - z_curr
-                delta_norm = normalize_delta(delta_raw, delta_mean, delta_scale)
+                delta_norm = normalize_physical_delta(delta_raw, delta_mean, delta_scale, traj_scale_batch)
                 t = torch.full((take,), t_value, device=device, dtype=torch.long)
                 delta_noisy, _ = sampler.schedule_x.forward_diffusion_sample(
                     delta_norm, t, device=device, noise_std=sampler.noise_std_x
@@ -1845,8 +1879,8 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
                     else reconstruct_clean_delta(delta_noisy, shuffled_out, t, sampler.schedule_x)
                 )
 
-                z_pred = predicted_delta_to_z_next(pred_norm, z_curr, delta_mean, delta_scale)
-                z_shuf = predicted_delta_to_z_next(shuffled_norm, z_curr, delta_mean, delta_scale)
+                z_pred = z_curr + denormalized_delta_to_physical(pred_norm, delta_mean, delta_scale, traj_scale_batch)
+                z_shuf = z_curr + denormalized_delta_to_physical(shuffled_norm, delta_mean, delta_scale, traj_scale_batch)
                 pred_raw = (z_pred - z_curr).flatten(1)
                 shuf_raw = (z_shuf - z_curr).flatten(1)
                 true_raw = delta_raw.flatten(1)
@@ -2395,6 +2429,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     _dp_raw = delta_pred.detach()
                     clamp_frac_val = ((_dp_raw < 0.0) | (_dp_raw > 1.0)).float().mean().item()
                     _z_pred = predicted_delta_to_z_next(_dp_raw, z_curr.detach(), delta_mean, delta_scale)
+                    _z_pred = z_curr.detach() + apply_traj_scale_to_delta(
+                        _z_pred - z_curr.detach(),
+                        ts.detach(),
+                    )
                     _delta_pred_raw = (_z_pred - z_curr.detach()).flatten(1)
                     _delta_true_raw = (z_next.detach() - z_curr.detach()).flatten(1)
                     _pred_l2 = torch.linalg.vector_norm(_delta_pred_raw, dim=1)
@@ -2790,6 +2828,7 @@ def rollout_cases(
                     c,
                     z_active,
                     num_steps=int(ddim_steps),
+                    z_prev=z_prev_active,
                 )
             elif geometry_sampling_mode == "bootstrap_ddim_x0":
                 # Phase 1: rough estimate via single forward pass at t=T-1
@@ -2803,6 +2842,7 @@ def rollout_cases(
                 delta_norm, geometry_alpha_pred = _sample_ddim_x0(
                     unet, sampler, bootstrap_noisy, alpha_input, c, z_active,
                     num_steps=int(ddim_steps), start_t=int(ddim_start_t),
+                    z_prev=z_prev_active,
                 )
             else:
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
@@ -3044,7 +3084,9 @@ def analyze_rollout_drops(
 
             if geometry_sampling_mode == "ddim_x0":
                 delta_norm, _ = _sample_ddim_x0(
-                    unet, sampler, noise_delta, alpha_input, c, z_active, num_steps=int(ddim_steps)
+                    unet, sampler, noise_delta, alpha_input, c, z_active,
+                    num_steps=int(ddim_steps),
+                    z_prev=z_prev_active,
                 )
             else:  # terminal_x0
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
@@ -3635,8 +3677,31 @@ def evaluate_pair_indices(
     z_curr_np = encode_airfoils(bae_model, curr_xy_np, device=device)
     z_next_np = encode_airfoils(bae_model, next_xy_np, device=device)
     max_slice = int(np.max(trajectory.get("pair_slice_next_np", trajectory.get("pair_slice_curr_np", np.asarray([1], dtype=np.int64)))))
+    pair_slice_curr_all = np.asarray(trajectory.get("pair_slice_curr_np", np.zeros(len(trajectory["pair_curr_airfoils_np"]))), dtype=np.int64)
+    pair_case_nums_all = np.asarray(trajectory.get("pair_case_nums_np", np.arange(len(pair_slice_curr_all))), dtype=np.int64)
     sc_array = trajectory.get("pair_step_compressions_np")
     sc_for_pairs = None if sc_array is None else np.asarray(sc_array)[pair_indices]
+    prev_lookup = {
+        (int(case_num), int(slice_curr)): int(i)
+        for i, (case_num, slice_curr) in enumerate(zip(pair_case_nums_all, pair_slice_curr_all))
+    }
+    prev_pair_indices = []
+    for pair_idx, step_comp in zip(pair_indices, sc_for_pairs if sc_for_pairs is not None else np.full(len(pair_indices), STEP_COMPRESSION)):
+        prev_key = (int(pair_case_nums_all[pair_idx]), int(pair_slice_curr_all[pair_idx]) - int(step_comp))
+        prev_pair_indices.append(prev_lookup.get(prev_key, int(pair_idx)))
+    prev_xy_np = np.asarray(trajectory["pair_curr_airfoils_np"][np.asarray(prev_pair_indices, dtype=np.int64)], dtype=np.float32)
+    z_prev_np = encode_airfoils(bae_model, prev_xy_np, device=device)
+    traj_scale_t = pair_traj_scale_tensor(
+        norm_stats,
+        trajectory["pair_slice_curr_np"][pair_indices],
+        max_slice,
+        device,
+    )
+    case_scale_for_pairs = None
+    for key in ("pair_case_scale_np", "case_scale_np"):
+        if key in trajectory:
+            case_scale_for_pairs = np.asarray(trajectory[key], dtype=np.float32)[pair_indices]
+            break
     c_np = build_condition_inputs(
         trajectory["pair_conditions_np"][pair_indices],
         trajectory["pair_next_conditions_np"][pair_indices],
@@ -3644,10 +3709,12 @@ def evaluate_pair_indices(
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs,
+        case_scale_np=case_scale_for_pairs,
     )
 
     with torch.no_grad():
         z_curr = torch.from_numpy(z_curr_np).to(device).float()
+        z_prev = torch.from_numpy(z_prev_np).to(device).float()
         c = torch.from_numpy(c_np).to(device).float()
         noise_delta = _build_initial_noise(sampler, z_curr, delta_mean, delta_scale, device)
         alpha_curr = torch.from_numpy(
@@ -3664,7 +3731,7 @@ def evaluate_pair_indices(
             if PRED_MODE != "x0":
                 raise ValueError("terminal_x0 sampling is only defined for PRED_MODE='x0'.")
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
-            delta_norm, alpha_model_out = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t)
+            delta_norm, alpha_model_out = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t, z_prev=z_prev)
             alpha_pred_norm = (
                 alpha_model_out
                 if AOA_TARGET_MODE == "delta_x0"
@@ -3682,6 +3749,7 @@ def evaluate_pair_indices(
                 z_curr,
                 num_steps=int(ddim_steps),
                 alpha_mode=ddim_alpha_mode,
+                z_prev=z_prev,
             )
         elif sampling_mode == "bootstrap_ddim_x0":
             if PRED_MODE != "x0":
@@ -3689,7 +3757,7 @@ def evaluate_pair_indices(
             if ddim_steps is None or ddim_start_t is None:
                 raise ValueError("ddim_steps and ddim_start_t are required for sampling_mode='bootstrap_ddim_x0'.")
             terminal_t = torch.full((len(pair_indices),), sampler.T - 1, device=device, dtype=torch.long)
-            seed_delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t)
+            seed_delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_curr, terminal_t, z_prev=z_prev)
             start_t = torch.full((len(pair_indices),), int(ddim_start_t), device=device, dtype=torch.long)
             bootstrap_delta_t, _ = sampler.schedule_x.forward_diffusion_sample(
                 seed_delta_norm,
@@ -3707,6 +3775,7 @@ def evaluate_pair_indices(
                 num_steps=int(ddim_steps),
                 alpha_mode=ddim_alpha_mode,
                 start_t=int(ddim_start_t),
+                z_prev=z_prev,
             )
         elif sampling_mode == "teacher_forced_ddim_x0":
             if PRED_MODE != "x0":
@@ -3714,7 +3783,7 @@ def evaluate_pair_indices(
             if ddim_steps is None or ddim_start_t is None:
                 raise ValueError("ddim_steps and ddim_start_t are required for sampling_mode='teacher_forced_ddim_x0'.")
             z_next = torch.from_numpy(z_next_np).to(device).float()
-            true_delta_norm = normalize_delta(z_next - z_curr, delta_mean, delta_scale)
+            true_delta_norm = normalize_physical_delta(z_next - z_curr, delta_mean, delta_scale, traj_scale_t)
             alpha_next_norm = torch.from_numpy(
                 normalize_alpha(trajectory["pair_next_alpha_np"][pair_indices], alpha_mean, alpha_scale)
             ).to(device).float()
@@ -3741,10 +3810,12 @@ def evaluate_pair_indices(
                 num_steps=int(ddim_steps),
                 alpha_mode=ddim_alpha_mode,
                 start_t=int(ddim_start_t),
+                z_prev=z_prev,
             )
         else:
             raise ValueError(f"Unknown sampling_mode '{sampling_mode}'.")
-        z_gen_base = predicted_delta_to_z_next(delta_norm, z_curr, delta_mean, delta_scale)
+        pred_delta_phys = denormalized_delta_to_physical(delta_norm, delta_mean, delta_scale, traj_scale_t)
+        z_gen_base = z_curr + pred_delta_phys
         z_gen = z_curr + float(delta_gain) * (z_gen_base - z_curr)
 
     gen_latents = z_gen.detach().cpu().numpy().astype(np.float32)
@@ -3767,6 +3838,8 @@ def evaluate_pair_indices(
     z_curr_np = np.asarray(z_curr_np[common_idx], dtype=np.float32)
     z_next_np = np.asarray(z_next_np[common_idx], dtype=np.float32)
     gen_latents = np.asarray(gen_latents[common_idx], dtype=np.float32)
+    common_idx_t = torch.as_tensor(common_idx, dtype=torch.long, device=device)
+    traj_scale_common_t = traj_scale_t.index_select(0, common_idx_t) if traj_scale_t is not None else None
     if AOA_TARGET_MODE == "delta_x0":
         alpha_pred_raw = predicted_alpha_delta_to_next(
             alpha_pred_norm, alpha_curr, alpha_delta_mean_t, alpha_delta_scale_t
@@ -3809,12 +3882,13 @@ def evaluate_pair_indices(
         if gen_xy_r.shape[2] > 2
         else np.full(len(gen_xy_r), np.nan, dtype=np.float32)
     )
-    true_delta_norm = normalize_delta(
+    true_delta_norm = normalize_physical_delta(
         torch.from_numpy(z_next_np).to(device).float() - torch.from_numpy(z_curr_np).to(device).float(),
         delta_mean,
         delta_scale,
+        traj_scale_common_t,
     ).detach().cpu().numpy().astype(np.float32)
-    pred_delta_norm = delta_norm.detach().cpu().numpy().astype(np.float32)
+    pred_delta_norm = delta_norm.index_select(0, common_idx_t).detach().cpu().numpy().astype(np.float32)
     delta_error_norm = pred_delta_norm - true_delta_norm
     true_delta_raw = z_next_np - z_curr_np
     pred_delta_raw = gen_latents - z_curr_np
@@ -5425,6 +5499,7 @@ def _sample_ddim_x0(
     alpha_mode: str = "propagate",
     start_t: int | None = None,
     return_snapshots: bool = False,
+    z_prev=None,
 ):
 
     if PRED_MODE != "x0":
@@ -5456,7 +5531,7 @@ def _sample_ddim_x0(
                 alpha_input = terminal_alpha
             else:
                 alpha_input = alpha
-            x0_pred, alpha_eps = model.infer(x, alpha_input, c, z_curr, t)
+            x0_pred, alpha_eps = unet_infer_compat(model, x, alpha_input, c, z_curr, t, z_prev=z_prev)
             # x0_pred repräsentiert normalisiertes delta ∈ [0,1].
             # Clampen + NaN-Guard verhindert die Kaskade:
             #   OOD z_curr → extreme UNet-Ausgabe → x wird extrem → nächster UNet-Call → NaN
