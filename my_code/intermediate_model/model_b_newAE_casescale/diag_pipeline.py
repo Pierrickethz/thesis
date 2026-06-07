@@ -409,6 +409,7 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
     gen = dig(metrics, "DDM", "generation_metrics") or {}
     one_step = dig(metrics, "one_step", "test_local_step") or {}
     airfoil_stats = gen.get("airfoil_statistics_generated_vs_true") or {}
+    sampler_sweep_rows = dig(metrics, "diagnostics", "rollout_sampler_sweep", "rows_by_sampler") or {}
 
     rollout_rmse = safe_float(gen.get("xy_rmse_rollout"))
     rollout_label = gen.get("rollout_selection_label")
@@ -537,6 +538,52 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
             ),
         })
 
+    if isinstance(sampler_sweep_rows, dict) and sampler_sweep_rows:
+        deployable_rows = {
+            label: row
+            for label, row in sampler_sweep_rows.items()
+            if isinstance(row, dict) and row.get("deployable_sampler", True)
+        }
+        oracle_rows = {
+            label: row
+            for label, row in sampler_sweep_rows.items()
+            if isinstance(row, dict) and row.get("oracle_aoa_audit", False)
+        }
+        best_deployable = None
+        best_oracle = None
+        if deployable_rows:
+            best_deployable = min(
+                deployable_rows.items(),
+                key=lambda item: safe_float(item[1].get("xy_rmse")) if safe_float(item[1].get("xy_rmse")) is not None else float("inf"),
+            )
+        if oracle_rows:
+            best_oracle = min(
+                oracle_rows.items(),
+                key=lambda item: safe_float(item[1].get("xy_rmse")) if safe_float(item[1].get("xy_rmse")) is not None else float("inf"),
+            )
+        if best_deployable is not None and best_oracle is not None:
+            deployable_rmse = safe_float(best_deployable[1].get("xy_rmse"))
+            oracle_rmse = safe_float(best_oracle[1].get("xy_rmse"))
+            gain = None
+            if deployable_rmse is not None and oracle_rmse is not None:
+                gain = deployable_rmse - oracle_rmse
+            findings.append({
+                "priority": "P1",
+                "name": "Oracle-AoA control quantifies AoA-limited rollout error",
+                "level": classify_level(gain is not None and gain < 0.0005, warn=gain is not None and gain < 0.0015),
+                "evidence": {
+                    "best_deployable_sampler": best_deployable[0],
+                    "best_deployable_xy_rmse": deployable_rmse,
+                    "best_oracle_aoa_sampler": best_oracle[0],
+                    "best_oracle_aoa_xy_rmse": oracle_rmse,
+                    "xy_rmse_improvement_if_oracle_aoa": gain,
+                },
+                "interpretation": (
+                    "If the oracle-AoA row is much better, AoA accumulation/bias is a primary "
+                    "P1 blocker. If it is similar, the remaining error is mostly geometry/sampler."
+                ),
+            })
+
     plot_specs = [
         ("outputs/diag_25pct/testA_percase_dip_train.png", "Train cases: cosine around 10 percent vs 25 percent progress. Look for systematic dips."),
         ("outputs/diag_25pct/testA_percase_dip_test.png", "Test cases: same transition dip check on held-out trajectories."),
@@ -556,6 +603,7 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
     recommendations = [
         "After the next training run, execute `python3 diag_pipeline.py --summarize-only` first to compare P1 metrics without rerunning every plot.",
         "If AoA_MAE stays above 0.75 or AoA bias is large, split the AoA head diagnostic before changing geometry loss.",
+        "Use the oracleAoA rows in the sampler sweep as a leak-control: large improvement means fix AoA before geometry.",
         "If terminal_x0 remains better than DDIM-5, keep terminal_x0 as the P1 reference sampler and treat DDIM as a separate sampler bug.",
         "If transition dip persists while PCA remains coherent, add a targeted 0.20-0.35 progress audit/loss rather than global phase balancing.",
         "Use the listed plots as fixed visual checkpoints: transition dip, true-direction PCA, DDIM-vs-terminal, magnitude-vs-true, and rollout overview.",

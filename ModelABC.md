@@ -2316,6 +2316,29 @@ bewertet, sondern P1 gezielt trennt:
 - Transition-Zone Dip,
 - feste Liste der relevanten Plot-Pfade.
 
+### P1 Kontrolltest: Oracle-AoA Rollout
+
+Der naechste Test isoliert AoA-Akkumulation als Fehlerquelle. Im
+Sampler-Sweep werden zusaetzliche `oracleAoA`-Zeilen erzeugt:
+
+- `terminal_x0_oracleAoA_g1.00`
+- `ddim_5_oracleAoA`
+
+Diese Zeilen sind **nicht deployable** und werden aus der automatischen
+Best-Sampler-Auswahl ausgeschlossen. Sie leaken den aufgezeichneten AoA-Pfad
+der Testtrajektorie in den Rollout: nach jedem generierten Geometrieschritt
+wird `alpha_state` auf den echten naechsten AoA der aufgezeichneten Trajektorie
+gesetzt.
+
+Interpretation:
+
+- Wenn `oracleAoA` den Rollout-RMSE stark verbessert, ist P1 primaer ein
+  AoA-Akkumulations-/Bias-Problem.
+- Wenn `oracleAoA` kaum hilft, liegt der Hauptfehler weiter in
+  Geometrie-Richtung, Transition-Zone oder Sampler-Degradation.
+- Die `oracleAoA`-Zahlen duerfen nicht als finale Modellqualitaet berichtet
+  werden; sie sind nur ein Leak-Control.
+
 Nach einem neuen Training mit der besten P0-Basis zuerst ausfuehren:
 
 ```bash

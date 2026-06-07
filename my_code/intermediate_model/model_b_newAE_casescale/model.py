@@ -340,6 +340,7 @@ ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
+ROLLOUT_AOA_ORACLE_AUDIT = _env_bool("MODEL_B_ROLLOUT_AOA_ORACLE_AUDIT", True)
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS", (2, 3, 5, 10))
@@ -348,8 +349,8 @@ if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):raise ValueError("
 if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
 if ROLLOUT_GEOMETRY_SAMPLING_MODE not in {"reverse_chain", "terminal_x0", "ddim_x0", "bootstrap_ddim_x0"}:raise ValueError("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE must be one of "f"reverse_chain, terminal_x0, ddim_x0, bootstrap_ddim_x0; got '{ROLLOUT_GEOMETRY_SAMPLING_MODE}'.")
 if ROLLOUT_GEOMETRY_DELTA_GAIN <= 0.0 or ROLLOUT_GEOMETRY_DDIM_STEPS < 1:raise ValueError("Selected rollout geometry gain and DDIM step count must be positive.")
-if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain"}:raise ValueError("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be one of same, reverse_chain; "f"got '{ROLLOUT_AOA_SAMPLING_MODE}'.")
-if AOA_TARGET_MODE == "delta_x0" and ROLLOUT_AOA_SAMPLING_MODE != "same":raise ValueError("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be same in delta_x0 mode: ""the model predicts a deployable AoA increment at each transition.")
+if ROLLOUT_AOA_SAMPLING_MODE not in {"same", "reverse_chain", "oracle_path"}:raise ValueError("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE must be one of same, reverse_chain, oracle_path; "f"got '{ROLLOUT_AOA_SAMPLING_MODE}'.")
+if AOA_TARGET_MODE == "delta_x0" and ROLLOUT_AOA_SAMPLING_MODE == "reverse_chain":raise ValueError("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE cannot be reverse_chain in delta_x0 mode: ""the model predicts a deployable AoA increment at each transition.")
 if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
     raise ValueError("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS entries must be positive.")
 
@@ -2810,6 +2811,46 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     return unet, history, False
 
 
+def build_case_alpha_paths(trajectory: dict) -> list[np.ndarray]:
+    """Return per-case AoA path aligned with case_rollout_slices_list.
+
+    This is used only for oracle AoA diagnostics. It leaks recorded trajectory AoA
+    and must not be treated as deployable performance.
+    """
+    case_nums = np.asarray(
+        trajectory.get("case_nums_np", np.arange(len(trajectory["case_rollout_slices_list"]), dtype=np.int64)),
+        dtype=np.int64,
+    )
+    case_to_idx = {int(case_num): idx for idx, case_num in enumerate(case_nums)}
+    pair_case_nums = np.asarray(trajectory.get("pair_case_nums_np", []), dtype=np.int64)
+    pair_slice_curr = np.asarray(trajectory.get("pair_slice_curr_np", []), dtype=np.int64)
+    pair_slice_next = np.asarray(trajectory.get("pair_slice_next_np", []), dtype=np.int64)
+    pair_alpha_curr = np.asarray(trajectory.get("pair_alpha_np", []), dtype=np.float32).reshape(-1)
+    pair_alpha_next = np.asarray(trajectory.get("pair_next_alpha_np", []), dtype=np.float32).reshape(-1)
+    init_alpha = np.asarray(trajectory["case_alpha_np"], dtype=np.float32).reshape(-1)
+    final_alpha = np.asarray(trajectory["case_final_alpha_np"], dtype=np.float32).reshape(-1)
+
+    lookup: dict[tuple[int, int], float] = {}
+    for case_num, slice_curr, slice_next, alpha_curr, alpha_next in zip(
+        pair_case_nums, pair_slice_curr, pair_slice_next, pair_alpha_curr, pair_alpha_next
+    ):
+        lookup[(int(case_num), int(slice_curr))] = float(alpha_curr)
+        lookup[(int(case_num), int(slice_next))] = float(alpha_next)
+
+    alpha_paths: list[np.ndarray] = []
+    for local_idx, slice_path in enumerate(trajectory["case_rollout_slices_list"]):
+        case_num = int(case_nums[local_idx])
+        path = []
+        for path_idx, slice_value in enumerate(np.asarray(slice_path, dtype=np.int64)):
+            fallback = float(init_alpha[local_idx]) if path_idx == 0 else float(final_alpha[local_idx])
+            path.append(float(lookup.get((case_num, int(slice_value)), fallback)))
+        if path:
+            path[0] = float(init_alpha[local_idx])
+            path[-1] = float(final_alpha[local_idx])
+        alpha_paths.append(np.asarray(path, dtype=np.float32))
+    return alpha_paths
+
+
 def rollout_cases(
     bae_model,
     unet,
@@ -2831,8 +2872,10 @@ def rollout_cases(
         )
     if geometry_sampling_mode not in {"reverse_chain", "terminal_x0", "ddim_x0", "bootstrap_ddim_x0"}:
         raise ValueError(f"Unknown rollout geometry_sampling_mode '{geometry_sampling_mode}'.")
-    if aoa_sampling_mode not in {"same", "reverse_chain"}:
+    if aoa_sampling_mode not in {"same", "reverse_chain", "oracle_path"}:
         raise ValueError(f"Unknown rollout aoa_sampling_mode '{aoa_sampling_mode}'.")
+    if aoa_sampling_mode == "oracle_path" and AOA_TARGET_MODE != "delta_x0":
+        raise ValueError("oracle_path AoA audit is implemented only for AOA_TARGET_MODE='delta_x0'.")
     if not np.isfinite(geometry_delta_gain) or geometry_delta_gain <= 0.0:
         raise ValueError(f"geometry_delta_gain must be positive and finite, got {geometry_delta_gain}.")
     if ddim_steps < 1:
@@ -2848,6 +2891,7 @@ def rollout_cases(
     z_curr = encode_airfoils(bae_model, trajectory["case_init_airfoils_np"], device=device)
     condition_paths = [np.asarray(c_path, dtype=np.float32)for c_path in trajectory["case_rollout_conditions_list"]]
     slice_paths = [np.asarray(s_path, dtype=np.int64)for s_path in trajectory["case_rollout_slices_list"]]
+    alpha_paths = build_case_alpha_paths(trajectory) if aoa_sampling_mode == "oracle_path" else None
     max_slice = int(norm_stats.get("max_slice", 1))
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
@@ -3058,9 +3102,19 @@ def rollout_cases(
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_active
             if AOA_TARGET_MODE == "delta_x0":
-                alpha_next_active = predicted_alpha_delta_to_next(
-                    alpha_pred, alpha_active, alpha_delta_mean_t, alpha_delta_scale_t
-                )
+                if aoa_sampling_mode == "oracle_path":
+                    alpha_next_np = np.asarray(
+                        [
+                            alpha_paths[int(i)][min(step_idx + 1, len(alpha_paths[int(i)]) - 1)]
+                            for i in active_idx
+                        ],
+                        dtype=np.float32,
+                    ).reshape(-1, 1)
+                    alpha_next_active = torch.from_numpy(alpha_next_np).to(device).float()
+                else:
+                    alpha_next_active = predicted_alpha_delta_to_next(
+                        alpha_pred, alpha_active, alpha_delta_mean_t, alpha_delta_scale_t
+                    )
                 alpha_state[active_tensor_idx] = alpha_next_active
                 alpha_pred_all[active_tensor_idx] = alpha_next_active
             else:
@@ -3501,6 +3555,8 @@ def evaluate_generation(
         "geometry_delta_gain": float(geometry_delta_gain),
         "ddim_steps": int(ddim_steps) if geometry_sampling_mode == "ddim_x0" else None,
         "aoa_sampling_mode": aoa_sampling_mode,
+        "deployable_sampler": bool(aoa_sampling_mode != "oracle_path"),
+        "oracle_aoa_audit": bool(aoa_sampling_mode == "oracle_path"),
         "generated_cases": int(len(gen_xy_r)),
         "dropped_invalid_cases": int(len(gen_xy) - len(gen_xy_r)),
         "rollout_xy_mse": rollout_xy_mse,
@@ -3608,7 +3664,7 @@ def evaluate_rollout_sampler_sweep(
 ):
     """Compare candidate geometry samplers over a fully generated multi-step rollout."""
     if AOA_TARGET_MODE == "delta_x0":
-        sampler_specs = (
+        sampler_specs = [
             ("terminal_x0_deltaAoA_g1.00", "terminal_x0", 1.0, None, "same"),
             (
                 f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}_deltaAoA",
@@ -3624,7 +3680,20 @@ def evaluate_rollout_sampler_sweep(
                 None,
                 "same",
             ),
-        )
+        ]
+        if ROLLOUT_AOA_ORACLE_AUDIT:
+            sampler_specs.extend(
+                [
+                    ("terminal_x0_oracleAoA_g1.00", "terminal_x0", 1.0, None, "oracle_path"),
+                    (
+                        f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}_oracleAoA",
+                        "ddim_x0",
+                        1.0,
+                        int(ROLLOUT_DDIM_CANDIDATE_STEPS),
+                        "oracle_path",
+                    ),
+                ]
+            )
     else:
         sampler_specs = (
             ("terminal_x0_g1.00", "terminal_x0", 1.0, None, "same"),
@@ -3683,12 +3752,13 @@ def evaluate_rollout_sampler_sweep(
 
 def print_rollout_sampler_sweep(audit) -> None:
     print("\n=== Generated multi-step rollout sampler sweep (deployable geometry) ===")
-    print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_err  camber_err  AoA_MAE")
-    print("  ------------------------------------------------------------------------------------------------")
+    print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_err  camber_err  AoA_MAE  dep")
+    print("  -----------------------------------------------------------------------------------------------------")
     valid_rows = [
         (label, metrics)
         for label, metrics in audit.get("rows_by_sampler", {}).items()
         if np.isfinite(float(metrics.get("xy_rmse", float("nan"))))
+        and bool(metrics.get("deployable_sampler", True))
     ]
     best_label = min(valid_rows, key=lambda item: float(item[1]["xy_rmse"]))[0] if valid_rows else None
     for label, metrics in audit.get("rows_by_sampler", {}).items():
@@ -3699,12 +3769,15 @@ def print_rollout_sampler_sweep(audit) -> None:
             f"{marker} {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
             f"{metrics['latent_mse']:>10.4e}  {metrics['latent_closer_frac']:>7.2f}  "
             f"{stats.get('max_thickness_error', float('nan')):>9.4f}  "
-            f"{stats.get('max_camber_abs_error', float('nan')):>10.4f}  {aoa_label:>7}"
+            f"{stats.get('max_camber_abs_error', float('nan')):>10.4f}  {aoa_label:>7}  "
+            f"{'yes' if metrics.get('deployable_sampler', True) else 'no'}"
         )
     if best_label is not None:
         print(f"  * best xy_rmse in this sweep: {best_label}")
     if AOA_TARGET_MODE == "delta_x0":
         print("  AoA_MAE measures accumulated predicted delta_alpha; DDIM keeps observed alpha_curr as context.")
+        if ROLLOUT_AOA_ORACLE_AUDIT:
+            print("  oracleAoA rows leak recorded AoA path and are diagnostic only; they are excluded from best-sampler selection.")
     else:
         print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
     print("=== end generated multi-step rollout sampler sweep ===\n")
@@ -3714,6 +3787,8 @@ def select_best_rollout_sampler_metrics(audit: dict, metric_name: str = "xy_rmse
     rows = audit.get("rows_by_sampler", {}) if isinstance(audit, dict) else {}
     valid_rows = []
     for label, metrics in rows.items():
+        if not bool(metrics.get("deployable_sampler", True)):
+            continue
         try:
             metric_value = float(metrics.get(metric_name, float("nan")))
         except (TypeError, ValueError):
@@ -3746,7 +3821,7 @@ def rollout_config_from_sampler_label(label: str | None) -> dict | None:
             "geometry_sampling_mode": "ddim_x0",
             "geometry_delta_gain": 1.0,
             "ddim_steps": steps,
-            "aoa_sampling_mode": "same",
+            "aoa_sampling_mode": "oracle_path" if "oracleAoA" in label else "same",
         }
     if label.startswith("terminal_x0"):
         gain = 1.0
@@ -3761,7 +3836,11 @@ def rollout_config_from_sampler_label(label: str | None) -> dict | None:
             "geometry_sampling_mode": "terminal_x0",
             "geometry_delta_gain": gain,
             "ddim_steps": int(ROLLOUT_DDIM_CANDIDATE_STEPS),
-            "aoa_sampling_mode": "reverse_chain" if label.endswith("_revAoA") else "same",
+            "aoa_sampling_mode": (
+                "oracle_path"
+                if "oracleAoA" in label
+                else ("reverse_chain" if label.endswith("_revAoA") else "same")
+            ),
         }
     return None
 
