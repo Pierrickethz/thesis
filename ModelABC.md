@@ -2183,21 +2183,147 @@ Entscheidung:
 - `ISW_PHASE_WEIGHTS=(2, 1, 1, 1)`
 - `_tscond` bleibt als aktuelle Basis erhalten.
 
-### Naechster Hebel: robuste Direction/Magnitude-Faktorisierung
+### P0 Status: ungueloest, aber isoliert
 
-Das wahrscheinlichere Problem ist kein reines Sampling-Problem, sondern ein
-gemischtes Loss-Signal: Early-Pairs haben grosse echte Deltas, Late-Pairs oft
-tiny/no-op Deltas. Ein harter Direction-Loss auf tiny Targets bestraft dann
-Richtungen, die geometrisch kaum Bedeutung haben, waehrend der Magnitude-Loss
-bisher nicht direkt im traj-skalierten Raw-Delta-Raum gerechnet hat.
+P0 ist weiterhin nicht wirklich geloest. Die beste stabile Basis bleibt:
 
-Naechster Test:
+- `USE_TRAJ_SCALE_CONDITION=True`
+- `PHASE_BALANCED_TRAINING=False`
+- `ISW_PHASE_WEIGHTS=(2, 1, 1, 1)`
+- `_tscond` im Checkpoint-Tag
 
-- Direction-Loss nur fuer echte Deltas oberhalb eines Floors:
-  `MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2=0.5`
-- Log-Magnitude-Loss auf `denormalize_delta(...)`, also im traj-skalierten
-  Raw-Delta-Raum.
-- Keine Phase-Balance.
-- Erfolgskriterium: spaete/Transition-Richtung nicht schlechter, Rollout
-  `xy_rmse` und `DDM/AE-floor index` runter, und Late-Magnitude nicht wieder
-  durch tiny-target Quotienten dominiert.
+Der kurze Versuch, Direction/Magnitude robuster zu faktorisieren
+(`MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2=0.5` plus Log-Magnitude im
+traj-skalierten Raw-Delta-Raum), wird nicht als Default behalten. Die Idee ist
+weiterhin plausibel, aber der Eingriff ist zu grob fuer den aktuellen Stand:
+er veraendert das Trainingssignal global, bevor wir sicher wissen, ob der
+naechste Fehler aus AoA, Sampler-Akkumulation, Transition-Zone oder
+Geometrie-Statistik kommt.
+
+#### Warum dieses Gradient-Diffusion-Modell P0 nicht sauber hinbekommt
+
+Das DDM lernt einen einzigen kontinuierlichen Score/Noise-Prediktor ueber eine
+Trajektorie, deren lokale Zielvektoren sehr ungleich verteilt sind:
+
+- Am Anfang der Optimierung sind die echten Deltas gross und tragen den
+  groessten Geometrie-Fortschritt.
+- Spaeter werden die echten Deltas deutlich kleiner; viele Pairs sind
+  praktisch tiny/no-op Targets.
+- Die Richtung bleibt aber nicht konstant ueber Progress. Gerade im Bereich
+  um ca. `0.20-0.35` Progress gibt es eine erkennbare Richtungs-Transition.
+- Der Loss sieht alle diese Faelle als einen gemeinsamen Regressionsraum. Eine
+  kleine absolute Abweichung bei tiny Targets kann als Ratio riesig aussehen,
+  waehrend eine Richtung auf einem tiny Target geometrisch kaum Bedeutung hat.
+- Gleichzeitig ist Sampling nicht neutral: `terminal_x0` und `DDIM-5` liefern
+  unterschiedliche Richtung/Magnitude, obwohl sie denselben trainierten UNet
+  verwenden.
+
+Die Folge: Das Modell kann lokal brauchbare Deltas lernen, aber der globale
+Gradient wird von mehreren widerspruechlichen Anforderungen gemischt:
+
+1. grosse Early-Deltas richtig treffen,
+2. tiny Late-Deltas nicht uebersteuern,
+3. Transition-Richtungen nicht zum Durchschnitt glätten,
+4. AoA mitfuehren,
+5. im Sampler keine Richtung verlieren.
+
+Das ist nicht einfach "zu wenig Shrink" oder "BatchNorm/Overfit". Es ist ein
+Skalen- und Phasenproblem im Zielraum: ein einzelnes diffusion-style
+Noise-Prediction-Objective muss gleichzeitig Richtung, Laenge und
+Progress-Regime modellieren, obwohl die Zielverteilung stark heteroskedastisch
+ist.
+
+#### Welche Plots das zeigen
+
+Diese Dateien liegen lokal unter
+`/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/`.
+
+1. Delta-Laengenskala ueber Progress:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_lengthscale/plot2_lengthscale_trajectory_train.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_lengthscale/plot2_lengthscale_trajectory_test.png`
+
+Diese Plots zeigen das Kernproblem: die mittlere Delta-Laenge faellt ueber die
+Trajektorie stark ab. In den bisherigen Zahlen lag Early/Late ungefaehr bei
+`3.3x` im Train und `2.1x` im Test. Damit ist ein globaler Loss ohne sehr
+saubere Progress-/Scale-Behandlung automatisch im Konflikt: Early bestimmt den
+Geometrie-Fortschritt, Late erzeugt empfindliche tiny-target Ratios.
+
+2. Per-Case Scale und tiny-target Artefakt:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_lengthscale/plot1_percase_range_train.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_lengthscale/plot1b_percase_range_filtered_train.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_predictions/plot3_ratio_vs_lengthscale_test.png`
+
+Hier sieht man, warum rohe `pred/true` Ratios irrefuehrend sind. Ein einzelner
+near-zero Case im Train kann die max/min Case-Scale extrem aufblasen, obwohl
+die gefilterten p95/p5 Ratios viel moderater sind. Der Ratio-vs-Lengthscale
+Plot zeigt denselben Effekt pro Pair: je kleiner `true|delta|`, desto
+instabiler wird der Quotient. Das ist ein Diagnose-Artefakt, aber nicht nur:
+es zeigt auch, dass tiny Targets nicht mit demselben Direction/Magnitude-Signal
+behandelt werden duerfen wie grosse Optimierungsschritte.
+
+3. Transition-Zone um 25 Prozent:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_25pct/testA_percase_dip_train.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_25pct/testA_percase_dip_test.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_25pct/testB_pca_directions_test.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_25pct/testC_aoa_correlation_test.png`
+
+`testA` zeigt den Direction-Dip: im Train hatten wir weiterhin viele starke
+Dips um 25 Prozent Progress; im Test ist der Effekt kleiner, aber sichtbar.
+Wichtig ist `testB`: die PCA der echten Delta-Richtungen ist dort nicht
+komplett zufaellig. Das heisst: die Transition ist nicht einfach unlernbares
+Rauschen. Das Modell glättet oder verfehlt dort eine strukturierte
+Richtungsänderung. `testC` ist der Kontrollplot fuer AoA: wenn AoA die
+Transition alleine erklaeren wuerde, muesste dort ein klarer Zusammenhang
+sichtbar sein. Bisher sieht es eher nach einer echten
+Geometry-/Progress-Richtungsfrage aus, nicht nur nach AoA.
+
+4. Terminal-x0 vs DDIM-5:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_predictions/plot_ddim5_vs_terminal_direction.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_predictions/plot_ddim5_vs_terminal_magnitude.png`
+
+Diese Plots zeigen, dass der Sampler selbst Teil des Problems ist.
+`terminal_x0` behaelt in den bisherigen Diagnosen bessere Richtung als
+`DDIM-5`. Wenn DDIM schlechter wird, obwohl das Modell in einem direkten
+Terminal-Schritt brauchbarer ist, dann ist der Reverse-Chain-Pfad noch kein
+fairer Hauptindikator fuer Modellqualitaet.
+
+5. Rollout-Geometrie:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_rollout_trajectory/rollout_overview_all_cases.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_rollout_trajectory/trajectory_case_0039.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_rollout_trajectory/trajectory_case_0043.png`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_casescale/outputs/diag_rollout_trajectory/trajectory_case_0072.png`
+
+Diese Plots sind der visuelle Reality-Check. Selbst wenn globale Metriken
+leicht besser werden, koennen einzelne Trajektorien noch geometrisch falsch
+laufen: Dicke/Camber verschieben sich, die Endform bewegt sich nicht sauber
+zum Ziel, oder der Sampler akkumuliert kleine Richtungsfehler. Fuer P1 sind
+diese Bilder wichtiger als noch eine einzelne Loss-Zahl.
+
+### P1 naechster Schritt: Diagnose statt neuer Fix
+
+`diag_pipeline.py` wurde erweitert, damit der naechste Run nicht nur P0 neu
+bewertet, sondern P1 gezielt trennt:
+
+- lokaler One-Step-Fehler vs Rollout-Fehler,
+- AoA-MAE/RMSE/Bias,
+- Thickness/Camber-Drift,
+- Terminal-x0 vs DDIM-5 Richtung und Magnitude,
+- Transition-Zone Dip,
+- feste Liste der relevanten Plot-Pfade.
+
+Nach einem neuen Training mit der besten P0-Basis zuerst ausfuehren:
+
+```bash
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_casescale/diag_pipeline.py --summarize-only
+```
+
+Wenn die Plots neu erzeugt werden sollen:
+
+```bash
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_casescale/diag_pipeline.py
+```

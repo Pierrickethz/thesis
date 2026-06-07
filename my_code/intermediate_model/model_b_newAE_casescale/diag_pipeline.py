@@ -385,6 +385,193 @@ def build_p0_scale_audit(summary: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def existing_plot(path: str, description: str, priority: str = "P1") -> dict[str, str] | None:
+    full_path = LOCAL / path
+    if not full_path.exists():
+        return None
+    return {
+        "priority": priority,
+        "path": str(full_path),
+        "relative_path": path,
+        "description": description,
+    }
+
+
+def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
+    metrics = load_json(LOCAL / "outputs" / "train748_seed42" / "metrics" / "metrics_summary.json")
+    if metrics is None:
+        metrics = load_json(LOCAL / "outputs" / "frac100" / "metrics" / "metrics_summary.json")
+
+    diagnostics = {item.get("key"): item for item in summary.get("diagnostics", []) if isinstance(item, dict)}
+    pred_comp = dig(diagnostics.get("predictions_ddim5"), "outputs", "expected_json", "ddim5_vs_terminal_summary.json")
+    transition = dig(diagnostics.get("transition"), "outputs", "expected_json", "summary.json")
+
+    gen = dig(metrics, "DDM", "generation_metrics") or {}
+    one_step = dig(metrics, "one_step", "test_local_step") or {}
+    airfoil_stats = gen.get("airfoil_statistics_generated_vs_true") or {}
+
+    rollout_rmse = safe_float(gen.get("xy_rmse_rollout"))
+    rollout_label = gen.get("rollout_selection_label")
+    rollout_latent_mse = safe_float(gen.get("latent_mse"))
+    one_step_rmse = safe_float(one_step.get("xy_rmse"))
+    one_step_latent_closer = safe_float(one_step.get("latent_closer_frac"))
+    one_step_ae_closer = safe_float(one_step.get("xy_closer_frac_ae_space"))
+    aoa_mae = safe_float(gen.get("aoa_mae"))
+    aoa_rmse = safe_float(gen.get("aoa_rmse"))
+    aoa_bias = safe_float(gen.get("aoa_bias"))
+    max_thickness_error = safe_float(airfoil_stats.get("max_thickness_error"))
+    mean_thickness_error = safe_float(airfoil_stats.get("mean_thickness_error"))
+    max_camber_abs_error = safe_float(airfoil_stats.get("max_camber_abs_error"))
+    mean_camber_error = safe_float(airfoil_stats.get("mean_camber_error"))
+
+    terminal_cos = safe_float(dig(pred_comp, "terminal_x0", "mean_cosine"))
+    ddim_cos = safe_float(dig(pred_comp, "ddim_5", "mean_cosine"))
+    terminal_ratio = safe_float(dig(pred_comp, "terminal_x0", "ratio_excl_nearzero"))
+    ddim_ratio = safe_float(dig(pred_comp, "ddim_5", "ratio_excl_nearzero"))
+
+    train_dip = safe_float(dig(transition, "test_A", "train", "frac_strong_dip"))
+    test_dip = safe_float(dig(transition, "test_A", "test", "frac_strong_dip"))
+    train_cos_10 = safe_float(dig(transition, "test_A", "train", "mean_cos_z10"))
+    train_cos_25 = safe_float(dig(transition, "test_A", "train", "mean_cos_z25"))
+    test_cos_10 = safe_float(dig(transition, "test_A", "test", "mean_cos_z10"))
+    test_cos_25 = safe_float(dig(transition, "test_A", "test", "mean_cos_z25"))
+
+    accumulation_gap = None
+    if rollout_rmse is not None and one_step_rmse is not None:
+        accumulation_gap = rollout_rmse - one_step_rmse
+
+    findings: list[dict[str, Any]] = []
+
+    if one_step_rmse is not None or rollout_rmse is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Rollout error exceeds local one-step error",
+            "level": classify_level(
+                accumulation_gap is not None and accumulation_gap <= 0.001,
+                warn=accumulation_gap is not None and accumulation_gap <= 0.0025,
+            ),
+            "evidence": {
+                "one_step_xy_rmse": one_step_rmse,
+                "rollout_xy_rmse": rollout_rmse,
+                "rollout_minus_one_step": accumulation_gap,
+                "rollout_label": rollout_label,
+                "one_step_latent_closer_frac": one_step_latent_closer,
+                "one_step_xy_closer_frac_ae_space": one_step_ae_closer,
+            },
+            "interpretation": (
+                "The model is better locally than after rollout, so P1 should separate local "
+                "prediction quality from rollout accumulation/sampler effects."
+            ),
+        })
+
+    if terminal_cos is not None and ddim_cos is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Sampler path changes direction quality",
+            "level": classify_level(ddim_cos >= terminal_cos - 0.02, warn=ddim_cos >= terminal_cos - 0.08),
+            "evidence": {
+                "terminal_x0_mean_cosine": terminal_cos,
+                "ddim5_mean_cosine": ddim_cos,
+                "terminal_x0_ratio_excl_nearzero": terminal_ratio,
+                "ddim5_ratio_excl_nearzero": ddim_ratio,
+            },
+            "interpretation": (
+                "DDIM should not be used as the primary success signal while it rotates or "
+                "amplifies the terminal-x0 direction."
+            ),
+        })
+
+    if aoa_mae is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "AoA rollout error is material",
+            "level": classify_level(aoa_mae < 0.5 and abs(aoa_bias or 0.0) < 0.25, warn=aoa_mae < 1.0),
+            "evidence": {
+                "aoa_mae": aoa_mae,
+                "aoa_rmse": aoa_rmse,
+                "aoa_bias": aoa_bias,
+            },
+            "interpretation": (
+                "AoA is not the whole P0 failure, but a biased accumulated AoA signal can "
+                "move the final geometry enough to hide improvements in latent direction."
+            ),
+        })
+
+    if max_thickness_error is not None or max_camber_abs_error is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Generated airfoils still show systematic shape drift",
+            "level": classify_level(
+                (abs(max_thickness_error or 0.0) < 0.010) and (abs(max_camber_abs_error or 0.0) < 0.004),
+                warn=(abs(max_thickness_error or 0.0) < 0.020) and (abs(max_camber_abs_error or 0.0) < 0.008),
+            ),
+            "evidence": {
+                "max_thickness_error": max_thickness_error,
+                "mean_thickness_error": mean_thickness_error,
+                "max_camber_abs_error": max_camber_abs_error,
+                "mean_camber_error": mean_camber_error,
+                "rollout_latent_mse": rollout_latent_mse,
+            },
+            "interpretation": (
+                "P1 should check whether remaining error is mostly a latent direction problem, "
+                "AoA coupling, or a specific geometry statistic such as thickness/camber."
+            ),
+        })
+
+    if train_dip is not None or test_dip is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Transition-zone direction remains the main local weak point",
+            "level": classify_level((train_dip or 1.0) < 0.30 and (test_dip or 1.0) < 0.30, warn=(train_dip or 1.0) < 0.55),
+            "evidence": {
+                "train_strong_dip_fraction": train_dip,
+                "test_strong_dip_fraction": test_dip,
+                "train_cos_at_0p10": train_cos_10,
+                "train_cos_at_0p25": train_cos_25,
+                "test_cos_at_0p10": test_cos_10,
+                "test_cos_at_0p25": test_cos_25,
+            },
+            "interpretation": (
+                "The 25 percent zone should be audited separately from global rollout because "
+                "its true directions are coherent enough to learn, but the model still dips there."
+            ),
+        })
+
+    plot_specs = [
+        ("outputs/diag_25pct/testA_percase_dip_train.png", "Train cases: cosine around 10 percent vs 25 percent progress. Look for systematic dips."),
+        ("outputs/diag_25pct/testA_percase_dip_test.png", "Test cases: same transition dip check on held-out trajectories."),
+        ("outputs/diag_25pct/testB_pca_directions_test.png", "PCA of true transition directions. Coherent PCA means the target is learnable, not pure multimodal noise."),
+        ("outputs/diag_25pct/testC_aoa_correlation_test.png", "AoA correlation at the transition zone; checks whether AoA explains the dip."),
+        ("outputs/diag_predictions/plot1_pred_vs_true_magnitude_train.png", "Train predicted-vs-true magnitude; separates under/over-amplitude from direction issues."),
+        ("outputs/diag_predictions/plot1_pred_vs_true_magnitude_test.png", "Test predicted-vs-true magnitude; compare against train for generalization."),
+        ("outputs/diag_predictions/plot_ddim5_vs_terminal_direction.png", "Terminal-x0 vs DDIM-5 direction quality; shows sampler-induced direction loss."),
+        ("outputs/diag_predictions/plot_ddim5_vs_terminal_magnitude.png", "Terminal-x0 vs DDIM-5 magnitude behavior; shows sampler-induced gain/attenuation."),
+        ("outputs/diag_predictions/plot3_ratio_vs_lengthscale_test.png", "Ratio vs true length scale; reveals tiny-target denominator artifacts."),
+        ("outputs/diag_lengthscale/plot2_lengthscale_trajectory_train.png", "Train true delta scale over progress; shows early-large / late-small target distribution."),
+        ("outputs/diag_lengthscale/plot2_lengthscale_trajectory_test.png", "Test true delta scale over progress; compare train/test scale profile."),
+        ("outputs/diag_rollout_trajectory/rollout_overview_all_cases.png", "Visual rollout overview across representative cases."),
+    ]
+    plots = [item for spec in plot_specs if (item := existing_plot(*spec)) is not None]
+
+    recommendations = [
+        "After the next training run, execute `python3 diag_pipeline.py --summarize-only` first to compare P1 metrics without rerunning every plot.",
+        "If AoA_MAE stays above 0.75 or AoA bias is large, split the AoA head diagnostic before changing geometry loss.",
+        "If terminal_x0 remains better than DDIM-5, keep terminal_x0 as the P1 reference sampler and treat DDIM as a separate sampler bug.",
+        "If transition dip persists while PCA remains coherent, add a targeted 0.20-0.35 progress audit/loss rather than global phase balancing.",
+        "Use the listed plots as fixed visual checkpoints: transition dip, true-direction PCA, DDIM-vs-terminal, magnitude-vs-true, and rollout overview.",
+    ]
+
+    return {
+        "summary": {
+            "verdict": "P1 should isolate rollout accumulation, AoA coupling, sampler degradation, and transition-zone direction before new global regularization.",
+            "metrics_source": "outputs/train748_seed42/metrics/metrics_summary.json",
+        },
+        "findings": findings,
+        "plots": plots,
+        "recommendations": recommendations,
+    }
+
+
 def collect_outputs(diag: Diagnostic) -> dict[str, Any]:
     out_dir = LOCAL / diag.output_dir
     json_outputs: dict[str, Any] = {}
@@ -542,6 +729,39 @@ def write_markdown(summary: dict[str, Any]) -> None:
     if recommendations:
         lines.extend(["", "## Recommended Next Checks", ""])
         lines.extend(f"- {item}" for item in recommendations)
+
+    p1 = summary.get("p1_rollout_audit") or {}
+    p1_findings = p1.get("findings") or []
+    if p1_findings:
+        lines.extend(["", "## P1 Rollout/Shape Audit", ""])
+        verdict = dig(p1, "summary", "verdict")
+        if verdict:
+            lines.append(f"Verdict: {verdict}")
+            lines.append("")
+        for item in p1_findings:
+            priority = item.get("priority", "?")
+            level = item.get("level", "?")
+            name = item.get("name", "unnamed finding")
+            lines.append(f"- `{priority}` `{level}` {name}")
+            interpretation = item.get("interpretation")
+            if interpretation:
+                lines.append(f"  {interpretation}")
+            evidence = item.get("evidence")
+            if isinstance(evidence, dict) and evidence:
+                compact = ", ".join(f"{key}={value}" for key, value in evidence.items())
+                lines.append(f"  Evidence: {compact}")
+
+    plots = p1.get("plots") or []
+    if plots:
+        lines.extend(["", "## P1 Plots To Inspect", ""])
+        for item in plots:
+            lines.append(f"- `{item.get('path')}`")
+            lines.append(f"  {item.get('description')}")
+
+    p1_recommendations = p1.get("recommendations") or []
+    if p1_recommendations:
+        lines.extend(["", "## P1 Recommended Next Checks", ""])
+        lines.extend(f"- {item}" for item in p1_recommendations)
     lines.append("")
     (OUT / "report.md").write_text("\n".join(lines))
 
@@ -566,6 +786,7 @@ def main() -> int:
         }
         summary["problem_hints"] = extract_problem_hints(summary)
         summary["p0_scale_audit"] = build_p0_scale_audit(summary)
+        summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
         (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
         write_markdown(summary)
         print(f"Summary: {OUT / 'summary.json'}")
@@ -602,6 +823,7 @@ def main() -> int:
     }
     summary["problem_hints"] = extract_problem_hints(summary)
     summary["p0_scale_audit"] = build_p0_scale_audit(summary)
+    summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
     write_markdown(summary)
 

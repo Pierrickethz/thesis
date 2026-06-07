@@ -256,12 +256,6 @@ RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
-DIRECTION_LOSS_MIN_TRUE_L2 = _env_float("MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2", 0.5)
-if DIRECTION_LOSS_MIN_TRUE_L2 < 0.0:
-    raise ValueError(
-        "MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2 must be non-negative, "
-        f"got {DIRECTION_LOSS_MIN_TRUE_L2}."
-    )
 # Trajectory-aware normalization: divide each delta by the expected mean ||δ|| at its
 # trajectory position before the global 4σ normalization. This removes the 3.3× early→late
 # magnitude decay so the model sees a uniform-scale target throughout the trajectory.
@@ -1303,24 +1297,7 @@ def raw_closer_hinge_loss(delta_pred_norm, z_curr_t, z_next_t, delta_mean_t, del
 def raw_delta_direction_loss(delta_pred_norm, delta_true_norm, delta_mean_t, delta_scale_t, sample_weights=None):
     delta_pred_raw = denormalize_delta(delta_pred_norm, delta_mean_t, delta_scale_t).flatten(1)
     delta_true_raw = denormalize_delta(delta_true_norm, delta_mean_t, delta_scale_t).flatten(1)
-    true_l2 = delta_true_raw.norm(dim=1)
-    valid = true_l2 >= DIRECTION_LOSS_MIN_TRUE_L2
-    if not bool(valid.any()):
-        return delta_pred_norm.new_tensor(0.0)
-    delta_pred_raw = delta_pred_raw[valid]
-    delta_true_raw = delta_true_raw[valid]
     per_sample = 1.0 - F.cosine_similarity(delta_pred_raw, delta_true_raw, dim=1, eps=1e-8)
-    if sample_weights is not None:
-        return (sample_weights[valid] * per_sample).mean()
-    return per_sample.mean()
-
-
-def raw_delta_log_mag_loss(delta_pred_norm, delta_true_norm, delta_mean_t, delta_scale_t, sample_weights=None):
-    delta_pred_raw = denormalize_delta(delta_pred_norm, delta_mean_t, delta_scale_t).flatten(1)
-    delta_true_raw = denormalize_delta(delta_true_norm, delta_mean_t, delta_scale_t).flatten(1)
-    pred_l2 = delta_pred_raw.norm(dim=1)
-    true_l2 = delta_true_raw.norm(dim=1)
-    per_sample = torch.log((pred_l2 + 1e-6) / (true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2
     if sample_weights is not None:
         return (sample_weights * per_sample).mean()
     return per_sample.mean()
@@ -2178,7 +2155,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
-        f"DIRECTION_LOSS_MIN_TRUE_L2={DIRECTION_LOSS_MIN_TRUE_L2}, "
         f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
@@ -2445,13 +2421,15 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     sample_weights=_isw_w,
                 )
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
-                loss_log_mag = raw_delta_log_mag_loss(
-                    delta_pred,
-                    delta,
-                    delta_mean,
-                    delta_scale,
-                    sample_weights=_isw_w,
-                )
+                # Center the [0,1]-normalized deltas to [-1,1] before computing norms.
+                # Without this, the 0.5 DC offset dominates the L2 (≈7.6 for shape 3×77),
+                # making the ratio ≈1.0 even when raw amplitude is collapsed to ~10%.
+                _pred_l2 = (2.0 * delta_pred - 1.0).flatten(1).norm(dim=1)
+                _true_l2 = (2.0 * delta.detach() - 1.0).flatten(1).norm(dim=1)
+                if _isw_w is not None:
+                    loss_log_mag = (_isw_w * (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2)).mean()
+                else:
+                    loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
                 # Late-step L1 shrinkage.
                 # With TRAJ_NORM, denormalize_delta returns traj-scaled delta.
