@@ -469,6 +469,14 @@ MODEL_A_AE_STATS_PATH = MODEL_A_NEWAE_FALLBACK_DIR / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
+
+# When set, MODEL_B_LOAD_DDM=1 loads this specific checkpoint instead of the
+# current variant tag. Set to None to use the auto-derived variant name.
+DDM_LOAD_CHECKPOINT_OVERRIDE = (
+    "cashen_progress_area_dynamic_deployable_current_noprog_nostepcond"
+    "_snrmin0.05_snrmax5.00_condfilm__h189cf0787de7___gn8_zpclip_tn_cs"
+    "_pureterm0.05_phasebalanced1_rawshrink0.010thr0.50_aoadeltax0_isw1-1-1-1_tscond"
+)
 DDM_CHECKPOINT_FILENAME_MAX = 240
 
 
@@ -589,7 +597,10 @@ def _checkpoint_variant_for_filename(variant: str) -> str:
 
 def refresh_checkpoint_paths() -> None:
     global DDM_STATE_PATH, DDM_STATS_PATH
-    variant = _checkpoint_variant_for_filename(build_variant_tag())
+    if DDM_LOAD_CHECKPOINT_OVERRIDE:
+        variant = DDM_LOAD_CHECKPOINT_OVERRIDE
+    else:
+        variant = _checkpoint_variant_for_filename(build_variant_tag())
     DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_unet_state_dict.pt"
     DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_stats.pt"
 
