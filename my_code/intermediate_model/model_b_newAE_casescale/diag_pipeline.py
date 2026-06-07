@@ -409,7 +409,11 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
     gen = dig(metrics, "DDM", "generation_metrics") or {}
     one_step = dig(metrics, "one_step", "test_local_step") or {}
     airfoil_stats = gen.get("airfoil_statistics_generated_vs_true") or {}
-    sampler_sweep_rows = dig(metrics, "diagnostics", "rollout_sampler_sweep", "rows_by_sampler") or {}
+    sampler_sweep_rows = (
+        dig(metrics, "DDM_Model_B", "rollout_sampler_sweep", "rows_by_sampler")
+        or dig(metrics, "diagnostics", "rollout_sampler_sweep", "rows_by_sampler")
+        or {}
+    )
 
     rollout_rmse = safe_float(gen.get("xy_rmse_rollout"))
     rollout_label = gen.get("rollout_selection_label")
