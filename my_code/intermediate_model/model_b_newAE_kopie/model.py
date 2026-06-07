@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_tn")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_j018_ex0p002_d1_zdel_base_s42_newAE")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -212,7 +212,7 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # traj_norm best: model predicts phys. ~0.9, clip=0.1 acts as implicit magnitude limiter; 0.3 caused NaN-z
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.5)
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
@@ -225,25 +225,13 @@ RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
-LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
-# Trajectory-aware normalization: divide each delta by the expected mean ||δ|| at its
-# trajectory position before the global 4σ normalization. This removes the 3.3× early→late
-# magnitude decay so the model sees a uniform-scale target throughout the trajectory.
-# At rollout, the traj_scale is multiplied back. Profile is computed from training data.
-TRAJ_NORM_ENABLED = _env_bool("MODEL_B_TRAJ_NORM_ENABLED", True)
-TRAJ_NORM_N_BINS   = 50  # resolution of the trajectory scale profile
-
-# Late-step shrinkage: L1 pull toward zero when true delta is tiny.
-# With TRAJ_NORM, deltas are traj-scaled (mean ≈ 1.0 everywhere), so the threshold
-# is now in traj-scaled L2 units. 0.5 ≈ bottom ~30% of the traj-scaled distribution.
+LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
+# Late-step shrinkage: L1 pull toward zero when true delta is tiny (near convergence).
+# Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
+# to normal-sized normalized ones, so shrinkage in normalized space has no effect.
+# Threshold is in raw L2 units: overall mean ≈ 0.22, late-step mean ≈ 0.13.
 LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
 LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
-LATE_RATIO_FILTER_QUANTILE = _env_float("MODEL_B_LATE_RATIO_FILTER_QUANTILE", 0.10)
-if not 0.0 <= LATE_RATIO_FILTER_QUANTILE < 1.0:
-    raise ValueError(
-        "MODEL_B_LATE_RATIO_FILTER_QUANTILE must be in [0, 1), "
-        f"got {LATE_RATIO_FILTER_QUANTILE}."
-    )
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
@@ -258,20 +246,11 @@ DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
-DDM_OPT_WEIGHT_DECAY = _env_float("MODEL_B_DDM_WEIGHT_DECAY", 0.0)    # model_b uses 0; wd=1e-4 caused collapse in model_a
-if DDM_OPT_WEIGHT_DECAY < 0.0:raise ValueError(f"MODEL_B_DDM_WEIGHT_DECAY must be non-negative, got {DDM_OPT_WEIGHT_DECAY}.")
+DDM_OPT_WEIGHT_DECAY = 0.0
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
 DDM_RLROP_FACTOR = 0.5
 DDM_RLROP_PATIENCE = 600  # > N_EPOCHS → never triggers; matches ISW baseline
-DDM_EARLY_STOP_ENABLED = _env_bool("MODEL_B_EARLY_STOP_ENABLED", True)
-DDM_EARLY_STOP_MONITOR = os.environ.get("MODEL_B_EARLY_STOP_MONITOR", "val_total").strip()
-DDM_EARLY_STOP_PATIENCE = int(os.environ.get("MODEL_B_EARLY_STOP_PATIENCE", "75"))
-DDM_EARLY_STOP_MIN_EPOCHS = int(os.environ.get("MODEL_B_EARLY_STOP_MIN_EPOCHS", "50"))
-DDM_EARLY_STOP_MIN_DELTA = _env_float("MODEL_B_EARLY_STOP_MIN_DELTA", 0.0)
-if DDM_EARLY_STOP_PATIENCE < 1:raise ValueError(f"MODEL_B_EARLY_STOP_PATIENCE must be positive, got {DDM_EARLY_STOP_PATIENCE}.")
-if DDM_EARLY_STOP_MIN_EPOCHS < 1:raise ValueError(f"MODEL_B_EARLY_STOP_MIN_EPOCHS must be positive, got {DDM_EARLY_STOP_MIN_EPOCHS}.")
-if DDM_EARLY_STOP_MIN_DELTA < 0.0:raise ValueError(f"MODEL_B_EARLY_STOP_MIN_DELTA must be non-negative, got {DDM_EARLY_STOP_MIN_DELTA}.")
 DDM_CHECKPOINT_INTERVAL = int(os.environ.get("MODEL_B_DDM_CHECKPOINT_INTERVAL", "50"))
 if DDM_CHECKPOINT_INTERVAL < 1:raise ValueError(f"MODEL_B_DDM_CHECKPOINT_INTERVAL must be positive, got {DDM_CHECKPOINT_INTERVAL}.")
 DDM_DIAG_SAMPLE_EVERY = 50
@@ -286,15 +265,9 @@ DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45))
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
-DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE = "ddim_x0"  # ddim_5 preferred for traj_norm; was "terminal_x0" for delta_x0
-ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
-    "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
-    DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE,
-).strip().lower()
-ROLLOUT_AUTO_SELECT_BEST_SAMPLER = _env_bool("MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER", True)
-ROLLOUT_SELECTION_METRIC = os.environ.get("MODEL_B_ROLLOUT_SELECTION_METRIC", "xy_rmse").strip()
+ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE","ddim_x0",).strip().lower()   # Exp.4: DDIM-5 ist jetzt Standard-Deployment
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
-ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
+ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))   # 5 Schritte = bestes Rollout-Ergebnis (0.0059)
 BOOTSTRAP_DDIM_START_T = int(os.environ.get("MODEL_B_BOOTSTRAP_DDIM_START_T", "200"))
 ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", "same").strip().lower()
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
@@ -314,7 +287,7 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-3,           # 2e-2 zu aggressiv: noise_amp=0.69 bei t=250, early stop @44
+    "end_x": 2.0e-3,
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
     "noise_std_x": 1.0,       
@@ -334,7 +307,7 @@ if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERM
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
 ISW_ENABLED = _env_bool("MODEL_B_ISW_ENABLED", True)  # Exp.4: ISW aktiv
-ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0, 1.0))  # aligned with model_b: early-heavy (most pairs are early phase)
+ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (1.0, 1.0, 1.5, 2.0))  # late-aware: stärkeres Gewicht für kleine/späte Delta-Schritte
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
@@ -504,12 +477,7 @@ def build_variant_tag() -> str:
         if ISW_ENABLED
         else ""
     )
-    weight_decay_tag = (
-        f"_wd{DDM_OPT_WEIGHT_DECAY:.0e}".replace("+", "")
-        if DDM_OPT_WEIGHT_DECAY > 0.0
-        else ""
-    )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -610,7 +578,7 @@ def unet_infer_compat(unet, x, alpha, c, x0, t, z_prev=None):
 
 
 class BezierStepLatentDataset(Dataset):
-    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None, traj_scale=None):
+    def __init__(self, z_curr, z_next, x_curr, x_next, c_input, alpha_curr, alpha_next, z_prev=None):
         self.z_curr = np.asarray(z_curr, dtype=np.float32)
         self.z_next = np.asarray(z_next, dtype=np.float32)
         self.x_curr = np.asarray(x_curr, dtype=np.float32)
@@ -618,16 +586,12 @@ class BezierStepLatentDataset(Dataset):
         self.c_input = np.asarray(c_input, dtype=np.float32)
         self.alpha_curr = np.asarray(alpha_curr, dtype=np.float32).reshape(-1, 1)
         self.alpha_next = np.asarray(alpha_next, dtype=np.float32).reshape(-1, 1)
+        # z_prev: latent of the step preceding z_curr in the same trajectory.
+        # For the first step of each trajectory z_prev == z_curr (no prior momentum).
         if z_prev is None:
             self.z_prev = self.z_curr.copy()
         else:
             self.z_prev = np.asarray(z_prev, dtype=np.float32)
-        # traj_scale: per-pair scalar that removes within-trajectory magnitude decay.
-        # 1.0 = no scaling (disabled). Set from norm_stats["traj_scale_profile"].
-        if traj_scale is None:
-            self.traj_scale = np.ones(len(self.z_curr), dtype=np.float32)
-        else:
-            self.traj_scale = np.asarray(traj_scale, dtype=np.float32)
 
     def __len__(self):
         return int(self.z_curr.shape[0])
@@ -642,7 +606,6 @@ class BezierStepLatentDataset(Dataset):
             torch.from_numpy(self.alpha_curr[idx].copy()),
             torch.from_numpy(self.alpha_next[idx].copy()),
             torch.from_numpy(self.z_prev[idx].copy()),
-            torch.tensor(self.traj_scale[idx], dtype=torch.float32),
         )
 
 
@@ -876,60 +839,8 @@ def predicted_alpha_delta_to_next(pred_norm_t, alpha_curr_t, delta_mean_t, delta
 def compute_delta_normalization(z_curr_np, z_next_np):
     delta = np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)
     mean = delta.mean(axis=0).astype(np.float32)
-    # 4-sigma std: robust against outliers; maps ~99.99% of per-element deltas into [-1,1]
-    # before the 0.5*(centered+1) shift. ~0.27% per-element clamp vs 0% for max-abs,
-    # but max-abs was distorted by single outlier pairs inflating the scale.
-    scale = np.maximum(delta.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
+    scale = np.maximum(np.abs(delta - mean.reshape(1, *mean.shape)).max(axis=0), 1e-6).astype(np.float32)
     return mean, scale
-
-def compute_traj_scale_profile(z_curr_np, z_next_np, slice_curr_np, slice_next_np, max_slice: int, n_bins: int = 50):
-    """Compute mean ||δ_raw|| per normalized trajectory-position bin from training data.
-    Returns (profile_centers, profile_means) as float32 numpy arrays of length n_bins.
-    Used to remove the 3.3× early→late magnitude decay before 4σ normalization.
-    """
-    delta_l2 = np.linalg.norm(
-        (np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)).reshape(len(z_curr_np), -1),
-        axis=1,
-    )
-    # max_slice per pair: use slice_next (the target slice) as upper bound
-    sn = np.asarray(slice_next_np, dtype=np.float64)
-    sc = np.asarray(slice_curr_np, dtype=np.float64)
-    ms = float(max(max_slice, 1))
-    progress = sc / ms  # use global max_slice for consistency with conditions
-
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    centers = 0.5 * (bins[:-1] + bins[1:])
-    means   = np.full(n_bins, np.nan, dtype=np.float32)
-    for k in range(n_bins):
-        mask = (progress >= bins[k]) & (progress < bins[k + 1])
-        if mask.sum() > 2:
-            means[k] = float(np.mean(delta_l2[mask]))
-    # Fill NaN bins by interpolation / forward-fill so every bin has a value
-    valid = np.where(~np.isnan(means))[0]
-    if len(valid) == 0:
-        means[:] = float(np.mean(delta_l2)) if len(delta_l2) > 0 else 1.0
-    else:
-        means = np.interp(centers, centers[valid], means[valid]).astype(np.float32)
-    # Clamp to avoid division by near-zero
-    means = np.maximum(means, 1e-4)
-    return centers.astype(np.float32), means
-
-
-def lookup_traj_scale_np(progress_arr: np.ndarray, profile_centers: np.ndarray, profile_means: np.ndarray) -> np.ndarray:
-    """Numpy: per-pair traj_scale from progress array via linear interpolation."""
-    return np.interp(np.asarray(progress_arr, dtype=np.float32), profile_centers, profile_means).astype(np.float32)
-
-
-def lookup_traj_scale_torch(progress_t: torch.Tensor, profile_centers_t: torch.Tensor, profile_means_t: torch.Tensor) -> torch.Tensor:
-    """Torch: per-pair traj_scale from progress tensor via linear interpolation."""
-    p = progress_t.float().clamp(0.0, 1.0)
-    # Simple torch linear interp
-    idxf = p * (len(profile_centers_t) - 1)
-    idx0 = idxf.long().clamp(0, len(profile_centers_t) - 2)
-    idx1 = (idx0 + 1).clamp(0, len(profile_centers_t) - 1)
-    frac = (idxf - idx0.float()).clamp(0.0, 1.0)
-    return profile_means_t[idx0] * (1.0 - frac) + profile_means_t[idx1] * frac
-
 
 def true_delta_from_z(z_curr_t, z_next_t):
     return z_next_t - z_curr_t
@@ -1394,10 +1305,6 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         if _prev_key in _zprev_lookup:
             z_prev[_i] = z_curr[_zprev_lookup[_prev_key]]
 
-    # traj_scale per pair — filled later in main() once the profile is available
-    # Placeholder: all ones (identity). Replaced by apply_traj_scale_to_split().
-    traj_scale_placeholder = np.ones(int(keep.sum()), dtype=np.float32)
-
     return {
         "z_curr": z_curr[keep],
         "z_next": z_next[keep],
@@ -1406,13 +1313,11 @@ def build_latent_split(bae_model, trajectory, device: str, batch_size: int = 512
         "x_next": np.asarray(trajectory["pair_next_airfoils_np"][keep], dtype=np.float32),
         "c_curr": c_curr[keep],
         "c_next": c_next[keep],
-        "case_nums": np.asarray(pair_case_nums_full[keep], dtype=np.int64),
         "slice_curr": np.asarray(trajectory["pair_slice_curr_np"][keep], dtype=np.int64),
         "slice_next": np.asarray(trajectory["pair_slice_next_np"][keep], dtype=np.int64),
         "step_compressions": np.asarray(step_compressions, dtype=np.int64)[keep],
         "alpha_curr": trajectory["pair_alpha_np"][keep],
         "alpha_next": trajectory["pair_next_alpha_np"][keep],
-        "traj_scale": traj_scale_placeholder,  # updated in main() if TRAJ_NORM_ENABLED
         "kept_pairs": int(keep.sum()),
         "dropped_pairs": int((~keep).sum()),
     }
@@ -1433,8 +1338,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         build_condition_inputs(split["c_curr"], split["c_next"], split["slice_curr"], split["slice_next"], max_slice, step_compressions_np=split.get("step_compressions")),
         split["alpha_curr"],
         split["alpha_next"],
-        z_prev=split.get("z_prev"),
-        traj_scale=split.get("traj_scale"),  # None → 1.0 (no traj norm)
+        z_prev=split.get("z_prev"),  # None → dataset falls back to z_curr (first-step behaviour)
     )
     sampler = None
     if phase_balanced:
@@ -1499,7 +1403,7 @@ def _val_sampling_diagnostic(
     n_done = 0
 
     with torch.no_grad():
-        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, traj_scale_batch in val_loader:
+        for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in val_loader:
             if n_done >= max_samples:
                 break
             z_curr = z_curr.to(device).float()
@@ -1612,7 +1516,7 @@ def evaluate_fixed_t_denoising(unet, sampler, loader, norm_stats, device: str, t
             true_chunks, cos_chunks, shuf_cos_chunks = [], [], []
             mag_chunks, closer_chunks, clamp_chunks, mse_chunks = [], [], [], []
             n_done = 0
-            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch, _traj_scale_ignored in loader:
+            for z_curr, z_next, _, _, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
                 if n_done >= max_samples:
                     break
                 take = min(int(z_curr.shape[0]), max_samples - n_done)
@@ -1733,7 +1637,7 @@ def print_fixed_t_denoising_audit(audit):
     print("=== end fixed-t audit ===\n")
 
 
-def _save_ddm_checkpoint(unet, history, completed_epochs: int, selected_info: dict | None = None) -> None:
+def _save_ddm_checkpoint(unet, history, completed_epochs: int) -> None:
     ensure_dir(DDM_CHECKPOINT_DIR)
     state_tmp = DDM_STATE_PATH.with_name(f"{DDM_STATE_PATH.name}.tmp")
     stats_tmp = DDM_STATS_PATH.with_name(f"{DDM_STATS_PATH.name}.tmp")
@@ -1744,7 +1648,6 @@ def _save_ddm_checkpoint(unet, history, completed_epochs: int, selected_info: di
             "completed_epochs": int(completed_epochs),
             "variant_tag_full": build_variant_tag(),
             "state_checkpoint": str(DDM_STATE_PATH),
-            "selected_info": selected_info or {},
         },
         stats_tmp,
     )
@@ -1786,9 +1689,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"ROLLOUT_CONSISTENCY_WARMUP_EPOCHS={ROLLOUT_CONSISTENCY_WARMUP_EPOCHS}, "
         f"ROLLOUT_CONDITION_PRESERVE_WEIGHT={ROLLOUT_CONDITION_PRESERVE_WEIGHT}, "
         f"DDM_CHECKPOINT_INTERVAL={DDM_CHECKPOINT_INTERVAL}, "
-        f"EARLY_STOP={DDM_EARLY_STOP_ENABLED}"
-        f"(monitor={DDM_EARLY_STOP_MONITOR}, patience={DDM_EARLY_STOP_PATIENCE}, "
-        f"min_epochs={DDM_EARLY_STOP_MIN_EPOCHS}, min_delta={DDM_EARLY_STOP_MIN_DELTA}), "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
@@ -1798,7 +1698,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
         f"conditioning_mode={UNET_CFG.get('conditioning_mode', 'add')}, "
-        f"lr={DDM_LR}, weight_decay={DDM_OPT_WEIGHT_DECAY}, scheduler={DDM_LR_SCHEDULER}, "
+        f"lr={DDM_LR}, scheduler={DDM_LR_SCHEDULER}, "
         f"deployable_conditions={active_conditions_are_deployable()}."
     )
 
@@ -1883,24 +1783,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "smpl_xy_rmse": [],
         "smpl_decoded_thick": [],
         "smpl_decoded_camber": [],
-        "best_epoch_so_far": [],
-        "best_monitor_so_far": [],
-        "epochs_since_best": [],
     }
-
-    if DDM_EARLY_STOP_MONITOR not in history:
-        raise ValueError(
-            f"MODEL_B_EARLY_STOP_MONITOR='{DDM_EARLY_STOP_MONITOR}' is not a known history key. "
-            f"Known keys: {sorted(history.keys())}"
-        )
-
-    best_monitor_value = float("inf")
-    best_epoch = 0
-    epochs_since_best = 0
-    best_state_dict = None
-    stopped_early = False
-    stop_epoch = None
-    stop_reason = ""
 
 
     def run_epoch(
@@ -1918,7 +1801,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
-            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch, traj_scale_batch in loader:
+            for z_curr, z_next, x_curr_true, x_next_true, c_input, alpha_curr, alpha_next, z_prev_batch in loader:
                 z_curr = z_curr.to(device).float()
                 z_next = z_next.to(device).float()
                 z_prev_batch = z_prev_batch.to(device).float()
@@ -1965,12 +1848,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
                 #get delta (using possibly-augmented z_curr)
                 delta_raw = true_delta_from_z(z_curr, z_next)
-                # Trajectory normalization: divide by expected scale at this position.
-                # Removes the 3.3× early→late magnitude decay so the model sees a
-                # uniform-scale target. traj_scale_batch is a (bs,) scalar tensor.
-                ts = traj_scale_batch.to(device).float().view(bs, *([1] * (delta_raw.ndim - 1)))
-                delta_raw_for_model = delta_raw / ts
-                delta = normalize_delta(delta_raw_for_model, delta_mean, delta_scale)
+                delta = normalize_delta(delta_raw, delta_mean, delta_scale)
 
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 pure_terminal_mask = torch.zeros(bs, device=device, dtype=torch.bool)
@@ -2069,9 +1947,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
-                # Late-step L1 shrinkage.
-                # With TRAJ_NORM, denormalize_delta returns traj-scaled delta.
-                # Threshold 0.5 is in traj-scaled space (mean ≈ 1.0 everywhere).
+                # Late-step L1 shrinkage in raw latent space.
+                # shrink_w > 0 when the true raw delta L2 is already small,
+                # i.e. the optimizer step is near convergence.
                 if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
                     _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
                     _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
@@ -2320,27 +2198,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         )
         for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
             history[key].append(float(smpl.get(key, float("nan"))))
-        monitor_value = float(history[DDM_EARLY_STOP_MONITOR][-1])
-        if np.isfinite(monitor_value) and monitor_value < (best_monitor_value - DDM_EARLY_STOP_MIN_DELTA):
-            best_monitor_value = monitor_value
-            best_epoch = int(epoch)
-            epochs_since_best = 0
-            best_state_dict = {
-                key: value.detach().cpu().clone()
-                for key, value in unet.state_dict().items()
-            }
-        else:
-            epochs_since_best += 1
-        history["best_epoch_so_far"].append(int(best_epoch))
-        history["best_monitor_so_far"].append(float(best_monitor_value))
-        history["epochs_since_best"].append(int(epochs_since_best))
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
-            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}, "
-            f"best_{DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e}@{best_epoch}"
+            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}"
         )
         print(
             f"  TRAIN_PARTS[{epoch}] "
@@ -2404,42 +2267,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
             _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
             print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")
-        if (
-            DDM_EARLY_STOP_ENABLED
-            and epoch >= DDM_EARLY_STOP_MIN_EPOCHS
-            and epochs_since_best >= DDM_EARLY_STOP_PATIENCE
-        ):
-            stopped_early = True
-            stop_epoch = int(epoch)
-            stop_reason = (
-                f"{DDM_EARLY_STOP_MONITOR} did not improve by at least "
-                f"{DDM_EARLY_STOP_MIN_DELTA:.3e} for {DDM_EARLY_STOP_PATIENCE} epochs"
-            )
-            print(
-                f"  EARLY_STOP[{epoch}] {stop_reason}; "
-                f"restoring best epoch {best_epoch} ({DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e})."
-            )
-            break
 
-    selected_info = {
-        "early_stop_enabled": bool(DDM_EARLY_STOP_ENABLED),
-        "stopped_early": bool(stopped_early),
-        "stop_epoch": None if stop_epoch is None else int(stop_epoch),
-        "stop_reason": stop_reason,
-        "selected_epoch": int(best_epoch) if best_epoch else int(history["epoch"][-1]),
-        "monitor": DDM_EARLY_STOP_MONITOR,
-        "best_monitor_value": float(best_monitor_value),
-        "patience": int(DDM_EARLY_STOP_PATIENCE),
-        "min_epochs": int(DDM_EARLY_STOP_MIN_EPOCHS),
-        "min_delta": float(DDM_EARLY_STOP_MIN_DELTA),
-    }
-    if best_state_dict is not None:
-        unet.load_state_dict({key: value.to(device) for key, value in best_state_dict.items()})
-        _save_ddm_checkpoint(unet, history, completed_epochs=int(history["epoch"][-1]), selected_info=selected_info)
-        print(
-            f"  BEST_CHECKPOINT saved: epoch {selected_info['selected_epoch']} "
-            f"({DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e}) -> {DDM_STATE_PATH.name}"
-        )
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
     return unet, history, False
 
@@ -2486,10 +2314,6 @@ def rollout_cases(
 
     delta_mean = torch.from_numpy(norm_stats["delta_mean"]).to(device)
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
-    # Trajectory normalization profile (None → identity)
-    _traj_norm_on = bool(norm_stats.get("traj_norm_enabled", False))
-    _traj_centers_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device) if _traj_norm_on else None
-    _traj_means_t   = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"],   dtype=np.float32)).to(device) if _traj_norm_on else None
     alpha_mean = norm_stats["alpha_mean"]
     alpha_scale = norm_stats["alpha_scale"]
     alpha_mean_t = torch.from_numpy(np.asarray(alpha_mean, dtype=np.float32)).to(device).view(1, 1)
@@ -2596,16 +2420,8 @@ def rollout_cases(
                     alpha_pred[final_local_tensor_idx] = final_alpha_pred
             else:
                 alpha_pred = geometry_alpha_pred
-            # Denormalize to traj-scaled delta, then unscale to physical delta
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
-            raw_delta = z_next_base - z_active  # traj-scaled if TRAJ_NORM enabled
-            if _traj_norm_on:
-                # current progress for each active case
-                _curr_slices = np.array([slice_paths[int(i)][step_idx] for i in active_idx], dtype=np.float32)
-                _progress_active = torch.from_numpy(_curr_slices / max(float(max_slice), 1.0)).to(device)
-                _ts = lookup_traj_scale_torch(_progress_active, _traj_centers_t, _traj_means_t)
-                raw_delta = raw_delta * _ts.view(-1, *([1] * (raw_delta.ndim - 1)))
-                z_next_base = z_active + raw_delta
+            raw_delta = z_next_base - z_active  # (batch, latent_channels, N_dim)
             # Per-sample L2 of the predicted raw latent step.
             step_l2 = raw_delta.flatten(1).norm(dim=1)  # (batch,)
 
@@ -2695,9 +2511,6 @@ def analyze_rollout_drops(
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
     alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
-    _traj_norm_on = bool(norm_stats.get("traj_norm_enabled", False))
-    _traj_centers_t = torch.from_numpy(np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32)).to(device) if _traj_norm_on else None
-    _traj_means_t   = torch.from_numpy(np.asarray(norm_stats["traj_profile_means"],   dtype=np.float32)).to(device) if _traj_norm_on else None
 
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
@@ -2784,13 +2597,6 @@ def analyze_rollout_drops(
                 delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
 
             z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
-            if _traj_norm_on:
-                _curr_slices_d = np.array([slice_paths[int(i)][step_idx] for i in active_idx], dtype=np.float32)
-                _progress_d = torch.from_numpy(_curr_slices_d / max(float(max_slice), 1.0)).to(device)
-                _ts_d = lookup_traj_scale_torch(_progress_d, _traj_centers_t, _traj_means_t)
-                raw_delta_d = z_next_base - z_active
-                raw_delta_d = raw_delta_d * _ts_d.view(-1, *([1] * (raw_delta_d.ndim - 1)))
-                z_next_base = z_active + raw_delta_d
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
 
@@ -3228,94 +3034,20 @@ def print_rollout_sampler_sweep(audit) -> None:
     print("\n=== Generated multi-step rollout sampler sweep (deployable geometry) ===")
     print("  sampler                   xy_rmse  close_xy  latent_mse  close_z  thick_err  camber_err  AoA_MAE")
     print("  ------------------------------------------------------------------------------------------------")
-    valid_rows = [
-        (label, metrics)
-        for label, metrics in audit.get("rows_by_sampler", {}).items()
-        if np.isfinite(float(metrics.get("xy_rmse", float("nan"))))
-    ]
-    best_label = min(valid_rows, key=lambda item: float(item[1]["xy_rmse"]))[0] if valid_rows else None
     for label, metrics in audit.get("rows_by_sampler", {}).items():
         stats = metrics.get("airfoil_statistics_generated_vs_true", {})
         aoa_label = f"{metrics['aoa_mae']:.4f}" if metrics.get("aoa_available", False) else "n/a"
-        marker = "*" if label == best_label else " "
         print(
-            f"{marker} {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
+            f"  {label:<24} {metrics['xy_rmse']:>8.4f}  {metrics['xy_closer_frac_raw_data']:>8.2f}  "
             f"{metrics['latent_mse']:>10.4e}  {metrics['latent_closer_frac']:>7.2f}  "
             f"{stats.get('max_thickness_error', float('nan')):>9.4f}  "
             f"{stats.get('max_camber_abs_error', float('nan')):>10.4f}  {aoa_label:>7}"
         )
-    if best_label is not None:
-        print(f"  * best xy_rmse in this sweep: {best_label}")
     if AOA_TARGET_MODE == "delta_x0":
         print("  AoA_MAE measures accumulated predicted delta_alpha; DDIM keeps observed alpha_curr as context.")
     else:
         print("  Select geometry from geometry metrics; use the hybrid row only to assess whether reverse-chain AoA is usable.")
     print("=== end generated multi-step rollout sampler sweep ===\n")
-
-
-def select_best_rollout_sampler_metrics(audit: dict, metric_name: str = "xy_rmse") -> tuple[str | None, dict | None]:
-    rows = audit.get("rows_by_sampler", {}) if isinstance(audit, dict) else {}
-    valid_rows = []
-    for label, metrics in rows.items():
-        try:
-            metric_value = float(metrics.get(metric_name, float("nan")))
-        except (TypeError, ValueError):
-            metric_value = float("nan")
-        if np.isfinite(metric_value):
-            valid_rows.append((metric_value, label, metrics))
-    if not valid_rows:
-        return None, None
-    _, label, metrics = min(valid_rows, key=lambda item: item[0])
-    selected = dict(metrics)
-    selected["rollout_selection_label"] = str(label)
-    selected["rollout_selection_metric"] = str(metric_name)
-    selected["rollout_selection_metric_value"] = float(metrics[metric_name])
-    return label, selected
-
-
-def rollout_config_from_sampler_label(label: str | None) -> dict | None:
-    if not label:
-        return None
-    if label.startswith("ddim_"):
-        parts = label.split("_")
-        if len(parts) >= 2:
-            try:
-                steps = int(parts[1])
-            except ValueError:
-                steps = int(ROLLOUT_DDIM_CANDIDATE_STEPS)
-        else:
-            steps = int(ROLLOUT_DDIM_CANDIDATE_STEPS)
-        return {
-            "geometry_sampling_mode": "ddim_x0",
-            "geometry_delta_gain": 1.0,
-            "ddim_steps": steps,
-            "aoa_sampling_mode": "same",
-        }
-    if label.startswith("terminal_x0"):
-        gain = 1.0
-        marker = "_g"
-        if marker in label:
-            gain_text = label.split(marker, 1)[1].split("_", 1)[0]
-            try:
-                gain = float(gain_text)
-            except ValueError:
-                gain = 1.0
-        return {
-            "geometry_sampling_mode": "terminal_x0",
-            "geometry_delta_gain": gain,
-            "ddim_steps": int(ROLLOUT_DDIM_CANDIDATE_STEPS),
-            "aoa_sampling_mode": "reverse_chain" if label.endswith("_revAoA") else "same",
-        }
-    return None
-
-
-def default_rollout_config() -> dict:
-    return {
-        "geometry_sampling_mode": ROLLOUT_GEOMETRY_SAMPLING_MODE,
-        "geometry_delta_gain": float(ROLLOUT_GEOMETRY_DELTA_GAIN),
-        "ddim_steps": int(ROLLOUT_GEOMETRY_DDIM_STEPS),
-        "aoa_sampling_mode": ROLLOUT_AOA_SAMPLING_MODE,
-    }
 
 
 def evaluate_pair_indices(
@@ -3715,8 +3447,6 @@ def evaluate_pair_indices(
         "latent_baseline_mse_per": latent_baseline_mse_per,
         "latent_improvement_per": latent_improvement_per,
         "delta_norm_mse_per": delta_norm_mse_per,
-        "true_delta_raw_l2_per": true_delta_raw_l2_per,
-        "pred_delta_raw_l2_per": pred_delta_raw_l2_per,
         "delta_norm_l2_ratio_per": delta_norm_l2_ratio_per,
         "delta_raw_l2_ratio_per": delta_raw_l2_ratio_per,
         "delta_cosine_per": delta_cosine_raw_per,
@@ -3771,25 +3501,11 @@ def evaluate_one_step_transitions(
         xy_improvement_ratio_per = arrays["xy_improvement_ratio_per"]
         latent_mse_per = arrays["latent_mse_per"]
         delta_norm_mse_per = arrays["delta_norm_mse_per"]
-        true_delta_raw_l2_per = arrays["true_delta_raw_l2_per"]
-        pred_delta_raw_l2_per = arrays["pred_delta_raw_l2_per"]
         delta_norm_l2_ratio_per = arrays["delta_norm_l2_ratio_per"]
         delta_raw_l2_ratio_per = arrays["delta_raw_l2_ratio_per"]
         delta_cosine_per = arrays["delta_cosine_per"]
         aoa_err_per = arrays["aoa_err_per"]
         step_next_values = pair_slice_next[pair_indices] if len(pair_slice_next) else np.full(len(pair_indices), int(step_idx + STEP_COMPRESSION))
-        ratio_valid = np.isfinite(delta_raw_l2_ratio_per) & np.isfinite(true_delta_raw_l2_per)
-        if bool(np.any(ratio_valid)):
-            ratio_floor = np.percentile(
-                true_delta_raw_l2_per[ratio_valid],
-                100.0 * LATE_RATIO_FILTER_QUANTILE,
-            )
-            ratio_filtered = delta_raw_l2_ratio_per[
-                ratio_valid & (true_delta_raw_l2_per >= ratio_floor)
-            ]
-        else:
-            ratio_floor = float("nan")
-            ratio_filtered = np.asarray([], dtype=np.float32)
 
         summaries.append(
             {
@@ -3806,13 +3522,6 @@ def evaluate_one_step_transitions(
                 "delta_norm_mse_mean": float(np.mean(delta_norm_mse_per)),
                 "delta_norm_l2_ratio_mean": float(np.mean(delta_norm_l2_ratio_per)),
                 "delta_raw_l2_ratio_mean": float(np.mean(delta_raw_l2_ratio_per)),
-                "delta_raw_l2_ratio_median": float(np.median(delta_raw_l2_ratio_per)),
-                "delta_raw_l2_ratio_filtered_mean": float(np.mean(ratio_filtered)) if ratio_filtered.size else float("nan"),
-                "delta_raw_l2_ratio_filter_floor": float(ratio_floor),
-                "true_delta_raw_l2_mean": float(np.mean(true_delta_raw_l2_per)),
-                "true_delta_raw_l2_median": float(np.median(true_delta_raw_l2_per)),
-                "pred_delta_raw_l2_mean": float(np.mean(pred_delta_raw_l2_per)),
-                "pred_delta_raw_l2_median": float(np.median(pred_delta_raw_l2_per)),
                 "delta_cosine_mean": float(np.mean(delta_cosine_per)),
                 "aoa_mae": float(np.mean(np.abs(aoa_err_per))),
                 "aoa_bias": float(np.mean(aoa_err_per)),
@@ -4935,111 +4644,6 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
     }
 
 
-def run_split_coverage_audit(train_split, val_split, test_split) -> dict:
-    """Compare split coverage before training to separate overfit from data coverage gaps."""
-
-    splits = {"train": train_split, "val": val_split, "test": test_split}
-    raw_condition_indices = np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)
-    condition_names = list(ACTIVE_CONDITION_NAMES)
-
-    def _delta_l2(split):
-        delta = np.asarray(split["z_next"], dtype=np.float32) - np.asarray(split["z_curr"], dtype=np.float32)
-        return np.linalg.norm(delta.reshape(len(delta), -1), axis=1)
-
-    def _safe_stats(values):
-        values = np.asarray(values, dtype=np.float64)
-        values = values[np.isfinite(values)]
-        if values.size == 0:
-            return {"mean": float("nan"), "median": float("nan"), "p10": float("nan"), "p90": float("nan")}
-        return {
-            "mean": float(np.mean(values)),
-            "median": float(np.median(values)),
-            "p10": float(np.percentile(values, 10)),
-            "p90": float(np.percentile(values, 90)),
-        }
-
-    train_conditions = np.asarray(train_split["c_curr"], dtype=np.float32)[:, raw_condition_indices]
-    train_min = np.min(train_conditions, axis=0)
-    train_max = np.max(train_conditions, axis=0)
-    out = {
-        "definition": (
-            "Pre-training train/val/test coverage audit. High val/test out_of_train_range "
-            "fractions or shifted late-step delta norms support a split/coverage explanation."
-        ),
-        "condition_names": condition_names,
-        "splits": {},
-        "condition_range": [],
-    }
-    global_step_max = max(
-        int(np.max(np.asarray(split["slice_curr"], dtype=np.int64)))
-        for split in splits.values()
-        if len(split["slice_curr"])
-    )
-    phase_scale = max(1, global_step_max + 1)
-
-    for name, split in splits.items():
-        slice_curr = np.asarray(split["slice_curr"], dtype=np.int64)
-        delta_l2 = _delta_l2(split)
-        phases = {
-            "0-25%": slice_curr < 0.25 * phase_scale,
-            "25-50%": (slice_curr >= 0.25 * phase_scale) & (slice_curr < 0.50 * phase_scale),
-            "50-75%": (slice_curr >= 0.50 * phase_scale) & (slice_curr < 0.75 * phase_scale),
-            "75-100%": slice_curr >= 0.75 * phase_scale,
-        }
-        out["splits"][name] = {
-            "n_pairs": int(len(delta_l2)),
-            "n_cases": int(len(np.unique(np.asarray(split.get("case_nums", []), dtype=np.int64)))) if "case_nums" in split else None,
-            "step_min": int(np.min(slice_curr)) if len(slice_curr) else None,
-            "step_max": int(np.max(slice_curr)) if len(slice_curr) else None,
-            "delta_raw_l2": _safe_stats(delta_l2),
-            "phase_counts": {label: int(np.sum(mask)) for label, mask in phases.items()},
-            "phase_delta_raw_l2_mean": {
-                label: float(np.mean(delta_l2[mask])) if bool(np.any(mask)) else float("nan")
-                for label, mask in phases.items()
-            },
-        }
-
-    for idx, condition_name in enumerate(condition_names):
-        row = {
-            "condition": str(condition_name),
-            "train_min": float(train_min[idx]),
-            "train_max": float(train_max[idx]),
-        }
-        for split_name, split in (("val", val_split), ("test", test_split)):
-            values = np.asarray(split["c_curr"], dtype=np.float32)[:, raw_condition_indices[idx]]
-            outside = (values < train_min[idx]) | (values > train_max[idx])
-            row[f"{split_name}_out_of_train_range_frac"] = float(np.mean(outside))
-            row[f"{split_name}_mean"] = float(np.mean(values))
-            row[f"{split_name}_std"] = float(np.std(values))
-        out["condition_range"].append(row)
-    return out
-
-
-def print_split_coverage_audit(audit: dict) -> None:
-    print("\n=== Split coverage audit ===")
-    print("  split   pairs  cases  step_range   delta_l2 mean/median/p90   phase counts [0-25,25-50,50-75,75-100]")
-    for split_name in ("train", "val", "test"):
-        row = audit.get("splits", {}).get(split_name, {})
-        delta = row.get("delta_raw_l2", {})
-        counts = row.get("phase_counts", {})
-        phase_text = "/".join(str(counts.get(label, 0)) for label in ("0-25%", "25-50%", "50-75%", "75-100%"))
-        cases = row.get("n_cases")
-        cases_text = "?" if cases is None else str(cases)
-        print(
-            f"  {split_name:<5} {int(row.get('n_pairs', 0)):>6} {cases_text:>6}  "
-            f"{row.get('step_min')}..{row.get('step_max')}       "
-            f"{delta.get('mean', float('nan')):.3f}/{delta.get('median', float('nan')):.3f}/{delta.get('p90', float('nan')):.3f}          "
-            f"{phase_text}"
-        )
-    print("  condition range leaks vs train:")
-    for row in audit.get("condition_range", []):
-        val_oob = row.get("val_out_of_train_range_frac", float("nan"))
-        test_oob = row.get("test_out_of_train_range_frac", float("nan"))
-        flag = "  <-- check" if max(val_oob, test_oob) > 0.05 else ""
-        print(f"    {row['condition']:>16}  val_oob={val_oob:>5.1%}  test_oob={test_oob:>5.1%}{flag}")
-    print("=== end split coverage audit ===\n")
-
-
 def export_case_step_metrics(
     bae_model,
     unet,
@@ -5304,61 +4908,31 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
         for row in by_step_curr_records:
             step  = int(row.get("step_curr", -1))
             ratio = float(row.get("delta_raw_l2_ratio_mean", 0) or 0)
-            ratio_med = float(row.get("delta_raw_l2_ratio_median", np.nan))
-            ratio_filt = float(row.get("delta_raw_l2_ratio_filtered_mean", np.nan))
-            true_l2 = float(row.get("true_delta_raw_l2_mean", np.nan))
-            pred_l2 = float(row.get("pred_delta_raw_l2_mean", np.nan))
             n     = int(row.get("n_pairs", 0))
             total_n += n
             if ratio > 10:
                 explosion_n += n
-            item = (ratio, ratio_med, ratio_filt, true_l2, pred_l2, n)
             if step < 10:
-                buckets["early  (step 0–9)"].append(item)
+                buckets["early  (step 0–9)"].append((ratio, n))
             elif step < 20:
-                buckets["mid    (step 10–19)"].append(item)
+                buckets["mid    (step 10–19)"].append((ratio, n))
             else:
-                buckets["late   (step 20+)"].append(item)
+                buckets["late   (step 20+)"].append((ratio, n))
 
         print(f"\n[2] Magnitude ratio (delta_raw_l2_ratio) by step bucket:")
-        print(
-            f"    {'Bucket':<22} {'n_pairs':>8}  {'w_mean':>9}  {'median':>9}  "
-            f"{'filt_mean':>9}  {'true|d|':>9}  {'pred|d|':>9}  {'max':>9}"
-        )
+        print(f"    {'Bucket':<22} {'n_pairs':>8}  {'w_mean_ratio':>13}  {'max_ratio':>12}")
         for bname, items in buckets.items():
             if not items:
                 continue
-            bn = sum(n for *_, n in items)
-            wmean = sum(r * n for r, _, _, _, _, n in items) / max(1, bn)
-            med_vals = [r_med for _, r_med, _, _, _, _ in items if np.isfinite(r_med)]
-            filt_vals = [(r_filt, n) for _, _, r_filt, _, _, n in items if np.isfinite(r_filt)]
-            true_vals = [(v, n) for _, _, _, v, _, n in items if np.isfinite(v)]
-            pred_vals = [(v, n) for _, _, _, _, v, n in items if np.isfinite(v)]
-            bmed = float(np.median(med_vals)) if med_vals else float("nan")
-            bfilt = sum(v * n for v, n in filt_vals) / max(1, sum(n for _, n in filt_vals)) if filt_vals else float("nan")
-            btrue = sum(v * n for v, n in true_vals) / max(1, sum(n for _, n in true_vals)) if true_vals else float("nan")
-            bpred = sum(v * n for v, n in pred_vals) / max(1, sum(n for _, n in pred_vals)) if pred_vals else float("nan")
-            bmax  = max(r for r, _, _, _, _, _ in items)
-            if wmean > 10 and np.isfinite(bfilt) and bfilt <= 5:
-                flag = "  ← tiny-target artifact"
-            elif np.isfinite(bfilt) and bfilt > 5:
-                flag = "  ← true over-mag"
-            elif wmean > 10:
-                flag = "  ← check"
-            else:
-                flag = ""
-            print(
-                f"    {bname:<22} {bn:>8}  {wmean:>9.2f}  {bmed:>9.2f}  "
-                f"{bfilt:>9.2f}  {btrue:>9.4f}  {bpred:>9.4f}  {bmax:>9.1f}{flag}"
-            )
+            bn = sum(n for _, n in items)
+            wmean = sum(r * n for r, n in items) / max(1, bn)
+            bmax  = max(r for r, _ in items)
+            flag  = "  ← EXPLOSION" if wmean > 10 else ""
+            print(f"    {bname:<22} {bn:>8}  {wmean:>13.2f}  {bmax:>12.1f}{flag}")
 
         pct = 100.0 * explosion_n / max(1, total_n)
         print(f"\n    Pairs with ratio > 10: {explosion_n}/{total_n} ({pct:.1f}%)")
-        print(
-            f"    Filtered ratio drops the smallest {100.0 * LATE_RATIO_FILTER_QUANTILE:.0f}% "
-            "true|delta| rows per step before averaging."
-        )
-        print(f"    → Target after effective shrinkage: late filtered_mean < 5; high raw w_mean alone is not actionable.")
+        print(f"    → Target after effective shrinkage: late w_mean_ratio < 5, pct < 5%")
 
     # 3. Top 5 worst steps
     if by_step_curr_records:
@@ -5368,18 +4942,12 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
             reverse=True,
         )[:5]
         print(f"\n[3] Top 5 steps with highest magnitude ratio:")
-        print(
-            f"    {'step_curr':>10}  {'n_pairs':>8}  {'ratio':>10}  "
-            f"{'filt':>10}  {'true|d|':>10}  {'pred|d|':>10}  {'xy_mse':>10}"
-        )
+        print(f"    {'step_curr':>10}  {'n_pairs':>8}  {'ratio':>10}  {'xy_mse':>10}")
         for row in worst:
             print(
                 f"    {int(row['step_curr']):>10}  "
                 f"{int(row.get('n_pairs', 0)):>8}  "
                 f"{float(row.get('delta_raw_l2_ratio_mean', 0)):>10.1f}  "
-                f"{float(row.get('delta_raw_l2_ratio_filtered_mean', np.nan)):>10.1f}  "
-                f"{float(row.get('true_delta_raw_l2_mean', np.nan)):>10.4f}  "
-                f"{float(row.get('pred_delta_raw_l2_mean', np.nan)):>10.4f}  "
                 f"{float(row.get('xy_mse_mean', 0)):>10.2e}"
             )
 
@@ -5427,33 +4995,8 @@ def main(prepared):
     condition_mean, condition_std = compute_condition_normalization(train_split["c_curr"], train_split["c_next"])
     set_condition_norm_stats(condition_mean, condition_std)
 
-    #delta normalization + optional trajectory-aware normalization
-    if TRAJ_NORM_ENABLED:
-        # 1. Compute trajectory scale profile from training pairs
-        traj_profile_centers, traj_profile_means = compute_traj_scale_profile(
-            train_split["z_curr"], train_split["z_next"],
-            train_split["slice_curr"], train_split["slice_next"],
-            max_slice, n_bins=TRAJ_NORM_N_BINS,
-        )
-        print(f"[traj_norm] profile: mean_scale range [{traj_profile_means.min():.4f}, {traj_profile_means.max():.4f}], "
-              f"ratio={traj_profile_means.max()/traj_profile_means.min():.1f}×")
-        # 2. Apply traj_scale to all splits
-        for _split_name, _split in [("train", train_split), ("val", val_split), ("test", test_split)]:
-            _prog = np.asarray(_split["slice_curr"], dtype=np.float32) / max(float(max_slice), 1.0)
-            _split["traj_scale"] = lookup_traj_scale_np(_prog, traj_profile_centers, traj_profile_means)
-        # 3. Compute delta_mean/scale on traj-scaled training deltas
-        _z_c, _z_n = train_split["z_curr"], train_split["z_next"]
-        _ts = train_split["traj_scale"].reshape(-1, 1, 1)  # (N,1,1) for broadcasting
-        _delta_scaled = (_z_n - _z_c) / _ts
-        delta_mean, delta_scale = compute_delta_normalization(
-            _z_c, _z_c + _delta_scaled,  # pass z_curr + scaled_delta as "z_next"
-        )
-        print(f"[traj_norm] delta_scale on traj-scaled data: mean={delta_scale.mean():.4f}")
-    else:
-        traj_profile_centers = np.array([0.5], dtype=np.float32)
-        traj_profile_means   = np.array([1.0], dtype=np.float32)
-        delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
-
+    #delta normalization
+    delta_mean, delta_scale = compute_delta_normalization(train_split["z_curr"], train_split["z_next"])
     alpha_mean, alpha_scale = compute_alpha_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     alpha_delta_mean, alpha_delta_scale = compute_alpha_delta_normalization(train_split["alpha_curr"], train_split["alpha_next"])
     norm_stats = {
@@ -5466,12 +5009,7 @@ def main(prepared):
         "alpha_delta_mean": alpha_delta_mean,
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
-        "traj_norm_enabled": bool(TRAJ_NORM_ENABLED),
-        "traj_profile_centers": traj_profile_centers,
-        "traj_profile_means": traj_profile_means,
     }
-    split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
-    print_split_coverage_audit(split_coverage_audit)
     condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
     audit_models = condition_signal_audit.get("models", {})
     if audit_models:
@@ -5518,8 +5056,6 @@ def main(prepared):
     print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
 
-    selected_rollout_label = None
-    selected_rollout_config = default_rollout_config()
     if active_conditions_are_deployable():
         print(
             "Generated-trajectory geometry sampler: "
@@ -5536,12 +5072,27 @@ def main(prepared):
             test_traj,
             norm_stats,
             device,
-            plot_dir=None,
+            plot_dir,
             geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
             geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
             ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
             ddim_start_t=BOOTSTRAP_DDIM_START_T,
             aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
+        )
+        # Dropout-Analyse: warum und wann werden Cases invalid?
+        set_seed(SEED)
+        analyze_rollout_drops(
+            bae_model=bae_model,
+            unet=unet,
+            sampler=sampler,
+            trajectory=test_traj,
+            norm_stats=norm_stats,
+            device=device,
+            geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
+            ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
+            plot_dir=plot_dir,
+            output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
+            seed=SEED,
         )
     else:
         test_metrics = {
@@ -5587,60 +5138,6 @@ def main(prepared):
         )
         rollout_sampler_sweep["available"] = True
         print_rollout_sampler_sweep(rollout_sampler_sweep)
-        if ROLLOUT_AUTO_SELECT_BEST_SAMPLER:
-            selected_label, selected_metrics = select_best_rollout_sampler_metrics(
-                rollout_sampler_sweep,
-                metric_name=ROLLOUT_SELECTION_METRIC,
-            )
-            if selected_metrics is not None:
-                test_metrics = selected_metrics
-                selected_rollout_label = selected_label
-                selected_rollout_config = rollout_config_from_sampler_label(selected_label) or selected_rollout_config
-                print(
-                    f"Selected rollout generation_metrics from sweep: {selected_label} "
-                    f"({ROLLOUT_SELECTION_METRIC}={selected_metrics[ROLLOUT_SELECTION_METRIC]:.4g})"
-                )
-        if active_conditions_are_deployable():
-            print(
-                "Rendering selected generated-trajectory plots: "
-                f"label={selected_rollout_label or 'configured'}, "
-                f"mode={selected_rollout_config['geometry_sampling_mode']}, "
-                f"ddim_steps={selected_rollout_config['ddim_steps']}"
-            )
-            set_seed(SEED)
-            test_metrics = evaluate_generation(
-                bae_model,
-                unet,
-                sampler,
-                test_traj,
-                norm_stats,
-                device,
-                plot_dir,
-                geometry_sampling_mode=selected_rollout_config["geometry_sampling_mode"],
-                geometry_delta_gain=selected_rollout_config["geometry_delta_gain"],
-                ddim_steps=selected_rollout_config["ddim_steps"],
-                ddim_start_t=BOOTSTRAP_DDIM_START_T,
-                aoa_sampling_mode=selected_rollout_config["aoa_sampling_mode"],
-            )
-            if selected_rollout_label is not None:
-                test_metrics["rollout_selection_label"] = str(selected_rollout_label)
-                test_metrics["rollout_selection_metric"] = str(ROLLOUT_SELECTION_METRIC)
-                test_metrics["rollout_selection_metric_value"] = float(test_metrics[ROLLOUT_SELECTION_METRIC])
-            # Dropout-Analyse: warum und wann werden Cases invalid?
-            set_seed(SEED)
-            analyze_rollout_drops(
-                bae_model=bae_model,
-                unet=unet,
-                sampler=sampler,
-                trajectory=test_traj,
-                norm_stats=norm_stats,
-                device=device,
-                geometry_sampling_mode=selected_rollout_config["geometry_sampling_mode"],
-                ddim_steps=selected_rollout_config["ddim_steps"],
-                plot_dir=plot_dir,
-                output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
-                seed=SEED,
-            )
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
@@ -6038,45 +5535,6 @@ def main(prepared):
     print("[metrics] evaluating AE reconstruction on test airfoils …")
     ae_test_metrics = evaluate_bezier_autoencoder_b(bae_model, test_airfoils, device)
 
-    # AE-Floor auf den 140 Trajectory-Endpunkten (fair comparison mit DDM-Generation)
-    # Der globale AE-Test nutzt 3364 Airfoils; die DDM-Generation nur 140 Case-Endpunkte.
-    # Dieser Floor-Block misst die AE-Rekonstruktion auf genau diesen 140 finalen Shapes,
-    # damit DDM-Index = DDM_gen_rmse / AE_floor_rmse einen fairen Vergleich erlaubt.
-    _traj_final_xy = np.asarray(test_traj["case_final_airfoils_np"], dtype=np.float32)
-    _traj_init_xy  = np.asarray(test_traj["case_init_airfoils_np"],  dtype=np.float32)
-    print(f"[metrics] evaluating AE floor on {len(_traj_final_xy)} trajectory final airfoils …")
-    ae_floor_final_metrics = evaluate_bezier_autoencoder_b(bae_model, _traj_final_xy, device)
-    print(f"[metrics] evaluating AE floor on {len(_traj_init_xy)} trajectory initial airfoils …")
-    ae_floor_init_metrics  = evaluate_bezier_autoencoder_b(bae_model, _traj_init_xy,  device)
-    _floor_mse  = ae_floor_final_metrics.get("xy_recon_mse", float("nan"))
-    _floor_rmse = float(_floor_mse ** 0.5) if _floor_mse == _floor_mse else float("nan")
-    _gen_rmse   = float(test_metrics.get("xy_rmse", float("nan"))) if isinstance(test_metrics, dict) else float("nan")
-    _ddm_index  = _gen_rmse / _floor_rmse if _floor_rmse > 0 else float("nan")
-    print(f"[AE-Floor] final-airfoil recon rmse={_floor_rmse:.5f}  "
-          f"DDM gen rmse={_gen_rmse:.5f}  DDM-Index={_ddm_index:.2f}")
-    ae_floor_metrics = {
-        "description": (
-            "AE reconstruction on trajectory test-split endpoints only "
-            f"(n_final={len(_traj_final_xy)}, n_init={len(_traj_init_xy)}). "
-            "Use ae_floor_final_xy_recon_rmse as the fair lower bound for DDM generation."
-        ),
-        "ae_floor_final_n":          len(_traj_final_xy),
-        "ae_floor_final_xy_recon_mse":  ae_floor_final_metrics.get("xy_recon_mse"),
-        "ae_floor_final_xy_recon_rmse": _floor_rmse,
-        "ae_floor_final_xy_recon_mae":  ae_floor_final_metrics.get("xy_recon_mae"),
-        "ae_floor_init_n":           len(_traj_init_xy),
-        "ae_floor_init_xy_recon_mse":   ae_floor_init_metrics.get("xy_recon_mse"),
-        "ae_floor_init_xy_recon_rmse":  float(ae_floor_init_metrics.get("xy_recon_mse", float("nan")) ** 0.5),
-        "ddm_gen_rmse":              _gen_rmse,
-        "ddm_index":                 _ddm_index,
-        "note": (
-            "DDM-Index = DDM_gen_rmse / AE_floor_final_rmse. "
-            "A perfect DDM would achieve index=1.0. "
-            "Global AE test (3364 airfoils) gives a higher floor because it includes "
-            "complex intermediate shapes; the 140 final airfoils are geometrically simpler."
-        ),
-    }
-
     # AE plateau — from test_loss curve stored in ae_stats (one entry per epoch)
     _ae_tl = ae_stats.get("test_loss") if ae_stats else None
     if _ae_tl is not None and len(_ae_tl) > 0:
@@ -6147,10 +5605,6 @@ def main(prepared):
     _tm = test_metrics if isinstance(test_metrics, dict) and test_metrics.get("available", True) else {}
     _gen_metrics = {
         "metric_definition": "model b — full iterative rollout",
-        "rollout_selection_label": _tm.get("rollout_selection_label"),
-        "rollout_selection_metric": _tm.get("rollout_selection_metric"),
-        "geometry_sampling_mode": _tm.get("geometry_sampling_mode"),
-        "ddim_steps": _tm.get("ddim_steps"),
         "generated_samples":      _tm.get("generated_cases"),
         "dropped_invalid_samples": _tm.get("dropped_invalid_cases"),
         "xy_mse_rollout":         _tm.get("xy_mse"),
@@ -6179,16 +5633,6 @@ def main(prepared):
     }
 
     _noise_metrics = {k: v for k, v in ddm_test_noise_metrics.items() if k != "note"}
-    _selected_epoch = (
-        int(history["best_epoch_so_far"][-1])
-        if history.get("best_epoch_so_far")
-        else (int(history["epoch"][-1]) if history.get("epoch") else None)
-    )
-    _selected_monitor = (
-        float(history["best_monitor_so_far"][-1])
-        if history.get("best_monitor_so_far")
-        else None
-    )
 
     #summary for metrics summary readable
     summary = {
@@ -6207,8 +5651,6 @@ def main(prepared):
                 "test_loss_csv": "csv/test_loss_ae.csv",
             },
         },
-        # ── AE-Floor auf Trajectory-Endpunkten (fairer DDM-Index) ────────────
-        "AE_floor": ae_floor_metrics,
         # ── DDM (matching model_a structure, xy_mse/mae/rmse renamed _rollout) ─
         "DDM": {
             "test_noise_metrics": _noise_metrics,
@@ -6218,9 +5660,6 @@ def main(prepared):
                 "training_history_csv": "csv/training_history_bezier_model_b.csv",
                 "train_loss_csv": "csv/training_history_bezier_model_b.csv",
                 "test_loss_csv":  "csv/training_history_bezier_model_b.csv",
-                "selected_epoch": _selected_epoch,
-                "selection_monitor": DDM_EARLY_STOP_MONITOR,
-                "selection_monitor_value": _selected_monitor,
             },
         },
         # ── one_step: local per-index performance ─────────────────────────────
@@ -6266,22 +5705,6 @@ def main(prepared):
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
             "loaded_from_checkpoint": bool(loaded_ddm),
-            "rollout_selection": {
-                "auto_select_best_sampler": bool(ROLLOUT_AUTO_SELECT_BEST_SAMPLER),
-                "selection_metric": ROLLOUT_SELECTION_METRIC,
-                "selected_label": _tm.get("rollout_selection_label"),
-                "selected_metric_value": _tm.get("rollout_selection_metric_value"),
-            },
-            "early_stopping": {
-                "enabled": bool(DDM_EARLY_STOP_ENABLED),
-                "monitor": DDM_EARLY_STOP_MONITOR,
-                "patience": int(DDM_EARLY_STOP_PATIENCE),
-                "min_epochs": int(DDM_EARLY_STOP_MIN_EPOCHS),
-                "min_delta": float(DDM_EARLY_STOP_MIN_DELTA),
-                "selected_epoch": _selected_epoch,
-                "selected_monitor_value": _selected_monitor,
-                "last_epoch_ran": int(history["epoch"][-1]) if history.get("epoch") else None,
-            },
             "history_csv": "csv/training_history_bezier_model_b.csv",
             "rollout_sampler_sweep": rollout_sampler_sweep,
             "terminal_x0_metrics_summary": terminal_x0_summary,
@@ -6295,7 +5718,6 @@ def main(prepared):
                 "selected_cases": selected_case_step_metrics["selected_cases"],
             },
             "condition_signal_audit": condition_signal_audit,
-            "split_coverage_audit": split_coverage_audit,
             "fixed_t_denoising_audit": fixed_t_audit,
             "phase_a_breakdown": phase_a_breakdown,
             "phase_a_condition_importance": cond_test,

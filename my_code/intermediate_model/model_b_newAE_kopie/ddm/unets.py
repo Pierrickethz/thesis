@@ -18,10 +18,8 @@ class TimeEmbedding(nn.Module):
         return torch.cat((torch.sin(angles), torch.cos(angles)), dim=-1)
 
 
-def _make_norm(channels: int, num_groups: int = 8) -> nn.Module:
-    # GroupNorm has no running statistics → identical behaviour in train and eval mode,
-    # eliminating the train/eval gap that BatchNorm1d caused in the diffusion rollout.
-    return nn.GroupNorm(num_groups=num_groups, num_channels=channels)
+def _make_norm(channels: int) -> nn.Module:
+    return nn.BatchNorm1d(channels)
 
 
 _SUPPORTED_CONDITIONING_MODES = {"add", "film", "film2"}
