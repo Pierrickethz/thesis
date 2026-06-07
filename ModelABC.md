@@ -2161,3 +2161,26 @@ Interpretation des naechsten Runs:
   schwach im allgemeinen Condition-Mix.
 - Wenn kaum Effekt sichtbar ist, liegt der naechste Hebel eher bei
   Direction/Magnitude-Faktorisierung oder phase-balanced Sampling.
+
+### Naechste Ablation: phase-balanced Sampling
+
+Der `log_traj_scale`-Run verbesserte P0 etwas, aber der neue Kanal wurde in den
+Shuffle-Diagnosen kaum genutzt. Der naechste Test fokussiert daher direkt auf
+die Durchschnittsrichtungs-Hypothese:
+
+- `PHASE_BALANCED_TRAINING=True`
+- `PHASE_BALANCE_STRENGTH=1.0`
+- `ISW_PHASE_WEIGHTS=(1, 1, 1, 1)`
+- Checkpoint-Tag: `_phasebalanced1_..._isw1-1-1-1_tscond`
+
+Ziel: Die spaeteren und Transition-Phasen sollen echte Batch-Praesenz bekommen,
+statt nur ueber Loss-Gewichte gegen die dominanten Early-Pairs anzukaempfen.
+
+Interpretation:
+
+- Wenn phase-wise cosine und `closer_latent_frac` spaet/Transition steigen,
+  war die Mischrichtung hauptsaechlich ein Sampling-Imbalance-Problem.
+- Wenn nur Train besser wird, Val/Rollout aber schlechter, ist Oversampling zu
+  hart; dann `PHASE_BALANCE_STRENGTH=0.5` testen.
+- Wenn kein Effekt sichtbar ist, wird als naechstes Direction/Magnitude explizit
+  faktorisiert.
