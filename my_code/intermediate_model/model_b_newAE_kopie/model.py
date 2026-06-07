@@ -213,6 +213,10 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
 ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # was 0.5; 1step-model zeigt dass 0.1 NaN-z eliminiert
+# z_prev momentum clip: limits z_curr - z_prev before feeding z_prev into the UNet.
+# This is independent from delta_clip: it does not reduce the predicted rollout step,
+# only caps the previous-step momentum signal to the range seen during training.
+ROLLOUT_ZPREV_MOMENTUM_CLIP = _env_float("MODEL_B_ROLLOUT_ZPREV_MOMENTUM_CLIP", 0.30)
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
@@ -2441,7 +2445,18 @@ def rollout_cases(
                 continue
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
-            z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+            z_prev_raw = z_prev_state.index_select(0, active_tensor_idx)
+            # Clip only the momentum signal z_curr - z_prev seen by the UNet.
+            # The rollout step itself is still controlled separately by ROLLOUT_DELTA_CLIP.
+            momentum = z_active - z_prev_raw
+            momentum_l2 = momentum.flatten(1).norm(dim=1, keepdim=True).view(
+                -1, *([1] * (z_active.ndim - 1))
+            )
+            momentum_scale = torch.clamp(
+                float(ROLLOUT_ZPREV_MOMENTUM_CLIP) / (momentum_l2 + 1e-9),
+                max=1.0,
+            )
+            z_prev_active = z_active - momentum * momentum_scale
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx : step_idx + 1] for i in active_idx],
                 axis=0,
@@ -2663,7 +2678,16 @@ def analyze_rollout_drops(
                 break
             active_tensor_idx = torch.as_tensor(active_idx, dtype=torch.long, device=device)
             z_active = z.index_select(0, active_tensor_idx)
-            z_prev_active = z_prev_state.index_select(0, active_tensor_idx)
+            z_prev_raw = z_prev_state.index_select(0, active_tensor_idx)
+            momentum = z_active - z_prev_raw
+            momentum_l2 = momentum.flatten(1).norm(dim=1, keepdim=True).view(
+                -1, *([1] * (z_active.ndim - 1))
+            )
+            momentum_scale = torch.clamp(
+                float(ROLLOUT_ZPREV_MOMENTUM_CLIP) / (momentum_l2 + 1e-9),
+                max=1.0,
+            )
+            z_prev_active = z_active - momentum * momentum_scale
 
             raw_curr = np.concatenate(
                 [condition_paths[int(i)][step_idx:step_idx + 1] for i in active_idx], axis=0
@@ -5186,8 +5210,8 @@ def _debug_late_step_shrinkage(history: dict, by_step_curr_records: list) -> Non
     print(f"\n{SEP}")
     print("LATE-STEP SHRINKAGE DEBUG  (weight={:.4f}, threshold={:.4f} RAW-SPACE)".format(
         LATE_STEP_L1_SHRINK_WEIGHT, LATE_STEP_L1_SHRINK_THRESHOLD))
-    print("ROLLOUT CONTROLS: early_stop={:.4f}, delta_clip={:.4f}".format(
-        ROLLOUT_EARLY_STOP_THRESHOLD, ROLLOUT_DELTA_CLIP))
+    print("ROLLOUT CONTROLS: early_stop={:.4f}, delta_clip={:.4f}, zprev_momentum_clip={:.4f}".format(
+        ROLLOUT_EARLY_STOP_THRESHOLD, ROLLOUT_DELTA_CLIP, ROLLOUT_ZPREV_MOMENTUM_CLIP))
     print(SEP)
 
     # 1. Shrink loss during training

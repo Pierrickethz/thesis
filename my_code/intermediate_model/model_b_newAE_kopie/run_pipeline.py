@@ -12,7 +12,12 @@ def _env_flag(name: str, default: bool) -> bool:
     value = os.environ.get(name)
     if value is None:
         return bool(default)
-    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean flag, got {value!r}.")
 
 
 LOAD_AE = _env_flag("MODEL_B_LOAD_AE", True)
@@ -44,9 +49,11 @@ def main():
         M.refresh_checkpoint_paths()
         print(f"[run_pipeline] LOAD_DDM=True  → lade: {M.DDM_STATE_PATH}")
         print(f"[run_pipeline] LOAD_DDM=True  → stats: {M.DDM_STATS_PATH}")
-        if not M.DDM_STATE_PATH.exists():
-            print(f"  WARNING: Checkpoint-Datei nicht gefunden! "
-                  f"Stelle sicher dass der Cluster-Checkpoint lokal kopiert wurde.")
+        if not M.DDM_STATE_PATH.exists() or not M.DDM_STATS_PATH.exists():
+            print(
+                "  WARNING: Checkpoint-Dateien nicht vollständig gefunden! "
+                "Stelle sicher dass State- und Stats-Datei lokal kopiert wurden."
+            )
     else:
         print("[run_pipeline] LOAD_DDM=False → Training startet von Null")
 
