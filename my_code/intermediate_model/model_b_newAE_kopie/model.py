@@ -39,7 +39,7 @@ LOADING_DDM = False
 TRAIN_FRACTION = 100.0
 SEED = 42
 BATCH_SIZE = 32
-RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_j018_ex0p002_d1_zdel_base_s42_newAE_gn8")
+RUN_VARIANT_TAG = os.environ.get("MODEL_B_RUN_VARIANT_TAG", "step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01")
 
 # env helper functions — must be defined before any _env_* call below
 def _env_float(name: str, default: float) -> float:
@@ -212,7 +212,7 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.5)
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # was 0.5; 1step-model zeigt dass 0.1 NaN-z eliminiert
 ALPHA_NEXT_LOSS_WEIGHT = 0.1
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
@@ -225,7 +225,7 @@ RAW_CLOSER_LOSS_WEIGHT = 0.0
 RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
-LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)
+LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
 # Late-step shrinkage: L1 pull toward zero when true delta is tiny (near convergence).
 # Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
 # to normal-sized normalized ones, so shrinkage in normalized space has no effect.
@@ -252,7 +252,7 @@ DDM_BATCH_TRAIN = 64
 DDM_BATCH_TEST = 64
 DDM_OPT_BETAS = (0.9, 0.99)
 DDM_OPT_EPS = 1e-8
-DDM_OPT_WEIGHT_DECAY = _env_float("MODEL_B_DDM_WEIGHT_DECAY", 1e-4)
+DDM_OPT_WEIGHT_DECAY = _env_float("MODEL_B_DDM_WEIGHT_DECAY", 0.0)    # model_b uses 0; wd=1e-4 caused collapse in model_a
 if DDM_OPT_WEIGHT_DECAY < 0.0:raise ValueError(f"MODEL_B_DDM_WEIGHT_DECAY must be non-negative, got {DDM_OPT_WEIGHT_DECAY}.")
 DDM_LR_SCHEDULER = "ReduceLROnPlateau"
 DDM_RLROP_MODE = "min"
@@ -308,7 +308,7 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-3,
+    "end_x": 2.0e-3,           # 2e-2 zu aggressiv: noise_amp=0.69 bei t=250, early stop @44
     "start_alpha": 1e-5,
     "end_alpha": 2.3e-4,
     "noise_std_x": 1.0,       
@@ -328,7 +328,7 @@ if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERM
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
 ISW_ENABLED = _env_bool("MODEL_B_ISW_ENABLED", True)  # Exp.4: ISW aktiv
-ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (1.0, 1.0, 1.5, 2.0))  # late-aware: stärkeres Gewicht für kleine/späte Delta-Schritte
+ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0, 1.0))  # aligned with model_b: early-heavy (most pairs are early phase)
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
@@ -5917,6 +5917,45 @@ def main(prepared):
     print("[metrics] evaluating AE reconstruction on test airfoils …")
     ae_test_metrics = evaluate_bezier_autoencoder_b(bae_model, test_airfoils, device)
 
+    # AE-Floor auf den 140 Trajectory-Endpunkten (fair comparison mit DDM-Generation)
+    # Der globale AE-Test nutzt 3364 Airfoils; die DDM-Generation nur 140 Case-Endpunkte.
+    # Dieser Floor-Block misst die AE-Rekonstruktion auf genau diesen 140 finalen Shapes,
+    # damit DDM-Index = DDM_gen_rmse / AE_floor_rmse einen fairen Vergleich erlaubt.
+    _traj_final_xy = np.asarray(test_traj["case_final_airfoils_np"], dtype=np.float32)
+    _traj_init_xy  = np.asarray(test_traj["case_init_airfoils_np"],  dtype=np.float32)
+    print(f"[metrics] evaluating AE floor on {len(_traj_final_xy)} trajectory final airfoils …")
+    ae_floor_final_metrics = evaluate_bezier_autoencoder_b(bae_model, _traj_final_xy, device)
+    print(f"[metrics] evaluating AE floor on {len(_traj_init_xy)} trajectory initial airfoils …")
+    ae_floor_init_metrics  = evaluate_bezier_autoencoder_b(bae_model, _traj_init_xy,  device)
+    _floor_mse  = ae_floor_final_metrics.get("xy_recon_mse", float("nan"))
+    _floor_rmse = float(_floor_mse ** 0.5) if _floor_mse == _floor_mse else float("nan")
+    _gen_rmse   = float(test_metrics.get("xy_rmse", float("nan"))) if isinstance(test_metrics, dict) else float("nan")
+    _ddm_index  = _gen_rmse / _floor_rmse if _floor_rmse > 0 else float("nan")
+    print(f"[AE-Floor] final-airfoil recon rmse={_floor_rmse:.5f}  "
+          f"DDM gen rmse={_gen_rmse:.5f}  DDM-Index={_ddm_index:.2f}")
+    ae_floor_metrics = {
+        "description": (
+            "AE reconstruction on trajectory test-split endpoints only "
+            f"(n_final={len(_traj_final_xy)}, n_init={len(_traj_init_xy)}). "
+            "Use ae_floor_final_xy_recon_rmse as the fair lower bound for DDM generation."
+        ),
+        "ae_floor_final_n":          len(_traj_final_xy),
+        "ae_floor_final_xy_recon_mse":  ae_floor_final_metrics.get("xy_recon_mse"),
+        "ae_floor_final_xy_recon_rmse": _floor_rmse,
+        "ae_floor_final_xy_recon_mae":  ae_floor_final_metrics.get("xy_recon_mae"),
+        "ae_floor_init_n":           len(_traj_init_xy),
+        "ae_floor_init_xy_recon_mse":   ae_floor_init_metrics.get("xy_recon_mse"),
+        "ae_floor_init_xy_recon_rmse":  float(ae_floor_init_metrics.get("xy_recon_mse", float("nan")) ** 0.5),
+        "ddm_gen_rmse":              _gen_rmse,
+        "ddm_index":                 _ddm_index,
+        "note": (
+            "DDM-Index = DDM_gen_rmse / AE_floor_final_rmse. "
+            "A perfect DDM would achieve index=1.0. "
+            "Global AE test (3364 airfoils) gives a higher floor because it includes "
+            "complex intermediate shapes; the 140 final airfoils are geometrically simpler."
+        ),
+    }
+
     # AE plateau — from test_loss curve stored in ae_stats (one entry per epoch)
     _ae_tl = ae_stats.get("test_loss") if ae_stats else None
     if _ae_tl is not None and len(_ae_tl) > 0:
@@ -6047,6 +6086,8 @@ def main(prepared):
                 "test_loss_csv": "csv/test_loss_ae.csv",
             },
         },
+        # ── AE-Floor auf Trajectory-Endpunkten (fairer DDM-Index) ────────────
+        "AE_floor": ae_floor_metrics,
         # ── DDM (matching model_a structure, xy_mse/mae/rmse renamed _rollout) ─
         "DDM": {
             "test_noise_metrics": _noise_metrics,

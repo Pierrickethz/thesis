@@ -269,6 +269,7 @@ def main(
     fraction: int = 100,
     output_dir: str | None = None,
     load_ae: bool | None = None,
+    load_ddm: bool | None = None,
     train_case_nums=None,
     seed_override: int | None = None,
 ):
@@ -289,7 +290,8 @@ def main(
     model.OUTPUT_DIR = str(output_dir) if output_dir is not None else str(output_root_b / f"train{train_n}_seed{run_seed}")
     if load_ae is not None:
         model.LOADING_AE = bool(load_ae)
-    model.LOADING_DDM = False
+    if load_ddm is not None:
+        model.LOADING_DDM = bool(load_ddm)
     model.SEED = run_seed
     model.BATCH_SIZE = batch_size
     summary = model.main(prepared_b)

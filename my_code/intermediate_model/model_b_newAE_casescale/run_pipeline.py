@@ -54,7 +54,7 @@ def main():
 
     fractions = _default_fractions() if args.all else [args.fraction]
     for fraction in fractions:
-        pipeline.main(fraction=fraction)
+        pipeline.main(fraction=fraction, load_ddm=LOAD_DDM)
 
 
 if __name__ == "__main__":
