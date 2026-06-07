@@ -42,11 +42,9 @@ def main():
     if LOAD_DDM:
         import model as M
         M.refresh_checkpoint_paths()
-        print(f"[run_pipeline] LOAD_DDM=True  → preferred best: {M.DDM_BEST_STATE_PATH}")
-        print(f"[run_pipeline] LOAD_DDM=True  → preferred best stats: {M.DDM_BEST_STATS_PATH}")
         print(f"[run_pipeline] LOAD_DDM=True  → lade: {M.DDM_STATE_PATH}")
         print(f"[run_pipeline] LOAD_DDM=True  → stats: {M.DDM_STATS_PATH}")
-        if not (M.DDM_BEST_STATE_PATH.exists() and M.DDM_BEST_STATS_PATH.exists()) and not M.DDM_STATE_PATH.exists():
+        if not M.DDM_STATE_PATH.exists():
             print(f"  WARNING: Checkpoint-Datei nicht gefunden! "
                   f"Stelle sicher dass der Cluster-Checkpoint lokal kopiert wurde.")
     else:

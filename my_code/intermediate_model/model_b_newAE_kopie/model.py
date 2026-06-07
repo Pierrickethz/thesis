@@ -398,8 +398,6 @@ MODEL_A_AE_STATS_PATH = MODEL_A_NEWAE_FALLBACK_DIR / "ae_stats.pt"
 DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
-DDM_BEST_STATE_PATH = None
-DDM_BEST_STATS_PATH = None
 DDM_CHECKPOINT_FILENAME_MAX = 240
 
 
@@ -505,12 +503,10 @@ def _checkpoint_variant_for_filename(variant: str) -> str:
 
 
 def refresh_checkpoint_paths() -> None:
-    global DDM_STATE_PATH, DDM_STATS_PATH, DDM_BEST_STATE_PATH, DDM_BEST_STATS_PATH
+    global DDM_STATE_PATH, DDM_STATS_PATH
     variant = _checkpoint_variant_for_filename(build_variant_tag())
     DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_unet_state_dict.pt"
     DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_stats.pt"
-    DDM_BEST_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_best_val_unet_state_dict.pt"
-    DDM_BEST_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_best_val_stats.pt"
 
 
 def set_condition_preset(preset: str) -> None:
@@ -1641,33 +1637,22 @@ def print_fixed_t_denoising_audit(audit):
     print("=== end fixed-t audit ===\n")
 
 
-def _save_ddm_checkpoint(
-    unet,
-    history,
-    completed_epochs: int,
-    state_path: Path | None = None,
-    stats_path: Path | None = None,
-    selection_monitor: str | None = None,
-    selection_monitor_value: float | None = None,
-) -> None:
+def _save_ddm_checkpoint(unet, history, completed_epochs: int) -> None:
     ensure_dir(DDM_CHECKPOINT_DIR)
-    state_path = DDM_STATE_PATH if state_path is None else Path(state_path)
-    stats_path = DDM_STATS_PATH if stats_path is None else Path(stats_path)
-    state_tmp = state_path.with_name(f"{state_path.name}.tmp")
-    stats_tmp = stats_path.with_name(f"{stats_path.name}.tmp")
-    payload = {
-        "history": history,
-        "completed_epochs": int(completed_epochs),
-        "variant_tag_full": build_variant_tag(),
-        "state_checkpoint": str(state_path),
-    }
-    if selection_monitor is not None:
-        payload["selection_monitor"] = str(selection_monitor)
-        payload["selection_monitor_value"] = float(selection_monitor_value)
+    state_tmp = DDM_STATE_PATH.with_name(f"{DDM_STATE_PATH.name}.tmp")
+    stats_tmp = DDM_STATS_PATH.with_name(f"{DDM_STATS_PATH.name}.tmp")
     torch.save(unet.state_dict(), state_tmp)
-    torch.save(payload, stats_tmp)
-    state_tmp.replace(state_path)
-    stats_tmp.replace(stats_path)
+    torch.save(
+        {
+            "history": history,
+            "completed_epochs": int(completed_epochs),
+            "variant_tag_full": build_variant_tag(),
+            "state_checkpoint": str(DDM_STATE_PATH),
+        },
+        stats_tmp,
+    )
+    state_tmp.replace(DDM_STATE_PATH)
+    stats_tmp.replace(DDM_STATS_PATH)
 
 
 def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device: str, csv_dir: Path):
@@ -1675,30 +1660,19 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
     #Load if existing checkpoint and set to True
     if LOADING_DDM:
-        load_state_path = DDM_BEST_STATE_PATH if DDM_BEST_STATE_PATH.exists() and DDM_BEST_STATS_PATH.exists() else DDM_STATE_PATH
-        load_stats_path = DDM_BEST_STATS_PATH if load_state_path == DDM_BEST_STATE_PATH else DDM_STATS_PATH
-        if not load_state_path.exists() or not load_stats_path.exists():
+        if not DDM_STATE_PATH.exists() or not DDM_STATS_PATH.exists():
             raise FileNotFoundError(
                 f"\n\n[LOADING_DDM=True] Checkpoint-Dateien nicht gefunden!\n"
-                f"  preferred best state : {DDM_BEST_STATE_PATH}\n"
-                f"  preferred best stats : {DDM_BEST_STATS_PATH}\n"
-                f"  fallback state        : {DDM_STATE_PATH}\n"
-                f"  fallback stats        : {DDM_STATS_PATH}\n\n"
+                f"  state : {DDM_STATE_PATH}\n"
+                f"  stats : {DDM_STATS_PATH}\n\n"
                 f"Kopiere die beiden .pt-Dateien vom Cluster in das lokale Verzeichnis:\n"
                 f"  {DDM_CHECKPOINT_DIR}/\n\n"
                 f"Beispiel:\n"
                 f"  scp cluster:/path/to/checkpoint_ddm/*.pt {DDM_CHECKPOINT_DIR}/\n"
             )
-        source = "best-val" if load_state_path == DDM_BEST_STATE_PATH else "regular"
-        print(f"Loading Bezier Model B One-Step DDM checkpoint ({source}): {load_state_path}")
-        unet.load_state_dict(torch.load(load_state_path, map_location=device))
-        stats = torch.load(load_stats_path, map_location=device)
-        if source == "best-val":
-            print(
-                f"  BEST_VAL checkpoint epoch={stats.get('completed_epochs')} "
-                f"{stats.get('selection_monitor', 'val_total')}="
-                f"{stats.get('selection_monitor_value', float('nan')):.6g}"
-            )
+        print(f"Loading Bezier Model B One-Step DDM checkpoint: {DDM_STATE_PATH}")
+        unet.load_state_dict(torch.load(DDM_STATE_PATH, map_location=device))
+        stats = torch.load(DDM_STATS_PATH, map_location=device)
         return unet, stats.get("history", {"train_total": [], "val_total": []}), True
 
     print(
@@ -1810,8 +1784,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "smpl_decoded_thick": [],
         "smpl_decoded_camber": [],
     }
-    best_val_total = float("inf")
-    best_val_epoch = 0
 
 
     def run_epoch(
@@ -2226,18 +2198,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         )
         for key in ("smpl_cos", "smpl_mag", "smpl_closer", "smpl_z_ratio", "smpl_xy_rmse", "smpl_decoded_thick", "smpl_decoded_camber"):
             history[key].append(float(smpl.get(key, float("nan"))))
-        if np.isfinite(val_vals[0]) and float(val_vals[0]) < best_val_total:
-            best_val_total = float(val_vals[0])
-            best_val_epoch = int(epoch)
-            _save_ddm_checkpoint(
-                unet,
-                history,
-                completed_epochs=epoch,
-                state_path=DDM_BEST_STATE_PATH,
-                stats_path=DDM_BEST_STATS_PATH,
-                selection_monitor="val_total",
-                selection_monitor_value=best_val_total,
-            )
         print(
             f"DDM[{epoch}] train={train_vals[0]:.2e}, val={val_vals[0]:.2e}, "
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
@@ -2306,10 +2266,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             )
         if epoch % DDM_CHECKPOINT_INTERVAL == 0 or epoch == DDM_TRAIN_EPOCHS:
             _save_ddm_checkpoint(unet, history, completed_epochs=epoch)
-            print(
-                f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name} "
-                f"(best_val={best_val_total:.3e}@{best_val_epoch})"
-            )
+            print(f"  CHECKPOINT[{epoch}] saved: {DDM_STATE_PATH.name}")
 
     pd.DataFrame(history).to_csv(csv_dir / "training_history_bezier_model_b.csv", index=False)
     return unet, history, False
