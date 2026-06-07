@@ -9,7 +9,7 @@ outputs/diag_pipeline/.
 Usage:
   python3 diag_pipeline.py
   python3 diag_pipeline.py --only lengthscale transition
-  python3 diag_pipeline.py --skip nan_debug nan_zprev
+  python3 diag_pipeline.py --skip rollout_trajectory
 """
 
 from __future__ import annotations
@@ -73,27 +73,6 @@ DIAGNOSTICS: tuple[Diagnostic, ...] = (
         script="diag_rollout_trajectory_plot.py",
         output_dir="outputs/diag_rollout_trajectory",
         purpose="Visualize rollout trajectories for representative cases.",
-    ),
-    Diagnostic(
-        key="nan_debug",
-        script="diag_nan_debug.py",
-        output_dir="outputs/diag_nan",
-        purpose="Trace NaN/invalid rollout behavior with detailed plots.",
-        expected_json=("nan_debug.json",),
-    ),
-    Diagnostic(
-        key="nan_area",
-        script="diag_nan_area.py",
-        output_dir="outputs/diag_nan",
-        purpose="Analyze whether invalid samples are tied to area constraints.",
-        expected_json=("nan_area_analysis.json",),
-    ),
-    Diagnostic(
-        key="nan_zprev",
-        script="diag_nan_zprev.py",
-        output_dir="outputs/diag_nan_zprev",
-        purpose="Check z_prev/previous-state effects in NaN rollout failures.",
-        expected_json=("diag_nan_zprev.json",),
     ),
     Diagnostic(
         key="delta_l2",
