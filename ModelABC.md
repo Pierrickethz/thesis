@@ -2162,25 +2162,42 @@ Interpretation des naechsten Runs:
 - Wenn kaum Effekt sichtbar ist, liegt der naechste Hebel eher bei
   Direction/Magnitude-Faktorisierung oder phase-balanced Sampling.
 
-### Naechste Ablation: phase-balanced Sampling
+### Getestet: phase-balanced Sampling
 
-Der `log_traj_scale`-Run verbesserte P0 etwas, aber der neue Kanal wurde in den
-Shuffle-Diagnosen kaum genutzt. Der naechste Test fokussiert daher direkt auf
-die Durchschnittsrichtungs-Hypothese:
+Der harte Phase-Balance-Test hat P0 nicht geloest und wird deshalb wieder aus
+dem Default entfernt.
 
-- `PHASE_BALANCED_TRAINING=True`
-- `PHASE_BALANCE_STRENGTH=1.0`
-- `ISW_PHASE_WEIGHTS=(1, 1, 1, 1)`
-- Checkpoint-Tag: `_phasebalanced1_..._isw1-1-1-1_tscond`
+Run-Zusammenfassung:
 
-Ziel: Die spaeteren und Transition-Phasen sollen echte Batch-Praesenz bekommen,
-statt nur ueber Loss-Gewichte gegen die dominanten Early-Pairs anzukaempfen.
+- Rollout wurde nur leicht besser: `xy_rmse` ca. `0.00840 -> 0.00824`,
+  `DDM/AE-floor index` ca. `4.40 -> 4.32`.
+- Train-Transition-Dip wurde etwas kleiner: ca. `80% -> 70%`.
+- Test-Transition-Dip blieb gleich: ca. `33%`.
+- Late-Phase-Richtung wurde schlechter: `75-100% cos` ca. `0.444 -> 0.349`.
+- AoA wurde schlechter: ca. `0.91 -> 1.02`.
+- `log_traj_scale` wurde weiterhin kaum genutzt.
 
-Interpretation:
+Entscheidung:
 
-- Wenn phase-wise cosine und `closer_latent_frac` spaet/Transition steigen,
-  war die Mischrichtung hauptsaechlich ein Sampling-Imbalance-Problem.
-- Wenn nur Train besser wird, Val/Rollout aber schlechter, ist Oversampling zu
-  hart; dann `PHASE_BALANCE_STRENGTH=0.5` testen.
-- Wenn kein Effekt sichtbar ist, wird als naechstes Direction/Magnitude explizit
-  faktorisiert.
+- `PHASE_BALANCED_TRAINING=False`
+- `ISW_PHASE_WEIGHTS=(2, 1, 1, 1)`
+- `_tscond` bleibt als aktuelle Basis erhalten.
+
+### Naechster Hebel: robuste Direction/Magnitude-Faktorisierung
+
+Das wahrscheinlichere Problem ist kein reines Sampling-Problem, sondern ein
+gemischtes Loss-Signal: Early-Pairs haben grosse echte Deltas, Late-Pairs oft
+tiny/no-op Deltas. Ein harter Direction-Loss auf tiny Targets bestraft dann
+Richtungen, die geometrisch kaum Bedeutung haben, waehrend der Magnitude-Loss
+bisher nicht direkt im traj-skalierten Raw-Delta-Raum gerechnet hat.
+
+Naechster Test:
+
+- Direction-Loss nur fuer echte Deltas oberhalb eines Floors:
+  `MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2=0.5`
+- Log-Magnitude-Loss auf `denormalize_delta(...)`, also im traj-skalierten
+  Raw-Delta-Raum.
+- Keine Phase-Balance.
+- Erfolgskriterium: spaete/Transition-Richtung nicht schlechter, Rollout
+  `xy_rmse` und `DDM/AE-floor index` runter, und Late-Magnitude nicht wieder
+  durch tiny-target Quotienten dominiert.

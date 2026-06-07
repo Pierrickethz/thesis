@@ -256,6 +256,12 @@ RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
+DIRECTION_LOSS_MIN_TRUE_L2 = _env_float("MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2", 0.5)
+if DIRECTION_LOSS_MIN_TRUE_L2 < 0.0:
+    raise ValueError(
+        "MODEL_B_DIRECTION_LOSS_MIN_TRUE_L2 must be non-negative, "
+        f"got {DIRECTION_LOSS_MIN_TRUE_L2}."
+    )
 # Trajectory-aware normalization: divide each delta by the expected mean ||δ|| at its
 # trajectory position before the global 4σ normalization. This removes the 3.3× early→late
 # magnitude decay so the model sees a uniform-scale target throughout the trajectory.
@@ -375,10 +381,9 @@ if NOISE_AUG_SIGMA_FACTOR < 0.0:raise ValueError(f"MODEL_B_NOISE_AUG_SIGMA_FACTO
 PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.05)
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
-PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", True)
-PHASE_BALANCE_STRENGTH = _env_float("MODEL_B_PHASE_BALANCE_STRENGTH", 1.0)
+PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
 ISW_ENABLED = _env_bool("MODEL_B_ISW_ENABLED", True)  # Exp.4: ISW aktiv
-ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (1.0, 1.0, 1.0, 1.0))
+ISW_PHASE_WEIGHTS = _env_float_tuple("MODEL_B_ISW_PHASE_WEIGHTS", (2.0, 1.0, 1.0, 1.0))
 ROLLOUT_CONSISTENCY_WEIGHT = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_WEIGHT", 0.0)  # Exp.4: RC deaktiviert
 ROLLOUT_CONSISTENCY_FRACTION = _env_float("MODEL_B_ROLLOUT_CONSISTENCY_FRACTION", 0.25)
 ROLLOUT_CONSISTENCY_START_TIMES = _env_int_tuple("MODEL_B_ROLLOUT_CONSISTENCY_START_TIMES", (10, 25, 50, 100))
@@ -488,8 +493,6 @@ if ISW_ENABLED and len(ISW_PHASE_WEIGHTS) != 4:
     )
 if ISW_ENABLED and any(w <= 0.0 for w in ISW_PHASE_WEIGHTS):
     raise ValueError("MODEL_B_ISW_PHASE_WEIGHTS entries must be positive.")
-if PHASE_BALANCE_STRENGTH < 0.0:
-    raise ValueError(f"MODEL_B_PHASE_BALANCE_STRENGTH must be non-negative, got {PHASE_BALANCE_STRENGTH}.")
 if ISW_ENABLED and "progress" not in ACTIVE_CONDITION_NAMES:
     raise ValueError(
         "MODEL_B_ISW_ENABLED requires 'progress' in the active condition preset "
@@ -529,11 +532,7 @@ def build_variant_tag() -> str:
         if not np.isclose(NOISE_AUG_SIGMA_FACTOR, DEFAULT_NOISE_AUG_SIGMA_FACTOR)
         else ""
     )
-    phase_balanced_tag = (
-        f"_phasebalanced{_format_tag_float(PHASE_BALANCE_STRENGTH)}"
-        if PHASE_BALANCED_TRAINING
-        else ""
-    )
+    phase_balanced_tag = "_phasebalanced" if PHASE_BALANCED_TRAINING else ""
     rollout_consistency_tag = (
         f"_rollconsw{ROLLOUT_CONSISTENCY_WEIGHT:.2f}"
         f"_frac{ROLLOUT_CONSISTENCY_FRACTION:.2f}"
@@ -1304,7 +1303,24 @@ def raw_closer_hinge_loss(delta_pred_norm, z_curr_t, z_next_t, delta_mean_t, del
 def raw_delta_direction_loss(delta_pred_norm, delta_true_norm, delta_mean_t, delta_scale_t, sample_weights=None):
     delta_pred_raw = denormalize_delta(delta_pred_norm, delta_mean_t, delta_scale_t).flatten(1)
     delta_true_raw = denormalize_delta(delta_true_norm, delta_mean_t, delta_scale_t).flatten(1)
+    true_l2 = delta_true_raw.norm(dim=1)
+    valid = true_l2 >= DIRECTION_LOSS_MIN_TRUE_L2
+    if not bool(valid.any()):
+        return delta_pred_norm.new_tensor(0.0)
+    delta_pred_raw = delta_pred_raw[valid]
+    delta_true_raw = delta_true_raw[valid]
     per_sample = 1.0 - F.cosine_similarity(delta_pred_raw, delta_true_raw, dim=1, eps=1e-8)
+    if sample_weights is not None:
+        return (sample_weights[valid] * per_sample).mean()
+    return per_sample.mean()
+
+
+def raw_delta_log_mag_loss(delta_pred_norm, delta_true_norm, delta_mean_t, delta_scale_t, sample_weights=None):
+    delta_pred_raw = denormalize_delta(delta_pred_norm, delta_mean_t, delta_scale_t).flatten(1)
+    delta_true_raw = denormalize_delta(delta_true_norm, delta_mean_t, delta_scale_t).flatten(1)
+    pred_l2 = delta_pred_raw.norm(dim=1)
+    true_l2 = delta_true_raw.norm(dim=1)
+    per_sample = torch.log((pred_l2 + 1e-6) / (true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2
     if sample_weights is not None:
         return (sample_weights * per_sample).mean()
     return per_sample.mean()
@@ -1797,11 +1813,9 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         phase_bins = _trajectory_phase_bins(split["c_curr"])
         counts = np.bincount(phase_bins, minlength=4).astype(np.int64)
         weights = np.asarray(
-            [1.0 / (max(int(counts[b]), 1) ** float(PHASE_BALANCE_STRENGTH)) for b in phase_bins],
+            [1.0 / max(int(counts[b]), 1) for b in phase_bins],
             dtype=np.float64,
         )
-        phase_weight_mass = np.bincount(phase_bins, weights=weights, minlength=4).astype(np.float64)
-        phase_probs = phase_weight_mass / max(float(phase_weight_mass.sum()), 1e-12)
         sampler = WeightedRandomSampler(
             torch.from_numpy(weights),
             num_samples=len(dataset),
@@ -1809,8 +1823,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
         )
         print(
             "Phase-balanced training sampling enabled: "
-            f"strength={PHASE_BALANCE_STRENGTH:.2f}, observed_counts={counts.tolist()}, "
-            f"expected_phase_probs={[round(float(p), 3) for p in phase_probs.tolist()]}."
+            f"observed_counts={counts.tolist()}, expected_equal_share_over_nonempty_phases."
         )
     return DataLoader(
         dataset,
@@ -2152,7 +2165,6 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"NOISE_AUG_SIGMA_FACTOR={NOISE_AUG_SIGMA_FACTOR}, "
         f"PURE_TERMINAL_FRACTION={PURE_TERMINAL_FRACTION}, "
         f"PHASE_BALANCED_TRAINING={PHASE_BALANCED_TRAINING}, "
-        f"PHASE_BALANCE_STRENGTH={PHASE_BALANCE_STRENGTH}, "
         f"ROLLOUT_CONSISTENCY_WEIGHT={ROLLOUT_CONSISTENCY_WEIGHT}, "
         f"ROLLOUT_CONSISTENCY_FRACTION={ROLLOUT_CONSISTENCY_FRACTION}, "
         f"ROLLOUT_CONSISTENCY_START_TIMES={ROLLOUT_CONSISTENCY_START_TIMES}, "
@@ -2166,6 +2178,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
+        f"DIRECTION_LOSS_MIN_TRUE_L2={DIRECTION_LOSS_MIN_TRUE_L2}, "
         f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
@@ -2432,15 +2445,13 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     sample_weights=_isw_w,
                 )
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
-                # Center the [0,1]-normalized deltas to [-1,1] before computing norms.
-                # Without this, the 0.5 DC offset dominates the L2 (≈7.6 for shape 3×77),
-                # making the ratio ≈1.0 even when raw amplitude is collapsed to ~10%.
-                _pred_l2 = (2.0 * delta_pred - 1.0).flatten(1).norm(dim=1)
-                _true_l2 = (2.0 * delta.detach() - 1.0).flatten(1).norm(dim=1)
-                if _isw_w is not None:
-                    loss_log_mag = (_isw_w * (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2)).mean()
-                else:
-                    loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
+                loss_log_mag = raw_delta_log_mag_loss(
+                    delta_pred,
+                    delta,
+                    delta_mean,
+                    delta_scale,
+                    sample_weights=_isw_w,
+                )
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
                 # Late-step L1 shrinkage.
                 # With TRAJ_NORM, denormalize_delta returns traj-scaled delta.
@@ -6036,9 +6047,6 @@ def main(prepared):
         "use_traj_scale_condition": bool(USE_TRAJ_SCALE_CONDITION),
         "traj_scale_log_norm_mean": float(TRAJ_SCALE_LOG_NORM_MEAN) if TRAJ_SCALE_LOG_NORM_MEAN is not None else 0.0,
         "traj_scale_log_norm_std": float(TRAJ_SCALE_LOG_NORM_STD) if TRAJ_SCALE_LOG_NORM_STD is not None else 1.0,
-        "phase_balanced_training": bool(PHASE_BALANCED_TRAINING),
-        "phase_balance_strength": float(PHASE_BALANCE_STRENGTH),
-        "isw_phase_weights": [float(w) for w in ISW_PHASE_WEIGHTS],
         # case_scale condition + regression
         "use_case_scale_condition":     bool(USE_CASE_SCALE_CONDITION),
         "case_scale_norm_mean":         float(CASE_SCALE_NORM_MEAN) if CASE_SCALE_NORM_MEAN is not None else 0.237,
