@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -157,6 +158,13 @@ def safe_float(value: Any) -> float | None:
         return None
 
 
+def finite_float(value: Any) -> float | None:
+    value = safe_float(value)
+    if value is None or not math.isfinite(value):
+        return None
+    return value
+
+
 def dig(obj: Any, *keys: str) -> Any:
     cur = obj
     for key in keys:
@@ -216,6 +224,7 @@ def build_p0_scale_audit(summary: dict[str, Any]) -> dict[str, Any]:
     length_data = dig(diagnostics.get("lengthscale"), "outputs", "expected_json") or {}
     train_len = length_data.get("lengthscale_summary_train.json")
     test_len = length_data.get("lengthscale_summary_test.json")
+    pred_acc = dig(diagnostics.get("predictions"), "outputs", "expected_json", "rollout_accumulation.json")
     pred_comp = dig(diagnostics.get("predictions_ddim5"), "outputs", "expected_json", "ddim5_vs_terminal_summary.json")
     transition = dig(diagnostics.get("transition"), "outputs", "expected_json", "summary.json")
     pred_log = parse_prediction_log(LOG_DIR / "predictions.log")
@@ -228,19 +237,27 @@ def build_p0_scale_audit(summary: dict[str, Any]) -> dict[str, Any]:
 
     train_case = dig(train_len, "per_case_mean_scale") or {}
     test_case = dig(test_len, "per_case_mean_scale") or {}
-    train_case_ratio_raw = safe_float(train_case.get("ratio_max_min"))
-    train_case_ratio_filtered = safe_float(train_case.get("ratio_p95_p5"))
-    test_case_ratio_filtered = safe_float(test_case.get("ratio_p95_p5"))
+    train_case_ratio_raw = finite_float(train_case.get("ratio_max_min"))
+    train_case_ratio_filtered = finite_float(train_case.get("ratio_p95_p5"))
+    test_case_ratio_filtered = finite_float(test_case.get("ratio_p95_p5"))
     train_near_zero_cases = train_case.get("n_near_zero_cases")
 
-    train_early_late = safe_float(dig(train_len, "ratio_early_to_late"))
-    test_early_late = safe_float(dig(test_len, "ratio_early_to_late"))
+    train_early_late = finite_float(dig(train_len, "ratio_early_to_late"))
+    test_early_late = finite_float(dig(test_len, "ratio_early_to_late"))
 
-    train_phys_ratio = safe_float(dig(pred_log, "train", "physical_ratio_global"))
-    test_phys_ratio = safe_float(dig(pred_log, "test", "physical_ratio_global"))
-    train_traj_pred = safe_float(dig(pred_log, "train", "traj_norm_pred_mean"))
-    test_traj_pred = safe_float(dig(pred_log, "test", "traj_norm_pred_mean"))
-    traj_profile_ratio = safe_float(pred_log.get("traj_profile_ratio"))
+    train_phys_ratio = (
+        finite_float(dig(pred_acc, "train", "physical_ratio_global"))
+        or finite_float(dig(pred_log, "train", "physical_ratio_global"))
+    )
+    test_phys_ratio = (
+        finite_float(dig(pred_acc, "test", "physical_ratio_global"))
+        or finite_float(dig(pred_log, "test", "physical_ratio_global"))
+    )
+    train_ratio_median = finite_float(dig(pred_acc, "train", "ratio_median"))
+    test_ratio_median = finite_float(dig(pred_acc, "test", "ratio_median"))
+    train_traj_pred = finite_float(dig(pred_log, "train", "traj_norm_pred_mean")) or train_ratio_median
+    test_traj_pred = finite_float(dig(pred_log, "test", "traj_norm_pred_mean")) or test_ratio_median
+    traj_profile_ratio = finite_float(pred_log.get("traj_profile_ratio"))
 
     train_dip = safe_float(dig(transition, "test_A", "train", "frac_strong_dip"))
     test_dip = safe_float(dig(transition, "test_A", "test", "frac_strong_dip"))
@@ -279,13 +296,13 @@ def build_p0_scale_audit(summary: dict[str, Any]) -> dict[str, Any]:
         )
         findings.append({
             "priority": "P0",
-            "name": "Physical delta ratio explodes while traj-normalized magnitude looks near target",
+            "name": "Physical delta ratio explodes while normalized magnitude looks near target",
             "level": classify_level(not physical_bad, warn=physical_bad and not normalized_ok),
             "evidence": {
                 "train_physical_ratio_global": train_phys_ratio,
                 "test_physical_ratio_global": test_phys_ratio,
-                "train_traj_norm_pred_mean": train_traj_pred,
-                "test_traj_norm_pred_mean": test_traj_pred,
+                "train_median_pred_true_ratio": train_ratio_median,
+                "test_median_pred_true_ratio": test_ratio_median,
                 "prediction_log_failed_svd": bool(pred_log.get("failed_svd")),
             },
             "interpretation": (
@@ -369,9 +386,9 @@ def build_p0_scale_audit(summary: dict[str, Any]) -> dict[str, Any]:
     recommendations = [
         "Add robust ratio metrics: report median/p90 and filtered means; never optimize/debug from raw mean pred/true with tiny true deltas.",
         "Floor or filter train cases with near-zero case mean delta before case-scale fitting and plotting.",
-        "Audit the physical back-transform: traj_scale lookup, delta_scale, and clamp order should be logged per progress bucket.",
+        "Audit the physical back-transform: delta normalization, raw latent reconstruction, and clamp order should be logged per progress bucket.",
         "For next model changes, keep terminal_x0 as the primary sampler and disable DDIM-based conclusions.",
-        "Run a targeted transition-zone batch audit around progress 0.20-0.35 with true/pred cosine, physical delta, traj-scale, and case id.",
+        "Run a targeted transition-zone batch audit around progress 0.20-0.35 with true/pred cosine, physical delta, raw latent delta, and case id.",
     ]
 
     return {
@@ -675,13 +692,13 @@ def extract_problem_hints(summary: dict[str, Any]) -> list[str]:
             train = data.get("lengthscale_summary_train.json")
             for split, obj in (("train", train), ("test", test)):
                 if isinstance(obj, dict):
-                    ratio = obj.get("ratio_early_to_late")
+                    ratio = finite_float(obj.get("ratio_early_to_late"))
                     case_scale = obj.get("per_case_mean_scale") or {}
-                    case_ratio = case_scale.get("ratio_p95_p5", case_scale.get("ratio_max_min"))
+                    case_ratio = finite_float(case_scale.get("ratio_p95_p5", case_scale.get("ratio_max_min")))
                     if ratio is not None:
-                        hints.append(f"{split} early/late delta ratio={float(ratio):.2f}x.")
+                        hints.append(f"{split} early/late delta ratio={ratio:.2f}x.")
                     if case_ratio is not None:
-                        hints.append(f"{split} filtered case-scale ratio={float(case_ratio):.2f}x.")
+                        hints.append(f"{split} filtered case-scale ratio={case_ratio:.2f}x.")
         elif key == "transition":
             obj = data.get("summary.json")
             if isinstance(obj, dict):
@@ -830,7 +847,25 @@ def main() -> int:
 
     if args.summarize_only:
         previous = load_json(OUT / "summary.json")
-        results = previous.get("diagnostics", []) if isinstance(previous, dict) else []
+        previous_items = previous.get("diagnostics", []) if isinstance(previous, dict) else []
+        previous_by_key = {
+            item.get("key"): item
+            for item in previous_items
+            if isinstance(item, dict) and item.get("key")
+        }
+        results = []
+        for diag in DIAGNOSTICS:
+            old = previous_by_key.get(diag.key, {})
+            results.append({
+                "key": diag.key,
+                "script": diag.script,
+                "status": old.get("status", "not_run"),
+                "returncode": old.get("returncode"),
+                "seconds": old.get("seconds", 0.0),
+                "log": old.get("log", str((LOG_DIR / f"{diag.key}.log").relative_to(LOCAL))),
+                "purpose": diag.purpose,
+                "outputs": collect_outputs(diag),
+            })
         summary = {
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
             "model_dir": str(LOCAL),

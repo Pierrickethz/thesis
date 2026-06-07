@@ -24,6 +24,22 @@ import model as m
 OUT = LOCAL / "outputs" / "diag_lengthscale"
 OUT.mkdir(parents=True, exist_ok=True)
 
+
+def _mean_or_nan(vals: np.ndarray) -> float:
+    return float(np.mean(vals)) if len(vals) else float("nan")
+
+
+def _late_progress_mask(progress: np.ndarray) -> tuple[np.ndarray, str]:
+    mask = progress > 0.75
+    if np.any(mask):
+        return mask, "progress > 0.75"
+
+    # Some historical kopie splits stop before 75% progress. In that case
+    # use the upper quartile so the early/late ratio stays diagnostic.
+    threshold = float(np.percentile(progress, 75))
+    mask = progress >= threshold
+    return mask, f"upper quartile fallback (progress >= {threshold:.3f})"
+
 # ── 1. Daten laden und enkodieren ─────────────────────────────────────────────
 print("Lade Daten ...")
 prepared = pipe.prepare_data_b(step=5)
@@ -80,6 +96,11 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
     case_std_l2  = np.array(case_std_l2)
     case_max_l2  = np.array(case_max_l2)
     case_min_l2  = np.array(case_min_l2)
+    p5_case_scale = float(np.percentile(case_mean_l2, 5))
+    p95_case_scale = float(np.percentile(case_mean_l2, 95))
+    ratio_p95_p5 = float(p95_case_scale / max(p5_case_scale, 1e-9))
+    near_zero_threshold = 1e-4
+    n_near_zero_cases = int(np.sum(case_mean_l2 < near_zero_threshold))
 
     # ── Plot 1: Per-Case Delta-L2 Range ──────────────────────────────────────
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
@@ -181,6 +202,11 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
     print(f"  → {OUT}/plot2_lengthscale_trajectory_{split_name}.png")
 
     # ── JSON Summary ──────────────────────────────────────────────────────────
+    early_mask = progress < 0.25
+    late_mask, late_definition = _late_progress_mask(progress)
+    early_mean = _mean_or_nan(delta_l2[early_mask])
+    late_mean = _mean_or_nan(delta_l2[late_mask])
+
     summary = {
         "split": split_name,
         "n_pairs": int(len(delta_l2)),
@@ -200,11 +226,17 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
             "std":   float(case_mean_l2.std()),
             "max":   float(case_mean_l2.max()),
             "ratio_max_min": float(case_mean_l2.max() / max(case_mean_l2.min(), 1e-9)),
+            "p5": p5_case_scale,
+            "p95": p95_case_scale,
+            "ratio_p95_p5": ratio_p95_p5,
+            "n_near_zero_cases": n_near_zero_cases,
+            "near_zero_threshold": near_zero_threshold,
         },
-        "early_25pct_mean_l2":    float(np.mean(delta_l2[progress < 0.25])),
-        "late_75pct_plus_mean_l2": float(np.mean(delta_l2[progress > 0.75])),
-        "ratio_early_to_late":    float(np.mean(delta_l2[progress < 0.25]) /
-                                        max(np.mean(delta_l2[progress > 0.75]), 1e-9)),
+        "early_25pct_mean_l2": early_mean,
+        "late_75pct_plus_mean_l2": late_mean,
+        "late_bucket_definition": late_definition,
+        "late_bucket_n": int(np.sum(late_mask)),
+        "ratio_early_to_late": float(early_mean / max(late_mean, 1e-9)),
         "bin_data": {
             "centers":   bin_centers[~np.isnan(bin_mean)].tolist(),
             "mean":      bin_mean[~np.isnan(bin_mean)].tolist(),
@@ -216,8 +248,9 @@ for split_name, traj in [("train", prepared["train_trajectory"]),
     with open(OUT / f"lengthscale_summary_{split_name}.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"  Per-Case scale ratio (max/min): {summary['per_case_mean_scale']['ratio_max_min']:.1f}×")
+    print(f"  Per-Case scale ratio (p95/p5):  {summary['per_case_mean_scale']['ratio_p95_p5']:.1f}×")
     print(f"  Early (0-25%) mean ||δ||: {summary['early_25pct_mean_l2']:.4f}")
-    print(f"  Late  (75%+) mean ||δ||:  {summary['late_75pct_plus_mean_l2']:.4f}")
+    print(f"  Late  ({late_definition}) mean ||δ||:  {summary['late_75pct_plus_mean_l2']:.4f}")
     print(f"  Early/Late ratio:          {summary['ratio_early_to_late']:.2f}×")
 
 print(f"\nAlle Outputs in: {OUT}")
