@@ -214,6 +214,13 @@ USE_CASE_SCALE_CONDITION = _env_bool("MODEL_B_USE_CASE_SCALE_CONDITION", True)
 CASE_SCALE_INFERENCE_DEFAULT = _env_float("MODEL_B_CASE_SCALE_INFERENCE_DEFAULT", 0.237)
 CASE_SCALE_NORM_MEAN: float | None = None   # set in main() from training data
 CASE_SCALE_NORM_STD:  float | None = None   # set in main() from training data
+
+# Progress tells the model where we are in the optimizer trajectory.  The
+# expected physical step size is related but not identical, especially around
+# transition zones, so expose log(traj_scale) as its own deployable condition.
+USE_TRAJ_SCALE_CONDITION = _env_bool("MODEL_B_USE_TRAJ_SCALE_CONDITION", True)
+TRAJ_SCALE_LOG_NORM_MEAN: float | None = None  # set in main() from training data
+TRAJ_SCALE_LOG_NORM_STD: float | None = None   # set in main() from training data
 MAX_INFERENCE_STEPS = 80
 # Rollout convergence controls (deployment-side, no retraining needed).
 # Early stop: halt a case when predicted raw-latent step L2 drops below this.
@@ -501,6 +508,8 @@ def update_condition_dim() -> None:
         base_dim += 1
     if USE_CASE_SCALE_CONDITION:
         base_dim += 1   # per-case mean ||δ|| as extra condition
+    if USE_TRAJ_SCALE_CONDITION:
+        base_dim += 1   # log expected ||δ|| for the current trajectory position
     UNET_CFG["c_dim"] = int(base_dim)
 
 
@@ -547,7 +556,8 @@ def build_variant_tag() -> str:
         if DDM_OPT_WEIGHT_DECAY > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+    traj_scale_tag = "_tscond" if USE_TRAJ_SCALE_CONDITION else ""
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}{traj_scale_tag}{weight_decay_tag}"
 
 
 def _format_tag_float(value: float) -> str:
@@ -958,10 +968,26 @@ def normalize_case_scale(case_scale_np: np.ndarray) -> np.ndarray:
     return np.clip(0.5 * (centered + 1.0), 0.0, 1.0).reshape(-1, 1).astype(np.float32)
 
 
+def normalize_traj_scale_condition(traj_scale_np: np.ndarray | None, n_rows: int) -> np.ndarray:
+    """Normalize log trajectory-position scale to [0, 1]."""
+    if traj_scale_np is None:
+        vals = np.ones(n_rows, dtype=np.float32)
+    else:
+        vals = np.asarray(traj_scale_np, dtype=np.float32).reshape(-1)
+        if vals.shape[0] != n_rows:
+            vals = np.ones(n_rows, dtype=np.float32)
+    log_vals = np.log(np.clip(vals, 1e-4, None))
+    if TRAJ_SCALE_LOG_NORM_MEAN is None or TRAJ_SCALE_LOG_NORM_STD is None:
+        return np.clip((log_vals + 4.0) / 4.0, 0.0, 1.0).reshape(-1, 1).astype(np.float32)
+    centered = (log_vals - float(TRAJ_SCALE_LOG_NORM_MEAN)) / max(float(TRAJ_SCALE_LOG_NORM_STD), 1e-6)
+    return np.clip(0.5 * (centered + 1.0), 0.0, 1.0).reshape(-1, 1).astype(np.float32)
+
+
 def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray,
                            slice_curr_np, slice_next_np, max_slice: int,
                            step_compressions_np=None,
-                           case_scale_np=None) -> np.ndarray:
+                           case_scale_np=None,
+                           traj_scale_np=None) -> np.ndarray:
     c_curr_norm = normalize_conditions(c_curr_np)
     parts = [c_curr_norm]
     if USE_PROGRESS_CONDITION:
@@ -991,7 +1017,23 @@ def build_condition_inputs(c_curr_np: np.ndarray, c_next_np: np.ndarray,
                 cs_vals = np.full(n_rows, float(CASE_SCALE_INFERENCE_DEFAULT), dtype=np.float32)
         parts.append(normalize_case_scale(cs_vals))
 
+    if USE_TRAJ_SCALE_CONDITION:
+        parts.append(normalize_traj_scale_condition(traj_scale_np, c_curr_norm.shape[0]))
+
     return np.concatenate(parts, axis=1).astype(np.float32)
+
+
+def active_model_condition_names() -> list[str]:
+    names = list(ACTIVE_CONDITION_NAMES)
+    if USE_PROGRESS_CONDITION:
+        names.append("progress_append")
+    if APPEND_STEP_COMPRESSION:
+        names.append("step_compression")
+    if USE_CASE_SCALE_CONDITION:
+        names.append("case_scale")
+    if USE_TRAJ_SCALE_CONDITION:
+        names.append("log_traj_scale")
+    return names
 
 
 def _polygon_area_batch(xy_batch: np.ndarray) -> np.ndarray:
@@ -1736,6 +1778,7 @@ def make_loader(split, shuffle: bool, batch_size: int, max_slice: int, phase_bal
             max_slice,
             step_compressions_np=split.get("step_compressions"),
             case_scale_np=split.get("case_scale"),  # per-case mean ||δ|| — 7th condition
+            traj_scale_np=split.get("traj_scale"),
         ),
         split["alpha_curr"],
         split["alpha_next"],
@@ -2884,6 +2927,11 @@ def rollout_cases(
                         slice_paths[int(i)][step_idx + 1 : step_idx + 2],
                         max_slice=max_slice,
                         case_scale_np=np.array([_rollout_case_scales[int(i)]], dtype=np.float32),
+                        traj_scale_np=lookup_traj_scale_np(
+                            np.asarray(slice_paths[int(i)][step_idx : step_idx + 1], dtype=np.float32) / max(float(max_slice), 1.0),
+                            np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32),
+                            np.asarray(norm_stats["traj_profile_means"], dtype=np.float32),
+                        ) if bool(norm_stats.get("traj_norm_enabled", False)) else None,
                     )
                     for local_idx, i in enumerate(active_idx)
                 ],
@@ -3154,6 +3202,11 @@ def analyze_rollout_drops(
                         slice_paths[int(i)][step_idx + 1:step_idx + 2],
                         max_slice=max_slice,
                         case_scale_np=np.array([_drop_case_scales[int(i)]], dtype=np.float32),
+                        traj_scale_np=lookup_traj_scale_np(
+                            np.asarray(slice_paths[int(i)][step_idx:step_idx + 1], dtype=np.float32) / max(float(max_slice), 1.0),
+                            np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32),
+                            np.asarray(norm_stats["traj_profile_means"], dtype=np.float32),
+                        ) if bool(norm_stats.get("traj_norm_enabled", False)) else None,
                     )
                     for li, i in enumerate(active_idx)
                 ],
@@ -3792,6 +3845,11 @@ def evaluate_pair_indices(
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs,
         case_scale_np=case_scale_for_pairs,
+        traj_scale_np=lookup_traj_scale_np(
+            np.asarray(trajectory["pair_slice_curr_np"][pair_indices], dtype=np.float32) / max(float(max_slice), 1.0),
+            np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32),
+            np.asarray(norm_stats["traj_profile_means"], dtype=np.float32),
+        ) if bool(norm_stats.get("traj_norm_enabled", False)) else None,
     )
 
     with torch.no_grad():
@@ -4945,6 +5003,11 @@ def run_condition_importance_test(
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs_ci,
+        traj_scale_np=lookup_traj_scale_np(
+            np.asarray(trajectory["pair_slice_curr_np"][pair_indices], dtype=np.float32) / max(float(max_slice), 1.0),
+            np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32),
+            np.asarray(norm_stats["traj_profile_means"], dtype=np.float32),
+        ) if bool(norm_stats.get("traj_norm_enabled", False)) else None,
     )
     perm = rng.permutation(take)
     c_shuf_np = c_true_np[perm]
@@ -5040,6 +5103,11 @@ def run_per_condition_importance_test(
         trajectory["pair_slice_next_np"][pair_indices],
         max_slice=max_slice,
         step_compressions_np=sc_for_pairs,
+        traj_scale_np=lookup_traj_scale_np(
+            np.asarray(trajectory["pair_slice_curr_np"][pair_indices], dtype=np.float32) / max(float(max_slice), 1.0),
+            np.asarray(norm_stats["traj_profile_centers"], dtype=np.float32),
+            np.asarray(norm_stats["traj_profile_means"], dtype=np.float32),
+        ) if bool(norm_stats.get("traj_norm_enabled", False)) else None,
     )
 
     z_curr = torch.from_numpy(z_curr_np).to(device).float()
@@ -5080,9 +5148,7 @@ def run_per_condition_importance_test(
 
     base_cos = _sample_and_cosine(c_true_np)
     base_mean = float(np.mean(base_cos))
-    condition_names = list(ACTIVE_CONDITION_NAMES)
-    if APPEND_STEP_COMPRESSION:
-        condition_names.append("step_compression")
+    condition_names = active_model_condition_names()
     rows = []
     for col_idx, name in enumerate(condition_names):
         if col_idx >= c_true_np.shape[1]:
@@ -5237,6 +5303,8 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     def _target_delta_norm(split):
         delta_raw = np.asarray(split["z_next"], dtype=np.float32) - np.asarray(split["z_curr"], dtype=np.float32)
+        if bool(norm_stats.get("traj_norm_enabled", False)) and split.get("traj_scale") is not None:
+            delta_raw = delta_raw / np.asarray(split["traj_scale"], dtype=np.float32).reshape(-1, 1, 1)
         mean = np.asarray(norm_stats["delta_mean"], dtype=np.float32)
         scale = np.asarray(norm_stats["delta_scale"], dtype=np.float32)
         centered = (delta_raw - mean.reshape(1, *mean.shape)) / scale.reshape(1, *scale.shape)
@@ -5250,20 +5318,32 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
             split["slice_next"],
             max_slice=max_slice,
             step_compressions_np=split.get("step_compressions"),
+            traj_scale_np=split.get("traj_scale"),
         )
 
     def _raw_condition_input(split):
         raw_curr = np.asarray(split["c_curr"], dtype=np.float32)[:, np.asarray(ACTIVE_CONDITION_INDICES, dtype=np.int64)]
-        if not APPEND_STEP_COMPRESSION:
-            return raw_curr.astype(np.float32)
         n_rows = raw_curr.shape[0]
+        parts = [raw_curr.astype(np.float32)]
         if split.get("step_compressions") is None:
             sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
         else:
             sc_values = np.asarray(split["step_compressions"], dtype=np.float32).reshape(-1, 1)
             if sc_values.shape[0] != n_rows:
                 sc_values = np.full((n_rows, 1), float(STEP_COMPRESSION), dtype=np.float32)
-        return np.concatenate([raw_curr, sc_values], axis=1).astype(np.float32)
+        if APPEND_STEP_COMPRESSION:
+            parts.append(sc_values)
+        if USE_CASE_SCALE_CONDITION:
+            if split.get("case_scale") is None:
+                parts.append(np.full((n_rows, 1), float(CASE_SCALE_INFERENCE_DEFAULT), dtype=np.float32))
+            else:
+                parts.append(np.asarray(split["case_scale"], dtype=np.float32).reshape(-1, 1))
+        if USE_TRAJ_SCALE_CONDITION:
+            if split.get("traj_scale") is None:
+                parts.append(np.ones((n_rows, 1), dtype=np.float32))
+            else:
+                parts.append(np.log(np.clip(np.asarray(split["traj_scale"], dtype=np.float32), 1e-4, None)).reshape(-1, 1))
+        return np.concatenate(parts, axis=1).astype(np.float32)
 
     def _standardize(train_x, test_x):
         mean = train_x.mean(axis=0, keepdims=True)
@@ -5328,9 +5408,7 @@ def run_condition_signal_audit(train_split, test_split, norm_stats, max_slice: i
 
     raw_delta_train = np.asarray(train_split["z_next"], dtype=np.float32) - np.asarray(train_split["z_curr"], dtype=np.float32)
     raw_delta_l2_train = np.linalg.norm(raw_delta_train.reshape(len(raw_delta_train), -1), axis=1)
-    condition_names = list(ACTIVE_CONDITION_NAMES)
-    if APPEND_STEP_COMPRESSION:
-        condition_names.append("step_compression")
+    condition_names = active_model_condition_names()
     condition_stats = []
     for idx, name in enumerate(condition_names):
         if idx >= c_model_train.shape[1]:
@@ -5906,6 +5984,13 @@ def main(prepared):
         for _split_name, _split in [("train", train_split), ("val", val_split), ("test", test_split)]:
             _prog = np.asarray(_split["slice_curr"], dtype=np.float32) / max(float(max_slice), 1.0)
             _split["traj_scale"] = lookup_traj_scale_np(_prog, traj_profile_centers, traj_profile_means)
+        if USE_TRAJ_SCALE_CONDITION:
+            global TRAJ_SCALE_LOG_NORM_MEAN, TRAJ_SCALE_LOG_NORM_STD
+            _log_ts_train = np.log(np.clip(np.asarray(train_split["traj_scale"], dtype=np.float32), 1e-4, None))
+            TRAJ_SCALE_LOG_NORM_MEAN = float(np.mean(_log_ts_train))
+            TRAJ_SCALE_LOG_NORM_STD = float(max(np.std(_log_ts_train) * 4.0, 1e-6))
+            print(f"[traj_scale_condition] log mean={TRAJ_SCALE_LOG_NORM_MEAN:.4f}  "
+                  f"std4σ={TRAJ_SCALE_LOG_NORM_STD:.4f}")
         # 3. Compute delta_mean/scale on traj-scaled training deltas
         _z_c, _z_n = train_split["z_curr"], train_split["z_next"]
         _ts = train_split["traj_scale"].reshape(-1, 1, 1)  # (N,1,1) for broadcasting
@@ -5934,6 +6019,9 @@ def main(prepared):
         "traj_norm_enabled": bool(TRAJ_NORM_ENABLED),
         "traj_profile_centers": traj_profile_centers,
         "traj_profile_means": traj_profile_means,
+        "use_traj_scale_condition": bool(USE_TRAJ_SCALE_CONDITION),
+        "traj_scale_log_norm_mean": float(TRAJ_SCALE_LOG_NORM_MEAN) if TRAJ_SCALE_LOG_NORM_MEAN is not None else 0.0,
+        "traj_scale_log_norm_std": float(TRAJ_SCALE_LOG_NORM_STD) if TRAJ_SCALE_LOG_NORM_STD is not None else 1.0,
         # case_scale condition + regression
         "use_case_scale_condition":     bool(USE_CASE_SCALE_CONDITION),
         "case_scale_norm_mean":         float(CASE_SCALE_NORM_MEAN) if CASE_SCALE_NORM_MEAN is not None else 0.237,

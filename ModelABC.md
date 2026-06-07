@@ -1965,3 +1965,199 @@ Dimensionen: Between-Case-Variation verhindert Generalisierung auf neue Cases
 (Val-Mag-Gap). Within-Trajectory-Decay kombiniert mit extremem Phase-Imbalance
 verhindert dass spaete Schritte ueberhaupt gelernt werden koennen. Beide
 zusammen — nicht der einzelne Ausreisser — erklaeren die DDM-Performance-Grenze.
+
+## model_b_newAE_casescale: P0 Scale-Audit Klaerung (2026-06-07)
+
+Ausgangspunkt war die neue `diag_pipeline` fuer `model_b_newAE_casescale`.
+Die Pipeline meldete sehr grosse physikalische Magnitude-Ratios:
+
+- Test physical ratio global: ca. `123.7x`
+- Train physical ratio global: ca. `3073x`
+- gleichzeitig traj-normalized pred mean: Test `0.951`, Train `0.858`
+
+Das wirkte zuerst wie ein massiver Re-Scaling-Bug. Nach lokaler Pruefung ist
+das aber nur teilweise richtig.
+
+### Was war missverstaendlich?
+
+Der Ausdruck `pred / true` ist extrem instabil, wenn `true_delta` fast null ist.
+Ein Beispiel:
+
+- true delta `0.0002`
+- predicted delta `0.012`
+- Ratio `60x`
+
+Geometrisch ist der absolute Fehler dabei nicht riesig, aber der Quotient
+explodiert. Deshalb koennen wenige tiny-target Pairs die globalen Mittelwerte
+dominieren. Genau das sieht man in `by_step_curr.csv`:
+
+| Step | n | raw mean ratio | filtered ratio | true delta | pred delta | Interpretation |
+|------|---|----------------|----------------|------------|------------|----------------|
+| 44 | 9 | `3893x` | `0.21x` | `0.137` | `0.021` | raw mean durch tiny rows kaputt |
+| 39 | 9 | `2733x` | `0.37x` | `0.087` | `0.023` | nicht Ueberschaetzung, eher Unterstep |
+| 43 | 8 | `2187x` | `0.53x` | `0.059` | `0.015` | ratio-Artefakt |
+| 71 | 1 | `60x` | `60x` | `0.00019` | `0.0116` | echter tiny-target Sonderfall |
+
+Das heisst: **Die riesigen globalen physical ratios sind hauptsaechlich ein
+Diagnose-/Metrik-Artefakt.** Sie duerfen nicht als Trainingsziel oder
+Modellqualitaet gelesen werden.
+
+### Was ist trotzdem ein echtes P0-Problem?
+
+Auch wenn die grossen Ratios teilweise Artefakt sind, ist die Modellqualitaet
+noch nicht gut genug:
+
+| Metrik | Wert | Bedeutung |
+|--------|------|-----------|
+| AE final floor RMSE | ca. `0.00191` | bestmoeglicher Decoder-Floor fuer Endformen |
+| DDM rollout RMSE | ca. `0.0089–0.0100` | aktueller Generatorfehler |
+| DDM / AE floor | ca. `4.7–5.2x` | DDM ist klar Modell-/Sampler-limitiert |
+
+Das echte P0 ist also nicht "ein einzelner falscher Ratio-Wert", sondern:
+
+> Das DDM ist noch mehrere Faktoren vom AE-Floor entfernt, waehrend die
+> bisherigen Ratio-Diagnosen durch tiny-target Pairs teilweise falsche Alarm-
+> Staerke anzeigen.
+
+### Ist die Rueckskalierung falsch?
+
+Der Codepfad sieht grundsaetzlich konsistent aus:
+
+1. Training bildet den physischen Delta-Schritt:
+   `delta_raw = z_next - z_curr`
+2. Bei aktivem Trajectory-Norm wird fuer das Modell skaliert:
+   `delta_raw_for_model = delta_raw / traj_scale`
+3. `delta_raw_for_model` wird in `[0,1]` normalisiert.
+4. Im Rollout wird die Modellvorhersage denormalisiert.
+5. Danach wird wieder mit `traj_scale` zurueck in physische Latent-Schritte
+   multipliziert.
+
+Es wurde lokal kein offensichtlicher "doppelt skaliert" oder "gar nicht
+skaliert" Bug gefunden. Der Fehler liegt wahrscheinlicher in Robustheit,
+Target-Verteilung und Richtungsguete.
+
+### Wahrscheinliche Ursachen
+
+1. **Tiny-target Robustness / Metrikproblem**
+   - Einige sehr kleine true deltas machen raw `pred/true` unbrauchbar.
+   - Eine train case scale ist fast null (`n_near_zero_cases=1`,
+     raw case ratio ca. `85k x`).
+   - Filtered ratios sind viel informativer als raw means.
+
+2. **DDM ist noch weit ueber AE-Floor**
+   - Das ist der echte P0-Fehler.
+   - Selbst wenn die Ratio-Metrik repariert ist, bleibt der Rollout zu grob.
+
+3. **Transition-Zone um ca. 25% Progress**
+   - Train strong-dip ca. `80%`.
+   - Cosine faellt in der Transition-Zone stark.
+   - Das spricht fuer ein Richtungsproblem an einer bestimmten Phase, nicht
+     nur fuer Magnitude.
+
+4. **Terminal-x0 ist stabiler als DDIM**
+   - Terminal-x0 mean cosine ca. `0.577`.
+   - DDIM-5 mean cosine ca. `0.521`.
+   - DDIM verschlechtert aktuell die Richtung und sollte nicht Hauptpfad sein.
+
+### Loesungsmethoden / naechste Tests
+
+#### A. Diagnose robust machen
+
+Vor weiteren Modell-Aenderungen sollten die Diagnosen robuste Kennzahlen
+verwenden:
+
+- raw mean `pred/true` nicht mehr als Hauptsignal nutzen
+- stattdessen:
+  - Median ratio
+  - p90 ratio
+  - filtered mean ratio
+  - absolute pred/true L2 je Progress-Bucket
+  - Anzahl tiny-target Pairs pro Bucket
+- `diag_predictions.py` gegen `SVD did not converge` haerten:
+  - NaN/Inf filtern
+  - tiny true deltas ausschliessen
+  - Polyfit nur auf validen Case-Ratios
+
+Ziel: unterscheiden zwischen echtem Modellfehler und kaputter Quotientenmetrik.
+
+#### B. Tiny-target Handling
+
+Moegliche Varianten:
+
+1. Tiny-target Pairs beim Ratio-Reporting ausschliessen, aber im Training
+   behalten.
+2. Tiny-target Pairs im Training geringer gewichten.
+3. Fuer sehr kleine true deltas einen "no-op/stop" Modus einfuehren:
+   Wenn true delta unter einem Floor liegt, soll das Modell kleine Schritte
+   statt Richtungsvektoren lernen.
+4. Case-scale floor erhoehen:
+   keine case mean scale kleiner als z.B. p5 oder ein fester Mindestwert.
+
+#### C. P0-Zielmetrik neu definieren
+
+Nicht mehr auf raw physical ratio optimieren. Bessere Zielmetrik:
+
+- `xy_rmse_rollout`
+- `DDM/AE-floor index`
+- `latent_closer_frac`
+- `xy_closer_frac_ae_space`
+- filtered `delta_raw_l2_ratio`
+- Transition-zone cosine
+
+Praktisches Ziel: erst `DDM/AE-floor index < 3x`, dann Richtung und AoA
+weiter verbessern.
+
+#### D. Transition-Zone gezielt auditieren
+
+Fuer Progress `0.20–0.35` pro Pair loggen:
+
+- case id
+- progress
+- true delta L2
+- pred delta L2
+- traj_scale
+- cosine
+- area / area_margin
+- AoA delta
+
+Wenn die Richtung dort systematisch faellt, braucht das Modell entweder mehr
+Phasengewicht, andere Conditions oder eine eigene Transition-Loss-Komponente.
+
+#### E. Terminal-x0 als Hauptpfad behalten
+
+Solange DDIM-5 schlechtere Richtung hat:
+
+- Rollout-Auswertung primaer mit `terminal_x0`
+- DDIM nur als Diagnose
+- keine Gains/Regularisierung nach DDIM-Metrik entscheiden
+
+### Klares Fazit
+
+Das Problem war zuerst verwirrend, weil eine Metrik astronomische Ratios zeigte.
+Nach der lokalen Pruefung ist die Lage:
+
+**Nicht:** "Das Modell skaliert alles 100x falsch."
+
+**Sondern:** "Einige tiny true deltas zerstoeren die Ratio-Metrik; trotzdem ist
+das DDM real noch 4.7–5.2x vom AE-Floor entfernt. Der naechste echte Hebel ist
+robuste P0-Diagnose plus Transition-Zone/Richtung, nicht blindes Shrink oder
+DDIM-Tuning."
+
+### Naechste Ablation: explizite Trajectory-Scale Condition
+
+Um zu testen, ob das UNet trotz `progress` und Target-`traj_scale` noch zu
+phase-/scale-blind ist, wurde in `model_b_newAE_casescale` ein separater
+Condition-Kanal aktiviert:
+
+- `USE_TRAJ_SCALE_CONDITION=True`
+- neuer Condition-Kanal: `log_traj_scale`
+- `c_dim`: 7 -> 8
+- Checkpoint-Tag: `_tscond`
+
+Interpretation des naechsten Runs:
+
+- Wenn `log_traj_scale` im Per-Condition-Shuffle positiven Drop zeigt und
+  phase-wise cosine/rollout besser werden, war die Skaleninformation vorher zu
+  schwach im allgemeinen Condition-Mix.
+- Wenn kaum Effekt sichtbar ist, liegt der naechste Hebel eher bei
+  Direction/Magnitude-Faktorisierung oder phase-balanced Sampling.
