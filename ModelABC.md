@@ -2350,3 +2350,148 @@ Wenn die Plots neu erzeugt werden sollen:
 ```bash
 python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_casescale/diag_pipeline.py
 ```
+
+### model_b_newAE_kopie: Progress-fokussierte Regularisierung (2026-06-08)
+
+Nach der erweiterten `diag_pipeline.py` in `model_b_newAE_kopie` wurde eine
+gezieltere Regularisierung fuer die lokale Delta-Verteilung eingebaut. Der
+entscheidende neue Diagnostic ist:
+
+- lokal: `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/diag_progress_delta_regularization.py`
+- Output:
+  `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_progress_delta/`
+- Pipeline-Report:
+  `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_pipeline/report.md`
+
+#### Warum dieser Hebel
+
+Die Diagnose zeigt nicht einfach "alle spaeten Deltas sind zu klein", sondern
+ein spezifisches Progress-Problem. Die groessten echten Optimierungsschritte
+liegen frueh in der Trajektorie; danach werden die Ziel-Deltas kleiner und
+empfindlicher. Besonders kritisch ist aber nicht das komplette Late-Ende,
+sondern die Uebergangszone um `progress=0.20-0.25`.
+
+Aus der Stichprobe:
+
+| Progress-Bin | Train true median | Test true median | Train cos | Test cos | Test pred/true median |
+|---|---:|---:|---:|---:|---:|
+| 0.00-0.05 | 0.2569 | 0.2577 | 0.753 | 0.617 | 0.912 |
+| 0.05-0.10 | 0.2116 | 0.2250 | 0.643 | 0.650 | 0.912 |
+| 0.10-0.15 | 0.1723 | 0.1897 | 0.572 | 0.565 | 0.902 |
+| 0.15-0.20 | 0.1099 | 0.1646 | 0.516 | 0.499 | 0.848 |
+| 0.20-0.25 | 0.0306 | 0.1207 | 0.446 | 0.385 | 1.235 |
+
+Die Diagnose priorisiert deshalb:
+
+1. `0.20-0.25`: Hauptfenster, schlechteste Richtung und instabile Magnitude.
+2. `0.15-0.20`: Ramp-Zone, damit der Uebergang nicht abrupt behandelt wird.
+3. Fruehe Bins nicht hart regulieren, weil dort die groessten echten Deltas
+   und der meiste Geometrie-Fortschritt liegen.
+
+Wichtig: rohe `pred/true` Ratios duerfen in dieser Zone nicht direkt optimiert
+werden. Tiny Targets erzeugen extreme Quotienten, obwohl die absolute
+Geometriewirkung klein sein kann. Deshalb wird eine robuste Raw-Magnitude
+mit Floor verwendet.
+
+#### Implementierung
+
+Umgesetzt in:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/model.py`
+
+Neue Default-Flags:
+
+```text
+MODEL_B_PROGRESS_REG_ENABLED=True
+MODEL_B_PROGRESS_REG_START=0.15
+MODEL_B_PROGRESS_REG_PEAK_START=0.20
+MODEL_B_PROGRESS_REG_PEAK_END=0.25
+MODEL_B_PROGRESS_REG_END=0.25
+MODEL_B_PROGRESS_REG_DIRECTION_MULT=1.0
+MODEL_B_PROGRESS_REG_RAW_LOGMAG_WEIGHT=0.02
+MODEL_B_PROGRESS_REG_RAW_LOGMAG_CLIP=1.5
+MODEL_B_PROGRESS_REG_TINY_TRUE_FLOOR=0.025
+MODEL_B_PROGRESS_REG_TINY_L2_WEIGHT=0.05
+MODEL_B_PROGRESS_REG_TINY_L2_BETA=0.05
+```
+
+Die Logik:
+
+- Aus der normalisierten Condition wird pro Batch wieder echter `progress`
+  rekonstruiert.
+- Ein glatter Fokus ramped von `0.15` bis `0.20` hoch und bleibt bis `0.25`
+  aktiv.
+- Direction-Loss bekommt in diesem Fenster einen Zusatzfaktor.
+- Zusaetzlich gibt es einen robusten Raw-LogMagnitude-Loss mit
+  `tiny_true_floor=0.025`.
+- Fuer sehr kleine Ziel-Deltas gibt es einen stabilen Tiny-L2-Term auf
+  Raw-Delta-Laenge, statt eine instabile Ratio zu erzwingen.
+- ISW bleibt erhalten; die Progress-Regularisierung wird mit ISW kombiniert,
+  aber nicht als Ersatz dafuer verwendet.
+
+Neue History-/Log-Spalten:
+
+```text
+train_progress_raw_logmag_loss
+train_progress_tiny_l2_loss
+train_progress_focus_mean
+val_progress_raw_logmag_loss
+val_progress_tiny_l2_loss
+val_progress_focus_mean
+```
+
+Im Terminal erscheinen die Kurzwerte:
+
+```text
+preg_log=...
+preg_tiny=...
+pfocus=...
+```
+
+`pfocus` ist wichtig: wenn dieser Wert nahe `0` liegt, hatte der Batch kaum
+Pairs im kritischen Fenster; wenn er sichtbar >0 ist, war der neue Hebel
+wirklich aktiv.
+
+#### Checkpoint-Sicherheit
+
+Der Checkpoint-Variant-Tag enthaelt jetzt den Progress-Reg-Teil:
+
+```text
+_preg0.15-0.25d1.0rlm2e-02tl25e-02
+```
+
+Damit laedt `MODEL_B_LOAD_DDM=True` nach einem neuen Training nicht
+versehentlich den alten Clip/ISW-Checkpoint. Fuer einen frischen Test muss
+zuerst mit `MODEL_B_LOAD_DDM=False` trainiert werden. Danach sollte
+`MODEL_B_LOAD_DDM=True` exakt den neuen `preg...`-Checkpoint laden.
+
+Wenn der alte Stand geladen werden soll:
+
+```bash
+MODEL_B_PROGRESS_REG_ENABLED=0 python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_kopie/run_pipeline.py
+```
+
+#### Entscheidung nach dem naechsten Run
+
+Dieser Eingriff ist ein kontrollierter Test, kein behaupteter Fix. Nach dem
+Run muessen wir vergleichen:
+
+- `xy_rmse_rollout` und `xy_mse_rollout`
+- Terminal-x0 vs DDIM-5 Sweep
+- `Phase A diagnostics`, besonders `0.15-0.25` und `75-100%`
+- `preg_log`, `preg_tiny`, `pfocus`
+- neue Progress-Diagnoseplots unter
+  `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_progress_delta/`
+
+Erfolgskriterium:
+
+- Richtung in `0.20-0.25` verbessert sich,
+- Magnitude wird dort stabiler,
+- fruehe grosse Deltas verlieren nicht sichtbar an Rollout-Qualitaet,
+- `terminal_x0` bleibt mindestens stabil,
+- DDIM-5 degradiert nicht weiter.
+
+Wenn das schlechter wird, ist die naechste Schlussfolgerung nicht "mehr
+Regularisierung", sondern: das Modell braucht wahrscheinlich eine explizitere
+progress-/scale-konditionierte Zielparametrisierung oder getrennte Heads fuer
+Richtung und Laenge.
