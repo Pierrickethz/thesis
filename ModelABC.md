@@ -3653,3 +3653,497 @@ bleibt bis dahin bewusst `in_progress` statt `completed` -- der Code-Teil
 ist fertig, der Wirksamkeitsnachweis (das eigentliche Ziel von Task #4:
 "sicherstellen, dass das Modell ueber den vollen AoA-Bereich diskriminieren
 kann") steht noch aus.
+
+---
+
+### model_b_newAE_kopie: Validierung des Normalisierungs-Fixes -- Trainingslauf-Ergebnisse (2026-06-08, ~21:06)
+
+Direkte Fortsetzung des vorigen Abschnitts ("Umsetzung des
+Normalisierungs-Fixes"). Der Nutzer hat den Fix auf der Remote-Maschine
+trainiert und die Diagnose-Outputs zurueckgebracht. Dieser Abschnitt
+wertet die fuenf vorhergesagten Signale systematisch gegen die frischen
+Messwerte aus.
+
+> **Kurzbefund:** Der Fix hat gewirkt. Die zentrale Vorhersage --
+> `alpha_delta_scale` sinkt auf ~4.1, AoA-Diskriminierung mehr als
+> verdoppelt -- ist quantitativ bestaetigt (Vorhersage-Abweichung ~5%).
+> Gleichzeitig blieben alle Kontrollgroessen exakt unveraendert
+> (z-Delta-Saettigungsmuster, `delta_scale`-Kanarienvogel), was die
+> Zwei-Mechanismen-Theorie aus Task #3 empirisch stuetzt: nur das
+> Angezielte hat sich geaendert. **Task #4: `completed`.**
+
+#### Vergleichs-Setup
+
+- **Verglichene Laeufe:** Referenzlauf (generiert `2026-06-08 19:15:20`)
+  vs. Fix-Validierungslauf (generiert `2026-06-08 ~21:06`, ca. 1h51m
+  spaeter, Outputs lokal ueberschrieben)
+- **Konfigurations-Fingerabdruck:** `run_variant_tag =
+  step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01` -- in beiden Laeufen
+  identisch. Apfel-mit-Apfel-Vergleich bestaetigt.
+- **Frischer Start:** `loaded_from_checkpoint=False` -- kein alter
+  Checkpoint geladen; `norm_stats` wird (wie empfohlen) neu aus
+  `train_split` berechnet.
+- **Konfound-Defaults unveraendert:** `zero_reg_weight=0.0`,
+  `zero_bias_loss_weight=0.0`, `alpha_next_loss_weight=0.1`,
+  `direction_magnitude_separation.enabled=false`.
+- **Early Stopping:** `selected_epoch=63`, `last_epoch_ran=138`.
+
+---
+
+#### Vorhersage 1: `alpha_delta_scale` sinkt auf ~4.1 -- Treffer (+4.6% Abweichung)
+
+Die Vorhersage lautete: *"`alpha_delta_scale` sollte von `7.147` auf
+ungefaehr ~4 sinken (4 x std=1.027 ~ 4.1)"*
+
+| Normalisierungs-Statistik | ALT (max-abs) | NEU (4-sigma) | Aenderung |
+|---|---:|---:|---:|
+| `alpha_scale` (abs. AoA) | `7.909` | `6.100` | **-22.9%** |
+| `alpha_delta_scale` (AoA-Delta -- Praediktionsziel) | `7.147` | `4.299` | **-39.9%** |
+| `delta_scale_mean` (Latent-z -- Kanarienvogel, Funktion unveraendert) | `0.0703` | `0.0703` | **+/-0%** |
+
+Vorhersage fuer `alpha_delta_scale`: `~4.1`. Eingetroffen: `4.299`.
+Abweichung: **+4.6%** -- bemerkenswert praezise fuer eine Vorhersage auf
+Basis einer einzelnen Std-Schaetzung aus dem Training-Split. Die
+zugehoerigen Mittelwerte blieben erwartungsgemaess praktisch konstant
+(`alpha_mean`: `2.10` -> `2.0996`; `alpha_delta_mean`: `0.063` ->
+`0.0631`) -- die Fix-Aenderung betraf ausschliesslich die Skalenformel.
+
+---
+
+#### Vorhersagen 2 + 5: Kontrollgroessen unveraendert -- Isolation der Aenderung bestaetigt
+
+Vorhersage: `delta_scale`-Werte (`compute_delta_normalization` war bereits
+korrekt, wurde bewusst nicht angefasst) bleiben bit-identisch; das
+`pred_delta_raw_l2`-Saettigungsmuster zeigt keine Verbesserung.
+
+| Magnitude-Saettigung | ALT | NEU | Befund |
+|---|---:|---:|---|
+| Verhaeltnis `pred`/`true`, Dezil 1 (kleinste true) | `5.16x` | `4.53x` | aehnlich -- Ueberschaetzung kleiner Schritte bleibt |
+| Verhaeltnis `pred`/`true`, Dezil 10 (groesste true) | `0.64x` | `0.58x` | aehnlich -- harte Decke bleibt |
+| `pred_delta_raw_l2`, globales Maximum | `0.592` | `0.585` | **praktisch identisch** -- `true` erreicht weiterhin `1.068` |
+| `delta_scale_mean` (Kanarienvogel) | `0.0703` | `0.0703` | **bit-identisch** |
+
+Das Saettigungsmuster persistiert unveraendert -- genau wie vorhergesagt.
+Es haengt am zweiten, bewusst nicht adressierten Mechanismus
+(mean-seeking Loss auf heteroskedastischen Targets). Der Kanarienvogel
+bestaetigt, dass die Aenderung ausschliesslich die beiden
+AoA-Normalisierungsfunktionen betroffen hat; kein unbeabsichtigter
+Seiteneffekt.
+
+---
+
+#### Vorhersage 3: AoA-Diskriminierung verdoppelt -- stark bestaetigt
+
+Vorhersage: *"Der `pred_median` sollte sich ueber die true-AoA-Bins
+staerker spreizen -- Annaeherung an die ~5° Spannweite des `true`-Werts
+statt der aktuellen ~1.4°."*
+
+Bins-Tabelle aus `outputs/diag_pipeline/summary.json`,
+`aoa_bias_audit.true_abs_bins` (neuer Lauf, `terminal_x0`, `n=2286`):
+
+| AoA-true-Bin | n | mean(true) | median(pred) | bias |
+|---|---:|---:|---:|---:|
+| `0.00-0.25` | 323 | `0.020` | `0.957` | `+0.991` |
+| `0.25-1.00` | 282 | `0.653` | `1.015` | `+0.418` |
+| `1.00-2.00` | 597 | `1.531` | `1.696` | `+0.204` |
+| `2.00-3.00` | 465 | `2.485` | `2.710` | `+0.184` |
+| `3.00-4.00` | 325 | `3.408` | `3.383` | `-0.031` |
+| `4.00+` | 294 | `4.977` | `4.121` | `-0.863` |
+| **Spannweite (max-min)** | 2286 | **`4.957`** | **`3.164`** | -- |
+
+| Metrik | ALT | NEU | Faktor |
+|---|---:|---:|---:|
+| `pred_median`-Spannweite | `~1.4°` | `3.164°` | **~2.26x** |
+| Abdeckungsrate (pred-Spanne / true-Spanne) | `~28%` | `~64%` | **~2.3x** |
+
+Die Diskriminierung ist nicht vollstaendig wiederhergestellt (64%
+Abdeckung statt 100%) -- Residualkompression bleibt, erklaerbar durch
+den zweiten Mechanismus. Aber das Kernproblem -- vier von sechs Bins
+lagen zwischen `0.854°` und `2.710°` eingequetscht -- ist klar
+aufgebrochen.
+
+---
+
+#### Vorhersage 4: Korrelations-Split -- differenziert bestaetigt
+
+Vorhersage: die `progress_raw <-> aoa_abs_error`-Korrelation
+(AoA-spezifischer Kanal) sollte schwaecher werden; die
+`true_delta_raw_l2 <-> aoa_abs_error`-Korrelation (gemeinsamer,
+unbehobener Kanal) sollte stabil bleiben.
+
+| Korrelation (Pearson r) | ALT | NEU | Aenderung | Interpretation |
+|---|---:|---:|---:|---|
+| `progress_raw` <-> `true_delta_raw_l2` | `-0.310` | `-0.310` | `+/-0` | Dateneigenschaft -- erwartet konstant |
+| `progress_raw` <-> `aoa_abs_error` | `-0.218` | `-0.154` | **~-29% schwaecher** | AoA-spezifischer Verstaerker (fragile Norm.) entschaerft |
+| `true_delta_raw_l2` <-> `aoa_abs_error` | `+0.264` | `+0.274` | `~+4%`, im Rauschen | gemeinsamer, noch unbehobener Mechanismus bleibt sichtbar |
+
+Genau dieses Split-Muster war vorhergesagt: der AoA-spezifische Kanal
+schwaecher, der gemeinsame Kanal stabil. Das ist die
+"Fingerabdruck"-Signatur der Zwei-Mechanismen-Theorie aus Task #3.
+
+---
+
+#### Bonus-Befund: Sampler-Flip als unabhaengige qualitative Bestaetigung
+
+`auto_select_best_sampler` (Selektionsmetrik: `xy_rmse`) hat den
+deploytes Sampler gewechselt: **ALT `ddim_5_deltaAoA` -> NEU
+`terminal_x0_deltaAoA_g1.00`**. Ursache: `terminal_x0` gewinnt jetzt
+auf `xy_rmse`, was im alten Lauf nicht der Fall war.
+
+| Sampler | `xy_rmse` | `aoa_mae` | `aoa_bias` (signed) | `aoa_rmse` | `latent_mse` |
+|---|---:|---:|---:|---:|---:|
+| `terminal_x0_deltaAoA_g1.00` | `0.00753` | `0.659°` | `+0.217°` | `0.908°` | `0.000199` |
+| `ddim_5_deltaAoA` | `0.00825` | `1.456°` | `+1.310°` | `1.724°` | `0.000240` |
+
+`terminal_x0` dominiert jetzt klar auf allen Metriken. DDIM-5 sieht im
+neuen Lauf sogar schlechter aus als im alten (`aoa_mae`: `1.024°` ->
+`1.456°`) -- nicht weil DDIM-5 selbst schlechter wurde, sondern weil der
+"iterative Korrekturen als Kruecke"-Vorteil entfaellt, sobald die
+Ein-Schritt-AoA-Delta-Vorhersage gut kalibriert ist. Der Flip ist damit
+ein unabhaengiges qualitatives Signal des Kernbefunds.
+
+Rollout-Vergleich (jeweils deploytes Sampler -- das, was im Betrieb
+eingesetzt wuerde):
+
+| Rollout-Metrik | ALT (deploy: `ddim_5`) | NEU (deploy: `terminal_x0`) | Aenderung |
+|---|---:|---:|---:|
+| `xy_rmse` | `0.00773` | `0.00753` | **-2.6%** |
+| `aoa_mae` | `1.024°` | `0.659°` | **-35.7%** |
+| `aoa_bias` (vorzeichenbehaftet) | `-0.136°` | `+0.217°` | Betrag leicht gestiegen; beide `< 0.25°` ("praktisch zentriert") |
+| `aoa_rmse` | `1.311°` | `0.908°` | **-30.7%** |
+| `latent_mse` | `0.000306` | `0.000199` | **-34.8%** |
+
+---
+
+#### Was (noch) nicht behoben ist -- ehrliche Bilanz
+
+| Residualbefund | ALT | NEU | Einordnung |
+|---|---:|---:|---|
+| Near-zero AoA `bias` (`n=323`) | `+0.935°` | `+0.991°` | **+0.056° schlechter** -- regime-spezifisch; Normalisierungs-Fix nicht zustaendig |
+| Near-zero AoA `median` | `+0.854°` | `+0.957°` | **+0.103° schlechter** -- gleiche Ursache |
+| Near-zero AoA `mae` | `0.963°` | `0.999°` | **+0.036° schlechter** -- gleiche Ursache |
+| Saettigungs-Decke (`pred_delta_raw_l2` max) | `0.592` | `0.585` | **unveraendert** -- zweiter Mechanismus (Verlustfunktion) |
+| Uebergangszone-Dip (progress 0.20-0.25) | `WARN` | `WARN` | **unveraendert** -- Task #5, unabhaengiges Strukturproblem |
+
+Der Near-zero-AoA-Offset hat sich minimal verschlechtert. Das ist kein
+Widerspruch: der Fix adressiert die Unterscheidbarkeit zwischen Bins,
+nicht absolute Vorhersage-Offsets. Die neue Diagnose
+(`diag_pipeline/report.md`, 2026-06-08 21:04) empfiehlt explizit:
+*"split the AoA head/loss by true-AoA regime rather than increasing the
+global alpha loss"* -- die naheliegende Intervention, sobald (wie jetzt)
+breitbandige Diskriminierung wiederhergestellt ist.
+
+---
+
+#### Gesamtfazit
+
+> **Task #4 ist abgeschlossen.** Die zentrale Frage -- *"Kann das Modell
+> ueber den vollen AoA-Bereich diskriminieren?"* -- ist beantwortet: **Ja,
+> nach dem Fix.** AoA-Spannweite: ~28% -> ~64% Abdeckung (~2.3x).
+> Rollout-`aoa_mae`: `1.024°` -> `0.659°` (-35.7%). Die
+> Zwei-Mechanismen-Theorie aus Task #3 ist durch den "kontrollierten"
+> Vergleich (nur Mechanismus 1 behoben, Mechanismus 2 erwartungsgemaess
+> unveraendert) empirisch bestaetigt. Quantitative Vorhersagen trafen mit
+> ~5% Abweichung ein.
+
+**Offene Punkte, jetzt praeziser charakterisiert:**
+
+1. **Near-zero-AoA-Offset** (Regime-Bias): isoliert als
+   regime-spezifisches Problem. Voraussetzung (breitbandige
+   Diskriminierung) ist jetzt erfuellt -- gezielte Adressierung ohne
+   Kollateralschaden erstmals moeglich. Kandidat: regime-aware
+   AoA-Loss-Split oder Bin-spezifische Bias-Korrektur.
+
+2. **Zweiter Mechanismus** (mean-seeking Loss / Heteroskedastizitaet):
+   zeigt sich unveraendert in Saettigungs-Decke und stabiler
+   `true_delta_raw_l2 <-> aoa_abs_error`-Korrelation. Tieferer Eingriff
+   noetig (progress-konditionierte Normalisierung, Quantile-Loss, separate
+   Magnitude-/Richtungs-Koepfe). Eigenstaendige Task empfohlen.
+
+3. **Task #5** (Uebergangszone 0.20-0.25): unveraendert relevant; frische
+   Diagnosedaten aus diesem Lauf verfuegbar.
+
+**Task-Status nach diesem Meilenstein:**
+- Task #1: `completed`
+- Task #2: `completed`
+- Task #3: `completed`
+- Task #4: `completed` *(Wirksamkeitsnachweis erbracht, 2026-06-08)*
+- Task #5: `in_progress`
+
+---
+
+### model_b_newAE_kopie: Task #5 Root-Cause-Analyse -- Uebergangszone neu bewertet (2026-06-08)
+
+**Kontext:** Task #5 ("Uebergangszone 0.20-0.25 strukturell angehen") war als haertestes
+und offenstes Problem eingestuft. Vier Reweighting-Versuche (Progress-Reg v1,
+Meaningful-Direction Gate, DIRMAG Head, AoA-Zero-Reg) haben `delta_cosine` in
+diesem Fenster nicht nennenswert verbessert. Dieser Abschnitt sucht die echte
+Ursache -- und findet eine fundamental andere als bisher angenommen. Datenquelle:
+Post-Task-#4-Fix-Lauf (`2026-06-08 ~21:06`), `one_step_all_pair_metrics.csv`,
+`sampling_mode=terminal_x0`, `n=2286`.
+
+#### Leitbefund: Das Modell hat kein Richtungsproblem in der Uebergangszone
+
+`delta_cosine_norm` (Richtungsqualitaet im **normalisierten** Praediktionsraum)
+vs `delta_cosine` (Richtungsqualitaet im **rohen** Latentraum) ueber alle
+Progress-Bins:
+
+| Progress-Bin | n | cos_raw (reportet) | cos_norm (Praediktion) | Gap (norm-raw) | true_l2_med | aoa_abs_err |
+|---|---:|---:|---:|---:|---:|---:|
+| `0.00-0.05` | 198 | `0.595` | `0.977` | `0.382` | `0.278` | `0.834` |
+| `0.05-0.10` | 161 | `0.710` | `0.979` | `0.269` | `0.267` | `0.675` |
+| `0.10-0.15` | 156 | `0.580` | `0.978` | `0.398` | `0.250` | `0.742` |
+| `0.15-0.20` | 134 | `0.637` | `0.981` | `0.344` | `0.239` | `0.679` |
+| **`0.20-0.25`** | **152** | **`0.619`** | **`0.980`** | **`0.360`** | **`0.249`** | **`0.715`** |
+| `0.25-0.30` | 159 | `0.566` | `0.982` | `0.416` | `0.230` | `0.634` |
+| `0.30-0.35` | 147 | `0.594` | `0.981` | `0.386` | `0.219` | `0.668` |
+| `0.45-0.50` | 108 | `0.550` | `0.981` | `0.431` | `0.203` | `0.507` |
+| `0.60-0.65` | 132 | `0.466` | `0.986` | `0.520` | `0.163` | `0.565` |
+| `0.75-0.80` | 78 | `0.426` | `0.989` | `0.562` | `0.131` | `0.459` |
+| `0.85-0.90` | 47 | `0.386` | `0.991` | `0.605` | `0.124` | `0.432` |
+| **Global** | **2286** | **`0.565`** | **`0.983`** | **`0.418`** | -- | -- |
+
+**`delta_cosine_norm` ist gleichmaessig ~0.98 ueber alle Progress-Bins.**
+Das Modell sagt die Richtung im normalisierten Latentraum (dem Raum, in dem
+es trainiert wird und predictet) korrekt voraus. Der "Dip" in `delta_cosine`
+(raw) ist kein Symptom falsch gelernter Richtungen -- sondern ein
+Messskalenartefakt.
+
+Die Uebergangszone `0.20-0.25` (cos_raw=0.619) ist dabei **nicht einmal
+besonders auffaellig** -- die Metrik verschlechtert sich monoton mit dem
+Fortschritt, von ~0.71 frueh bis ~0.24 spaet. Was die Diagnose-Pipeline als
+"Uebergangs-Dip" markiert, ist der erste sichtbare Punkt dieser globalen
+Verschlechterungskurve.
+
+---
+
+#### Mechanismus: Anisotrope Normalisierung + schrumpfende Geometrie-Deltas
+
+Die Normalisierung ist **stark anisotrop**:
+
+| Komponente | Skalierungsfaktor (raw) | Anteil an der Richtung |
+|---|---:|---|
+| AoA-Kanal (`alpha_delta_scale`) | `4.299` | **hoch** -- ein einzelner Kanal mit grosser Skalierung |
+| Geometrie-Kanaele (mean `delta_scale`) | `0.0703` | niedrig pro Kanal |
+
+Der AoA-Kanal ist ~61x staerker skaliert als ein typischer Geometriekanal.
+Im normalisierten Raum werden alle Kanaele auf vergleichbare Skalengroesse
+gebracht -- deshalb ist `delta_cosine_norm` ueberall ~0.98. Im **rohen** Raum
+dominiert der AoA-Kanal die Richtung des Gesamtvektors.
+
+Mit sinkendem `true_delta_raw_l2` (spaetere Progress-Schritte = kleinere
+Geometrieschritte) wird dieser Effekt staerker: Die absolute AoA-Fehlergroesse
+bleibt aehnlich, aber die Geometriekomponente schrumpft -- AoA-Fehler machen
+einen immer groesseren Bruchteil der Rohraumrichtung aus.
+
+Pearson-Korrelationen (alle Testpaare, `n=2286`):
+
+| Korrelation | r |
+|---|---:|
+| `cos_gap` vs `true_delta_raw_l2` | **-0.317** (staerkster Treiber) |
+| `cos_gap` vs `aoa_abs_error` | `+0.117` (sekundaer) |
+
+Der staerkste Treiber des Gaps ist die **Schritttgroesse** (kleiner = mehr AoA-Dominanz),
+nicht der absolute AoA-Fehler.
+
+---
+
+#### Per-Case-Beleg: Schlechte Faelle haben exzellente normierte Richtung
+
+Im Fenster `[0.20-0.26]` (`n=189`, aufgeteilt nach `delta_cosine`):
+
+| Klasse | n | cos_raw | cos_norm | Gap | true_l2_med | aoa_abs_err |
+|---|---:|---:|---:|---:|---:|---:|
+| Gut (`cos_raw > 0.7`) | 100 | `> 0.70` | `0.984` | `0.107` | `0.285` | `0.425` |
+| Schlecht (`cos_raw < 0.3`) | 39 | `< 0.30` | **`0.972`** | **`0.952`** | `0.208` | `0.670` |
+
+Beide Klassen haben nahezu identische `delta_cosine_norm` (~0.97-0.98). Die
+"schlechten" Faelle sind nicht Faelle mit falsch vorhergesagter normierter
+Richtung -- sie sind Faelle mit groesserem AoA-Vorhersagefehler (0.670 vs
+0.425), der den rohen Richtungsvektor um fast 180° dreht (Gap=0.952 bedeutet:
+normierte Richtung fast genau entgegengesetzt der rohen Richtung nach
+AoA-Skalierung).
+
+Ebenfalls: Die frueheren Progress-Schritte dieser "schlechten Faelle" sind
+nicht generell schlechter als die "guten Faelle":
+
+| Teilmenge | Cos_raw aller Schritte | Cos_raw fruehes Progress (<0.15) |
+|---|---:|---:|
+| Schlechte TZ-Faelle (35 cases) | `0.508` | `0.650` |
+| Gute TZ-Faelle (85 cases) | `0.566` | `0.627` |
+
+Frueh im Training sind beide Klassen nahezu gleich gut. Das AoA-Fehler-Delta
+(0.670 vs 0.425) erklaert die spaetere Divergenz.
+
+---
+
+#### Warum die vier bisherigen Ansaetze nicht geholfen haben
+
+| Ansatz | Annahme | Tatsaechliches Problem | Deshalb kein Effekt |
+|---|---|---|---|
+| Progress-Reg v1 | Direction-Loss im Fenster staerken | Model hat cos_norm~0.98 -- kein Richtungsfehler im Praediktionsraum | Staerkerer Loss auf korrekte normierte Richtung = kein Signal |
+| Meaningful-Direction Gate | Nur bei grossen Targets direction-gewichten | Gleiche Grundannahme: Richtungsfehler im normalisierten Raum | Gleicher Fehler |
+| DIRMAG Head | Richtung und Magnitude trennen | Trennung hilft nicht bei AoA-Skalendominanz in Raw-Space | Loest das Skalenproblem nicht; hat zusaetzlich Magnitude-Training destabilisiert |
+| AoA-Zero-Reg | AoA-Bias bei near-zero Faellen reduzieren | Konfundiert (Geist-Loss aktiv); auch wenn isoliert: raw-Richtungsfehler kommt von globalem AoA-Fehler, nicht nur near-zero | Hat raw-Richtung nicht verbessert |
+
+> **Der Kern:** Alle vier Versuche haben versucht, die Richtung im normalisierten
+> Praediktionsraum zu verbessern. Diese ist bereits bei ~0.98 und braucht keine
+> Verbesserung. Die Verschlechterung von `delta_cosine_raw` ist kein
+> Trainingsproblem, sondern ein Skalenverzerrungsproblem zwischen dem Praediktionsraum
+> und dem rohen Latentraum.
+
+---
+
+#### Oracle-Swap-Verbindung
+
+Der Oracle-Swap aus dem Post-Fix-Lauf (`terminal_x0`, one-step):
+- `actual_xy_rmse = 0.00803`
+- `true_direction_pred_magnitude = 0.00610` (**-24%**, mit wahrer Richtung)
+- `pred_direction_true_magnitude = 0.00913` (schlechter -- Magnitude bereits gut kalibriert)
+
+Der 24%-Gewinn durch "wahre Richtung" ist konsistent mit dieser Analyse: Die wahre
+rohe Richtung beinhaltet die **wahre AoA-Komponente** (kein Vorhersagefehler), was
+den dominanten Quell-Richtungsfehler eliminiert. Der Oracle-Swap best"atigt also den
+AoA-Skalendominanz-Mechanismus -- er zeigt nicht, dass die Geometrierichtung falsch
+ist, sondern dass die AoA-Fehler-Dominanz im Rohraum der Engpass ist.
+
+---
+
+#### Richtiger Hebel: AoA-Vorhersagefehler reduzieren
+
+Die `delta_cosine_raw`-Metrik wuerde sich verbessern, wenn `aoa_abs_error` sinkt:
+- `aoa_abs_error` im Fenster `[0.20-0.25]`: **`0.715°`** (post-Task-#4)
+- Pearson-r(`cos_gap`, `aoa_abs_error`) = **+0.117**: hoehere AoA-Fehler = groesserer Gap
+- Near-zero-AoA-Ueberpraediktion (bias `+0.991°`) ist die residuale Hauptquelle
+
+**Zwei konkrete naechste Schritte (in Prioritaet):**
+
+1. **Regime-aware AoA Loss** (unmittelbar, geringer Code-Eingriff): Den
+   AoA-Head/Loss nach true-AoA-Regime aufteilen -- speziell den near-zero-Bin
+   (`< 0.25°`) gezielt adressieren, ohne den globalen Discriminations-Fortschritt
+   aus Task #4 zu gefaehrden. Die Post-Task-#4-Diagnose empfiehlt dies explizit.
+   Erwartetes Ergebnis: sinkender `aoa_abs_error` -> sinkender cos_gap ->
+   `delta_cosine_raw` verbessert sich in allen Bins, besonders spaetes Progress.
+
+2. **Progress-konditionierte Normalisierung** (strukturell, groesserer Eingriff):
+   Statt globaler 4-Sigma-Skala: bin-spezifische Normalisierung, sodass kleine
+   Geometrieschritte (spaetes Progress) nicht durch die global grosse AoA-Skala
+   dominiert werden. Wuerde das cos_norm/cos_raw-Gap strukturell schliessen.
+
+**Was nicht als naechstes gemacht werden sollte:**
+- Weiteres Reweighting der Direction-Losses (fuenfter Versuch ohne neue Hypothese)
+- DIRMAG Head ohne gleichzeitige AoA-Fehlerreduktion (loest das falsche Problem)
+
+**Task-Status:** `in_progress` -- Root-Cause identifiziert, `AOA_ZERO_NORM_WEIGHT` implementiert (2026-06-08), Validierungslauf steht aus.
+
+---
+
+### model_b_newAE_kopie: Task #5 Fix-Implementierung -- AOA_ZERO_NORM_WEIGHT (2026-06-08)
+
+#### Was wurde implementiert
+
+Neuer Hyperparameter `AOA_ZERO_NORM_WEIGHT` in `model.py`, gesteuert ueber die
+Umgebungsvariable `MODEL_B_AOA_ZERO_NORM_WEIGHT` (Default `0.0` = aus).
+
+**Kern: Normalisierter-Raum MSE auf near-zero-AoA-Proben**
+
+```python
+if AOA_ZERO_NORM_WEIGHT > 0.0 and AOA_TARGET_MODE == "delta_x0":
+    _aoa_zero_norm_mask = alpha_next.abs().view(-1) <= AOA_ZERO_TRUE_ABS_THRESHOLD
+    if bool(_aoa_zero_norm_mask.any()):
+        loss_aoa_zero_norm = F.mse_loss(
+            alpha_model_out.view(-1)[_aoa_zero_norm_mask],
+            alpha_target.view(-1)[_aoa_zero_norm_mask],
+        )
+    else:
+        loss_aoa_zero_norm = total.new_tensor(0.0)
+    total = total + AOA_ZERO_NORM_WEIGHT * loss_aoa_zero_norm
+```
+
+- **Schwellenwert**: `|true_next_aoa| <= AOA_ZERO_TRUE_ABS_THRESHOLD` (Default 0.25°)
+  -- dieselbe Masken-Logik wie der bestehende `AOA_ZERO_REG_WEIGHT`-Pfad
+- **Zielvariable**: `alpha_target` = `alpha_delta_norm` (der normalisierte AoA-Delta-x0-Wert)
+  -- identisch mit dem, was `loss_alpha` minimiert; kein Raum-Wechsel, kein Back-Transform
+- **Erstes Testgewicht**: `AOA_ZERO_NORM_WEIGHT=0.1`
+
+#### Warum dieser Ansatz (gegenueber Alternativen)
+
+| Ansatz | Grund abgelehnt |
+|--------|----------------|
+| `AOA_ZERO_REG_WEIGHT` (Roh-Huber) | Bei weight=0.15 Sign-Flip + Band-Kollaps; Back-Transform-Fragilitaet |
+| `AOA_ZERO_BIAS_LOSS_WEIGHT` (Bias-Term) | Bias-Richtung ist korrekt (Ueberpraediktion), aber Bias-Loss braucht korrekte Vorzeichen-Stabilitaet, die im Rohraum fehlt |
+| Global hoehere `ALPHA_NEXT_LOSS_WEIGHT` | Wuerde gut-kalibrierten 1°-4°-Bereich destabilisieren |
+| DIRMAG Head | Loest das falsche Problem (Richtung ist in norm. Raum bereits gut) |
+| `AOA_ZERO_NORM_WEIGHT` | Operiert direkt auf `alpha_target`; kein Back-Transform; Gradienten-Boost nur fuer near-zero-Bin |
+
+**Effektive Gradientenstaerkung**: Bei `ALPHA_NEXT_LOSS_WEIGHT=0.1` und
+`AOA_ZERO_NORM_WEIGHT=0.1` erhalten near-zero-AoA-Proben doppelt so viel AoA-Gradient
+(0.1 + 0.1) wie alle anderen Proben (0.1). Der Boost ist ausschliesslich auf
+`|aoa| <= 0.25°` beschraenkt.
+
+#### Checkpoint-Tag-Erweiterung
+
+Der `aoa_zero_tag` in `build_variant_tag()` wurde erweitert:
+
+```
+_aoaz{threshold}w{raw_w}b{bias_w}n{norm_w}
+```
+
+Beispiel mit `AOA_ZERO_NORM_WEIGHT=0.1`:
+`_aoaz0p25w0p00b0p00n0p10`
+
+Verhindert Cross-Kontamination mit bisherigen Checkpoints.
+
+#### Neue History-Eintraege (Index 20)
+
+`totals`-Array Index 20 = `loss_aoa_zero_norm.item()`
+
+Neue History-Keys:
+- `train_aoa_zero_norm_loss`
+- `train_eval_aoa_zero_norm_loss`
+- `val_aoa_zero_norm_loss`
+- `val_pure_terminal_aoa_zero_norm_loss`
+
+Logzeilen-Erweiterungen:
+- Val-Terminal-Log: `aoa_norm={val_vals[20]:.3f}`
+- TRAIN_PARTS / VAL_PARTS weighted breakdown: `+ aoa_norm {WEIGHT * vals[20]:.3e}`
+- Startup-Print: `AOA_ZERO_NORM_WEIGHT={AOA_ZERO_NORM_WEIGHT}`
+- `metrics_summary.json`: `aoa_regularization.zero_norm_weight`
+
+#### Was im naechsten Run zu beobachten ist
+
+| Signal | Was zu erwarten | Warnsignal |
+|--------|----------------|-----------|
+| `aoa_norm` in Log | Nicht-null wenn Proben im near-zero-Bin vorhanden | `0.000` jede Epoche → Mask nie aktiv (pruefen ob Daten AoA<0.25° enthalten) |
+| Near-zero-AoA-Bias | Soll von `+0.991°` Richtung `0°` fallen | Wenn Bias negativ wird → Weight zu hoch |
+| `aoa_abs_error` (near-zero-Bin) | Soll von `0.999°` fallen | Kein Rueckgang → Norm-Space-Boost reicht nicht |
+| `delta_cosine_raw` (Progress 0.20-0.26) | Soll von `0.710-0.240` steigen | Kein Rueckgang akzeptabel wenn Bias faellt |
+| `delta_cosine_norm` | Soll stabil bleiben (~0.98) | Wenn faellt → globale AoA-Qualitaet verschlechtert |
+| `xy_rmse` | Kleiner oder gleich `0.00803` (post-Task-#4-Baseline) | Groesser als Baseline → Overfitting oder destabilisiert |
+
+#### Erfolgs-Kriterien fuer Task #5
+
+1. Near-zero-AoA-Bias faellt von `+0.991°` auf unter `+0.4°`
+2. `delta_cosine_raw` im Bin `[0.20-0.26]`: Median steigt von `~0.5` auf `>0.7`
+3. `delta_cosine_norm` bleibt ueber `0.97` in allen Progress-Bins
+4. `xy_rmse` bleibt unter `0.0075` (kein Regressionsschaden an Gesamt-Performance)
+
+#### Was NICHT zu erwarten ist
+
+- Sofortige Eliminierung des `cos_norm/cos_raw`-Gaps -- dieser bleibt
+  strukturell bestehen solange die Normalisierungsskalen anisotrop sind
+  (`alpha_delta_scale=4.3` vs `delta_scale_mean=0.07`). Ziel ist Reduktion,
+  nicht Elimination.
+- Verbesserung bei AoA > 0.25° -- der Boost ist regime-spezifisch; 1°-4°-Bin
+  ist absichtlich unveraendert.
+
+#### Erster Testlauf: Konfiguration
+
+```bash
+MODEL_B_AOA_ZERO_NORM_WEIGHT=0.1 python3 model.py
+```
+
+Alle anderen Parameter unveraendert gegenueber post-Task-#4-Baseline:
+- `alpha_delta_scale=4.299` (kein Re-Fit noetig)
+- `PROGRESS_REG_WEIGHT` aktiv (progress_reg.enabled=True)
+- `AOA_ZERO_REG_WEIGHT=0.0`, `AOA_ZERO_BIAS_LOSS_WEIGHT=0.0`
