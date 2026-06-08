@@ -182,6 +182,27 @@ def dig(obj: Any, *keys: str) -> Any:
     return cur
 
 
+def find_sampler_row(rows: dict[str, Any] | None, *needles: str) -> tuple[str, dict[str, Any]] | None:
+    """Find the first sampler-sweep row whose label contains every needle (case-insensitive).
+
+    Sampler labels carry tunable suffixes that can change between runs (e.g.
+    "terminal_x0_deltaAoA_g1.00", "ddim_5_deltaAoA"), so callers that need "the
+    terminal_x0 row" or "the auto-selected row" should match on a stable substring
+    -- such as the `rollout_selection.selected_label` itself, or "terminal_x0" --
+    rather than depending on an exact key that a gain sweep or step-count change
+    could silently rewrite.
+    """
+    if not isinstance(rows, dict):
+        return None
+    for label, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        lowered = label.lower()
+        if all(needle.lower() in lowered for needle in needles):
+            return label, row
+    return None
+
+
 def parse_prediction_log(log_path: Path) -> dict[str, Any]:
     if not log_path.exists():
         return {"available": False}
@@ -728,6 +749,29 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
         or dig(metrics, "diagnostics", "rollout_sampler_sweep", "rows_by_sampler")
         or {}
     )
+    rollout_selection = (
+        dig(metrics, "DDM_Model_B", "rollout_selection")
+        or dig(metrics, "diagnostics", "rollout_selection")
+        or {}
+    )
+    selected_label = rollout_selection.get("selected_label")
+    terminal_sampler = find_sampler_row(sampler_sweep_rows, "terminal_x0")
+    selected_sampler = (
+        find_sampler_row(sampler_sweep_rows, selected_label) if selected_label else None
+    ) or find_sampler_row(sampler_sweep_rows, "ddim")
+    terminal_row = terminal_sampler[1] if terminal_sampler else {}
+    selected_row = selected_sampler[1] if selected_sampler else {}
+    terminal_rollout_xy_rmse = safe_float(terminal_row.get("xy_rmse"))
+    selected_rollout_xy_rmse = safe_float(selected_row.get("xy_rmse"))
+    rollout_xy_rmse_gain_frac = None
+    if (
+        terminal_rollout_xy_rmse is not None
+        and selected_rollout_xy_rmse is not None
+        and terminal_rollout_xy_rmse > 0
+    ):
+        rollout_xy_rmse_gain_frac = (
+            (terminal_rollout_xy_rmse - selected_rollout_xy_rmse) / terminal_rollout_xy_rmse
+        )
 
     rollout_rmse = safe_float(gen.get("xy_rmse_rollout"))
     rollout_label = gen.get("rollout_selection_label")
@@ -784,19 +828,51 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
         })
 
     if terminal_cos is not None and ddim_cos is not None:
+        sampler_evidence = {
+            "terminal_x0_mean_cosine": terminal_cos,
+            "ddim5_mean_cosine": ddim_cos,
+            "terminal_x0_ratio_excl_nearzero": terminal_ratio,
+            "ddim5_ratio_excl_nearzero": ddim_ratio,
+        }
+        interpretation_extra = ""
+        # auto_select_best_sampler (introduced 600522cf, 2026-06-07) picks whichever
+        # sampler wins full-rollout xy_rmse -- a *different* metric than the
+        # teacher-forced per-step cosine compared above. Surface both side by side so
+        # the apparent contradiction ("DDIM has worse direction, but is auto-selected
+        # as best") reads as two correct measurements of different things, not a bug.
+        if rollout_selection.get("auto_select_best_sampler") and (
+            terminal_rollout_xy_rmse is not None or selected_rollout_xy_rmse is not None
+        ):
+            sampler_evidence["rollout_selection_metric"] = rollout_selection.get("selection_metric")
+            sampler_evidence["rollout_selected_label"] = selected_label
+            sampler_evidence["terminal_x0_rollout_xy_rmse"] = terminal_rollout_xy_rmse
+            sampler_evidence["selected_sampler_rollout_xy_rmse"] = selected_rollout_xy_rmse
+            gain_txt = (
+                f"{rollout_xy_rmse_gain_frac:.0%}" if rollout_xy_rmse_gain_frac is not None else "an unknown amount"
+            )
+            sel_xy_txt = f"{selected_rollout_xy_rmse:.5f}" if selected_rollout_xy_rmse is not None else "n/a"
+            term_xy_txt = f"{terminal_rollout_xy_rmse:.5f}" if terminal_rollout_xy_rmse is not None else "n/a"
+            interpretation_extra = (
+                f" Note this is not a contradiction with rollout_selection picking "
+                f"'{selected_label}': that auto-selector optimizes full-rollout "
+                f"{rollout_selection.get('selection_metric', 'xy_rmse')} (where the selected "
+                f"sampler currently beats terminal_x0 by {gain_txt}, "
+                f"{sel_xy_txt} vs {term_xy_txt}), which is the right "
+                "thing to optimize for deployment. Teacher-forced per-step cosine (this finding) "
+                "measures a different property -- whether each individual step points the right "
+                "way before errors compound -- so it is the right signal for judging "
+                "direction-loss engineering changes specifically. Use rollout xy_rmse to pick the "
+                "deployed sampler, and terminal_x0 cosine to judge direction-quality changes; "
+                "don't let one substitute for the other."
+            )
         findings.append({
             "priority": "P1",
             "name": "Sampler path changes direction quality",
             "level": classify_level(ddim_cos >= terminal_cos - 0.02, warn=ddim_cos >= terminal_cos - 0.08),
-            "evidence": {
-                "terminal_x0_mean_cosine": terminal_cos,
-                "ddim5_mean_cosine": ddim_cos,
-                "terminal_x0_ratio_excl_nearzero": terminal_ratio,
-                "ddim5_ratio_excl_nearzero": ddim_ratio,
-            },
+            "evidence": sampler_evidence,
             "interpretation": (
                 "DDIM should not be used as the primary success signal while it rotates or "
-                "amplifies the terminal-x0 direction."
+                "amplifies the terminal-x0 direction." + interpretation_extra
             ),
         })
 
