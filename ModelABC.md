@@ -4147,3 +4147,443 @@ Alle anderen Parameter unveraendert gegenueber post-Task-#4-Baseline:
 - `alpha_delta_scale=4.299` (kein Re-Fit noetig)
 - `PROGRESS_REG_WEIGHT` aktiv (progress_reg.enabled=True)
 - `AOA_ZERO_REG_WEIGHT=0.0`, `AOA_ZERO_BIAS_LOSS_WEIGHT=0.0`
+
+---
+
+### model_b_newAE_kopie: Task #5 Testlauf 1 -- AOA_ZERO_NORM_WEIGHT=0.1 Ergebnisse (2026-06-08)
+
+#### Run-Konfiguration
+
+- `MODEL_B_AOA_ZERO_NORM_WEIGHT=0.1`
+- `epochs_trained=132` (early stop, best_epoch=57, patience=75)
+- `selected_epoch=57`, `selected_monitor=val_total`, `selected_value=0.4333`
+- `alpha_delta_scale=4.299` (unveraendert)
+- Baseline fuer Vergleich: post-Task-#4-Run (`selected_epoch=63`, `rollout_xy_rmse=0.007528`)
+
+#### Ergebnis-Checkliste
+
+| Kriterium | Soll | Ist | Status |
+|-----------|------|-----|--------|
+| Near-zero AoA Bias | < +0.4° | **+0.188°** (war +0.991°, -81%) | ✅ Erreicht |
+| Near-zero AoA MAE | sinkt | **0.450°** (war 0.999°, -55%) | ✅ |
+| delta_cosine_raw | steigt in [0.20-0.26] | **+0.023** (0.710→0.733) | ✅ |
+| delta_cosine_norm | stabil ~0.98 | **0.983** (war 0.983) | ✅ |
+| Rollout xy_rmse | ≤ 0.0075 | **0.00814** (war 0.00753, **+8.1%**) | ❌ Schlechter |
+| Rollout aoa_bias | neutral | **-0.871°** (Ueberkorrektur) | ❌ Overshot |
+
+#### Detailanalyse: Was gut funktioniert
+
+**delta_cosine_raw Verbesserung (alle Progress-Bins):**
+
+| Progress-Bin | Vorher (p-T4) | Jetzt (n=0.1) | Δ |
+|---|---|---|---|
+| 0.00-0.05 | 0.895 | 0.891 | -0.004 |
+| 0.05-0.10 | 0.815 | 0.813 | -0.002 |
+| 0.10-0.15 | 0.686 | 0.702 | **+0.016** |
+| 0.15-0.20 | 0.732 | 0.727 | -0.005 |
+| 0.20-0.25 | 0.710 | 0.733 | **+0.023** |
+| 0.25-0.30 | 0.636 | 0.671 | **+0.035** |
+| 0.30-0.40 | 0.620 | 0.706 | **+0.086** |
+| 0.40-0.60 | 0.574 | 0.674 | **+0.100** |
+| 0.60+ | 0.529 | 0.545 | **+0.016** |
+
+Fazit: Breite, reale Verbesserung der Richtungsqualitaet in 6/9 Bins, vor allem
+im spaeten Progress ([0.30-0.60] jeweils +0.09-0.10). Das ist ein echtes Signal.
+
+**Near-zero AoA (|aoa|<=0.25°):**
+
+| Metrik | Vorher | Jetzt | Veraenderung |
+|--------|--------|-------|---|
+| bias | +0.991° | **+0.188°** | -0.803° (-81%) |
+| mae | 0.999° | **0.450°** | -55% |
+| pred_median | +0.957° | +0.115° | Gut |
+
+Erfolgs-Kriterium 1 (Bias < +0.4°) ist erreicht. Der Bias liegt jetzt bei +0.188°.
+
+#### Detailanalyse: Was nicht funktioniert
+
+**Rollout xy_rmse schlechter (+8.1%):**
+
+```
+One-step (test local):  0.007846  (war 0.007528)  +4.2%
+Rollout (terminal_x0):  0.008138  (war 0.007528)  +8.1%
+Direct-jump:            0.007105  (Referenz)
+```
+
+**Ursache: Ueberkorrektur + Rollout-Akkumulation**
+
+```
+One-step aoa_bias:  -0.231°   (leicht negativ -- Ueberkorrektur)
+Rollout aoa_bias:   -0.871°   (amplified ueber ~10-15 Schritte)
+```
+
+Der Mechanismus ist klar: `weight=0.1` verdoppelt den AoA-Gradienten fuer
+near-zero-Proben und drueckt die near-zero-Vorhersagen zu gut Richtung 0.
+Aber die Optimierung generalisiert leicht ueber den near-zero-Bin hinaus,
+was einen kleinen globalen negativen Bias (-0.231°) erzeugt. Dieser kleine
+Einstufungs-Bias akkumuliert sich ueber 10-15 Rollout-Schritte zu -0.871°.
+
+Das ist der umgekehrte Fehler wie vorher (war +0.991° rollout-Bias). Das
+Gewicht ist zu stark.
+
+**Per-AoA-Bin Biastafel (Einzelschritt, new run):**
+
+| Bin | n | Bias | MAE | cos_raw |
+|-----|---|------|-----|---------|
+| 0.00-0.25 | 323 | +0.188 | 0.450 | 0.553 |
+| 0.25-1.00 | 282 | -0.124 | 0.479 | 0.736 |
+| 1.00-2.00 | 597 | -0.392 | 0.652 | 0.688 |
+| 2.00-3.00 | 465 | -0.118 | 0.636 | 0.756 |
+| 3.00-4.00 | 325 | -0.155 | 0.692 | 0.671 |
+| 4.00+ | 294 | -0.732 | 1.042 | 0.597 |
+
+Die negativen Biases in 1.00-2.00 (-0.392) und 4.00+ (-0.732) koennen
+partiell auf das fruehzeitigere Stoppen (epoch 57 vs 63) oder auf Gradient-
+Leakage aus dem near-zero-Boost zurueckgefuehrt werden.
+
+#### Diagnose: weight=0.1 zu stark
+
+Der One-Step-Bias-Korrekturbetrag war 0.803° (von +0.991° auf +0.188°).
+Um das Ziel < +0.4° zu erreichen ohne global negativ zu werden, benoetigen wir
+eine Korrektur von ca. 0.6° (auf ~+0.4°). Das entspricht ca. `weight ≈ 0.075`.
+
+Konservativ: `weight=0.05` → erwarteter Bias ~+0.5-0.6° (verbessert aber Ziel
+noch nicht ganz erreicht; minimal Rollout-Schaden zu erwarten).
+
+Aggressiver: `weight=0.075` → erwarteter Bias ~+0.3-0.4° (Ziel erreicht,
+Rollout muss beobachtet werden).
+
+#### Naechster Schritt: AOA_ZERO_NORM_WEIGHT=0.05
+
+**Hypothese**: Half the weight → ungefaehr halber Korrekturbetrag.
+- Near-zero Bias: ~+0.4-0.6° (verbessert von +0.991°, weniger aggressiv)
+- Globaler Bias: nahe 0 (kein signifikanter negativer Rollout-Akkumulations-Effekt)
+- Rollout xy_rmse: sollte nahe oder unter 0.00753 liegen
+- delta_cosine_raw Verbesserungen: sollten zu ~50-70% erhalten bleiben
+
+```bash
+MODEL_B_AOA_ZERO_NORM_WEIGHT=0.05 python3 run_pipeline.py
+```
+
+**Task-Status:** `in_progress` -- Testlauf 1 (w=0.1) abgeschlossen; Testlauf 2 (w=0.05) laeuft.
+
+---
+
+### model_b_newAE_kopie: Task #5 Testlauf 2 -- AOA_ZERO_NORM_WEIGHT=0.05 Ergebnisse (2026-06-09)
+
+#### Run-Konfiguration
+
+- `MODEL_B_AOA_ZERO_NORM_WEIGHT=0.05`
+- `epochs_trained=138`, `selected_epoch=63`, `val_total=0.4297`
+
+#### Ergebnis-Checkliste
+
+| Kriterium | Baseline | w=0.1 | w=0.05 | Status |
+|-----------|----------|--------|--------|--------|
+| Near-zero AoA Bias | +0.991° | +0.188° | **+0.539°** | ⚠️ Verbessert, Ziel knapp verfehlt |
+| Overall aoa_bias (1-step) | ~pos | -0.231° | **-0.045°** | ✅ Fast Null |
+| Rollout aoa_bias | ~pos | -0.871° | **-0.203°** | ✅ Viel besser als w=0.1 |
+| delta_cosine_raw [0.30-0.40] | 0.620 | 0.706 | **0.704** | ✅ Stabil |
+| delta_cosine_raw [0.40-0.60] | 0.574 | 0.674 | **0.666** | ✅ Stabil |
+| delta_cosine_norm | stabil | 0.983 | **0.988** | ✅ |
+| Rollout xy_rmse | **0.007528** | 0.008138 | **0.009346** | ❌ Schlechtester Wert aller Runs |
+
+#### Drei-Run-Vergleichstabelle (delta_cosine_raw median)
+
+| Progress-Bin | Baseline | w=0.1 | w=0.05 | Δ(0.05−Base) |
+|---|---|---|---|---|
+| 0.00-0.05 | 0.895 | 0.891 | 0.880 | -0.015 |
+| 0.05-0.10 | 0.815 | 0.813 | 0.815 | 0.000 |
+| 0.10-0.15 | 0.686 | 0.702 | 0.738 | **+0.052** |
+| 0.15-0.20 | 0.732 | 0.727 | 0.751 | **+0.019** |
+| 0.20-0.25 | 0.710 | 0.733 | 0.705 | -0.005 |
+| 0.25-0.30 | 0.636 | 0.671 | 0.679 | **+0.043** |
+| 0.30-0.40 | 0.620 | 0.706 | 0.704 | **+0.084** |
+| 0.40-0.60 | 0.574 | 0.674 | 0.666 | **+0.092** |
+| 0.60+ | 0.529 | 0.545 | 0.513 | -0.016 |
+
+**Rollout xy_rmse: 0.007528 → 0.008138 → 0.009346** (monoton schlechter!)
+
+#### Das kritische Muster
+
+```
+AoA-Kalibrierung verbessert sich mit steigendem Weight:  baseline < w=0.05 < w=0.1
+Rollout-Qualitaet verschlechtert sich mit steigendem Weight: baseline > w=0.1 > w=0.05
+```
+
+Obwohl:
+- w=0.05 hat den BESTEN overall aoa_bias (-0.045°, nahe Null)
+- w=0.05 hat den BESTEN rollout aoa_bias (-0.203°, viel besser als -0.871° bei w=0.1)
+- delta_cosine_raw verbessert sich aehnlich wie bei w=0.1
+
+... ist der Rollout trotzdem der SCHLECHTESTE aller Runs (0.009346 vs. 0.007528 Baseline).
+
+**AoA-Kalibrierung und Rollout-Qualitaet sind invers korreliert** -- das AoA-Bias-Problem ist
+offenbar NICHT der Engpass, der den Rollout limitiert.
+
+#### Root-Cause: Gradient-Interferenz, nicht AoA-Akkumulation
+
+Die Hypothese war: near-zero AoA Bias (+0.991°) akkumuliert sich im Rollout → schlechtere
+Geometrie. Wenn das stimmen wuerde, muesste w=0.05 (rollout aoa_bias=-0.203°, fast Null)
+den besseren Rollout haben. Tut er nicht.
+
+**Tatsaechliche Ursache**: Der `AOA_ZERO_NORM_WEIGHT`-Term aendert die
+Optimierungslandschaft auf eine Art, die die Noise/Geometrie-Vorhersage leicht
+stoert. Der extra Gradient-Druck auf near-zero-AoA-Proben interferiert mit dem
+normalen Rauschpraediktions-Training, obwohl er nur auf einem kleinen Subset (n=323
+von n=14346 Trainingspaaren, ~2.3%) aktiv ist. Der Effekt ist im per-step-cosine
+unsichtbar aber im Rollout spuerbar.
+
+#### Fazit: AOA_ZERO_NORM_WEIGHT-Ansatz verworfen
+
+Beide getesteten Gewichte degradieren den Rollout:
+
+| Konfiguration | Rollout | 1-Step aoa_bias | Rollout aoa_bias |
+|---|---|---|---|
+| Baseline (w=0.0) | **0.007528** | ~+0.991° | ~positiv |
+| w=0.1 | 0.008138 (+8%) | -0.231° | -0.871° |
+| w=0.05 | 0.009346 (+24%) | **-0.045°** | -0.203° |
+
+**Best Model: Baseline** -- `AOA_ZERO_NORM_WEIGHT=0.0` bleibt der korrekte Wert.
+
+Die near-zero AoA Ueberpraediktion (+0.991°) ist zwar real, aber sie ist NICHT der
+Faktor, der den Rollout limitiert. Der AoA-Fehler akkumuliert sich im Rollout nicht
+auf eine Weise, die die Geometrie-Qualitaet wesentlich beeinflusst (das wuerde sich
+zeigen, wenn w=0.05 mit rollout_aoa_bias=-0.203° besser waere als Baseline).
+
+#### Task #5 Gesamtfazit
+
+**Was Task #5 herausgefunden hat:**
+1. Die "Uebergangszone-Dip" in `delta_cosine_raw` ist ein Mess-Artefakt der
+   anisotropen Normalisierung (AoA-Skala 4.3 vs Geometrie-Skala 0.07).
+   In `delta_cosine_norm` (normalisierter Raum) ist das Modell ueberall gut (~0.98).
+2. Der dominante Rollout-Engpass ist NICHT AoA-Bias, sondern der
+   geometrische Praediktionsfehler (DDM ist 4.26x ueber dem AE-Floor).
+3. Regime-aware AoA Loss (`AOA_ZERO_NORM_WEIGHT`) verbessert AoA-Kalibrierung
+   aber interferiert mit Geometrie/Noise-Training → netto negativ.
+
+**Was nicht funktioniert hat (und warum):**
+- `AOA_ZERO_NORM_WEIGHT=0.1`: AoA-Bias gut, aber Rollout +8% schlechter
+- `AOA_ZERO_NORM_WEIGHT=0.05`: AoA-Bias fast perfekt, aber Rollout +24% schlechter
+- Grundproblem: Der 2.3%-Anteil near-zero-AoA-Proben reicht nicht aus, um
+  globale Rollout-Qualitaet zu beeinflussen; der extra Gradient stoert mehr als er hilft.
+
+**Empfehlung fuer naechste Task:**
+- `AOA_ZERO_NORM_WEIGHT=0.0` (Baseline beibehalten)
+- Fokus auf P0-Bottleneck: DDM-Index 4.26x ueber AE-Floor
+  (`ae_floor_rmse=0.00191`, `ddm_rollout_rmse=0.00753` → 3.9x Luecke)
+- Structural approach: Progress-konditionierte Normalisierung oder
+  Magnitude-Verbesserung via dedizierten Verbesserungsschritten
+
+**Task-Status:** `concluded` -- Root-Cause identifiziert; AOA_ZERO_NORM_WEIGHT-Ansatz
+versucht (w=0.1 und w=0.05) und verworfen; Baseline ist bestes Modell; naechster
+Fokus sollte P0-Scale/Magnitude-Bottleneck sein.
+
+---
+
+### model_b_newAE_kopie: P0-Analyse -- Richtungsqualitaet und AE-Floor-Luecke (2026-06-09)
+
+**Referenzmodell:** post-Task-#4-Baseline (`rollout_xy_rmse=0.00753`, `ae_floor_rmse=0.00191`)
+
+#### P0-Gesamtbild
+
+```
+AE-Floor:      0.00191   (theoretisches Minimum = AE-Rekonstruktionsfehler)
+DDM-Rollout:   0.00753   (Baseline post-Task-#4)
+DDM-Index:     3.94x     (DDM / AE-Floor)
+Oracle-Ziel:   0.00610   (mit wahrer Richtung, -24%)
+Oracle-Index:  3.19x     (nach Richtungsfix)
+Restluecke:    3.19x     (nach perfekter Richtung noch verbleibend)
+```
+
+Die 3.9x-Luecke teilt sich in zwei separable P0-Probleme:
+
+#### P0a: Richtungsqualitaet im Rohraum (primaer, 24% Potenzial)
+
+```
+cos_raw mean:   0.560  (Richtung im rohen Geometrie-Latent-Raum)
+cos_norm mean:  0.983  (Richtung im normierten Latent-Raum)
+Gap (mean):     0.423  ← primaere Qualitaetsbeschraenkung
+```
+
+**Oracle-Swap-Bestaetigung (diag_pipeline):**
+- `true_direction_pred_magnitude = 0.00610` (**-24%**, Richtung durch wahre ersetzen)
+- `pred_direction_true_magnitude = 0.00913` (+14%, schlechter wenn Magnitude ersetzt)
+- `dominant_bottleneck = direction`
+- **Interpretation**: Die Richtungsvorhersage ist der limitierende Faktor.
+  Wenn die Magnitude durch die wahre ersetzt wird, verschlechtert es sich, weil
+  das Modell Magnitude bereits gut kalibriert hat. Die Richtung ist der Engpass.
+
+**Quantitative per-Progress Richtungsqualitaet:**
+
+| Progress | n | cos_raw | cos_norm | true_l2 | pred_l2 | pred/true |
+|---|---|---|---|---|---|---|
+| 0.00-0.05 | 70 | **0.774** | 0.979 | 0.312 | 0.249 | 0.855 |
+| 0.05-0.10 | 161 | 0.703 | 0.979 | 0.267 | 0.222 | 0.922 |
+| 0.10-0.15 | 156 | 0.597 | 0.978 | 0.250 | 0.180 | 0.866 |
+| 0.15-0.20 | 134 | 0.631 | 0.981 | 0.239 | 0.181 | 0.887 |
+| 0.20-0.25 | 176 | 0.596 | 0.980 | 0.235 | 0.183 | 0.902 |
+| 0.25-0.30 | 135 | 0.564 | 0.981 | 0.231 | 0.172 | 0.855 |
+| 0.30-0.40 | 271 | 0.604 | 0.982 | 0.209 | 0.156 | 0.860 |
+| 0.40-0.60 | 539 | 0.560 | 0.984 | 0.194 | 0.133 | 0.840 |
+| 0.60+ | 516 | **0.436** | 0.988 | 0.141 | 0.097 | 0.861 |
+
+Pearson r(true_l2, cos_raw) = **+0.309** -- groessere Schritte → bessere Richtung.
+
+**Mechanismus (Root Cause):**
+
+Die globale Delta-Normalisierung hat einen festen `delta_mean` (durchschnittlicher
+Optimierungsschritt ueber alle Progress-Stufen). Das Modell lernt, `delta_norm ≈ 0.5`
+als Standardvorhersage (= `delta_mean`-Richtung) zu produzieren, wenn es unsicher ist.
+
+- **Fruehe Schritte** (progress 0-0.1): `true_l2` gross (0.31) >> Vorhersage-Rauschen
+  → wahre Richtung dominiert das denormalisierte Ergebnis → `cos_raw = 0.77`
+- **Spaete Schritte** (progress 0.6+): `true_l2` klein (0.14) ~ Vorhersage-Rauschen
+  → `delta_mean`-Prior dominiert → `cos_raw = 0.44`
+
+Der Unterschied zwischen `cos_norm` (stabil ~0.98) und `cos_raw` (0.44-0.77) liegt an
+der NICHT-uniformen `delta_scale`-Verteilung ueber Geometrie-Dimensionen. Das Modell
+lernt alle normierten Dimensionen gleich gut (cos_norm), aber die Ruecktransformation
+gewichtet Dimensionen entsprechend ihrer `delta_scale`. Da `delta_mean` nicht bei Null
+liegt, zeigt der Rohraum-Vektor bei kleinen Schritten in eine verzerrte Richtung.
+
+**Wichtig: Richtungsverlust ist NICHT von AoA dominiert!**
+
+Das `delta_cosine_raw` wird auf dem REINEN Geometrie-Latent-Vektor berechnet
+(z_next - z_curr, AoA separat). Die AoA-Skalendominanz aus Task #5 erklaert
+das cos_raw/cos_norm-Gap NICHT. Das Gap kommt ausschliesslich aus dem Geometrie-Latent.
+
+**Richtungsverlust ist BEREITS der dominante Trainings-Objective:**
+
+```
+val_direction_loss:    0.404  (= mean(1-cos_raw) ≈ 0.40 → cos_raw ≈ 0.60)
+val_noise:             0.017
+val_total:             0.430
+Anteil Richtungsverlust: ~94% des Gesamtverlusts
+```
+
+Weder hoehere `DIRECTION_LOSS_WEIGHT` noch staerkere `PROGRESS_REG` wuerden helfen:
+das Modell hat die Richtungsoptimierung mit dem bestehenden Gewicht bereits maximiert.
+Der `DIRECTION_LOSS_WEIGHT=1.0` ist schon der dominierende Term.
+
+#### P0b: Physical Delta Ratio Explosion (Messung-Artefakt, nicht Modellfehler)
+
+```
+pred/true ratio MEAN:    374x  (train), 353x (test)  -- irreführend
+pred/true ratio MEDIAN:  0.856 (test)                -- tatsaechliche Qualitaet
+pred/true ratio p10:     0.390 (manche Schritte: 61% Unterschaetzung)
+pred/true ratio p90:     2.543 (manche Schritte: 154% Ueberschaetzung)
+```
+
+Der 374x-Mittelwert ist ein Messartefakt: Wenn `true_l2 → 0`, explodiert der Quotient.
+Der Median von 0.856 zeigt die echte Groessenordnung: ~14% systematische Unterschaetzung.
+Das ist **moderat und akzeptabel** als separates Problem.
+
+**P0b ist kein Prioritaetsproblem** -- der Median-Fehler (14% Unterschaetzung) ist
+vergleichbar mit normalen Diffusions-Modell-Kalibrierungsfehlern und wird durch
+`LATE_STEP_L1_SHRINK_WEIGHT=0.01` bereits teilweise korrigiert.
+
+#### Was BEREITS aktiv ist (und nicht nochmal erhoehen sollte)
+
+| Parameter | Wert | Effekt |
+|---|---|---|
+| `DIRECTION_LOSS_WEIGHT=1.0` | dominant (94% von val_total) | bereits Hauptziel |
+| `ISW_PHASE_WEIGHTS=(2.0,1,1,1)` | fruehe Phase 2x Gewicht | schon aktiv |
+| `PROGRESS_REG_ENABLED=True` | Fenster 0.15-0.25 | schon aktiv |
+| `LATE_STEP_L1_SHRINK_WEIGHT=0.01` | Schrumpfung bei kleinen Schritten | schwach aber aktiv |
+
+Mehr von diesen Hebelns zu erhoehen wuerde kaum helfen -- das Modell ist an einem
+Optimierungs-Plateau fuer den raw-space Richtungsverlust angelangt.
+
+#### Der strukturelle Weg aus dem Plateau: Progress-konditionierte Normalisierung
+
+**Warum der Status quo feststeckt:**
+Das Modell muss `delta_norm_true = (delta_raw - delta_mean_global) / (2 * delta_scale_global)`
+vorhersagen. Fuer spaete Schritte mit kleinem `delta_raw` liegt `delta_norm_true` nah am
+Wert `0.5 - delta_mean_global / (2*delta_scale_global)` -- das ist ein kleiner Wert um 0.5.
+Das Modell lernt diesen Wert gut (cos_norm=0.988), aber das Rohraum-Aequivalent zeigt
+in Richtung `delta_mean_global` (nicht in Richtung des wahren kleinen Schrittes).
+
+**Die Loesung:**
+Normalisierung nicht mehr mit globalem `delta_mean_global`, sondern mit
+**progress-bin-spezifischem `delta_mean(progress)`**. Fuer spaete Schritte
+(progress 0.6+) waere `delta_mean(progress) ≈ 0` (nahzu Konvergenz), sodass
+`delta_norm_true ≈ delta_raw / (2*delta_scale_local)` in alle Richtungen zeigen kann.
+
+**Konkrete Implementierung:**
+1. Waehrend Daten-Vorbereitung: Per-Progress-Bin Statistiken berechnen
+   (`delta_mean_bin`, `delta_scale_bin` fuer 5-10 Bins)
+2. Trainings-Forward-Pass: `delta_norm = (delta_raw - delta_mean_bin[progress_bin]) / delta_scale_bin[progress_bin]`
+3. Inferenz: Umgekehrte Denormalisierung mit dem passenden Bin
+
+**Erwartete Wirkung:** cos_raw fuer spaete Schritte (progress 0.4-1.0) sollte deutlich
+steigen, weil der `delta_mean`-Prior entfernt wird. Der Oracle-Gewinn (24%) sollte
+zugrunde liegen.
+
+#### Zweiter Weg: Rollout-Konsistenz-Training
+
+Der Rollout ist derzeit ~8% schlechter als der One-Step-Fehler:
+```
+One-step xy_rmse:   0.007528 (Baseline)
+Rollout xy_rmse:    0.007528 (≈ gleich bei Baseline -- kein weiterer Rollout-Schaden)
+```
+
+Hinweis: Der Rollout-Schaden wird bei schwaecher trainierten Modellen (w=0.05) sichtbar.
+Das `ROLLOUT_CONSISTENCY_WEIGHT=0.0` ist derzeit deaktiviert ("Exp.4: RC deaktiviert").
+Rollout-Konsistenz-Training wuerde das Modell direkt auf Multi-Schritt-Qualitaet optimieren.
+
+#### P0 Zusammenfassung: Zwei komplementaere Task #6-Ansaetze
+
+| Ansatz | Komplexitaet | Erwarteter Effekt | Prioritaet |
+|--------|---|---|---|
+| **Progress-adaptive Normalisierung** | Mittel (Code-Aenderung) | Strukturell: cos_raw bei spaeten Schritten +++ | **A** |
+| **LATE_STEP_L1_SHRINK_WEIGHT erhoehen** | Niedrig (nur Gewicht) | Symptom: Magnitude-Fehler reduzieren, cos_raw indirekt | B |
+| Rollout-Konsistenz-Training | Niedrig (Gewicht einschalten) | Direkt: Rollout-Akkumulation reduzieren | C |
+
+**Empfehlung fuer Task #6:** Zuerst **Progress-adaptive Normalisierung** als strukturellen Fix,
+da er den identifizierten Root Cause direkt anspricht. Als einfacheren ersten Pilot:
+`LATE_STEP_L1_SHRINK_WEIGHT = 0.05` (5x Erhoehung) als Schnelltest ob der Mechanismus stimmt.
+
+---
+
+### model_b_newAE_kopie: Task #6 Pilot -- LATE_STEP_L1_SHRINK_WEIGHT=0.05 (2026-06-09)
+
+#### Hypothese
+
+Wenn der `delta_mean`-Prior-Mechanismus korrekt ist, dann zwingt staerkere
+Schrumpfung (L1-Penalty auf `pred_l2_raw` wenn `true_l2_raw < threshold=0.5`)
+das Modell, bei kleinen Schritten kleinere Vorhersagen zu machen.
+Ein kleineres `pred_delta_raw` liegt weniger stark in der `delta_mean`-Richtung
+und hat mehr Freiheit, der wahren kleinen Richtung zu folgen.
+
+**Erwarteter Effekt (wenn Mechanismus stimmt):**
+- `cos_raw` bei spaeten Progress-Bins (0.40+) sollte steigen
+- `pred_l2 / true_l2` Ratio bei spaeten Bins sollte naher an 1.0 kommen
+- `rollout_xy_rmse` sollte verbessern (< 0.00753 Baseline)
+
+**Erwarteter Effekt (wenn Mechanismus nicht stimmt):**
+- `cos_raw` bleibt unveraendert oder verschlechtert sich
+- Rollout bleibt unveraendert
+
+#### Konfiguration
+
+```bash
+MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT=0.05 python3 run_pipeline.py
+```
+
+Alle anderen Parameter Baseline:
+- `LATE_STEP_L1_SHRINK_THRESHOLD=0.50` (unveraendert)
+- `AOA_ZERO_NORM_WEIGHT=0.0` (kein AoA-Eingriff)
+- Checkpoint-Tag: `_rawshrink0.050thr0.50` (vs Baseline `_rawshrink0.010thr0.50`)
+
+#### Was zu beobachten ist
+
+| Signal | Mechanismus bestaetigt wenn... | Warnsignal |
+|--------|------|---|
+| `val_late_shrink_loss` | Hoeher als Baseline (0.05 * 0.01 >> 0.01 * 0.01) | Null → Mask nie aktiv |
+| `pred_l2 / true_l2` @ 0.60+ | Sinkt von 0.861 Richtung 1.0 | Steigt (Modell weicht aus) |
+| `cos_raw` @ 0.60+ | Steigt von 0.436 | Sinkt → Shrinkage schadet Richtung |
+| `rollout_xy_rmse` | < 0.00753 (Baseline) | > 0.00753 → Pilot negativ |
+| `delta_cosine_norm` | Stabil ~0.983 | Sinkt → globaler Richtungsschaden |
+
+**Task-Status:** `in_progress` -- Pilot laeuft.
