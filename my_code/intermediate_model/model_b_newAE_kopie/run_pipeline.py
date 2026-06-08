@@ -21,7 +21,14 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 LOAD_AE = _env_flag("MODEL_B_LOAD_AE", True)
-LOAD_DDM = _env_flag("MODEL_B_LOAD_DDM", False)
+# Default True: load the bestcase checkpoint instead of retraining from scratch.
+# Override with MODEL_B_LOAD_DDM=0 to force a fresh training run.
+LOAD_DDM = _env_flag("MODEL_B_LOAD_DDM", True)
+# Checkpoint stem override: loads ddm_model_b_<STEM>_unet_state_dict.pt from checkpoint_ddm/.
+# Empty string → use the auto-generated variant name (normal training path).
+DDM_CHECKPOINT_STEM = os.environ.get("MODEL_B_DDM_CHECKPOINT_STEM", "model_b_newAE_bestcase_0.00753").strip()
+if DDM_CHECKPOINT_STEM:
+    os.environ["MODEL_B_DDM_CHECKPOINT_STEM"] = DDM_CHECKPOINT_STEM
 
 
 def _default_fractions() -> list[int]:
@@ -47,7 +54,8 @@ def main():
     if LOAD_DDM:
         import model as M
         M.refresh_checkpoint_paths()
-        print(f"[run_pipeline] LOAD_DDM=True  → lade: {M.DDM_STATE_PATH}")
+        stem_info = f" (stem-override: {DDM_CHECKPOINT_STEM})" if DDM_CHECKPOINT_STEM else ""
+        print(f"[run_pipeline] LOAD_DDM=True{stem_info}  → lade: {M.DDM_STATE_PATH}")
         print(f"[run_pipeline] LOAD_DDM=True  → stats: {M.DDM_STATS_PATH}")
         if not M.DDM_STATE_PATH.exists() or not M.DDM_STATS_PATH.exists():
             print(

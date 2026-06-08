@@ -4717,4 +4717,96 @@ Der Log-Output beim Starten zeigt:
 Erwartung: Bin 0 (progress 0.0-0.125) hat hoeheres L2 als Bin 7 (progress 0.875-1.0).
 Falls Bin 7 nahe 0: Mechanismus bestaetigt, Prior erfolgreich entfernt.
 
-**Task-Status:** `in_progress` -- Erstlauf laeuft.
+#### Ergebnisse (pnorm8 Lauf abgeschlossen 2026-06-09)
+
+**Task-Status:** `completed` -- NEGATIV fuer cos_raw/Rollout. AoA-Nebeneffekt positiv.
+
+| Metrik | Baseline | pnorm8 | Δ |
+|--------|----------|--------|---|
+| `rollout_xy_rmse` | **0.00753** | 0.00816 | **+8.3%** ❌ |
+| `one_step_xy_rmse` | ~0.00753 | 0.00781 | +3.8% |
+| `rollout_aoa_bias` | +0.217° | **+0.037°** | **−83%** ✅ |
+| `near_zero_aoa_bias` | +0.991° | +0.428° | −57% ✅ |
+| `val_direction_loss` | 0.4040 | **0.4065** | leicht schlechter ❌ |
+| `cos_raw @ 0.50+` | 0.436 | 0.464 | +6% (kaum) ❌ |
+| `DDM-Index` | 3.94x | 4.27x | schlechter |
+| `epochs_trained` | ~50 | 132 (sel: 56) | mehr Epochen noetig |
+
+**Per-8-Bin cos_raw/pred_l2 (pnorm8 vs Baseline):**
+
+| Bin | Progress | cos_raw (base) | cos_raw (pnorm8) | true_l2 | pred_l2 | ratio |
+|-----|----------|----------------|------------------|---------|---------|-------|
+| 0 | 0.000-0.125 | ~0.77 | 0.692 | 0.286 | 0.193 | 0.677 |
+| 1 | 0.125-0.250 | ~0.63 | 0.605 | 0.254 | 0.185 | 0.728 |
+| 2 | 0.250-0.375 | ~0.58 | 0.588 | 0.234 | 0.184 | 0.787 |
+| 3 | 0.375-0.500 | ~0.57 | 0.588 | 0.214 | 0.172 | 0.804 |
+| 4 | 0.500-0.625 | ~0.54 | 0.503 | 0.183 | 0.158 | 0.863 |
+| 5 | 0.625-0.750 | ~0.46 | 0.447 | 0.166 | 0.152 | 0.916 |
+| 6 | 0.750-0.875 | ~0.44 | 0.460 | 0.135 | 0.132 | 0.978 |
+| 7 | 0.875-1.000 | --- | **0.268** | **0.098** | 0.119 | >1.0 |
+
+**Kernbefunde:**
+
+**1. delta_mean-Prior-Hypothese FALSIFIZIERT:**
+`val_direction_loss` (Richtungsverlust im TRAINING) blieb unveraendert:
+0.4040 (Baseline) → **0.4065 (pnorm8)** — sogar leicht schlechter.
+Das Modell lernte NICHT besser zu steuern. Die per-Bin-Normalisierung aendert
+die Optimierungslandschaft, aber nicht das Ergebnis.
+
+**2. cos_raw-Plateau ist FUNDAMENTAL:**
+cos_raw (0.50+): 0.436 (base) → 0.464 (pnorm8) = +6% trivial.
+Across 3 approaches (shrink=0.05, pnorm8, baseline): cos_raw bleibt 0.44-0.47.
+Das Plateau liegt NICHT in der Normalisierung, sondern in einem tieferen Problem.
+
+**3. cos_raw-Luecke: echte Ursache (Denormalisierungs-Distortion):**
+Die Luecke zwischen cos_norm (0.987) und cos_raw (0.464) ist eine
+STRUKTURELLE EIGENSCHAFT der heterogenen Dimensions-Skalen:
+```
+(1 - cos_raw) / (1 - cos_norm) = 0.536 / 0.012 = 45x Amplifikation
+```
+Im normierten Raum haben alle Dimensionen gleiche Gewichtung (cos_norm).
+Im Rohraum dominieren Dimensionen mit grossem `delta_scale` den Richtungsvektor.
+Kleine Vorhersagefehler in normierten High-Scale-Dimensionen → grosse
+Richtungsfehler im Rohraum. Keine Normalisierungs-Variante kann das reparieren,
+weil die Dimensionsheterogenitaet im latenten Raum der AE-Architektur liegt.
+
+**4. AoA-Verbesserung (Nebeneffekt, aber positiv):**
+`rollout_aoa_bias`: +0.217° → **+0.037°** (fast null).
+`near_zero_aoa_bias`: +0.991° → **+0.428°**
+Die per-Bin-Normalisierung aenderte die Gradient-Dynamik, was dem
+AoA-Vorhersagekopf half. Aber dieser Gewinn kann die Rollout-Verschlechterung
+(+8.3%) nicht kompensieren.
+
+**5. Magnitude-Degradation fruehe Bins erklaert Rollout-Schaden:**
+pred/true Ratio @ bin 0: 0.677 (pnorm8) vs ~0.88 (Baseline).
+Per-Bin-Normalisierung mit groesserem scale_bin[0] → kleinere normierte Targets
+fuer fruehe Schritte → Modell unterschaetzt Schritt-Magnitude frueh → schlechtere
+Annaeherung frueh → schlechterer Rollout.
+
+**Task #6 Gesamtfazit:**
+
+```
+Versucht:
+  - LATE_STEP_L1_SHRINK_WEIGHT=0.05:  Magnitude kleiner, cos_raw unveraendert, +32% schlechter
+  - PROGRESS_NORM_BINS=8:              Normalisierung verbessert, cos_raw unveraendert, +8% schlechter
+
+Ergebnis:
+  cos_raw PLATEAU bei 0.436-0.47 ist UNUEBERWINDBAR durch Loss-Engineering.
+  Ursache: heterogene AE-Latent-Dimensionskalen amplizieren kleine normierte
+  Richtungsfehler 45x im Rohraum. Kein Normalisierungstrick behebt dies.
+
+  Oracle-Verbesserung (-24%) bleibt theoretisch. Das Modell ist an seiner
+  Kapazitaetsgrenze fuer Richtungsvorhersage im Rohraum.
+
+Empfehlung:
+  Task #6 ABSCHLIESSEN. Baseline bleibt das beste Modell (rollout=0.00753).
+  Strukturelle Verbesserung der Richtungsqualitaet erfordert Aenderungen
+  an der AE-Architektur (latenter Raum mit homogeneren Dimensionskalen)
+  oder einem anderen Vorhersageformat (direkt im Rohraum statt normiert).
+```
+
+**Task-Status fuer Rollout:** `completed_negative` -- kein Rollout-Gewinn
+
+**Benchmark fuer naechste Iterationen:**
+- Rollout-Baseline: **0.007528** (unbeaten)
+- AoA-Baseline (rollout bias): +0.037° (pnorm8 ist neuer Best fuer AoA-Kalibrierung)

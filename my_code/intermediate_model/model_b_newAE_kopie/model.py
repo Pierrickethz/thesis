@@ -525,6 +525,10 @@ DDM_CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 DDM_STATE_PATH = None
 DDM_STATS_PATH = None
 DDM_CHECKPOINT_FILENAME_MAX = 240
+# When set, overrides the computed variant stem and loads ddm_model_b_<STEM>_unet_state_dict.pt
+# directly.  Used to replay a specific named checkpoint (e.g. "model_b_newAE_bestcase_0.00753")
+# without changing any model hyper-parameters.  Leave empty to use the auto-generated name.
+DDM_CHECKPOINT_STEM_OVERRIDE: str = os.environ.get("MODEL_B_DDM_CHECKPOINT_STEM", "").strip()
 
 
 def _condition_names_for_preset(preset: str):
@@ -673,9 +677,12 @@ def _checkpoint_variant_for_filename(variant: str) -> str:
 
 def refresh_checkpoint_paths() -> None:
     global DDM_STATE_PATH, DDM_STATS_PATH
-    variant = _checkpoint_variant_for_filename(build_variant_tag())
-    DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_unet_state_dict.pt"
-    DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{variant}_stats.pt"
+    if DDM_CHECKPOINT_STEM_OVERRIDE:
+        stem = DDM_CHECKPOINT_STEM_OVERRIDE
+    else:
+        stem = _checkpoint_variant_for_filename(build_variant_tag())
+    DDM_STATE_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{stem}_unet_state_dict.pt"
+    DDM_STATS_PATH = DDM_CHECKPOINT_DIR / f"ddm_model_b_{stem}_stats.pt"
 
 
 def set_condition_preset(preset: str) -> None:
