@@ -50,6 +50,13 @@ DIAGNOSTICS: tuple[Diagnostic, ...] = (
         expected_json=("lengthscale_summary_train.json", "lengthscale_summary_test.json"),
     ),
     Diagnostic(
+        key="progress_delta",
+        script="diag_progress_delta_regularization.py",
+        output_dir="outputs/diag_progress_delta",
+        purpose="Progress-binned target delta distribution and regularization weights.",
+        expected_json=("progress_delta_regularization.json",),
+    ),
+    Diagnostic(
         key="transition",
         script="diag_25pct_transition.py",
         output_dir="outputs/diag_25pct",
@@ -414,6 +421,79 @@ def existing_plot(path: str, description: str, priority: str = "P1") -> dict[str
     }
 
 
+def build_progress_regularization_audit(summary: dict[str, Any]) -> dict[str, Any]:
+    diagnostics = {item.get("key"): item for item in summary.get("diagnostics", []) if isinstance(item, dict)}
+    progress_diag = dig(
+        diagnostics.get("progress_delta"),
+        "outputs",
+        "expected_json",
+        "progress_delta_regularization.json",
+    )
+    if not isinstance(progress_diag, dict):
+        return {
+            "summary": {"verdict": "Progress-delta regularization diagnostic is not available yet."},
+            "top_bins": [],
+            "plots": [],
+            "recommendations": ["Run `python3 diag_pipeline.py --only progress_delta` after a trained checkpoint is available."],
+        }
+
+    recommendation = progress_diag.get("regularization_recommendation") or {}
+    focus = recommendation.get("focus") or {}
+    top_bins = recommendation.get("top_problem_bins") or []
+    primary_window = focus.get("primary_window")
+
+    findings: list[dict[str, Any]] = []
+    if top_bins:
+        top = top_bins[0]
+        findings.append({
+            "priority": "P1",
+            "name": "Progress-targeted regularization window",
+            "level": "action",
+            "evidence": {
+                "primary_window": primary_window,
+                "top_problem_score": top.get("problem_score"),
+                "train_cosine_mean": top.get("train_cosine_mean"),
+                "test_cosine_mean": top.get("test_cosine_mean"),
+                "train_ratio_median": top.get("train_ratio_median"),
+                "test_ratio_median": top.get("test_ratio_median"),
+                "direction_weight": top.get("direction_weight"),
+                "magnitude_weight": top.get("magnitude_weight"),
+                "tiny_target_weight": top.get("tiny_target_weight"),
+            },
+            "interpretation": (
+                "This bin has the strongest combined train/test evidence for extra regularization. "
+                "Use it as the first narrow progress window rather than phase-balancing the whole dataset."
+            ),
+        })
+
+    plots = [
+        item for spec in [
+            ("outputs/diag_progress_delta/plot_true_delta_distribution_by_progress.png", "True delta p10/median/p90 over progress for train and test."),
+            ("outputs/diag_progress_delta/plot_prediction_quality_by_progress.png", "Cosine and median pred/true ratio over progress."),
+            ("outputs/diag_progress_delta/plot_regularization_schedule_recommendation.png", "Suggested direction, magnitude, and tiny-target weights by progress."),
+        ]
+        if (item := existing_plot(*spec)) is not None
+    ]
+
+    recommendations = [
+        "Use the primary_window as the first candidate for a narrow direction-loss multiplier.",
+        "Use magnitude_weight only with median/log-ratio or Huber-style losses; do not optimize raw mean pred/true ratios.",
+        "Where tiny_target_weight is high, prefer absolute delta error or clipped log-ratio over ratio loss.",
+        "Compare train and test columns before changing training: reject a bin if it is train-only and absent in test.",
+    ]
+    return {
+        "summary": {
+            "verdict": "Regularization should be progress-binned and robust to tiny true deltas.",
+            "primary_window": primary_window,
+            "source": "outputs/diag_progress_delta/progress_delta_regularization.json",
+        },
+        "findings": findings,
+        "top_bins": top_bins,
+        "plots": plots,
+        "recommendations": recommendations,
+    }
+
+
 def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
     metrics = load_json(LOCAL / "outputs" / "train748_seed42" / "metrics" / "metrics_summary.json")
     if metrics is None:
@@ -615,6 +695,9 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
         ("outputs/diag_predictions/plot_ddim5_vs_terminal_direction.png", "Terminal-x0 vs DDIM-5 direction quality; shows sampler-induced direction loss."),
         ("outputs/diag_predictions/plot_ddim5_vs_terminal_magnitude.png", "Terminal-x0 vs DDIM-5 magnitude behavior; shows sampler-induced gain/attenuation."),
         ("outputs/diag_predictions/plot3_ratio_vs_lengthscale_test.png", "Ratio vs true length scale; reveals tiny-target denominator artifacts."),
+        ("outputs/diag_progress_delta/plot_true_delta_distribution_by_progress.png", "True delta distribution by progress; use it to place regularization only where the target distribution supports it."),
+        ("outputs/diag_progress_delta/plot_prediction_quality_by_progress.png", "Prediction quality by progress; shows which progress bins need direction or magnitude help."),
+        ("outputs/diag_progress_delta/plot_regularization_schedule_recommendation.png", "Suggested progress-binned regularization weights."),
         ("outputs/diag_lengthscale/plot2_lengthscale_trajectory_train.png", "Train true delta scale over progress; shows early-large / late-small target distribution."),
         ("outputs/diag_lengthscale/plot2_lengthscale_trajectory_test.png", "Test true delta scale over progress; compare train/test scale profile."),
         ("outputs/diag_rollout_trajectory/rollout_overview_all_cases.png", "Visual rollout overview across representative cases."),
@@ -708,6 +791,11 @@ def extract_problem_hints(summary: dict[str, Any]) -> list[str]:
                         dip = split.get("frac_strong_dip")
                         if dip is not None:
                             hints.append(f"{split_name} transition strong-dip fraction={100.0 * float(dip):.1f}%.")
+        elif key == "progress_delta":
+            obj = data.get("progress_delta_regularization.json")
+            primary = dig(obj, "regularization_recommendation", "focus", "primary_window")
+            if isinstance(primary, list) and len(primary) == 2:
+                hints.append(f"regularization primary progress window={primary[0]:.2f}-{primary[1]:.2f}.")
 
     return hints
 
@@ -820,7 +908,63 @@ def write_markdown(summary: dict[str, Any]) -> None:
                 compact = ", ".join(f"{key}={value}" for key, value in evidence.items())
                 lines.append(f"  Evidence: {compact}")
 
+    prog = summary.get("progress_regularization_audit") or {}
+    prog_findings = prog.get("findings") or []
+    if prog_findings:
+        lines.extend(["", "## Progress Regularization Audit", ""])
+        verdict = dig(prog, "summary", "verdict")
+        primary_window = dig(prog, "summary", "primary_window")
+        if verdict:
+            lines.append(f"Verdict: {verdict}")
+        if primary_window:
+            lines.append(f"Primary window: {primary_window}")
+        lines.append("")
+        for item in prog_findings:
+            priority = item.get("priority", "?")
+            level = item.get("level", "?")
+            name = item.get("name", "unnamed finding")
+            lines.append(f"- `{priority}` `{level}` {name}")
+            interpretation = item.get("interpretation")
+            if interpretation:
+                lines.append(f"  {interpretation}")
+            evidence = item.get("evidence")
+            if isinstance(evidence, dict) and evidence:
+                compact = ", ".join(f"{key}={value}" for key, value in evidence.items())
+                lines.append(f"  Evidence: {compact}")
+
+    top_bins = prog.get("top_bins") or []
+    if top_bins:
+        lines.extend(["", "## Progress Top Bins", ""])
+        for row in top_bins[:5]:
+            lines.append(
+                "- "
+                f"{row.get('progress_lo'):.2f}-{row.get('progress_hi'):.2f}: "
+                f"score={row.get('problem_score'):.3f}, "
+                f"dir_w={row.get('direction_weight'):.2f}, "
+                f"mag_w={row.get('magnitude_weight'):.2f}, "
+                f"tiny_w={row.get('tiny_target_weight'):.2f}, "
+                f"train_cos={row.get('train_cosine_mean'):.3f}, "
+                f"test_cos={row.get('test_cosine_mean'):.3f}"
+            )
+
+    prog_recommendations = prog.get("recommendations") or []
+    if prog_recommendations:
+        lines.extend(["", "## Progress Regularization Recommendations", ""])
+        lines.extend(f"- {item}" for item in prog_recommendations)
+
     plots = p1.get("plots") or []
+    prog_plots = prog.get("plots") or []
+    if prog_plots:
+        plots = prog_plots + plots
+    deduped_plots = []
+    seen_plot_paths = set()
+    for item in plots:
+        path = item.get("path")
+        if path in seen_plot_paths:
+            continue
+        seen_plot_paths.add(path)
+        deduped_plots.append(item)
+    plots = deduped_plots
     if plots:
         lines.extend(["", "## P1 Plots To Inspect", ""])
         for item in plots:
@@ -874,6 +1018,7 @@ def main() -> int:
         summary["problem_hints"] = extract_problem_hints(summary)
         summary["p0_scale_audit"] = build_p0_scale_audit(summary)
         summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
+        summary["progress_regularization_audit"] = build_progress_regularization_audit(summary)
         (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
         write_markdown(summary)
         print(f"Summary: {OUT / 'summary.json'}")
@@ -911,6 +1056,7 @@ def main() -> int:
     summary["problem_hints"] = extract_problem_hints(summary)
     summary["p0_scale_audit"] = build_p0_scale_audit(summary)
     summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
+    summary["progress_regularization_audit"] = build_progress_regularization_audit(summary)
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
     write_markdown(summary)
 

@@ -230,6 +230,37 @@ RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
+# Progress-targeted regularization from diag_progress_delta_regularization:
+# the 0.20-0.25 progress window has the weakest direction and most unstable
+# magnitude ratios, while the first 0.15 is already relatively learnable.
+PROGRESS_REG_ENABLED = _env_bool("MODEL_B_PROGRESS_REG_ENABLED", True)
+PROGRESS_REG_START = _env_float("MODEL_B_PROGRESS_REG_START", 0.15)
+PROGRESS_REG_PEAK_START = _env_float("MODEL_B_PROGRESS_REG_PEAK_START", 0.20)
+PROGRESS_REG_PEAK_END = _env_float("MODEL_B_PROGRESS_REG_PEAK_END", 0.25)
+PROGRESS_REG_END = _env_float("MODEL_B_PROGRESS_REG_END", 0.25)
+PROGRESS_REG_DIRECTION_MULT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_MULT", 1.0)
+PROGRESS_REG_RAW_LOGMAG_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_RAW_LOGMAG_WEIGHT", 0.02)
+PROGRESS_REG_RAW_LOGMAG_CLIP = _env_float("MODEL_B_PROGRESS_REG_RAW_LOGMAG_CLIP", 1.5)
+PROGRESS_REG_TINY_TRUE_FLOOR = _env_float("MODEL_B_PROGRESS_REG_TINY_TRUE_FLOOR", 0.025)
+PROGRESS_REG_TINY_L2_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_TINY_L2_WEIGHT", 0.05)
+PROGRESS_REG_TINY_L2_BETA = _env_float("MODEL_B_PROGRESS_REG_TINY_L2_BETA", 0.05)
+if not (0.0 <= PROGRESS_REG_START <= PROGRESS_REG_PEAK_START <= PROGRESS_REG_PEAK_END <= PROGRESS_REG_END <= 1.0):
+    raise ValueError(
+        "MODEL_B_PROGRESS_REG_* must satisfy "
+        "0 <= START <= PEAK_START <= PEAK_END <= END <= 1."
+    )
+if PROGRESS_REG_DIRECTION_MULT < 0.0:
+    raise ValueError(f"MODEL_B_PROGRESS_REG_DIRECTION_MULT must be non-negative, got {PROGRESS_REG_DIRECTION_MULT}.")
+if PROGRESS_REG_RAW_LOGMAG_WEIGHT < 0.0:
+    raise ValueError(f"MODEL_B_PROGRESS_REG_RAW_LOGMAG_WEIGHT must be non-negative, got {PROGRESS_REG_RAW_LOGMAG_WEIGHT}.")
+if PROGRESS_REG_RAW_LOGMAG_CLIP <= 0.0:
+    raise ValueError(f"MODEL_B_PROGRESS_REG_RAW_LOGMAG_CLIP must be positive, got {PROGRESS_REG_RAW_LOGMAG_CLIP}.")
+if PROGRESS_REG_TINY_TRUE_FLOOR <= 0.0:
+    raise ValueError(f"MODEL_B_PROGRESS_REG_TINY_TRUE_FLOOR must be positive, got {PROGRESS_REG_TINY_TRUE_FLOOR}.")
+if PROGRESS_REG_TINY_L2_WEIGHT < 0.0:
+    raise ValueError(f"MODEL_B_PROGRESS_REG_TINY_L2_WEIGHT must be non-negative, got {PROGRESS_REG_TINY_L2_WEIGHT}.")
+if PROGRESS_REG_TINY_L2_BETA <= 0.0:
+    raise ValueError(f"MODEL_B_PROGRESS_REG_TINY_L2_BETA must be positive, got {PROGRESS_REG_TINY_L2_BETA}.")
 # Late-step shrinkage: L1 pull toward zero when true delta is tiny (near convergence).
 # Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
 # to normal-sized normalized ones, so shrinkage in normalized space has no effect.
@@ -447,6 +478,11 @@ if ISW_ENABLED and "progress" not in ACTIVE_CONDITION_NAMES:
         "MODEL_B_ISW_ENABLED requires 'progress' in the active condition preset "
         f"(current preset: '{CONDITION_PRESET}', active: {ACTIVE_CONDITION_NAMES})."
     )
+if PROGRESS_REG_ENABLED and "progress" not in ACTIVE_CONDITION_NAMES:
+    raise ValueError(
+        "MODEL_B_PROGRESS_REG_ENABLED requires 'progress' in the active condition preset "
+        f"(current preset: '{CONDITION_PRESET}', active: {ACTIVE_CONDITION_NAMES})."
+    )
 
 
 def active_conditions_are_deployable() -> bool:
@@ -496,6 +532,12 @@ def build_variant_tag() -> str:
         if LATE_STEP_L1_SHRINK_WEIGHT > 0.0
         else ""
     )
+    progress_reg_tag = (
+        f"_preg{PROGRESS_REG_START:.2f}-{PROGRESS_REG_END:.2f}"
+        f"d{PROGRESS_REG_DIRECTION_MULT:.1f}"
+        f"rlm{PROGRESS_REG_RAW_LOGMAG_WEIGHT:.0e}"
+        f"tl2{PROGRESS_REG_TINY_L2_WEIGHT:.0e}"
+    ).replace("+", "") if PROGRESS_REG_ENABLED else ""
     aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
     isw_tag = (
         f"_isw{'-'.join(f'{w:.0f}' for w in ISW_PHASE_WEIGHTS)}"
@@ -507,7 +549,7 @@ def build_variant_tag() -> str:
         if DDM_OPT_WEIGHT_DECAY > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -916,6 +958,28 @@ def raw_delta_direction_loss(delta_pred_norm, delta_true_norm, delta_mean_t, del
     if sample_weights is not None:
         return (sample_weights * per_sample).mean()
     return per_sample.mean()
+
+
+def progress_regularization_focus(progress_raw: torch.Tensor) -> torch.Tensor:
+    """Ramp onto the unstable transition band identified by diag_progress_delta."""
+    if not PROGRESS_REG_ENABLED:
+        return torch.zeros_like(progress_raw)
+    if PROGRESS_REG_PEAK_START > PROGRESS_REG_START:
+        left = (progress_raw - PROGRESS_REG_START) / (PROGRESS_REG_PEAK_START - PROGRESS_REG_START)
+        left = torch.clamp(left, 0.0, 1.0)
+    else:
+        left = (progress_raw >= PROGRESS_REG_START).to(progress_raw.dtype)
+    if PROGRESS_REG_END > PROGRESS_REG_PEAK_END:
+        right = (PROGRESS_REG_END - progress_raw) / (PROGRESS_REG_END - PROGRESS_REG_PEAK_END)
+        right = torch.clamp(right, 0.0, 1.0)
+    else:
+        right = (progress_raw <= PROGRESS_REG_END).to(progress_raw.dtype)
+    return left * right
+
+
+def weighted_sample_mean(per_sample: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    denom = torch.clamp(weights.sum(), min=1e-8)
+    return (per_sample * weights).sum() / denom
 
 
 def resolve_loader_batch_size(config_value, fallback: int, n_items: int) -> int:
@@ -1732,6 +1796,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
         f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
+        f"PROGRESS_REG_ENABLED={PROGRESS_REG_ENABLED}, "
+        f"PROGRESS_REG_WINDOW=({PROGRESS_REG_START}, {PROGRESS_REG_PEAK_START}, "
+        f"{PROGRESS_REG_PEAK_END}, {PROGRESS_REG_END}), "
+        f"PROGRESS_REG_DIRECTION_MULT={PROGRESS_REG_DIRECTION_MULT}, "
+        f"PROGRESS_REG_RAW_LOGMAG_WEIGHT={PROGRESS_REG_RAW_LOGMAG_WEIGHT}, "
+        f"PROGRESS_REG_TINY_L2_WEIGHT={PROGRESS_REG_TINY_L2_WEIGHT}, "
         f"T={sampler.T}, "
         f"beta=[{SAMPLER_CFG['start_x']:.0e}, {SAMPLER_CFG['end_x']:.0e}], "
         f"noise_std_x={SAMPLER_CFG['noise_std_x']}, c_dim={UNET_CFG['c_dim']}, "
@@ -1783,6 +1853,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_direction_loss": [],
         "train_log_mag_loss": [],
         "train_late_shrink_loss": [],
+        "train_progress_raw_logmag_loss": [],
+        "train_progress_tiny_l2_loss": [],
+        "train_progress_focus_mean": [],
         "train_eval_total": [],
         "train_eval_noise": [],
         "train_eval_alpha": [],
@@ -1792,6 +1865,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_eval_direction_loss": [],
         "train_eval_log_mag_loss": [],
         "train_eval_late_shrink_loss": [],
+        "train_eval_progress_raw_logmag_loss": [],
+        "train_eval_progress_tiny_l2_loss": [],
+        "train_eval_progress_focus_mean": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1803,6 +1879,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_direction_loss": [],
         "val_log_mag_loss": [],
         "val_late_shrink_loss": [],
+        "val_progress_raw_logmag_loss": [],
+        "val_progress_tiny_l2_loss": [],
+        "val_progress_focus_mean": [],
         "val_pure_terminal_total": [],
         "val_pure_terminal_noise": [],
         "val_pure_terminal_alpha": [],
@@ -1814,6 +1893,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_pure_terminal_direction_loss": [],
         "val_pure_terminal_log_mag_loss": [],
         "val_pure_terminal_late_shrink_loss": [],
+        "val_pure_terminal_progress_raw_logmag_loss": [],
+        "val_pure_terminal_progress_tiny_l2_loss": [],
+        "val_pure_terminal_progress_focus_mean": [],
         "smpl_cos": [],
         "smpl_mag": [],
         "smpl_closer": [],
@@ -1851,8 +1933,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         bae_model.eval()
         # totals = [total, noise, alpha, delta_clean, closer_loss, mag_ratio,
         #           closer_frac, clamp_frac, rollout_consistency_loss,
-        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss]
-        totals = np.zeros(13, dtype=np.float64)
+        #           rollout_condition_preserve_loss, direction_loss, log_mag_loss,
+        #           late_shrink_loss, progress_raw_logmag_loss,
+        #           progress_tiny_l2_loss, progress_focus_mean]
+        totals = np.zeros(16, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -1872,15 +1956,23 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 )
 
                 bs = z_curr.shape[0]
-
-                # ISW: per-sample phase weight from progress condition (training only).
-                # Phase bins: 0=[0,25%), 1=[25,50%), 2=[50,75%), 3=[75,100%].
-                # Weights normalised so sum(w) = bs → total gradient scale is preserved.
-                if training and ISW_ENABLED and "progress" in ACTIVE_CONDITION_NAMES:
+                if "progress" in ACTIVE_CONDITION_NAMES:
                     _prog_col = ACTIVE_CONDITION_NAMES.index("progress")
                     _prog_mean = float(CONDITION_NORM_MEAN[_prog_col])
                     _prog_std = float(CONDITION_NORM_STD[_prog_col])
                     _prog_raw = (c[:, _prog_col] * _prog_std + _prog_mean).clamp(0.0, 1.0)
+                else:
+                    _prog_raw = None
+                _progress_focus = (
+                    progress_regularization_focus(_prog_raw)
+                    if PROGRESS_REG_ENABLED and _prog_raw is not None
+                    else z_curr.new_zeros(bs)
+                )
+
+                # ISW: per-sample phase weight from progress condition (training only).
+                # Phase bins: 0=[0,25%), 1=[25,50%), 2=[50,75%), 3=[75,100%].
+                # Weights normalised so sum(w) = bs → total gradient scale is preserved.
+                if training and ISW_ENABLED and _prog_raw is not None:
                     _phase_bins = torch.clamp((4.0 * _prog_raw).long(), 0, 3)
                     _isw_w = torch.tensor(list(ISW_PHASE_WEIGHTS), device=device, dtype=torch.float32)[_phase_bins]
                     _isw_w = _isw_w * (bs / _isw_w.sum())
@@ -1984,12 +2076,19 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     )
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
+                _progress_dir_w = 1.0 + PROGRESS_REG_DIRECTION_MULT * _progress_focus
+                if _isw_w is not None:
+                    _direction_w = _isw_w * _progress_dir_w
+                elif PROGRESS_REG_ENABLED:
+                    _direction_w = _progress_dir_w
+                else:
+                    _direction_w = None
                 loss_direction = raw_delta_direction_loss(
                     delta_pred,
                     delta,
                     delta_mean,
                     delta_scale,
-                    sample_weights=_isw_w,
+                    sample_weights=_direction_w,
                 )
                 total = total + DIRECTION_LOSS_WEIGHT * loss_direction
                 # Center the [0,1]-normalized deltas to [-1,1] before computing norms.
@@ -2002,14 +2101,54 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 else:
                     loss_log_mag = (torch.log((_pred_l2 + 1e-6) / (_true_l2 + 1e-6)).clamp(-5.0, 5.0) ** 2).mean()
                 total = total + LOG_MAG_LOSS_WEIGHT * loss_log_mag
+                _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
+                _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
+                _pred_l2_raw = _pred_raw.flatten(1).norm(dim=1)
+                _true_l2_raw = _true_raw.flatten(1).norm(dim=1)
+                if PROGRESS_REG_ENABLED:
+                    _base_progress_w = _progress_focus
+                    if _isw_w is not None:
+                        _base_progress_w = _base_progress_w * _isw_w
+                    _tiny_w = torch.clamp(
+                        1.0 - _true_l2_raw / PROGRESS_REG_TINY_TRUE_FLOOR,
+                        min=0.0,
+                        max=1.0,
+                    )
+                    _raw_log_ratio = torch.log(
+                        (_pred_l2_raw + PROGRESS_REG_TINY_TRUE_FLOOR)
+                        / (_true_l2_raw + PROGRESS_REG_TINY_TRUE_FLOOR)
+                    ).clamp(-PROGRESS_REG_RAW_LOGMAG_CLIP, PROGRESS_REG_RAW_LOGMAG_CLIP)
+                    _raw_logmag_per = F.smooth_l1_loss(
+                        _raw_log_ratio,
+                        torch.zeros_like(_raw_log_ratio),
+                        reduction="none",
+                        beta=0.5,
+                    )
+                    _raw_logmag_w = _base_progress_w * (1.0 + _tiny_w)
+                    if bool((_raw_logmag_w > 0).any()):
+                        loss_progress_raw_logmag = weighted_sample_mean(_raw_logmag_per, _raw_logmag_w)
+                    else:
+                        loss_progress_raw_logmag = total.new_tensor(0.0)
+                    _tiny_l2_per = F.smooth_l1_loss(
+                        _pred_l2_raw,
+                        _true_l2_raw.detach(),
+                        reduction="none",
+                        beta=PROGRESS_REG_TINY_L2_BETA,
+                    )
+                    _tiny_l2_w = _base_progress_w * _tiny_w
+                    if bool((_tiny_l2_w > 0).any()):
+                        loss_progress_tiny_l2 = weighted_sample_mean(_tiny_l2_per, _tiny_l2_w)
+                    else:
+                        loss_progress_tiny_l2 = total.new_tensor(0.0)
+                    total = total + PROGRESS_REG_RAW_LOGMAG_WEIGHT * loss_progress_raw_logmag
+                    total = total + PROGRESS_REG_TINY_L2_WEIGHT * loss_progress_tiny_l2
+                else:
+                    loss_progress_raw_logmag = total.new_tensor(float("nan"))
+                    loss_progress_tiny_l2 = total.new_tensor(float("nan"))
                 # Late-step L1 shrinkage in raw latent space.
                 # shrink_w > 0 when the true raw delta L2 is already small,
                 # i.e. the optimizer step is near convergence.
                 if LATE_STEP_L1_SHRINK_WEIGHT > 0.0:
-                    _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
-                    _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
-                    _pred_l2_raw = _pred_raw.flatten(1).norm(dim=1)
-                    _true_l2_raw = _true_raw.flatten(1).norm(dim=1)
                     shrink_w = torch.clamp(
                         1.0 - _true_l2_raw / LATE_STEP_L1_SHRINK_THRESHOLD,
                         min=0.0,
@@ -2157,6 +2296,17 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         loss_direction.item(),
                         loss_log_mag.item(),
                         0.0 if torch.isnan(loss_late_shrink) else loss_late_shrink.item(),
+                        (
+                            0.0
+                            if torch.isnan(loss_progress_raw_logmag)
+                            else loss_progress_raw_logmag.item()
+                        ),
+                        (
+                            0.0
+                            if torch.isnan(loss_progress_tiny_l2)
+                            else loss_progress_tiny_l2.item()
+                        ),
+                        _progress_focus.detach().mean().item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -2187,12 +2337,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         train_eval_vals = (
             run_epoch(train_loader, training=False)
             if (epoch == 1 or epoch % DDM_TRAIN_EVAL_DIAG_EVERY == 0 or epoch == DDM_TRAIN_EPOCHS)
-            else np.full(13, float("nan"), dtype=np.float64)
+            else np.full(16, float("nan"), dtype=np.float64)
         )
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(13, float("nan"), dtype=np.float64)
+            else np.full(16, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
@@ -2205,6 +2355,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_direction_loss"].append(float(train_vals[10]))
         history["train_log_mag_loss"].append(float(train_vals[11]))
         history["train_late_shrink_loss"].append(float(train_vals[12]))
+        history["train_progress_raw_logmag_loss"].append(float(train_vals[13]))
+        history["train_progress_tiny_l2_loss"].append(float(train_vals[14]))
+        history["train_progress_focus_mean"].append(float(train_vals[15]))
         for key, value in zip(
             (
                 "train_eval_total",
@@ -2220,6 +2373,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_eval_direction_loss"].append(float(train_eval_vals[10]))
         history["train_eval_log_mag_loss"].append(float(train_eval_vals[11]))
         history["train_eval_late_shrink_loss"].append(float(train_eval_vals[12]))
+        history["train_eval_progress_raw_logmag_loss"].append(float(train_eval_vals[13]))
+        history["train_eval_progress_tiny_l2_loss"].append(float(train_eval_vals[14]))
+        history["train_eval_progress_focus_mean"].append(float(train_eval_vals[15]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -2228,6 +2384,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["val_direction_loss"].append(float(val_vals[10]))
         history["val_log_mag_loss"].append(float(val_vals[11]))
         history["val_late_shrink_loss"].append(float(val_vals[12]))
+        history["val_progress_raw_logmag_loss"].append(float(val_vals[13]))
+        history["val_progress_tiny_l2_loss"].append(float(val_vals[14]))
+        history["val_progress_focus_mean"].append(float(val_vals[15]))
         for key, value in zip(
             (
                 "val_pure_terminal_total",
@@ -2245,6 +2404,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["val_pure_terminal_direction_loss"].append(float(pure_terminal_val_vals[10]))
         history["val_pure_terminal_log_mag_loss"].append(float(pure_terminal_val_vals[11]))
         history["val_pure_terminal_late_shrink_loss"].append(float(pure_terminal_val_vals[12]))
+        history["val_pure_terminal_progress_raw_logmag_loss"].append(float(pure_terminal_val_vals[13]))
+        history["val_pure_terminal_progress_tiny_l2_loss"].append(float(pure_terminal_val_vals[14]))
+        history["val_pure_terminal_progress_focus_mean"].append(float(pure_terminal_val_vals[15]))
 
         smpl = _val_sampling_diagnostic(
             bae_model, unet, sampler, val_loader, delta_mean, delta_scale, alpha_mean, alpha_scale, device,
@@ -2272,28 +2434,36 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"noise={val_vals[1]:.2e}, alpha={val_vals[2]:.2e}, "
             f"delta={val_vals[3]:.2e}, closs={val_vals[4]:.2e}, mag={val_vals[5]:.2f}, "
             f"closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, dir={val_vals[10]:.3f}, "
-            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, lr={opt.param_groups[0]['lr']:.2e}, "
+            f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, "
+            f"preg_log={val_vals[13]:.3f}, preg_tiny={val_vals[14]:.3f}, "
+            f"pfocus={val_vals[15]:.3f}, lr={opt.param_groups[0]['lr']:.2e}, "
             f"best_{DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e}@{best_epoch}"
         )
         print(
             f"  TRAIN_PARTS[{epoch}] "
             f"noise={train_vals[1]:.3e}, alpha={train_vals[2]:.3e}, delta={train_vals[3]:.3e}, "
             f"dir={train_vals[10]:.3e}, logmag={train_vals[11]:.3e}, shrink={train_vals[12]:.3e}, "
+            f"preg_log={train_vals[13]:.3e}, preg_tiny={train_vals[14]:.3e}, pfocus={train_vals[15]:.3f}, "
             f"mag={train_vals[5]:.2f}, closer={train_vals[6]:.3f}, clamp={train_vals[7]:.3f}, "
             f"weighted=noise {train_vals[1]:.3e} + alpha {ALPHA_NEXT_LOSS_WEIGHT * train_vals[2]:.3e} "
             f"+ dir {DIRECTION_LOSS_WEIGHT * train_vals[10]:.3e} "
             f"+ logmag {LOG_MAG_LOSS_WEIGHT * train_vals[11]:.3e} "
-            f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * train_vals[12]:.3e}"
+            f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * train_vals[12]:.3e} "
+            f"+ preg_log {PROGRESS_REG_RAW_LOGMAG_WEIGHT * train_vals[13]:.3e} "
+            f"+ preg_tiny {PROGRESS_REG_TINY_L2_WEIGHT * train_vals[14]:.3e}"
         )
         print(
             f"  VAL_PARTS[{epoch}] "
             f"noise={val_vals[1]:.3e}, alpha={val_vals[2]:.3e}, delta={val_vals[3]:.3e}, "
             f"dir={val_vals[10]:.3e}, logmag={val_vals[11]:.3e}, shrink={val_vals[12]:.3e}, "
+            f"preg_log={val_vals[13]:.3e}, preg_tiny={val_vals[14]:.3e}, pfocus={val_vals[15]:.3f}, "
             f"mag={val_vals[5]:.2f}, closer={val_vals[6]:.3f}, clamp={val_vals[7]:.3f}, "
             f"weighted=noise {val_vals[1]:.3e} + alpha {ALPHA_NEXT_LOSS_WEIGHT * val_vals[2]:.3e} "
             f"+ dir {DIRECTION_LOSS_WEIGHT * val_vals[10]:.3e} "
             f"+ logmag {LOG_MAG_LOSS_WEIGHT * val_vals[11]:.3e} "
-            f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * val_vals[12]:.3e}"
+            f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * val_vals[12]:.3e} "
+            f"+ preg_log {PROGRESS_REG_RAW_LOGMAG_WEIGHT * val_vals[13]:.3e} "
+            f"+ preg_tiny {PROGRESS_REG_TINY_L2_WEIGHT * val_vals[14]:.3e}"
         )
         if not np.isnan(train_eval_vals[0]):
             print(
@@ -2301,7 +2471,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"loss={train_eval_vals[0]:.3e}, noise={train_eval_vals[1]:.3e}, "
                 f"alpha={train_eval_vals[2]:.3e}, delta={train_eval_vals[3]:.3e}, "
                 f"dir={train_eval_vals[10]:.3e}, logmag={train_eval_vals[11]:.3e}, "
-                f"shrink={train_eval_vals[12]:.3e}, mag={train_eval_vals[5]:.2f}, "
+                f"shrink={train_eval_vals[12]:.3e}, preg_log={train_eval_vals[13]:.3e}, "
+                f"preg_tiny={train_eval_vals[14]:.3e}, pfocus={train_eval_vals[15]:.3f}, "
+                f"mag={train_eval_vals[5]:.2f}, "
                 f"closer={train_eval_vals[6]:.3f}, clamp={train_eval_vals[7]:.3f}"
             )
         if PURE_TERMINAL_FRACTION > 0.0:
@@ -2310,6 +2482,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"noise={pure_terminal_val_vals[1]:.2e}, alpha={pure_terminal_val_vals[2]:.2e}, "
                 f"delta={pure_terminal_val_vals[3]:.2e}, dir={pure_terminal_val_vals[10]:.3f}, "
                 f"logmag={pure_terminal_val_vals[11]:.3f}, shrink={pure_terminal_val_vals[12]:.3f}, "
+                f"preg_log={pure_terminal_val_vals[13]:.3f}, preg_tiny={pure_terminal_val_vals[14]:.3f}, "
+                f"pfocus={pure_terminal_val_vals[15]:.3f}, "
                 f"mag={pure_terminal_val_vals[5]:.2f}, closer={pure_terminal_val_vals[6]:.3f}, "
                 f"clamp={pure_terminal_val_vals[7]:.3f}"
             )
@@ -6168,6 +6342,19 @@ def main(prepared):
             },
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
+            "progress_regularization": {
+                "enabled": bool(PROGRESS_REG_ENABLED),
+                "start": PROGRESS_REG_START,
+                "peak_start": PROGRESS_REG_PEAK_START,
+                "peak_end": PROGRESS_REG_PEAK_END,
+                "end": PROGRESS_REG_END,
+                "direction_mult": PROGRESS_REG_DIRECTION_MULT,
+                "raw_logmag_weight": PROGRESS_REG_RAW_LOGMAG_WEIGHT,
+                "raw_logmag_clip": PROGRESS_REG_RAW_LOGMAG_CLIP,
+                "tiny_true_floor": PROGRESS_REG_TINY_TRUE_FLOOR,
+                "tiny_l2_weight": PROGRESS_REG_TINY_L2_WEIGHT,
+                "tiny_l2_beta": PROGRESS_REG_TINY_L2_BETA,
+            },
             "loaded_from_checkpoint": bool(loaded_ddm),
             "rollout_selection": {
                 "auto_select_best_sampler": bool(ROLLOUT_AUTO_SELECT_BEST_SAMPLER),
