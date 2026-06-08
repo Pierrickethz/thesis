@@ -422,6 +422,78 @@ def existing_plot(path: str, description: str, priority: str = "P1") -> dict[str
     }
 
 
+# Direction-extra-weight config used by the reverted "Meaningful-Direction-Gate" experiment
+# (see modelABC.md, checkpoint tag `_preg0.15-0.25d1.0de3e-01df0.05rlm2e-02tl25e-02`). That
+# run pushed DDIM-5 xy_rmse from ~0.00735 to ~0.00823 and AoA MAE from 1.44 to 2.43 -- both
+# worse -- and was reverted (extra weight set back to 0.0). `model.py` still defaults
+# MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT to 0.35 (the same value, and nothing else
+# overrides that env var), so any run that does not explicitly zero it out silently
+# re-enables the rejected lever. If such a run also regresses, part of that regression may
+# be this reverted config reasserting itself rather than whatever the run is meant to test.
+REJECTED_DIRECTION_GATE_CONFIG = {
+    "direction_extra_weight": 0.35,
+    "direction_min_true_l2": 0.05,
+    "direction_ramp_l2": 0.10,
+}
+REJECTED_DIRECTION_GATE_CHECKPOINT_TAG = "_preg0.15-0.25d1.0de3e-01df0.05rlm2e-02tl25e-02"
+
+
+def _direction_gate_risk_finding(progress_cfg: dict[str, Any], tol: float = 1e-6) -> dict[str, Any] | None:
+    """Flag an active run whose direction-gate weight matches the reverted experiment.
+
+    `model.py` defaults `MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT` to the exact value
+    (`0.35`) used by the "Meaningful-Direction-Gate" run that was reverted for making both
+    DDIM-5 geometry and AoA worse, and nothing else in the codebase overrides that env var --
+    so it is easy to silently re-run the rejected configuration and then misattribute its
+    effect to whatever change is actually under test.
+
+    The extra direction-loss term only fires when
+    `PROGRESS_REG_ENABLED and PROGRESS_REG_DIRECTION_EXTRA_WEIGHT > 0.0` (model.py); the
+    `direction_min_true_l2`/`direction_ramp_l2` ramp parameters are only read inside that
+    same branch, so whenever the gate is off they are inert defaults and a coincidental
+    match on them alone means nothing. Anchor the alarm on the gate weight itself actually
+    being live with the rejected value; report the ramp parameters only as corroboration.
+    """
+    if not progress_cfg.get("enabled"):
+        return None
+    active_extra_weight = finite_float(progress_cfg.get("direction_extra_weight"))
+    if active_extra_weight is None or active_extra_weight <= 0.0:
+        return None
+    rejected_extra_weight = REJECTED_DIRECTION_GATE_CONFIG["direction_extra_weight"]
+    if abs(active_extra_weight - rejected_extra_weight) > tol:
+        return None
+
+    matched_keys = [
+        key
+        for key, rejected in REJECTED_DIRECTION_GATE_CONFIG.items()
+        if (active := finite_float(progress_cfg.get(key))) is not None and abs(active - rejected) <= tol
+    ]
+    return {
+        "priority": "P1",
+        "name": "Active run reuses the reverted Meaningful-Direction-Gate weight",
+        "level": "warn",
+        "evidence": {
+            "matched_keys": matched_keys,
+            "active_direction_extra_weight": progress_cfg.get("direction_extra_weight"),
+            "active_direction_min_true_l2": progress_cfg.get("direction_min_true_l2"),
+            "active_direction_ramp_l2": progress_cfg.get("direction_ramp_l2"),
+            "rejected_reference_config": REJECTED_DIRECTION_GATE_CONFIG,
+            "rejected_checkpoint_tag": REJECTED_DIRECTION_GATE_CHECKPOINT_TAG,
+        },
+        "interpretation": (
+            "MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT defaults to 0.35 in model.py -- the exact "
+            "value used by the reverted Meaningful-Direction-Gate run, which made DDIM-5 xy_rmse go "
+            "from ~0.00735 to ~0.00823 and AoA MAE go from 1.44 to 2.43 (both worse) before it was "
+            "rolled back. This run has progress_regularization enabled with that exact extra weight "
+            f"live (matches the rejected reference on: {', '.join(matched_keys)}), so the extra "
+            "direction-loss term in model.py (`PROGRESS_REG_ENABLED and "
+            "PROGRESS_REG_DIRECTION_EXTRA_WEIGHT > 0.0`) is actually firing with the already-rejected "
+            "weight. Before crediting or blaming whatever this run is meant to test, confirm whether "
+            "that was deliberate -- otherwise its known-bad effect is confounded with your result."
+        ),
+    }
+
+
 def build_progress_regularization_audit(summary: dict[str, Any]) -> dict[str, Any]:
     diagnostics = {item.get("key"): item for item in summary.get("diagnostics", []) if isinstance(item, dict)}
     progress_diag = dig(
@@ -430,9 +502,23 @@ def build_progress_regularization_audit(summary: dict[str, Any]) -> dict[str, An
         "expected_json",
         "progress_delta_regularization.json",
     )
+
+    # Cross-check the *active* training config against known-rejected levers regardless of
+    # whether the progress_delta sub-diagnostic ran -- this is cheap, reads the same
+    # metrics_summary.json every other audit here reads, and is exactly the kind of
+    # "did we silently re-run a reverted experiment" question that is easy to miss by hand
+    # when iterating quickly on a cluster.
+    metrics = load_json(LOCAL / "outputs" / "train748_seed42" / "metrics" / "metrics_summary.json")
+    if metrics is None:
+        metrics = load_json(LOCAL / "outputs" / "frac100" / "metrics" / "metrics_summary.json")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    active_progress_cfg = dig(metrics, "DDM_Model_B", "progress_regularization") or {}
+    gate_risk_finding = _direction_gate_risk_finding(active_progress_cfg)
+
     if not isinstance(progress_diag, dict):
         return {
             "summary": {"verdict": "Progress-delta regularization diagnostic is not available yet."},
+            "findings": [gate_risk_finding] if gate_risk_finding else [],
             "top_bins": [],
             "plots": [],
             "recommendations": ["Run `python3 diag_pipeline.py --only progress_delta` after a trained checkpoint is available."],
@@ -444,6 +530,8 @@ def build_progress_regularization_audit(summary: dict[str, Any]) -> dict[str, An
     primary_window = focus.get("primary_window")
 
     findings: list[dict[str, Any]] = []
+    if gate_risk_finding:
+        findings.append(gate_risk_finding)
     if top_bins:
         top = top_bins[0]
         findings.append({
@@ -954,18 +1042,39 @@ def build_aoa_bias_audit(summary: dict[str, Any]) -> dict[str, Any]:
     if near_zero_stats.get("n", 0):
         near_bias = finite_float(near_zero_stats.get("bias"))
         near_mae = finite_float(near_zero_stats.get("mae"))
+        near_median = finite_float(near_zero_stats.get("pred_median"))
+        bias_eps = 1e-9
+        # Derive the direction word from the *current* evidence every run -- do not hardcode
+        # it. This used to read "overpredicted ... drifting into a positive 1-4 degree band"
+        # as a fixed string; a later AoA-zero regularization run flipped the sign (near-zero
+        # bias went from +1.33 to negative, and the global rollout bias overshot to -2.585),
+        # which made that fixed string actively contradict the evidence sitting right next
+        # to it. A dynamically derived sentence cannot go stale like that again.
+        if near_bias is not None and near_bias > bias_eps:
+            near_direction, near_drift = "overpredicted", "drifting into a positive band"
+        elif near_bias is not None and near_bias < -bias_eps:
+            near_direction, near_drift = "underpredicted", "drifting into a negative band"
+        else:
+            near_direction, near_drift = "well-centered", "staying close to zero"
+        if near_bias is not None and near_mae is not None and near_median is not None:
+            near_interpretation = (
+                f"This isolates the regime the rollout visibly fails: target AoA near zero "
+                f"but predicted AoA is {near_drift} "
+                f"(bias={near_bias:+.3f} deg, median={near_median:+.3f} deg, mae={near_mae:.3f} deg). "
+                "This direction is read from `evidence` above, not assumed -- the sign has "
+                "already flipped once after a regularization change, so re-check it on every run."
+            )
+        else:
+            near_interpretation = "This isolates the regime the rollout visibly fails: target AoA near zero."
         findings.append({
             "priority": "P1",
-            "name": "Near-zero true AoA is overpredicted",
+            "name": f"Near-zero true AoA is {near_direction}",
             "level": classify_level(
                 near_bias is not None and abs(near_bias) < 0.25 and near_mae is not None and near_mae < 0.5,
                 warn=near_bias is not None and abs(near_bias) < 0.75 and near_mae is not None and near_mae < 1.0,
             ),
             "evidence": near_zero_stats,
-            "interpretation": (
-                "This isolates the regime the rollout visibly fails: target AoA near zero "
-                "but predicted AoA drifting into a positive 1-4 degree band."
-            ),
+            "interpretation": near_interpretation,
         })
     if rollout_mae is not None or local_mae is not None:
         findings.append({
@@ -993,9 +1102,34 @@ def build_aoa_bias_audit(summary: dict[str, Any]) -> dict[str, Any]:
         "If near-zero improves but high-AoA bins worsen, split the AoA head/loss by true-AoA regime rather than increasing the global alpha loss.",
     ]
 
+    # Build the verdict from this run's overall/near-zero bias instead of hardcoding a
+    # direction: the previous fixed wording ("... is systematically overpredicted") was
+    # written when overall/near-zero bias were positive, then a later AoA-zero run flipped
+    # both negative (overall rollout bias overshot to -2.585, near-zero bias to -0.119) --
+    # at which point the fixed text started asserting the opposite of the evidence next to
+    # it. Recomputing it keeps the headline in sync with whatever the data says this time.
+    overall_bias = finite_float(overall_stats.get("bias"))
+    near_bias_for_verdict = finite_float(near_zero_stats.get("bias")) if near_zero_stats.get("n", 0) else None
+    if overall_bias is None:
+        verdict = "AoA should be diagnosed separately from geometry."
+    else:
+        if overall_bias > 0.25:
+            overall_direction = "systematically overpredicted"
+        elif overall_bias < -0.25:
+            overall_direction = "systematically underpredicted"
+        else:
+            overall_direction = "roughly centered (within +/-0.25 deg)"
+        verdict = (
+            "AoA should be diagnosed separately from geometry: across all pairs, AoA is currently "
+            f"{overall_direction} (overall bias={overall_bias:+.3f} deg"
+            + (f", near-zero bias={near_bias_for_verdict:+.3f} deg" if near_bias_for_verdict is not None else "")
+            + "). This direction is recomputed from `overall`/`near_zero` each run -- it has already "
+            "flipped sign once after a regularization change, so do not let a stale headline override it."
+        )
+
     return {
         "summary": {
-            "verdict": "AoA should be diagnosed separately from geometry because near-zero true AoA is systematically overpredicted.",
+            "verdict": verdict,
             "source_csv": str(csv_path.relative_to(LOCAL)),
             "near_zero_threshold": threshold,
         },
