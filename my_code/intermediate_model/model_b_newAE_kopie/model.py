@@ -2075,7 +2075,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         #           progress_tiny_l2_loss, progress_focus_mean,
         #           progress_direction_loss, progress_direction_valid_mean,
         #           aoa_zero_loss, aoa_zero_bias_loss]
-        totals = np.zeros(20, dtype=np.float64)
+        totals = np.zeros(21, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -2554,12 +2554,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         train_eval_vals = (
             run_epoch(train_loader, training=False)
             if (epoch == 1 or epoch % DDM_TRAIN_EVAL_DIAG_EVERY == 0 or epoch == DDM_TRAIN_EPOCHS)
-            else np.full(20, float("nan"), dtype=np.float64)
+            else np.full(21, float("nan"), dtype=np.float64)
         )
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(20, float("nan"), dtype=np.float64)
+            else np.full(21, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
