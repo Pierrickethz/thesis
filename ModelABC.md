@@ -4586,4 +4586,135 @@ Alle anderen Parameter Baseline:
 | `rollout_xy_rmse` | < 0.00753 (Baseline) | > 0.00753 → Pilot negativ |
 | `delta_cosine_norm` | Stabil ~0.983 | Sinkt → globaler Richtungsschaden |
 
-**Task-Status:** `in_progress` -- Pilot laeuft.
+#### Ergebnisse (Pilot abgeschlossen 2026-06-09)
+
+**Task-Status:** `completed` -- Pilot NEGATIV. Rollout +32%, AoA-Bias katastrophal.
+
+| Metrik | Baseline (best) | Shrink=0.05 | Δ |
+|--------|----------------|-------------|---|
+| `rollout_xy_rmse` | **0.00753** | 0.00996 | **+32%** ❌ |
+| `one_step_xy_rmse` | ~0.00753 | 0.00821 | +9% |
+| `rollout_aoa_bias` | ~+0.2° | **+1.202°** | stark verschlechtert ❌ |
+| `one_step_aoa_bias` | ~+0.2° | +0.264° | ähnlich |
+| `near_zero_aoa_bias` | +0.991° | +0.989° | unveraendert |
+| `DDM-Index` | 3.94x | 5.22x | schlechter |
+| `epochs_trained` | ~50 | 146 (sel: 71) | deutlich laenger trainiert |
+
+**Per-Progress-Diagnose (shrink=0.05 vs Baseline):**
+
+| Progress | cos_raw (base) | cos_raw (shrink) | pred/true (base) | pred/true (shrink) |
+|----------|----------------|------------------|------------------|--------------------|
+| 0.00-0.10 | 0.774/0.703 | 0.725 | 0.855/0.922 | **0.807** |
+| 0.10-0.20 | 0.597/0.631 | 0.617 | 0.866/0.887 | **0.727** |
+| 0.20-0.30 | 0.596/0.564 | 0.608 | 0.902/0.855 | **0.751** |
+| 0.30-0.50 | 0.604/0.560 | 0.599 | 0.860/0.840 | **0.696** |
+| 0.50+ | **0.436** | 0.469 | **0.861** | 0.626 |
+
+**Diagnose der 4 Kern-Probleme:**
+
+**1. Shrinkage breit nicht spezifisch:** pred/true sank bei ALLEN Bins
+gleichzeitig, nicht nur bei 0.50+. Das L1-Penalty traf fruehe Schritte
+genauso. Bei 0.50+ sank pred/true von 0.861 auf 0.626 (stark unterschaetzt).
+
+**2. cos_raw NICHT durch kleinere Magnitude verbesserbar:** Late (0.50+)
+cos_raw 0.436 → 0.469 -- kaum veraendert. Die Richtungsqualitaet im Rohraum
+haengt NICHT von der Amplitude ab, sondern von der Denormalisierungsverzerrung.
+Ein kleinerer `pred_l2_raw` zeigt weiterhin in `delta_mean_global`-Richtung.
+
+**3. Rollout-AoA-Amplifikation (one_step → rollout):**
+`one_step_aoa_bias = +0.264°` vs `rollout_aoa_bias = +1.202°` = 4.6x.
+Kleinere Geometrie-Schritte → mehr Rollout-Iterationen bis Ziel
+→ kleiner systematischer AoA-Bias akkumuliert staerker ueber mehr Steps.
+
+**4. Visuelle Plots "gut" trotz schlechten Metriken:**
+Die GEOMETRIE-FORM ist korrekt (Profil erkennbar), aber der AoA-Winkel
+systematisch ~2x zu hoch (alpha_gen >> alpha_true in allen 5 Test-Cases).
+Dies entspricht exakt rollout_aoa_bias=+1.20°.
+
+**Pilot-Fazit:**
+
+```
+Hypothese bestaetigt:  delta_mean-Prior-Mechanismus ist real
+                       (cos_norm ≈ 0.988 stabil, cos_raw 0.44-0.77 → Denorm-Artefakt)
+
+Hypothese widerlegt:   Magnitude-Schrumpfung ist der FALSCHE Hebel
+                       Kleines pred_l2 zeigt weiter in delta_mean-Richtung
+                       → cos_raw unveraendert, aber AoA-Rollout explodiert
+
+Richtige Loesung:      Progress-adaptive Normalisierungskonstanten
+                       delta_mean(progress_bin) statt delta_mean_global
+                       Fuer spaete Bins: delta_mean → ~0, Prior verschwindet
+```
+
+**Naechster Schritt → Task #6A: Progress-adaptive Normalisierung**
+
+---
+
+### model_b_newAE_kopie: Task #6A -- Progress-adaptive Delta-Normalisierung (2026-06-09)
+
+#### Implementierung
+
+**Ansatz:** Anstatt globaler `delta_mean`/`delta_scale` (berechnet ueber alle Progress-Stufen)
+werden **progress-bin-spezifische** Statistiken verwendet. Fuer spaete Bins
+(progress >= 0.5) naehert sich `delta_mean(bin) → 0`, sodass kleine Schritte
+nicht mehr in Richtung `delta_mean_global` gezogen werden.
+
+**Neuer Parameter:**
+```bash
+MODEL_B_PROGRESS_NORM_BINS=8   # 0 = off (Standard), 8 = 8 gleiche Bins [0,1)
+```
+
+**Checkpoint-Tag:** `_pnorm8` (z.B. `..._rawshrink0.010thr0.50_pnorm8...`)
+
+**Was sich aendert:**
+- `compute_delta_normalization_by_progress(z_curr, z_next, progress, n_bins)`:
+  Berechnet `mean_bins[n_bins, 3, 32]` und `scale_bins[n_bins, 3, 32]` aus Trainings-Paaren,
+  gruppiert nach Progress-Bin. Fallback auf globale Stats bei < 20 Samples pro Bin.
+- Trainings-Forward-Pass: `bin_idx = clamp(n_bins * progress_raw, 0, n_bins-1)`
+  → `delta = normalize_delta(delta_raw, delta_mean_bins[bin_idx], delta_scale_bins[bin_idx])`
+  (per-sample, broadcasting korrekt weil z-Shape `[bs, 3, 32]`)
+- Alle Denormalisierungen im Training (closer_hinge, direction_loss, z_pred) nutzen
+  ebenfalls `_dm` / `_ds` (bin-indexiert).
+- Rollout (run_generation_sweep, predict_trajectories_latent): extrahiert `progress`
+  aus `raw_curr[:, 3]` (CONDITION_COLUMN_NAMES_FULL-Index 3) fuer jede Rollout-Step.
+- `norm_stats` speichert `delta_mean_bins`, `delta_scale_bins`, `progress_norm_bins`.
+- Backward-kompatibel: `PROGRESS_NORM_BINS=0` verhalt sich exakt wie zuvor.
+
+**Geaenderte Stellen in model.py:**
+1. Zeile ~342: `PROGRESS_NORM_BINS = int(os.getenv("MODEL_B_PROGRESS_NORM_BINS", "0"))`
+2. Zeile ~648: `pnorm_tag` im Checkpoint-Tag
+3. Zeile ~1055: neue Funktion `compute_delta_normalization_by_progress`
+4. Zeile ~1969 (startup): Print `PROGRESS_NORM_BINS=...`
+5. Zeile ~5864 (data prep): Berechnung + Eintrag in `norm_stats`
+6. Zeile ~2013 (`train_or_load_ddm`): Laden der Bin-Tensoren
+7. Zeile ~2185 (inner loop): `_pbin` + `_dm` / `_ds` nach `_prog_raw`
+8. Zeile ~2217: `normalize_delta(delta_raw, _dm, _ds)`
+9. Zeile ~2343-2346: `raw_closer_hinge_loss`, `denormalize_delta` x2
+10. Zeile ~2557: `predicted_delta_to_z_next` (no_grad diag block)
+11. Zeile ~3002 (run_generation_sweep): `_rs_pnb` + per-step `_dm_active`/`_ds_active`
+12. Zeile ~3052: `predicted_delta_to_z_next(delta_norm, z_active, _dm_active, _ds_active)`
+13. Zeile ~3237 (predict_trajectories_latent): `_pt_pnb` + per-step `_dm_pt`/`_ds_pt`
+14. Zeile ~3251: `predicted_delta_to_z_next(delta_norm, z_active, _dm_pt, _ds_pt)`
+15. Zeile ~6744 (metrics_summary.json): `progress_norm.progress_norm_bins` gespeichert
+
+**Syntax-Check:** `SYNTAX_OK`
+
+**Was zu beobachten ist:**
+
+| Signal | Erwartet (wenn fix wirkt) | Warnsignal |
+|--------|--------------------------|------------|
+| `cos_raw @ 0.50+` (one-step) | Steigt von 0.436 auf > 0.55 | Sinkt weiter |
+| `delta_mean L2 @ bin 7` | Nahe 0 (spaete Bins haben kleine Schritte) | Gleich global |
+| `rollout_xy_rmse` | < 0.00753 (Baseline) | > 0.00753 |
+| `rollout_aoa_bias` | Stabil ~+0.2° (nicht > +0.5°) | > +0.5° → Kollateral-Schaden |
+| `cos_norm` | Unveraendert ~0.988 | Sinkt → globaler Schaden |
+
+**Startup-Diagnose -- delta_mean L2 pro Bin:**
+Der Log-Output beim Starten zeigt:
+```
+[progress_norm] 8-bin delta_mean L2 by bin: X.XXX X.XXX ... X.XXX  (global: X.XXX)
+```
+Erwartung: Bin 0 (progress 0.0-0.125) hat hoeheres L2 als Bin 7 (progress 0.875-1.0).
+Falls Bin 7 nahe 0: Mechanismus bestaetigt, Prior erfolgreich entfernt.
+
+**Task-Status:** `in_progress` -- Erstlauf laeuft.

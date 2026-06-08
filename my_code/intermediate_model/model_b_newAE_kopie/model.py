@@ -332,6 +332,14 @@ if not 0.0 <= LATE_RATIO_FILTER_QUANTILE < 1.0:
         "MODEL_B_LATE_RATIO_FILTER_QUANTILE must be in [0, 1), "
         f"got {LATE_RATIO_FILTER_QUANTILE}."
     )
+# Progress-adaptive delta normalization: use per-progress-bin delta_mean/delta_scale
+# instead of global stats. This removes the delta_mean-prior for late small steps,
+# which causes cos_raw degradation (cos_raw 0.44 at progress 0.6+ vs cos_norm 0.99).
+# 0 = off (global stats, backward-compatible default).
+# 8 = 8 equal-width bins over [0, 1). Recommended first test value.
+PROGRESS_NORM_BINS = int(os.getenv("MODEL_B_PROGRESS_NORM_BINS", "0"))
+if PROGRESS_NORM_BINS < 0:
+    raise ValueError(f"MODEL_B_PROGRESS_NORM_BINS must be >= 0, got {PROGRESS_NORM_BINS}.")
 CHAIN_CASE_SPECS = [
     {"case_num": 84, "step_indices": (0, 5, 10, 15)},
     {"case_num": 333, "step_indices": (0, 5, 10, 15)},
@@ -633,7 +641,12 @@ def build_variant_tag() -> str:
         if DDM_OPT_WEIGHT_DECAY > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{dirmag_tag}{alpha_weight_tag}{aoa_zero_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+    pnorm_tag = (
+        f"_pnorm{PROGRESS_NORM_BINS}"
+        if PROGRESS_NORM_BINS > 0
+        else ""
+    )
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{dirmag_tag}{alpha_weight_tag}{aoa_zero_tag}{aoa_tag}{isw_tag}{weight_decay_tag}{pnorm_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1013,6 +1026,49 @@ def compute_delta_normalization(z_curr_np, z_next_np):
     # but max-abs was distorted by single outlier pairs inflating the scale.
     scale = np.maximum(delta.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
     return mean, scale
+
+
+def compute_delta_normalization_by_progress(z_curr_np, z_next_np, progress_np, n_bins):
+    """Compute per-progress-bin delta normalization statistics.
+
+    Removes the global delta_mean prior for late small steps, which otherwise causes
+    cos_raw degradation (cos_raw 0.44 at progress 0.6+ vs cos_norm 0.99 because
+    delta_norm_pred near 0.5 denormalizes toward delta_mean_global, not toward zero).
+
+    Returns:
+        mean_bins: np.ndarray, shape (n_bins, *z_shape[1:])
+        scale_bins: np.ndarray, shape (n_bins, *z_shape[1:])
+    Falls back to global stats for bins with fewer than MIN_BIN_SAMPLES samples.
+    """
+    _MIN_SAMPLES = 20
+    delta = np.asarray(z_next_np, dtype=np.float32) - np.asarray(z_curr_np, dtype=np.float32)
+    global_mean, global_scale = compute_delta_normalization(z_curr_np, z_next_np)
+    z_shape = delta.shape[1:]
+    mean_bins = np.zeros((n_bins, *z_shape), dtype=np.float32)
+    scale_bins = np.zeros((n_bins, *z_shape), dtype=np.float32)
+    prog = np.clip(np.asarray(progress_np, dtype=np.float32), 0.0, 1.0 - 1e-9)
+    bin_idx = np.clip((n_bins * prog).astype(np.int64), 0, n_bins - 1)
+    counts = np.bincount(bin_idx, minlength=n_bins)
+    for b in range(n_bins):
+        if counts[b] >= _MIN_SAMPLES:
+            d_bin = delta[bin_idx == b]
+            mean_bins[b] = d_bin.mean(axis=0)
+            scale_bins[b] = np.maximum(d_bin.std(axis=0) * 4.0, 1e-6)
+        else:
+            print(
+                f"  [progress_norm] bin {b}/{n_bins} only {counts[b]} samples "
+                f"(p=[{b/n_bins:.2f},{(b+1)/n_bins:.2f})) → global fallback"
+            )
+            mean_bins[b] = global_mean
+            scale_bins[b] = global_scale
+    # Log mean-L2 of delta_mean per bin (diagnostic: should decrease for late bins)
+    mean_l2 = np.linalg.norm(mean_bins.reshape(n_bins, -1), axis=1)
+    print(
+        f"  [progress_norm] {n_bins}-bin delta_mean L2 by bin: "
+        + " ".join(f"{v:.4f}" for v in mean_l2)
+        + f"  (global: {np.linalg.norm(global_mean):.4f})"
+    )
+    return mean_bins, scale_bins
 
 def true_delta_from_z(z_curr_t, z_next_t):
     return z_next_t - z_curr_t
@@ -1904,6 +1960,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"AOA_ZERO_REG_WEIGHT={AOA_ZERO_REG_WEIGHT}, "
         f"AOA_ZERO_BIAS_LOSS_WEIGHT={AOA_ZERO_BIAS_LOSS_WEIGHT}, "
         f"AOA_ZERO_NORM_WEIGHT={AOA_ZERO_NORM_WEIGHT}, "
+        f"PROGRESS_NORM_BINS={PROGRESS_NORM_BINS}, "
         f"AOA_ZERO_TRUE_ABS_THRESHOLD={AOA_ZERO_TRUE_ABS_THRESHOLD}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
@@ -1953,6 +2010,21 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
     alpha_scale = torch.from_numpy(norm_stats["alpha_scale"]).to(device).view(1, 1)
     alpha_delta_mean = torch.from_numpy(norm_stats["alpha_delta_mean"]).to(device).view(1, 1)
     alpha_delta_scale = torch.from_numpy(norm_stats["alpha_delta_scale"]).to(device).view(1, 1)
+    # Progress-adaptive normalization: bin tensors (None when PROGRESS_NORM_BINS=0)
+    _pnb = int(norm_stats.get("progress_norm_bins", 0))
+    _delta_mean_bins_t = (
+        torch.from_numpy(np.asarray(norm_stats["delta_mean_bins"], dtype=np.float32)).to(device)
+        if _pnb > 0 and "delta_mean_bins" in norm_stats else None
+    )
+    _delta_scale_bins_t = (
+        torch.from_numpy(np.asarray(norm_stats["delta_scale_bins"], dtype=np.float32)).to(device)
+        if _pnb > 0 and "delta_scale_bins" in norm_stats else None
+    )
+    if _pnb > 0 and _delta_mean_bins_t is not None:
+        print(f"[progress_norm] Training with {_pnb}-bin progress-adaptive delta normalization.")
+    _prog_col_active = (
+        ACTIVE_CONDITION_NAMES.index("progress") if "progress" in ACTIVE_CONDITION_NAMES else -1
+    )
 
     #history
     history = {
@@ -2102,6 +2174,14 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     _prog_raw = (c[:, _prog_col] * _prog_std + _prog_mean).clamp(0.0, 1.0)
                 else:
                     _prog_raw = None
+                # Progress-adaptive per-sample normalization stats
+                if _pnb > 0 and _delta_mean_bins_t is not None and _prog_raw is not None:
+                    _pbin = torch.clamp((_pnb * _prog_raw).long(), 0, _pnb - 1)  # [bs]
+                    _dm = _delta_mean_bins_t[_pbin]   # [bs, channels, n_dim]
+                    _ds = _delta_scale_bins_t[_pbin]  # [bs, channels, n_dim]
+                else:
+                    _dm = delta_mean   # [channels, n_dim] — broadcasts over batch
+                    _ds = delta_scale
                 _progress_focus = (
                     progress_regularization_focus(_prog_raw)
                     if PROGRESS_REG_ENABLED and _prog_raw is not None
@@ -2134,7 +2214,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
 
                 #get delta (using possibly-augmented z_curr)
                 delta_raw = true_delta_from_z(z_curr, z_next)
-                delta = normalize_delta(delta_raw, delta_mean, delta_scale)
+                delta = normalize_delta(delta_raw, _dm, _ds)  # per-sample stats when PROGRESS_NORM_BINS>0
 
                 t = torch.randint(0, sampler.T, (bs,), device=device).long()
                 pure_terminal_mask = torch.zeros(bs, device=device, dtype=torch.bool)
@@ -2260,10 +2340,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                     total = total + AOA_ZERO_NORM_WEIGHT * loss_aoa_zero_norm
                 else:
                     loss_aoa_zero_norm = total.new_tensor(0.0)
-                loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
+                loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, _dm, _ds)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
-                _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
-                _true_raw = denormalize_delta(delta.detach(), delta_mean, delta_scale)
+                _pred_raw = denormalize_delta(delta_pred, _dm, _ds)
+                _true_raw = denormalize_delta(delta.detach(), _dm, _ds)
                 _pred_flat_raw = _pred_raw.flatten(1)
                 _true_flat_raw = _true_raw.flatten(1)
                 _pred_l2_raw = _pred_flat_raw.norm(dim=1)
@@ -2474,7 +2554,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 with torch.no_grad():
                     _dp_raw = delta_pred.detach()
                     clamp_frac_val = ((_dp_raw < 0.0) | (_dp_raw > 1.0)).float().mean().item()
-                    _z_pred = predicted_delta_to_z_next(_dp_raw, z_curr.detach(), delta_mean, delta_scale)
+                    _z_pred = predicted_delta_to_z_next(_dp_raw, z_curr.detach(), _dm, _ds)
                     _delta_pred_raw = (_z_pred - z_curr.detach()).flatten(1)
                     _delta_true_raw = (z_next.detach() - z_curr.detach()).flatten(1)
                     _pred_l2 = torch.linalg.vector_norm(_delta_pred_raw, dim=1)
@@ -2853,6 +2933,11 @@ def rollout_cases(
     alpha_scale_t = torch.from_numpy(np.asarray(alpha_scale, dtype=np.float32)).to(device).view(1, 1)
     alpha_delta_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_mean"], dtype=np.float32)).to(device).view(1, 1)
     alpha_delta_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_delta_scale"], dtype=np.float32)).to(device).view(1, 1)
+    # Progress-adaptive normalization: numpy bin arrays for per-step lookup
+    _rs_pnb = int(norm_stats.get("progress_norm_bins", 0))
+    _rs_mean_bins_np = norm_stats.get("delta_mean_bins", None)  # [n_bins, ch, dim] or None
+    _rs_scale_bins_np = norm_stats.get("delta_scale_bins", None)
+    _rs_prog_col = CONDITION_COLUMN_NAMES_FULL.index("progress")
 
     z = torch.from_numpy(z_curr).to(device).float()
     # z_prev tracks the latent from the previous rollout step (trajectory momentum).
@@ -2908,6 +2993,15 @@ def rollout_cases(
                 axis=0,
             )
             c = torch.from_numpy(c_batch).to(device).float()
+            # Progress-adaptive denormalization: look up per-sample bin stats
+            if _rs_pnb > 0 and _rs_mean_bins_np is not None:
+                _rs_prog = np.clip(raw_curr[:, _rs_prog_col], 0.0, 1.0)
+                _rs_bidx = np.clip((_rs_pnb * _rs_prog).astype(np.int64), 0, _rs_pnb - 1)
+                _dm_active = torch.from_numpy(_rs_mean_bins_np[_rs_bidx]).to(device).float()
+                _ds_active = torch.from_numpy(_rs_scale_bins_np[_rs_bidx]).to(device).float()
+            else:
+                _dm_active = delta_mean
+                _ds_active = delta_scale
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_active = alpha_state.index_select(0, active_tensor_idx)
             alpha_input = (
@@ -2964,7 +3058,7 @@ def rollout_cases(
                     alpha_pred[final_local_tensor_idx] = final_alpha_pred
             else:
                 alpha_pred = geometry_alpha_pred
-            z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            z_next_base = predicted_delta_to_z_next(delta_norm, z_active, _dm_active, _ds_active)
             raw_delta = z_next_base - z_active  # (batch, latent_channels, N_dim)
             # Per-sample L2 of the predicted raw latent step.
             step_l2 = raw_delta.flatten(1).norm(dim=1)  # (batch,)
@@ -3055,6 +3149,11 @@ def analyze_rollout_drops(
     delta_scale = torch.from_numpy(norm_stats["delta_scale"]).to(device)
     alpha_mean_t = torch.from_numpy(np.asarray(norm_stats["alpha_mean"], dtype=np.float32)).to(device).view(1, 1)
     alpha_scale_t = torch.from_numpy(np.asarray(norm_stats["alpha_scale"], dtype=np.float32)).to(device).view(1, 1)
+    # Progress-adaptive normalization
+    _pt_pnb = int(norm_stats.get("progress_norm_bins", 0))
+    _pt_mean_bins_np = norm_stats.get("delta_mean_bins", None)
+    _pt_scale_bins_np = norm_stats.get("delta_scale_bins", None)
+    _pt_prog_col = CONDITION_COLUMN_NAMES_FULL.index("progress")
 
     z0_flat = z_curr_np.reshape(len(z_curr_np), -1)  # für Drift-Berechnung
     z = torch.from_numpy(z_curr_np).to(device).float()
@@ -3137,6 +3236,15 @@ def analyze_rollout_drops(
                 axis=0,
             )
             c = torch.from_numpy(c_batch).to(device).float()
+            # Progress-adaptive denormalization for dropout analysis
+            if _pt_pnb > 0 and _pt_mean_bins_np is not None:
+                _pt_prog = np.clip(raw_curr[:, _pt_prog_col], 0.0, 1.0)
+                _pt_bidx = np.clip((_pt_pnb * _pt_prog).astype(np.int64), 0, _pt_pnb - 1)
+                _dm_pt = torch.from_numpy(_pt_mean_bins_np[_pt_bidx]).to(device).float()
+                _ds_pt = torch.from_numpy(_pt_scale_bins_np[_pt_bidx]).to(device).float()
+            else:
+                _dm_pt = delta_mean
+                _ds_pt = delta_scale
             noise_delta = _build_initial_noise(sampler, z_active, delta_mean, delta_scale, device, generator=rng)
             alpha_active = alpha_state.index_select(0, active_tensor_idx)
             alpha_input = normalize_alpha_tensor(alpha_active, alpha_mean_t, alpha_scale_t)
@@ -3149,7 +3257,7 @@ def analyze_rollout_drops(
                 terminal_t = torch.full((len(active_idx),), sampler.T - 1, device=device, dtype=torch.long)
                 delta_norm, _ = unet_infer_compat(unet, noise_delta, alpha_input, c, z_active, terminal_t, z_prev=z_prev_active)
 
-            z_next_base = predicted_delta_to_z_next(delta_norm, z_active, delta_mean, delta_scale)
+            z_next_base = predicted_delta_to_z_next(delta_norm, z_active, _dm_pt, _ds_pt)
             z_prev_state[active_tensor_idx] = z_active
             z[active_tensor_idx] = z_next_base
 
@@ -5801,6 +5909,21 @@ def main(prepared):
         "alpha_delta_scale": alpha_delta_scale,
         "max_slice": max_slice,
     }
+    # Progress-adaptive normalization: per-bin delta_mean/scale (removes global prior for late steps)
+    if PROGRESS_NORM_BINS > 0:
+        _prog_col_idx = CONDITION_COLUMN_NAMES_FULL.index("progress")
+        _prog_train = np.clip(train_split["c_curr"][:, _prog_col_idx], 0.0, 1.0).astype(np.float32)
+        print(
+            f"[progress_norm] Computing {PROGRESS_NORM_BINS}-bin delta stats "
+            f"(n_train={len(_prog_train)}, "
+            f"bin_counts={np.bincount(np.clip((_prog_train * PROGRESS_NORM_BINS).astype(int), 0, PROGRESS_NORM_BINS - 1), minlength=PROGRESS_NORM_BINS).tolist()})"
+        )
+        _delta_mean_bins, _delta_scale_bins = compute_delta_normalization_by_progress(
+            train_split["z_curr"], train_split["z_next"], _prog_train, PROGRESS_NORM_BINS
+        )
+        norm_stats["delta_mean_bins"] = _delta_mean_bins   # [n_bins, channels, n_dim]
+        norm_stats["delta_scale_bins"] = _delta_scale_bins  # [n_bins, channels, n_dim]
+        norm_stats["progress_norm_bins"] = PROGRESS_NORM_BINS
     split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
     print_split_coverage_audit(split_coverage_audit)
     condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
@@ -6617,6 +6740,14 @@ def main(prepared):
                     "Extra raw-AoA loss active in delta_x0 mode for samples whose true next "
                     "AoA is near zero. It penalizes per-sample raw AoA error plus the batch "
                     "mean bias in that near-zero regime."
+                ),
+            },
+            "progress_norm": {
+                "progress_norm_bins": int(PROGRESS_NORM_BINS),
+                "definition": (
+                    "Per-progress-bin delta_mean/scale for normalization. "
+                    "Removes global delta_mean prior for late small steps (cos_raw gap fix). "
+                    "0 = off (global stats). 8 = 8-bin recommended test value."
                 ),
             },
             "progress_regularization": {
