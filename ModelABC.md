@@ -2794,3 +2794,99 @@ Wenn der Rollout nicht besser wird, aber der Oracle-Swap zeigt, dass
 `true_direction_pred_magnitude` klar gut ist, ist das trotzdem ein wichtiger
 Befund: Dann waere Direction eindeutig der naechste Engpass und Magnitude als
 Hauptproblem abgehakt.
+
+#### Ergebnis Separate Direction/Magnitude Head
+
+Der Separate-Head-Run war **kein guter Fix** und wird deshalb wieder
+standardmaessig deaktiviert (`MODEL_B_DIRMAG_SEPARATE_HEAD_ENABLED=False`).
+
+Wichtig: Die Oracle-Swap-Interpretation ist:
+
+- `pred_direction_true_magnitude` = Modellrichtung behalten, wahre Laenge
+  einsetzen. Wenn diese Zeile stark besser wird, war die Modell-Laenge der
+  groessere Fehler.
+- `true_direction_pred_magnitude` = wahre Richtung einsetzen, Modell-Laenge
+  behalten. Wenn diese Zeile stark besser wird, war die Modell-Richtung der
+  groessere Fehler.
+
+Im Run war:
+
+| Diagnose | xy_rmse |
+|---|---:|
+| actual local prediction | `0.01777` |
+| model direction + true magnitude | `0.00949` |
+| true direction + model magnitude | `0.01451` |
+
+Damit ist klar: Der Separate-Head hat vor allem die **Magnitude** kaputt
+gemacht. Die Modellrichtung ist nicht perfekt, aber der groessere Schaden kam
+von der ueberzogenen Delta-Laenge (`mag_ratio_median` ca. `2.83x`, DDIM-5
+ratio ca. `3.58x`). Deshalb wird dieser Architekturhebel vorerst verworfen.
+
+Zusaetzlich wurde im selben Run ein starkes AoA-Problem sichtbar:
+
+| AoA-Regime | Befund |
+|---|---|
+| local all pairs | `aoa_bias=+0.447`, `aoa_mae=0.893` |
+| true `|AoA| < 0.25` | pred mean `1.35`, bias `+1.33`, p90 `2.58` |
+| rollout DDIM-5 | `aoa_bias=+1.87`, `aoa_mae=2.06` |
+
+Das bestaetigt die Beobachtung, dass das Modell bei eigentlich near-zero AoA
+oft in ein positives AoA-Regime driftet. In `delta_x0`-Mode wird dieser Bias
+ueber die Trajektorie addiert und kann dadurch die finale Geometrie verdecken.
+
+### model_b_newAE_kopie: AoA Near-Zero Bias Regularization (2026-06-08)
+
+Naechster Testhebel:
+
+- dirmag bleibt aus,
+- Progress-Reg v1 bleibt aktiv,
+- ein gezielter raw-AoA-Loss wird nur fuer Samples aktiv, deren true next AoA
+  nahe null liegt.
+
+Neue Defaults:
+
+```text
+MODEL_B_DIRMAG_SEPARATE_HEAD_ENABLED=False
+MODEL_B_AOA_ZERO_REG_WEIGHT=0.15
+MODEL_B_AOA_ZERO_BIAS_LOSS_WEIGHT=0.05
+MODEL_B_AOA_ZERO_TRUE_ABS_THRESHOLD=0.25
+MODEL_B_AOA_ZERO_HUBER_BETA=0.50
+```
+
+Checkpoint-Tag enthaelt jetzt:
+
+```text
+_aoaz0p25w0p15b0p05
+```
+
+Die Loss-Idee:
+
+1. Vorhersage wird von normalized delta-alpha zur raw next AoA
+   zurueckgerechnet.
+2. Wenn `abs(true_next_aoa) <= 0.25`, wird ein Huber-Loss auf den raw
+   AoA-Fehler gerechnet.
+3. Zusaetzlich wird der Batch-Bias in diesem near-zero-Regime quadratisch
+   bestraft.
+
+Neue Diagnose in `diag_pipeline.py`:
+
+```text
+AoA Bias Audit
+```
+
+Sie liest `one_step_all_pair_metrics.csv` und reportet getrennt:
+
+- overall AoA bias/MAE,
+- near-zero AoA bias/MAE,
+- true-abs-AoA-Bins (`0-0.25`, `0.25-1`, `1-2`, ...),
+- lokale AoA-Metriken vs. Rollout-AoA-Metriken.
+
+Erfolgskriterien:
+
+- near-zero `pred_median` faellt klar Richtung `0`,
+- near-zero bias faellt deutlich unter `+1.33`,
+- Rollout `aoa_bias` faellt klar unter `+1.87`,
+- DDIM-5 bleibt mindestens in der Naehe des Progress-Reg-v1-Standes
+  (`xy_rmse` ca. `0.00735`),
+- Magnitude-Ratio darf nicht wieder durch einen neuen Architekturpfad
+  explodieren.

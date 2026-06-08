@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -552,11 +553,20 @@ def build_dir_mag_separation_audit(summary: dict[str, Any]) -> dict[str, Any]:
             magnitude_penalty = true_dir_pred_mag - actual_rmse
         if pred_dir_true_mag is not None and true_dir_pred_mag is not None:
             bottleneck_gap = pred_dir_true_mag - true_dir_pred_mag
+        dominant = None
+        if bottleneck_gap is not None:
+            if bottleneck_gap < -0.0005:
+                dominant = "magnitude"
+            elif bottleneck_gap > 0.0005:
+                dominant = "direction"
+            else:
+                dominant = "mixed"
         split_summaries[split] = {
             "actual_xy_rmse": actual_rmse,
             "pred_direction_true_magnitude_xy_rmse": pred_dir_true_mag,
             "true_direction_pred_magnitude_xy_rmse": true_dir_pred_mag,
             "direction_minus_magnitude_oracle_gap": bottleneck_gap,
+            "dominant_bottleneck": dominant,
             "direction_penalty_vs_actual": direction_penalty,
             "magnitude_penalty_vs_actual": magnitude_penalty,
             "mean_cosine": safe_float(oracle.get("mean_cosine")),
@@ -577,8 +587,9 @@ def build_dir_mag_separation_audit(summary: dict[str, Any]) -> dict[str, Any]:
             "interpretation": (
                 "pred_direction_true_magnitude keeps the model direction but gives it the true "
                 "step length. true_direction_pred_magnitude keeps the model length but gives it "
-                "the true direction. If the first is worse, direction is the bottleneck; if the "
-                "second is worse, magnitude is the bottleneck."
+                "the true direction. The lower oracle RMSE identifies the replacement that helped "
+                "more: lower pred_direction_true_magnitude means magnitude is the larger bottleneck; "
+                "lower true_direction_pred_magnitude means direction is the larger bottleneck."
             ),
         })
 
@@ -593,8 +604,8 @@ def build_dir_mag_separation_audit(summary: dict[str, Any]) -> dict[str, Any]:
     ]
 
     recommendations = [
-        "Use the test oracle-swap gap as the main decision rule: worse pred_direction_true_magnitude means direction remains limiting.",
-        "If true_direction_pred_magnitude is already close to AE floor while pred_direction_true_magnitude is not, stop tuning magnitude losses and change direction conditioning/architecture.",
+        "Use the test oracle-swap gap as the main decision rule: lower pred_direction_true_magnitude means fix magnitude; lower true_direction_pred_magnitude means fix direction.",
+        "If replacing model magnitude with true magnitude helps much more than replacing direction, disable architecture changes that over-amplify magnitude before adding more direction losses.",
         "If both oracle rows are poor, the latent direction and magnitude are entangled with geometry/AoA and the sampler path must be isolated next.",
         "For separated-head runs, compare oracle-swap metrics before and after training; rollout xy_rmse alone can hide a direction/magnitude trade-off.",
     ]
@@ -842,6 +853,160 @@ def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _aoa_stats(rows: list[dict[str, float]]) -> dict[str, Any]:
+    if not rows:
+        return {"n": 0}
+    errors = [row["error"] for row in rows]
+    abs_errors = [abs(value) for value in errors]
+    trues = [row["true"] for row in rows]
+    preds = sorted(row["pred"] for row in rows)
+
+    def quantile(sorted_values: list[float], q: float) -> float:
+        if not sorted_values:
+            return float("nan")
+        idx = int(round((len(sorted_values) - 1) * q))
+        return float(sorted_values[max(0, min(idx, len(sorted_values) - 1))])
+
+    return {
+        "n": len(rows),
+        "true_mean": float(sum(trues) / len(trues)),
+        "true_abs_mean": float(sum(abs(value) for value in trues) / len(trues)),
+        "pred_mean": float(sum(preds) / len(preds)),
+        "pred_p10": quantile(preds, 0.10),
+        "pred_median": quantile(preds, 0.50),
+        "pred_p90": quantile(preds, 0.90),
+        "bias": float(sum(errors) / len(errors)),
+        "mae": float(sum(abs_errors) / len(abs_errors)),
+    }
+
+
+def build_aoa_bias_audit(summary: dict[str, Any]) -> dict[str, Any]:
+    del summary
+    metrics = load_json(LOCAL / "outputs" / "train748_seed42" / "metrics" / "metrics_summary.json")
+    if metrics is None:
+        metrics = load_json(LOCAL / "outputs" / "frac100" / "metrics" / "metrics_summary.json")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    csv_path = LOCAL / "outputs" / "train748_seed42" / "metrics" / "csv" / "one_step_all_pair_metrics.csv"
+
+    cfg = dig(metrics, "DDM_Model_B", "aoa_regularization") or {}
+    gen = dig(metrics, "DDM", "generation_metrics") or {}
+    local = dig(metrics, "one_step", "test_local_step") or {}
+
+    rows: list[dict[str, float]] = []
+    if csv_path.exists():
+        with csv_path.open(newline="") as handle:
+            reader = csv.DictReader(handle)
+            for raw in reader:
+                try:
+                    true = float(raw["aoa_true"])
+                    pred = float(raw["aoa_pred"])
+                    progress = float(raw.get("progress_raw") or float("nan"))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                rows.append(
+                    {
+                        "true": true,
+                        "pred": pred,
+                        "error": pred - true,
+                        "progress": progress,
+                    }
+                )
+
+    threshold = finite_float(cfg.get("zero_true_abs_threshold")) or 0.25
+    near_zero = [row for row in rows if abs(row["true"]) <= threshold]
+    true_abs_bins = [
+        ("0.00-0.25", 0.0, 0.25),
+        ("0.25-1.00", 0.25, 1.0),
+        ("1.00-2.00", 1.0, 2.0),
+        ("2.00-3.00", 2.0, 3.0),
+        ("3.00-4.00", 3.0, 4.0),
+        ("4.00+", 4.0, float("inf")),
+    ]
+    bin_stats = []
+    for label, lo, hi in true_abs_bins:
+        subset = [row for row in rows if lo <= abs(row["true"]) < hi]
+        if subset:
+            stat = _aoa_stats(subset)
+            stat["true_abs_bin"] = label
+            bin_stats.append(stat)
+
+    overall_stats = _aoa_stats(rows)
+    near_zero_stats = _aoa_stats(near_zero)
+    local_mae = safe_float(local.get("aoa_mae"))
+    local_bias = safe_float(local.get("aoa_bias"))
+    rollout_mae = safe_float(gen.get("aoa_mae"))
+    rollout_bias = safe_float(gen.get("aoa_bias"))
+
+    findings: list[dict[str, Any]] = []
+    findings.append({
+        "priority": "P1",
+        "name": "AoA regularization configuration",
+        "level": "ok" if cfg.get("zero_reg_weight", 0.0) or cfg.get("zero_bias_loss_weight", 0.0) else "warn",
+        "evidence": {
+            "alpha_next_loss_weight": cfg.get("alpha_next_loss_weight"),
+            "zero_reg_weight": cfg.get("zero_reg_weight"),
+            "zero_bias_loss_weight": cfg.get("zero_bias_loss_weight"),
+            "zero_true_abs_threshold": cfg.get("zero_true_abs_threshold"),
+            "zero_huber_beta": cfg.get("zero_huber_beta"),
+        },
+        "interpretation": "This should be non-zero for the AoA near-zero bias experiment.",
+    })
+    if near_zero_stats.get("n", 0):
+        near_bias = finite_float(near_zero_stats.get("bias"))
+        near_mae = finite_float(near_zero_stats.get("mae"))
+        findings.append({
+            "priority": "P1",
+            "name": "Near-zero true AoA is overpredicted",
+            "level": classify_level(
+                near_bias is not None and abs(near_bias) < 0.25 and near_mae is not None and near_mae < 0.5,
+                warn=near_bias is not None and abs(near_bias) < 0.75 and near_mae is not None and near_mae < 1.0,
+            ),
+            "evidence": near_zero_stats,
+            "interpretation": (
+                "This isolates the regime the rollout visibly fails: target AoA near zero "
+                "but predicted AoA drifting into a positive 1-4 degree band."
+            ),
+        })
+    if rollout_mae is not None or local_mae is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "AoA bias accumulates from local pair error to rollout error",
+            "level": classify_level(
+                rollout_mae is not None and rollout_mae < 0.75 and abs(rollout_bias or 0.0) < 0.5,
+                warn=rollout_mae is not None and rollout_mae < 1.25,
+            ),
+            "evidence": {
+                "local_aoa_mae": local_mae,
+                "local_aoa_bias": local_bias,
+                "rollout_aoa_mae": rollout_mae,
+                "rollout_aoa_bias": rollout_bias,
+            },
+            "interpretation": (
+                "In delta_x0 mode the predicted AoA increment is added over the trajectory, "
+                "so even modest positive local bias can become a large rollout bias."
+            ),
+        })
+
+    recommendations = [
+        "Track near_zero.bias and near_zero.pred_median after the next run; these should move toward zero before trusting rollout AoA.",
+        "Reject the AoA regularizer if near-zero bias improves but DDIM-5 geometry degrades beyond the Progress-Reg v1 baseline.",
+        "If near-zero improves but high-AoA bins worsen, split the AoA head/loss by true-AoA regime rather than increasing the global alpha loss.",
+    ]
+
+    return {
+        "summary": {
+            "verdict": "AoA should be diagnosed separately from geometry because near-zero true AoA is systematically overpredicted.",
+            "source_csv": str(csv_path.relative_to(LOCAL)),
+            "near_zero_threshold": threshold,
+        },
+        "overall": overall_stats,
+        "near_zero": near_zero_stats,
+        "true_abs_bins": bin_stats,
+        "findings": findings,
+        "recommendations": recommendations,
+    }
+
+
 def collect_outputs(diag: Diagnostic) -> dict[str, Any]:
     out_dir = LOCAL / diag.output_dir
     json_outputs: dict[str, Any] = {}
@@ -1026,6 +1191,43 @@ def write_markdown(summary: dict[str, Any]) -> None:
                 compact = ", ".join(f"{key}={value}" for key, value in evidence.items())
                 lines.append(f"  Evidence: {compact}")
 
+    aoa = summary.get("aoa_bias_audit") or {}
+    aoa_findings = aoa.get("findings") or []
+    if aoa_findings:
+        lines.extend(["", "## AoA Bias Audit", ""])
+        verdict = dig(aoa, "summary", "verdict")
+        if verdict:
+            lines.append(f"Verdict: {verdict}")
+            lines.append("")
+        for item in aoa_findings:
+            priority = item.get("priority", "?")
+            level = item.get("level", "?")
+            name = item.get("name", "unnamed finding")
+            lines.append(f"- `{priority}` `{level}` {name}")
+            interpretation = item.get("interpretation")
+            if interpretation:
+                lines.append(f"  {interpretation}")
+            evidence = item.get("evidence")
+            if isinstance(evidence, dict) and evidence:
+                compact = ", ".join(f"{key}={value}" for key, value in evidence.items())
+                lines.append(f"  Evidence: {compact}")
+        bins = aoa.get("true_abs_bins") or []
+        if bins:
+            lines.extend(["", "## AoA True-Abs Bins", ""])
+            for row in bins:
+                lines.append(
+                    "- "
+                    f"{row.get('true_abs_bin')}: n={row.get('n')}, "
+                    f"true_mean={row.get('true_mean'):.3f}, "
+                    f"pred_median={row.get('pred_median'):.3f}, "
+                    f"bias={row.get('bias'):.3f}, mae={row.get('mae'):.3f}"
+                )
+
+    aoa_recommendations = aoa.get("recommendations") or []
+    if aoa_recommendations:
+        lines.extend(["", "## AoA Recommendations", ""])
+        lines.extend(f"- {item}" for item in aoa_recommendations)
+
     prog = summary.get("progress_regularization_audit") or {}
     prog_findings = prog.get("findings") or []
     if prog_findings:
@@ -1167,6 +1369,7 @@ def main() -> int:
         summary["problem_hints"] = extract_problem_hints(summary)
         summary["p0_scale_audit"] = build_p0_scale_audit(summary)
         summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
+        summary["aoa_bias_audit"] = build_aoa_bias_audit(summary)
         summary["progress_regularization_audit"] = build_progress_regularization_audit(summary)
         summary["dir_mag_separation_audit"] = build_dir_mag_separation_audit(summary)
         (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -1206,6 +1409,7 @@ def main() -> int:
     summary["problem_hints"] = extract_problem_hints(summary)
     summary["p0_scale_audit"] = build_p0_scale_audit(summary)
     summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
+    summary["aoa_bias_audit"] = build_aoa_bias_audit(summary)
     summary["progress_regularization_audit"] = build_progress_regularization_audit(summary)
     summary["dir_mag_separation_audit"] = build_dir_mag_separation_audit(summary)
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2))

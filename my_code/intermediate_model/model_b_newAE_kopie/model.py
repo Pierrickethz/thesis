@@ -217,7 +217,21 @@ ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # was 0.5; 
 # This is independent from delta_clip: it does not reduce the predicted rollout step,
 # only caps the previous-step momentum signal to the range seen during training.
 ROLLOUT_ZPREV_MOMENTUM_CLIP = _env_float("MODEL_B_ROLLOUT_ZPREV_MOMENTUM_CLIP", 0.30)
-ALPHA_NEXT_LOSS_WEIGHT = 0.1
+ALPHA_NEXT_LOSS_WEIGHT = _env_float("MODEL_B_ALPHA_NEXT_LOSS_WEIGHT", 0.1)
+AOA_ZERO_REG_WEIGHT = _env_float("MODEL_B_AOA_ZERO_REG_WEIGHT", 0.15)
+AOA_ZERO_BIAS_LOSS_WEIGHT = _env_float("MODEL_B_AOA_ZERO_BIAS_LOSS_WEIGHT", 0.05)
+AOA_ZERO_TRUE_ABS_THRESHOLD = _env_float("MODEL_B_AOA_ZERO_TRUE_ABS_THRESHOLD", 0.25)
+AOA_ZERO_HUBER_BETA = _env_float("MODEL_B_AOA_ZERO_HUBER_BETA", 0.50)
+if ALPHA_NEXT_LOSS_WEIGHT < 0.0:
+    raise ValueError(f"MODEL_B_ALPHA_NEXT_LOSS_WEIGHT must be non-negative, got {ALPHA_NEXT_LOSS_WEIGHT}.")
+if AOA_ZERO_REG_WEIGHT < 0.0:
+    raise ValueError(f"MODEL_B_AOA_ZERO_REG_WEIGHT must be non-negative, got {AOA_ZERO_REG_WEIGHT}.")
+if AOA_ZERO_BIAS_LOSS_WEIGHT < 0.0:
+    raise ValueError(f"MODEL_B_AOA_ZERO_BIAS_LOSS_WEIGHT must be non-negative, got {AOA_ZERO_BIAS_LOSS_WEIGHT}.")
+if AOA_ZERO_TRUE_ABS_THRESHOLD <= 0.0:
+    raise ValueError(f"MODEL_B_AOA_ZERO_TRUE_ABS_THRESHOLD must be positive, got {AOA_ZERO_TRUE_ABS_THRESHOLD}.")
+if AOA_ZERO_HUBER_BETA <= 0.0:
+    raise ValueError(f"MODEL_B_AOA_ZERO_HUBER_BETA must be positive, got {AOA_ZERO_HUBER_BETA}.")
 DELTA_CLEAN_LOSS_WEIGHT = 0.0  
 PRED_MODE = "x0"
 AOA_TARGET_MODE = os.environ.get("MODEL_B_AOA_TARGET_MODE", "delta_x0").strip().lower()
@@ -234,7 +248,7 @@ LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.0
 # still emits one deployable delta, but internally composes it from a unit
 # direction field and a scalar log-magnitude correction. Zero init makes the
 # first forward pass identical to the legacy delta head.
-DIRMAG_SEPARATE_HEAD_ENABLED = _env_bool("MODEL_B_DIRMAG_SEPARATE_HEAD_ENABLED", True)
+DIRMAG_SEPARATE_HEAD_ENABLED = _env_bool("MODEL_B_DIRMAG_SEPARATE_HEAD_ENABLED", False)
 DIRMAG_LOG_SCALE_CLIP = _env_float("MODEL_B_DIRMAG_LOG_SCALE_CLIP", 2.0)
 DIRMAG_EPS = _env_float("MODEL_B_DIRMAG_EPS", 1e-6)
 if DIRMAG_LOG_SCALE_CLIP <= 0.0:
@@ -572,6 +586,20 @@ def build_variant_tag() -> str:
         if DIRMAG_SEPARATE_HEAD_ENABLED
         else ""
     )
+    alpha_weight_tag = (
+        f"_aw{ALPHA_NEXT_LOSS_WEIGHT:.2f}".replace(".", "p")
+        if not np.isclose(ALPHA_NEXT_LOSS_WEIGHT, 0.1)
+        else ""
+    )
+    aoa_zero_tag = (
+        (
+            f"_aoaz{AOA_ZERO_TRUE_ABS_THRESHOLD:.2f}"
+            f"w{AOA_ZERO_REG_WEIGHT:.2f}"
+            f"b{AOA_ZERO_BIAS_LOSS_WEIGHT:.2f}"
+        ).replace(".", "p")
+        if (AOA_ZERO_REG_WEIGHT > 0.0 or AOA_ZERO_BIAS_LOSS_WEIGHT > 0.0)
+        else ""
+    )
     aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
     isw_tag = (
         f"_isw{'-'.join(f'{w:.0f}' for w in ISW_PHASE_WEIGHTS)}"
@@ -583,7 +611,7 @@ def build_variant_tag() -> str:
         if DDM_OPT_WEIGHT_DECAY > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{dirmag_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{dirmag_tag}{alpha_weight_tag}{aoa_zero_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1837,6 +1865,10 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"min_epochs={DDM_EARLY_STOP_MIN_EPOCHS}, min_delta={DDM_EARLY_STOP_MIN_DELTA}), "
         f"APPEND_STEP_COMPRESSION={APPEND_STEP_COMPRESSION}, "
         f"AOA_TARGET_MODE={AOA_TARGET_MODE}, "
+        f"ALPHA_NEXT_LOSS_WEIGHT={ALPHA_NEXT_LOSS_WEIGHT}, "
+        f"AOA_ZERO_REG_WEIGHT={AOA_ZERO_REG_WEIGHT}, "
+        f"AOA_ZERO_BIAS_LOSS_WEIGHT={AOA_ZERO_BIAS_LOSS_WEIGHT}, "
+        f"AOA_ZERO_TRUE_ABS_THRESHOLD={AOA_ZERO_TRUE_ABS_THRESHOLD}, "
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
         f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
@@ -1907,6 +1939,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_progress_focus_mean": [],
         "train_progress_direction_loss": [],
         "train_progress_direction_valid_mean": [],
+        "train_aoa_zero_loss": [],
+        "train_aoa_zero_bias_loss": [],
         "train_eval_total": [],
         "train_eval_noise": [],
         "train_eval_alpha": [],
@@ -1921,6 +1955,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "train_eval_progress_focus_mean": [],
         "train_eval_progress_direction_loss": [],
         "train_eval_progress_direction_valid_mean": [],
+        "train_eval_aoa_zero_loss": [],
+        "train_eval_aoa_zero_bias_loss": [],
         "val_total": [],
         "val_noise": [],
         "val_alpha": [],
@@ -1937,6 +1973,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_progress_focus_mean": [],
         "val_progress_direction_loss": [],
         "val_progress_direction_valid_mean": [],
+        "val_aoa_zero_loss": [],
+        "val_aoa_zero_bias_loss": [],
         "val_pure_terminal_total": [],
         "val_pure_terminal_noise": [],
         "val_pure_terminal_alpha": [],
@@ -1953,6 +1991,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         "val_pure_terminal_progress_focus_mean": [],
         "val_pure_terminal_progress_direction_loss": [],
         "val_pure_terminal_progress_direction_valid_mean": [],
+        "val_pure_terminal_aoa_zero_loss": [],
+        "val_pure_terminal_aoa_zero_bias_loss": [],
         "smpl_cos": [],
         "smpl_mag": [],
         "smpl_closer": [],
@@ -1993,8 +2033,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         #           rollout_condition_preserve_loss, direction_loss, log_mag_loss,
         #           late_shrink_loss, progress_raw_logmag_loss,
         #           progress_tiny_l2_loss, progress_focus_mean,
-        #           progress_direction_loss, progress_direction_valid_mean]
-        totals = np.zeros(18, dtype=np.float64)
+        #           progress_direction_loss, progress_direction_valid_mean,
+        #           aoa_zero_loss, aoa_zero_bias_loss]
+        totals = np.zeros(20, dtype=np.float64)
         n_items = 0
         context = torch.enable_grad() if training else torch.no_grad()
         with context:
@@ -2132,6 +2173,33 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                         + ALPHA_NEXT_LOSS_WEIGHT * loss_alpha
                         + DELTA_CLEAN_LOSS_WEIGHT * loss_delta_clean
                     )
+                if AOA_TARGET_MODE == "delta_x0" and (AOA_ZERO_REG_WEIGHT > 0.0 or AOA_ZERO_BIAS_LOSS_WEIGHT > 0.0):
+                    alpha_pred_next_raw = predicted_alpha_delta_to_next(
+                        alpha_model_out,
+                        alpha_curr,
+                        alpha_delta_mean,
+                        alpha_delta_scale,
+                    )
+                    aoa_zero_mask = alpha_next.abs().view(-1) <= AOA_ZERO_TRUE_ABS_THRESHOLD
+                    if bool(aoa_zero_mask.any()):
+                        aoa_zero_error = (
+                            alpha_pred_next_raw.view(-1)[aoa_zero_mask]
+                            - alpha_next.view(-1)[aoa_zero_mask].detach()
+                        )
+                        loss_aoa_zero = F.smooth_l1_loss(
+                            aoa_zero_error,
+                            torch.zeros_like(aoa_zero_error),
+                            beta=AOA_ZERO_HUBER_BETA,
+                        )
+                        loss_aoa_zero_bias = aoa_zero_error.mean().pow(2)
+                    else:
+                        loss_aoa_zero = total.new_tensor(0.0)
+                        loss_aoa_zero_bias = total.new_tensor(0.0)
+                    total = total + AOA_ZERO_REG_WEIGHT * loss_aoa_zero
+                    total = total + AOA_ZERO_BIAS_LOSS_WEIGHT * loss_aoa_zero_bias
+                else:
+                    loss_aoa_zero = total.new_tensor(0.0)
+                    loss_aoa_zero_bias = total.new_tensor(0.0)
                 loss_closer = raw_closer_hinge_loss(delta_pred, z_curr, z_next, delta_mean, delta_scale)
                 total = total + RAW_CLOSER_LOSS_WEIGHT * loss_closer
                 _pred_raw = denormalize_delta(delta_pred, delta_mean, delta_scale)
@@ -2393,6 +2461,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                             else loss_progress_direction.item()
                         ),
                         (_progress_focus * _direction_valid_w).detach().mean().item(),
+                        loss_aoa_zero.item(),
+                        loss_aoa_zero_bias.item(),
                     ],
                     dtype=np.float64,
                 ) * bs
@@ -2423,12 +2493,12 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         train_eval_vals = (
             run_epoch(train_loader, training=False)
             if (epoch == 1 or epoch % DDM_TRAIN_EVAL_DIAG_EVERY == 0 or epoch == DDM_TRAIN_EPOCHS)
-            else np.full(18, float("nan"), dtype=np.float64)
+            else np.full(20, float("nan"), dtype=np.float64)
         )
         pure_terminal_val_vals = (
             run_epoch(val_loader, training=False, pure_terminal_fraction=1.0)
             if PURE_TERMINAL_FRACTION > 0.0
-            else np.full(18, float("nan"), dtype=np.float64)
+            else np.full(20, float("nan"), dtype=np.float64)
         )
         history["epoch"].append(epoch)
         for key, value in zip(
@@ -2446,6 +2516,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_progress_focus_mean"].append(float(train_vals[15]))
         history["train_progress_direction_loss"].append(float(train_vals[16]))
         history["train_progress_direction_valid_mean"].append(float(train_vals[17]))
+        history["train_aoa_zero_loss"].append(float(train_vals[18]))
+        history["train_aoa_zero_bias_loss"].append(float(train_vals[19]))
         for key, value in zip(
             (
                 "train_eval_total",
@@ -2466,6 +2538,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["train_eval_progress_focus_mean"].append(float(train_eval_vals[15]))
         history["train_eval_progress_direction_loss"].append(float(train_eval_vals[16]))
         history["train_eval_progress_direction_valid_mean"].append(float(train_eval_vals[17]))
+        history["train_eval_aoa_zero_loss"].append(float(train_eval_vals[18]))
+        history["train_eval_aoa_zero_bias_loss"].append(float(train_eval_vals[19]))
         for key, value in zip(
             ("val_total", "val_noise", "val_alpha", "val_delta_clean", "val_closer_loss", "val_mag_ratio", "val_closer_frac", "val_clamp_frac"),
             val_vals,
@@ -2479,6 +2553,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["val_progress_focus_mean"].append(float(val_vals[15]))
         history["val_progress_direction_loss"].append(float(val_vals[16]))
         history["val_progress_direction_valid_mean"].append(float(val_vals[17]))
+        history["val_aoa_zero_loss"].append(float(val_vals[18]))
+        history["val_aoa_zero_bias_loss"].append(float(val_vals[19]))
         for key, value in zip(
             (
                 "val_pure_terminal_total",
@@ -2501,6 +2577,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         history["val_pure_terminal_progress_focus_mean"].append(float(pure_terminal_val_vals[15]))
         history["val_pure_terminal_progress_direction_loss"].append(float(pure_terminal_val_vals[16]))
         history["val_pure_terminal_progress_direction_valid_mean"].append(float(pure_terminal_val_vals[17]))
+        history["val_pure_terminal_aoa_zero_loss"].append(float(pure_terminal_val_vals[18]))
+        history["val_pure_terminal_aoa_zero_bias_loss"].append(float(pure_terminal_val_vals[19]))
 
         smpl = _val_sampling_diagnostic(
             bae_model, unet, sampler, val_loader, delta_mean, delta_scale, alpha_mean, alpha_scale, device,
@@ -2531,7 +2609,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"logmag={val_vals[11]:.3f}, shrink={val_vals[12]:.3f}, "
             f"preg_log={val_vals[13]:.3f}, preg_tiny={val_vals[14]:.3f}, "
             f"pfocus={val_vals[15]:.3f}, preg_dir={val_vals[16]:.3f}, "
-            f"pdir_valid={val_vals[17]:.3f}, lr={opt.param_groups[0]['lr']:.2e}, "
+            f"pdir_valid={val_vals[17]:.3f}, aoa_zero={val_vals[18]:.3f}, "
+            f"aoa_bias={val_vals[19]:.3f}, lr={opt.param_groups[0]['lr']:.2e}, "
             f"best_{DDM_EARLY_STOP_MONITOR}={best_monitor_value:.3e}@{best_epoch}"
         )
         print(
@@ -2547,7 +2626,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"+ logmag {LOG_MAG_LOSS_WEIGHT * train_vals[11]:.3e} "
             f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * train_vals[12]:.3e} "
             f"+ preg_log {PROGRESS_REG_RAW_LOGMAG_WEIGHT * train_vals[13]:.3e} "
-            f"+ preg_tiny {PROGRESS_REG_TINY_L2_WEIGHT * train_vals[14]:.3e}"
+            f"+ preg_tiny {PROGRESS_REG_TINY_L2_WEIGHT * train_vals[14]:.3e} "
+            f"+ aoa_zero {AOA_ZERO_REG_WEIGHT * train_vals[18]:.3e} "
+            f"+ aoa_bias {AOA_ZERO_BIAS_LOSS_WEIGHT * train_vals[19]:.3e}"
         )
         print(
             f"  VAL_PARTS[{epoch}] "
@@ -2562,7 +2643,9 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
             f"+ logmag {LOG_MAG_LOSS_WEIGHT * val_vals[11]:.3e} "
             f"+ shrink {LATE_STEP_L1_SHRINK_WEIGHT * val_vals[12]:.3e} "
             f"+ preg_log {PROGRESS_REG_RAW_LOGMAG_WEIGHT * val_vals[13]:.3e} "
-            f"+ preg_tiny {PROGRESS_REG_TINY_L2_WEIGHT * val_vals[14]:.3e}"
+            f"+ preg_tiny {PROGRESS_REG_TINY_L2_WEIGHT * val_vals[14]:.3e} "
+            f"+ aoa_zero {AOA_ZERO_REG_WEIGHT * val_vals[18]:.3e} "
+            f"+ aoa_bias {AOA_ZERO_BIAS_LOSS_WEIGHT * val_vals[19]:.3e}"
         )
         if not np.isnan(train_eval_vals[0]):
             print(
@@ -2573,6 +2656,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"shrink={train_eval_vals[12]:.3e}, preg_log={train_eval_vals[13]:.3e}, "
                 f"preg_tiny={train_eval_vals[14]:.3e}, pfocus={train_eval_vals[15]:.3f}, "
                 f"preg_dir={train_eval_vals[16]:.3e}, pdir_valid={train_eval_vals[17]:.3f}, "
+                f"aoa_zero={train_eval_vals[18]:.3e}, aoa_bias={train_eval_vals[19]:.3e}, "
                 f"mag={train_eval_vals[5]:.2f}, "
                 f"closer={train_eval_vals[6]:.3f}, clamp={train_eval_vals[7]:.3f}"
             )
@@ -2585,6 +2669,7 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
                 f"preg_log={pure_terminal_val_vals[13]:.3f}, preg_tiny={pure_terminal_val_vals[14]:.3f}, "
                 f"pfocus={pure_terminal_val_vals[15]:.3f}, preg_dir={pure_terminal_val_vals[16]:.3f}, "
                 f"pdir_valid={pure_terminal_val_vals[17]:.3f}, "
+                f"aoa_zero={pure_terminal_val_vals[18]:.3f}, aoa_bias={pure_terminal_val_vals[19]:.3f}, "
                 f"mag={pure_terminal_val_vals[5]:.2f}, closer={pure_terminal_val_vals[6]:.3f}, "
                 f"clamp={pure_terminal_val_vals[7]:.3f}"
             )
@@ -6451,6 +6536,18 @@ def main(prepared):
                     "Optional UNet compose head: delta direction is normalized to unit "
                     "length in centered delta space; a zero-initialized scalar log-scale "
                     "head controls magnitude separately."
+                ),
+            },
+            "aoa_regularization": {
+                "alpha_next_loss_weight": float(ALPHA_NEXT_LOSS_WEIGHT),
+                "zero_reg_weight": float(AOA_ZERO_REG_WEIGHT),
+                "zero_bias_loss_weight": float(AOA_ZERO_BIAS_LOSS_WEIGHT),
+                "zero_true_abs_threshold": float(AOA_ZERO_TRUE_ABS_THRESHOLD),
+                "zero_huber_beta": float(AOA_ZERO_HUBER_BETA),
+                "definition": (
+                    "Extra raw-AoA loss active in delta_x0 mode for samples whose true next "
+                    "AoA is near zero. It penalizes per-sample raw AoA error plus the batch "
+                    "mean bias in that near-zero regime."
                 ),
             },
             "progress_regularization": {
