@@ -218,8 +218,13 @@ ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # was 0.5; 
 # only caps the previous-step momentum signal to the range seen during training.
 ROLLOUT_ZPREV_MOMENTUM_CLIP = _env_float("MODEL_B_ROLLOUT_ZPREV_MOMENTUM_CLIP", 0.30)
 ALPHA_NEXT_LOSS_WEIGHT = _env_float("MODEL_B_ALPHA_NEXT_LOSS_WEIGHT", 0.1)
-AOA_ZERO_REG_WEIGHT = _env_float("MODEL_B_AOA_ZERO_REG_WEIGHT", 0.15)
-AOA_ZERO_BIAS_LOSS_WEIGHT = _env_float("MODEL_B_AOA_ZERO_BIAS_LOSS_WEIGHT", 0.05)
+# AoA-Zero-Reg @0.15/0.05 (introduced commit f567fec4): diag_pipeline on the run that
+# carried this config shows it backfired -- MAE +25% worse (2.06 -> 2.585 deg), sign
+# flipped from over- to underprediction, and the prediction band collapsed to a narrow
+# range. Reset default to 0.0 (off) pending a redesign; opt in explicitly per-run via
+# env var only for deliberate re-tests, so "forgot to set it" means "off", not "on".
+AOA_ZERO_REG_WEIGHT = _env_float("MODEL_B_AOA_ZERO_REG_WEIGHT", 0.0)
+AOA_ZERO_BIAS_LOSS_WEIGHT = _env_float("MODEL_B_AOA_ZERO_BIAS_LOSS_WEIGHT", 0.0)
 AOA_ZERO_TRUE_ABS_THRESHOLD = _env_float("MODEL_B_AOA_ZERO_TRUE_ABS_THRESHOLD", 0.25)
 AOA_ZERO_HUBER_BETA = _env_float("MODEL_B_AOA_ZERO_HUBER_BETA", 0.50)
 if ALPHA_NEXT_LOSS_WEIGHT < 0.0:
@@ -264,7 +269,12 @@ PROGRESS_REG_PEAK_START = _env_float("MODEL_B_PROGRESS_REG_PEAK_START", 0.20)
 PROGRESS_REG_PEAK_END = _env_float("MODEL_B_PROGRESS_REG_PEAK_END", 0.25)
 PROGRESS_REG_END = _env_float("MODEL_B_PROGRESS_REG_END", 0.25)
 PROGRESS_REG_DIRECTION_MULT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_MULT", 1.0)
-PROGRESS_REG_DIRECTION_EXTRA_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT", 0.35)
+# Meaningful-Direction-Gate @0.35 (introduced commit f69f6c73) was documented as
+# REJECTED in modelABC.md (made xy_rmse worse than Progress-Reg v1) -- but the default
+# was never reset back to off, so it has stayed silently active through two further
+# commits and into the AoA-Zero-Reg run analyzed in diag_pipeline (config confound).
+# Reset default to 0.0 (off); opt in explicitly per-run via env var only for re-tests.
+PROGRESS_REG_DIRECTION_EXTRA_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT", 0.0)
 PROGRESS_REG_DIRECTION_MIN_TRUE_L2 = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_MIN_TRUE_L2", 0.05)
 PROGRESS_REG_DIRECTION_RAMP_L2 = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_RAMP_L2", 0.10)
 PROGRESS_REG_RAW_LOGMAG_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_RAW_LOGMAG_WEIGHT", 0.02)
