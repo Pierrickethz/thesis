@@ -494,6 +494,124 @@ def build_progress_regularization_audit(summary: dict[str, Any]) -> dict[str, An
     }
 
 
+def build_dir_mag_separation_audit(summary: dict[str, Any]) -> dict[str, Any]:
+    metrics = load_json(LOCAL / "outputs" / "train748_seed42" / "metrics" / "metrics_summary.json")
+    if metrics is None:
+        metrics = load_json(LOCAL / "outputs" / "frac100" / "metrics" / "metrics_summary.json")
+    diagnostics = {item.get("key"): item for item in summary.get("diagnostics", []) if isinstance(item, dict)}
+    pred_acc = dig(
+        diagnostics.get("predictions"),
+        "outputs",
+        "expected_json",
+        "rollout_accumulation.json",
+    )
+    sep_cfg = dig(metrics, "DDM_Model_B", "direction_magnitude_separation") or {}
+
+    if not isinstance(pred_acc, dict):
+        return {
+            "summary": {
+                "verdict": "Direction/magnitude oracle-swap diagnostic is not available yet.",
+                "separate_head_enabled": sep_cfg.get("enabled"),
+            },
+            "findings": [],
+            "plots": [],
+            "recommendations": ["Run `python3 diag_pipeline.py --only predictions` to create oracle-swap metrics."],
+        }
+
+    findings: list[dict[str, Any]] = []
+    findings.append({
+        "priority": "P1",
+        "name": "Separate direction/magnitude head configuration",
+        "level": "ok" if sep_cfg.get("enabled") else "warn",
+        "evidence": {
+            "enabled": sep_cfg.get("enabled"),
+            "log_scale_clip": sep_cfg.get("log_scale_clip"),
+            "definition": sep_cfg.get("definition"),
+        },
+        "interpretation": (
+            "If enabled, the model composes delta from a unit direction field and a scalar "
+            "log-magnitude correction. If disabled, oracle-swap still diagnoses whether "
+            "direction or magnitude is the bottleneck."
+        ),
+    })
+
+    split_summaries: dict[str, dict[str, Any]] = {}
+    for split in ("train", "test"):
+        oracle = dig(pred_acc, split, "oracle_swap")
+        if not isinstance(oracle, dict):
+            continue
+        actual_rmse = safe_float(dig(oracle, "actual_prediction", "xy_rmse"))
+        pred_dir_true_mag = safe_float(dig(oracle, "pred_direction_true_magnitude", "xy_rmse"))
+        true_dir_pred_mag = safe_float(dig(oracle, "true_direction_pred_magnitude", "xy_rmse"))
+        direction_penalty = None
+        magnitude_penalty = None
+        bottleneck_gap = None
+        if actual_rmse is not None and pred_dir_true_mag is not None:
+            direction_penalty = pred_dir_true_mag - actual_rmse
+        if actual_rmse is not None and true_dir_pred_mag is not None:
+            magnitude_penalty = true_dir_pred_mag - actual_rmse
+        if pred_dir_true_mag is not None and true_dir_pred_mag is not None:
+            bottleneck_gap = pred_dir_true_mag - true_dir_pred_mag
+        split_summaries[split] = {
+            "actual_xy_rmse": actual_rmse,
+            "pred_direction_true_magnitude_xy_rmse": pred_dir_true_mag,
+            "true_direction_pred_magnitude_xy_rmse": true_dir_pred_mag,
+            "direction_minus_magnitude_oracle_gap": bottleneck_gap,
+            "direction_penalty_vs_actual": direction_penalty,
+            "magnitude_penalty_vs_actual": magnitude_penalty,
+            "mean_cosine": safe_float(oracle.get("mean_cosine")),
+            "mag_ratio_median": safe_float(oracle.get("mag_ratio_median")),
+        }
+
+    test_summary = split_summaries.get("test") or {}
+    bottleneck_gap = test_summary.get("direction_minus_magnitude_oracle_gap")
+    if test_summary:
+        findings.append({
+            "priority": "P1",
+            "name": "Oracle swap separates direction from magnitude",
+            "level": classify_level(
+                bottleneck_gap is not None and abs(bottleneck_gap) < 0.0005,
+                warn=bottleneck_gap is not None and abs(bottleneck_gap) < 0.0015,
+            ),
+            "evidence": test_summary,
+            "interpretation": (
+                "pred_direction_true_magnitude keeps the model direction but gives it the true "
+                "step length. true_direction_pred_magnitude keeps the model length but gives it "
+                "the true direction. If the first is worse, direction is the bottleneck; if the "
+                "second is worse, magnitude is the bottleneck."
+            ),
+        })
+
+    plots = [
+        item for spec in [
+            ("outputs/diag_predictions/plot1_pred_vs_true_magnitude_test.png", "Magnitude calibration used alongside the oracle-swap table."),
+            ("outputs/diag_predictions/plot_ddim5_vs_terminal_direction.png", "Sampler-induced direction loss after the separated-head run."),
+            ("outputs/diag_predictions/plot_ddim5_vs_terminal_magnitude.png", "Sampler-induced magnitude shift after the separated-head run."),
+            ("outputs/diag_progress_delta/plot_prediction_quality_by_progress.png", "Progress-binned direction/magnitude quality after the separated-head run."),
+        ]
+        if (item := existing_plot(*spec)) is not None
+    ]
+
+    recommendations = [
+        "Use the test oracle-swap gap as the main decision rule: worse pred_direction_true_magnitude means direction remains limiting.",
+        "If true_direction_pred_magnitude is already close to AE floor while pred_direction_true_magnitude is not, stop tuning magnitude losses and change direction conditioning/architecture.",
+        "If both oracle rows are poor, the latent direction and magnitude are entangled with geometry/AoA and the sampler path must be isolated next.",
+        "For separated-head runs, compare oracle-swap metrics before and after training; rollout xy_rmse alone can hide a direction/magnitude trade-off.",
+    ]
+
+    return {
+        "summary": {
+            "verdict": "Use oracle-swap metrics to decide whether direction or magnitude is the current bottleneck.",
+            "separate_head_enabled": sep_cfg.get("enabled"),
+            "source": "outputs/diag_predictions/rollout_accumulation.json",
+        },
+        "split_summaries": split_summaries,
+        "findings": findings,
+        "plots": plots,
+        "recommendations": recommendations,
+    }
+
+
 def build_p1_rollout_audit(summary: dict[str, Any]) -> dict[str, Any]:
     metrics = load_json(LOCAL / "outputs" / "train748_seed42" / "metrics" / "metrics_summary.json")
     if metrics is None:
@@ -952,10 +1070,41 @@ def write_markdown(summary: dict[str, Any]) -> None:
         lines.extend(["", "## Progress Regularization Recommendations", ""])
         lines.extend(f"- {item}" for item in prog_recommendations)
 
+    sep = summary.get("dir_mag_separation_audit") or {}
+    sep_findings = sep.get("findings") or []
+    if sep_findings:
+        lines.extend(["", "## Direction/Magnitude Separation Audit", ""])
+        verdict = dig(sep, "summary", "verdict")
+        enabled = dig(sep, "summary", "separate_head_enabled")
+        if verdict:
+            lines.append(f"Verdict: {verdict}")
+        lines.append(f"Separate head enabled: {enabled}")
+        lines.append("")
+        for item in sep_findings:
+            priority = item.get("priority", "?")
+            level = item.get("level", "?")
+            name = item.get("name", "unnamed finding")
+            lines.append(f"- `{priority}` `{level}` {name}")
+            interpretation = item.get("interpretation")
+            if interpretation:
+                lines.append(f"  {interpretation}")
+            evidence = item.get("evidence")
+            if isinstance(evidence, dict) and evidence:
+                compact = ", ".join(f"{key}={value}" for key, value in evidence.items())
+                lines.append(f"  Evidence: {compact}")
+
+    sep_recommendations = sep.get("recommendations") or []
+    if sep_recommendations:
+        lines.extend(["", "## Direction/Magnitude Recommendations", ""])
+        lines.extend(f"- {item}" for item in sep_recommendations)
+
     plots = p1.get("plots") or []
     prog_plots = prog.get("plots") or []
+    sep_plots = sep.get("plots") or []
     if prog_plots:
         plots = prog_plots + plots
+    if sep_plots:
+        plots = sep_plots + plots
     deduped_plots = []
     seen_plot_paths = set()
     for item in plots:
@@ -1019,6 +1168,7 @@ def main() -> int:
         summary["p0_scale_audit"] = build_p0_scale_audit(summary)
         summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
         summary["progress_regularization_audit"] = build_progress_regularization_audit(summary)
+        summary["dir_mag_separation_audit"] = build_dir_mag_separation_audit(summary)
         (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
         write_markdown(summary)
         print(f"Summary: {OUT / 'summary.json'}")
@@ -1057,6 +1207,7 @@ def main() -> int:
     summary["p0_scale_audit"] = build_p0_scale_audit(summary)
     summary["p1_rollout_audit"] = build_p1_rollout_audit(summary)
     summary["progress_regularization_audit"] = build_progress_regularization_audit(summary)
+    summary["dir_mag_separation_audit"] = build_dir_mag_separation_audit(summary)
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2))
     write_markdown(summary)
 

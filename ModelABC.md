@@ -2495,3 +2495,302 @@ Wenn das schlechter wird, ist die naechste Schlussfolgerung nicht "mehr
 Regularisierung", sondern: das Modell braucht wahrscheinlich eine explizitere
 progress-/scale-konditionierte Zielparametrisierung oder getrennte Heads fuer
 Richtung und Laenge.
+
+#### Ergebnis erster Progress-Reg-Run
+
+Der erste Run mit Progress-Regularisierung war **kein vollstaendiger Fix**,
+aber fuer den bevorzugten Sampler `DDIM-5` ein echter Fortschritt.
+
+Vergleich gegen den vorherigen Run:
+
+| Metrik | Vorher | Progress-Reg v1 | Interpretation |
+|---|---:|---:|---|
+| best rollout `xy_rmse` | `0.00718` terminal | `0.00735` DDIM-5 | praktisch gleich, minimal schlechter |
+| terminal_x0 rollout | `0.00718` | `0.00828` | schlechter |
+| DDIM-5 rollout | `0.0115` | `0.00735` | deutlich besser |
+| DDIM-5 `close_xy` | `0.33` | `0.70` | massiv besser |
+| DDIM-5 latent MSE | `7.54e-04` | `3.00e-04` | massiv besser |
+| DDIM-5 AoA MAE | `1.98` | `1.44` | besser, aber weiter hoch |
+
+Wichtig: Da `DDIM-5` unser bevorzugter deploybarer Sampler ist, ist dieser
+Run trotz schlechterem terminal_x0 als Erfolg zu werten. Die Regularisierung
+hat die iterative Reverse-/DDIM-Kette deutlich stabilisiert.
+
+Was sich geloest hat:
+
+- Die Magnitude-Kalibrierung im kritischen Progress-Bereich wurde besser.
+- `DDIM-5` wurde im Rollout deutlich stabiler.
+- `DDIM-5` wurde wieder zum automatisch selektierten besten Sampler.
+- Kein Drop im DDIM-Rollout.
+
+Was nicht geloest wurde:
+
+| Progress-Bin `0.20-0.25` | Vorher | Progress-Reg v1 |
+|---|---:|---:|
+| test pred/true median | `1.235` | `1.026` |
+| test cosine mean | `0.385` | `0.380` |
+
+Damit ist die Diagnose sehr klar:
+
+> Die Magnitude-Seite wurde repariert, aber die Direction-Seite blieb praktisch
+> gleich schlecht.
+
+Der Run hat also nicht "mehr Direction" gelernt, sondern hauptsaechlich die
+Laenge der DDIM-Schritte besser kalibriert. Das erklaert, warum DDIM-5 stark
+profitiert, terminal_x0 aber nicht: die iterative Kette kann von besserer
+Magnitude ueber mehrere Schritte profitieren, waehrend der direkte terminale
+Schritt weiter unter der falschen/unscharfen Richtung leidet.
+
+#### Warum der erste Direction-Teil nicht gereicht hat
+
+Der erste Progress-Reg-Ansatz hat Direction in `0.15-0.25` zwar staerker
+gewichtet, aber zu grob. Die Daten zeigen, dass dieses Fenster im Train viele
+winzige oder fast-stationaere Targets enthaelt:
+
+| Split/Bin | true L2 p10 | true L2 median | tiny frac | cosine mean |
+|---|---:|---:|---:|---:|
+| train `0.15-0.20` | `9.8e-05` | `0.1099` | `0.302` | `0.471` |
+| train `0.20-0.25` | `4.1e-06` | `0.0306` | `0.469` | `0.405` |
+| test `0.15-0.20` | `0.0208` | `0.1646` | `0.179` | `0.485` |
+| test `0.20-0.25` | `0.0089` | `0.1207` | `0.294` | `0.380` |
+
+Das ist der entscheidende Punkt: Im Train-Bin `0.20-0.25` sind viele Deltas
+so klein, dass ihre Richtung geometrisch kaum robust interpretierbar ist. Wenn
+man diese Pairs blind als Direction-Lehrer hochgewichtet, lernt das Modell
+keine bessere Transition-Richtung, sondern mischt echte Richtungsinformation
+mit fast-no-op Targets. Das erklaert, warum die Magnitude besser wurde, die
+Cosine-Metrik aber nicht.
+
+### model_b_newAE_kopie: Meaningful-Direction Gate (2026-06-08)
+
+Als naechster Test wurde deshalb die Direction-Regularisierung nicht einfach
+staerker gemacht, sondern auf **bedeutungsvolle Raw-Deltas** begrenzt.
+
+Implementiert in:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/model.py`
+
+Neue Parameter:
+
+```text
+MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT=0.35
+MODEL_B_PROGRESS_REG_DIRECTION_MIN_TRUE_L2=0.05
+MODEL_B_PROGRESS_REG_DIRECTION_RAMP_L2=0.10
+```
+
+Die Logik:
+
+1. Progress-Fokus bleibt wie zuvor:
+   - Ramp ab `progress=0.15`
+   - Peak ab `0.20`
+   - aktiv bis `0.25`
+2. Direction bekommt nur dann zusaetzliches Gewicht, wenn
+   `||true_delta_raw||` gross genug ist.
+3. Das Gate ist weich:
+   - unter `0.05` praktisch kein extra Direction-Signal,
+   - zwischen `0.05` und `0.15` linearer Ramp,
+   - ab ca. `0.15` voller Direction-Beitrag.
+4. Tiny/no-op Targets bleiben fuer Magnitude/Shrink sichtbar, aber werden
+   nicht mehr als harte Richtungsvorgabe verwendet.
+
+Neue History-/Log-Spalten:
+
+```text
+train_progress_direction_loss
+train_progress_direction_valid_mean
+val_progress_direction_loss
+val_progress_direction_valid_mean
+```
+
+Terminal-Log:
+
+```text
+preg_dir=...
+pdir_valid=...
+```
+
+Interpretation:
+
+- `preg_dir` zeigt den extra Direction-Loss im fokussierten Fenster.
+- `pdir_valid` zeigt, wie viel vom Progress-Fokus tatsaechlich als
+  bedeutungsvolles Direction-Signal gilt.
+- Wenn `pdir_valid` nahe `0` ist, gibt es in diesem Batch kaum sinnvolle
+  Direction-Lehrer in der Transition-Zone.
+- Wenn `pdir_valid` sichtbar > 0 ist und die `0.20-0.25` Cosine trotzdem
+  nicht steigt, ist das Problem wahrscheinlich nicht nur Loss-Gewichtung,
+  sondern eine echte Target-/Conditioning-/Architekturfrage.
+
+Neuer Checkpoint-Tag:
+
+```text
+_preg0.15-0.25d1.0de3e-01df0.05rlm2e-02tl25e-02
+```
+
+Dadurch ueberschreibt der neue Test nicht den erfolgreichen ersten
+Progress-Reg/DDIM-5-Checkpoint:
+
+```text
+_preg0.15-0.25d1.0rlm2e-02tl25e-02
+```
+
+#### Erfolgskriterien fuer diesen Test
+
+Der Test ist erfolgreich, wenn:
+
+- `DDIM-5 xy_rmse` nahe `0.00735` bleibt oder besser wird,
+- `DDIM-5 close_xy` nicht wieder einbricht,
+- `progress=0.20-0.25` test cosine steigt,
+- `terminal_x0` nicht weiter stark degradiert,
+- `pdir_valid` im Val sichtbar > 0 ist,
+- Magnitude im `0.20-0.25` Fenster nicht wieder wegdriftet.
+
+Wenn `DDIM-5` schlechter wird, aber Direction besser wird, ist das ein Hinweis,
+dass Direction und Magnitude im aktuellen gemeinsamen Delta-Head gegeneinander
+arbeiten. Dann waere der naechste strukturelle Hebel:
+
+- getrennte Richtung/Laenge-Parametrisierung,
+- progress-konditionierte Delta-Normalisierung,
+- oder zwei Heads: unit-direction plus scalar magnitude.
+
+#### Ergebnis Meaningful-Direction Gate
+
+Der Gate-Test war **kein guter Fix**.
+
+Beobachtung nach dem Run:
+
+| Metrik | Progress-Reg v1 | Meaningful-Gate | Interpretation |
+|---|---:|---:|---|
+| selected sampler | DDIM-5 | DDIM-5 | gleich |
+| DDIM-5 xy_rmse | ca. `0.00735` | ca. `0.00823` | schlechter |
+| DDIM-5 close_xy | ca. `0.70` | ca. `0.65` | schlechter |
+| DDIM-5 latent_mse | ca. `3.0e-04` | ca. `3.6e-04` | schlechter |
+| DDIM-5 AoA_MAE | ca. `1.44` | ca. `2.43` | deutlich schlechter |
+| terminal_x0 rollout | ca. `0.00828` | ca. `0.00896` | schlechter |
+| `0.20-0.25` test cosine | ca. `0.380` | ca. `0.387` | minimal besser, nicht relevant |
+
+Der Gate war aktiv, aber zu schmal:
+
+```text
+pdir_valid train ≈ 0.081
+pdir_valid val   ≈ 0.089
+```
+
+Das heisst: Nur ein kleiner Teil des Progress-Fokus bekam tatsaechlich extra
+Direction-Druck. Gleichzeitig zeigte der Verlauf ein klares
+Generalisierungsproblem:
+
+```text
+train preg_dir: 0.193 -> 0.056
+val   preg_dir: 0.199 -> 0.268
+```
+
+Das Modell konnte den fokussierten Direction-Loss also im Train reduzieren,
+aber nicht auf Val uebertragen. Damit ist der Befund:
+
+> Mehr Gewichtung auf denselben Delta-Vektor loest das Direction-Problem nicht.
+
+Die naheliegende Ursache ist, dass Richtung und Laenge im gemeinsamen
+Delta-Head gegeneinander arbeiten. Der Magnitude-Teil kann durch Losses besser
+kalibriert werden, aber die Richtung bleibt in der Transition-Zone durch
+tiny/no-op Targets, Progress-Abhaengigkeit und DDIM-Sampler-Verzerrung unscharf.
+
+### model_b_newAE_kopie: Separate Direction/Magnitude Head (2026-06-08)
+
+Als naechster Test wurde deshalb eine strukturelle Trennung eingebaut.
+
+Implementiert in:
+
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/ddm/unets.py`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/model.py`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/diag_predictions.py`
+- `/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/diag_pipeline.py`
+
+Neue Parameter:
+
+```text
+MODEL_B_DIRMAG_SEPARATE_HEAD_ENABLED=True
+MODEL_B_DIRMAG_LOG_SCALE_CLIP=2.0
+MODEL_B_DIRMAG_EPS=1e-6
+```
+
+Architektur-Idee:
+
+1. Der UNet gibt weiterhin ein deploybares Delta aus.
+2. Intern wird dieses Delta aber aus zwei Komponenten zusammengesetzt:
+   - ein unit-direction Feld,
+   - ein scalar log-magnitude Faktor.
+3. Der neue Magnitude-Head ist mit `0` initialisiert.
+4. Bei Initialisierung gilt dadurch `scale = exp(0) = 1`.
+5. Der erste Forward-Pass ist deshalb praktisch identisch zum alten Delta-Head.
+6. Danach koennen Gradienten fuer Richtung und Magnitude getrennt wirken:
+   - Direction-Head bestimmt die Einheitsrichtung,
+   - Magnitude-Head bestimmt die Laenge.
+
+Das ist absichtlich konservativ. Wir testen nicht eine komplett neue
+Architektur, sondern nehmen den alten Head als Startpunkt und entfernen erst
+danach die unguenstige Kopplung zwischen Richtung und Laenge.
+
+Neuer Checkpoint-Tag:
+
+```text
+_dirmagc2p0
+```
+
+Dadurch werden die neuen Checkpoints nicht mit den alten Progress-Reg- oder
+Meaningful-Gate-Checkpoints vermischt.
+
+#### Neue Diagnose: Oracle-Swap fuer Direction vs. Magnitude
+
+Die Diag-Pipeline wurde erweitert, damit wir nach dem Run nicht nur den
+Rollout anschauen, sondern die Fehlerquelle wirklich trennen koennen.
+
+Neuer Output in:
+
+```text
+/Users/pierrickdeboer/Desktop/thesis/my_code/intermediate_model/model_b_newAE_kopie/outputs/diag_predictions/rollout_accumulation.json
+```
+
+Neue Report-Sektion:
+
+```text
+Direction/Magnitude Separation Audit
+```
+
+Die zentrale Idee ist ein Oracle-Swap im raw latent delta space:
+
+| Diagnose | Bedeutung |
+|---|---|
+| `actual_prediction` | normales Modell-Delta |
+| `pred_direction_true_magnitude` | Modellrichtung + wahre Laenge |
+| `true_direction_pred_magnitude` | wahre Richtung + Modelllaenge |
+| `pred_direction_unit_magnitude` | Modellrichtung mit Einheitslaenge |
+| `true_direction_unit_magnitude` | wahre Richtung mit Einheitslaenge |
+
+Interpretation:
+
+- Wenn `pred_direction_true_magnitude` schlecht bleibt, ist Direction der
+  Engpass.
+- Wenn `true_direction_pred_magnitude` schlecht bleibt, ist Magnitude der
+  Engpass.
+- Wenn beide schlecht sind, ist das Problem nicht nur Head-Kopplung, sondern
+  vermutlich Sampler/AoA/Conditioning oder latent geometry.
+- Wenn `true_direction_pred_magnitude` gut wird, aber
+  `pred_direction_true_magnitude` schlecht bleibt, sollten wir keine weiteren
+  Magnitude-Losses bauen, sondern die Direction-Repräsentation/Conditioning
+  weiter anfassen.
+
+#### Erfolgskriterien fuer den Separate-Head-Test
+
+Der Test ist erfolgreich, wenn:
+
+- DDIM-5 wieder mindestens in die Naehe von `0.00735` kommt,
+- terminal_x0 nicht weiter einbricht,
+- `0.20-0.25` test cosine sichtbar steigt,
+- `pred_direction_true_magnitude` besser wird,
+- `true_direction_pred_magnitude` nicht schlechter wird,
+- AoA_MAE nicht wieder Richtung `2+` driftet.
+
+Wenn der Rollout nicht besser wird, aber der Oracle-Swap zeigt, dass
+`true_direction_pred_magnitude` klar gut ist, ist das trotzdem ein wichtiger
+Befund: Dann waere Direction eindeutig der naechste Engpass und Magnitude als
+Hauptproblem abgehakt.

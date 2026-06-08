@@ -17,10 +17,80 @@ OUT.mkdir(parents=True, exist_ok=True)
 MAX_PAIRS = int(os.environ.get("MODEL_B_DIAG_MAX_PAIRS", "2500"))
 
 
+def _safe_unit(delta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    flat = delta.reshape(len(delta), -1)
+    norm = np.linalg.norm(flat, axis=1).astype(np.float32)
+    unit = flat / np.maximum(norm[:, None], 1e-8)
+    return unit.reshape(delta.shape).astype(np.float32), norm
+
+
+def _decode_renorm(ctx, z: np.ndarray) -> np.ndarray:
+    xy = m.decode_latents(ctx["bae"], np.asarray(z, dtype=np.float32), device=ctx["device"])
+    return np.asarray([m.renorm_airfoil(item) for item in xy], dtype=np.float32)
+
+
+def _xy_metrics(pred_xy: np.ndarray, target_xy: np.ndarray) -> dict[str, float]:
+    diff = np.asarray(pred_xy, dtype=np.float32) - np.asarray(target_xy, dtype=np.float32)
+    mse_per = np.mean(diff**2, axis=(1, 2))
+    mae_per = np.mean(np.abs(diff), axis=(1, 2))
+    return {
+        "xy_mse": float(np.mean(mse_per)) if mse_per.size else float("nan"),
+        "xy_rmse": float(np.sqrt(np.mean(mse_per))) if mse_per.size else float("nan"),
+        "xy_mae": float(np.mean(mae_per)) if mae_per.size else float("nan"),
+        "xy_mse_median": float(np.median(mse_per)) if mse_per.size else float("nan"),
+        "xy_mse_p90": float(np.percentile(mse_per, 90)) if mse_per.size else float("nan"),
+    }
+
+
+def _oracle_swap_metrics(ctx, arrays: dict) -> dict:
+    z_curr = np.asarray(arrays["z_curr"], dtype=np.float32)
+    z_next = np.asarray(arrays["z_next"], dtype=np.float32)
+    gen_latents = np.asarray(arrays["gen_latents"], dtype=np.float32)
+    target_xy = np.asarray(arrays["target_xy"], dtype=np.float32)
+
+    true_delta = z_next - z_curr
+    pred_delta = gen_latents - z_curr
+    true_unit, true_mag = _safe_unit(true_delta)
+    pred_unit, pred_mag = _safe_unit(pred_delta)
+
+    z_pred_dir_true_mag = z_curr + pred_unit * true_mag.reshape(-1, 1, 1)
+    z_true_dir_pred_mag = z_curr + true_unit * pred_mag.reshape(-1, 1, 1)
+    z_true_dir_unit_mag = z_curr + true_unit * np.ones_like(pred_mag).reshape(-1, 1, 1)
+    z_pred_dir_unit_mag = z_curr + pred_unit * np.ones_like(pred_mag).reshape(-1, 1, 1)
+
+    pred_dir_true_mag_xy = _decode_renorm(ctx, z_pred_dir_true_mag)
+    true_dir_pred_mag_xy = _decode_renorm(ctx, z_true_dir_pred_mag)
+    true_dir_unit_mag_xy = _decode_renorm(ctx, z_true_dir_unit_mag)
+    pred_dir_unit_mag_xy = _decode_renorm(ctx, z_pred_dir_unit_mag)
+
+    cosine = np.sum(
+        true_delta.reshape(len(true_delta), -1) * pred_delta.reshape(len(pred_delta), -1),
+        axis=1,
+    ) / np.maximum(true_mag * pred_mag, 1e-12)
+    mag_ratio = pred_mag / np.maximum(true_mag, 1e-12)
+
+    return {
+        "definition": (
+            "Oracle swap in raw latent space. pred_direction_true_magnitude isolates direction; "
+            "true_direction_pred_magnitude isolates magnitude."
+        ),
+        "n": int(len(z_curr)),
+        "mean_cosine": finite_mean(cosine),
+        "median_cosine": finite_median(cosine),
+        "mag_ratio_median": finite_median(mag_ratio),
+        "mag_ratio_mean": finite_mean(mag_ratio),
+        "actual_prediction": _xy_metrics(arrays["gen_xy"], target_xy),
+        "pred_direction_true_magnitude": _xy_metrics(pred_dir_true_mag_xy, target_xy),
+        "true_direction_pred_magnitude": _xy_metrics(true_dir_pred_mag_xy, target_xy),
+        "true_direction_unit_magnitude": _xy_metrics(true_dir_unit_mag_xy, target_xy),
+        "pred_direction_unit_magnitude": _xy_metrics(pred_dir_unit_mag_xy, target_xy),
+    }
+
+
 def evaluate_split(ctx, split_name, traj):
     progress = progress_for_pairs(traj)
     indices = sample_indices(np.arange(len(progress), dtype=np.int64), MAX_PAIRS, seed=42)
-    rows, _ = m.evaluate_pair_indices(
+    rows, arrays = m.evaluate_pair_indices(
         ctx["bae"], ctx["unet"], ctx["sampler"], traj, ctx["norm_stats"], ctx["device"],
         indices, sampling_mode="terminal_x0",
     )
@@ -64,6 +134,7 @@ def evaluate_split(ctx, split_name, traj):
         "mean_pred_l2": finite_mean(pred),
         "progress_min": float(np.nanmin(prog_rows)) if prog_rows.size else float("nan"),
         "progress_max": float(np.nanmax(prog_rows)) if prog_rows.size else float("nan"),
+        "oracle_swap": _oracle_swap_metrics(ctx, arrays) if rows else {},
     }
 
 

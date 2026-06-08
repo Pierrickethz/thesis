@@ -234,6 +234,9 @@ class UNET(nn.Module):
         embed_c=True,
         conditioning_mode="add",
         z_prev_channels=0,
+        separate_dir_mag_head=False,
+        dir_mag_log_scale_clip=2.0,
+        dir_mag_eps=1e-6,
     ):
         super().__init__()
         if conditioning_mode not in _SUPPORTED_CONDITIONING_MODES:
@@ -251,6 +254,9 @@ class UNET(nn.Module):
         self.c_dim_latent = c_dim_latent
         self.extra_x_channels = latent_channels - 1
         self.z_prev_channels = int(z_prev_channels)
+        self.separate_dir_mag_head = bool(separate_dir_mag_head)
+        self.dir_mag_log_scale_clip = float(dir_mag_log_scale_clip)
+        self.dir_mag_eps = float(dir_mag_eps)
 
         self.cond_net = nn.ModuleList()
         self.cond_net.append(nn.Sequential(nn.Linear(c_dim, c_net_hidden_layers[0]), cond_act))
@@ -328,6 +334,12 @@ class UNET(nn.Module):
             block_act,
         )
         self.out_head = nn.Conv1d(up_channels[-1], latent_channels, kernel_size=1)
+        if self.separate_dir_mag_head:
+            self.dir_mag_scale_head = nn.Conv1d(up_channels[-1], 1, kernel_size=1)
+            nn.init.zeros_(self.dir_mag_scale_head.weight)
+            nn.init.zeros_(self.dir_mag_scale_head.bias)
+        else:
+            self.dir_mag_scale_head = None
         self.out_pool = nn.MaxPool1d(kernel_size=2, stride=2)
 
     def infer(self, x, alpha, c, x0, t, z_prev=None):
@@ -385,14 +397,34 @@ class UNET(nn.Module):
             x = torch.cat((x, residuals.pop()), dim=1)
             x = block(x, time_emb)
 
-        x = self.out_proj(x)
-        x = self.out_head(x)
+        features = self.out_proj(x)
+        x = self.out_head(features)
+        dir_mag_log_scale = self.dir_mag_scale_head(features) if self.dir_mag_scale_head is not None else None
 
         if self.upsampling:
             x = self.out_pool(x)
+            if dir_mag_log_scale is not None:
+                dir_mag_log_scale = self.out_pool(dir_mag_log_scale)
 
         alpha_out = torch.mean(x[:, -1, :], dim=1, keepdim=True)
         x_out = x[:, :-1, :]
 
         x_out = x_out[:, :, 1:-1]
+        if dir_mag_log_scale is not None:
+            log_scale_map = dir_mag_log_scale[:, :, 1:-1]
+            log_scale = torch.mean(log_scale_map, dim=(1, 2), keepdim=True)
+            log_scale = torch.clamp(
+                log_scale,
+                min=-self.dir_mag_log_scale_clip,
+                max=self.dir_mag_log_scale_clip,
+            )
+            centered = 2.0 * x_out - 1.0
+            flat_norm = torch.linalg.vector_norm(centered.flatten(1), dim=1).view(-1, 1, 1)
+            flat_norm = torch.clamp(flat_norm, min=self.dir_mag_eps)
+            unit_direction = centered / flat_norm
+            # Zero-initialized log_scale makes this path identical to the legacy
+            # delta head at initialization, while later gradients can adjust only
+            # scalar magnitude without changing the direction field.
+            target_norm = flat_norm.detach() * torch.exp(log_scale)
+            x_out = 0.5 * (unit_direction * target_norm + 1.0)
         return x_out, alpha_out

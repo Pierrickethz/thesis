@@ -230,6 +230,17 @@ RAW_CLOSER_MARGIN = 0.05
 RAW_CLOSER_MIN_TRUE_L2 = 0.1
 DIRECTION_LOSS_WEIGHT = _env_float("MODEL_B_DIRECTION_LOSS_WEIGHT", 1.0)
 LOG_MAG_LOSS_WEIGHT = _env_float("MODEL_B_LOG_MAG_LOSS_WEIGHT", 0.005)  # lm=0.02 tested: val mag improved but xy_rmse worse (0.0087 vs 0.0074)
+# Optional architecture-level separation of direction and magnitude. The UNet
+# still emits one deployable delta, but internally composes it from a unit
+# direction field and a scalar log-magnitude correction. Zero init makes the
+# first forward pass identical to the legacy delta head.
+DIRMAG_SEPARATE_HEAD_ENABLED = _env_bool("MODEL_B_DIRMAG_SEPARATE_HEAD_ENABLED", True)
+DIRMAG_LOG_SCALE_CLIP = _env_float("MODEL_B_DIRMAG_LOG_SCALE_CLIP", 2.0)
+DIRMAG_EPS = _env_float("MODEL_B_DIRMAG_EPS", 1e-6)
+if DIRMAG_LOG_SCALE_CLIP <= 0.0:
+    raise ValueError(f"MODEL_B_DIRMAG_LOG_SCALE_CLIP must be positive, got {DIRMAG_LOG_SCALE_CLIP}.")
+if DIRMAG_EPS <= 0.0:
+    raise ValueError(f"MODEL_B_DIRMAG_EPS must be positive, got {DIRMAG_EPS}.")
 # Progress-targeted regularization from diag_progress_delta_regularization:
 # the 0.20-0.25 progress window has the weakest direction and most unstable
 # magnitude ratios, while the first 0.15 is already relatively learnable.
@@ -452,6 +463,9 @@ UNET_CFG.update(
         "middle_channel": 256,
         "up_channels": [256, 128, 64],
         "z_prev_channels": AE_LATENT_CHANNELS if USE_Z_PREV_COND else 0,
+        "separate_dir_mag_head": DIRMAG_SEPARATE_HEAD_ENABLED,
+        "dir_mag_log_scale_clip": DIRMAG_LOG_SCALE_CLIP,
+        "dir_mag_eps": DIRMAG_EPS,
     }
 )
 
@@ -553,6 +567,11 @@ def build_variant_tag() -> str:
         f"rlm{PROGRESS_REG_RAW_LOGMAG_WEIGHT:.0e}"
         f"tl2{PROGRESS_REG_TINY_L2_WEIGHT:.0e}"
     ).replace("+", "") if PROGRESS_REG_ENABLED else ""
+    dirmag_tag = (
+        f"_dirmagc{DIRMAG_LOG_SCALE_CLIP:.1f}".replace(".", "p")
+        if DIRMAG_SEPARATE_HEAD_ENABLED
+        else ""
+    )
     aoa_tag = "_aoadeltax0" if AOA_TARGET_MODE == "delta_x0" else ""
     isw_tag = (
         f"_isw{'-'.join(f'{w:.0f}' for w in ISW_PHASE_WEIGHTS)}"
@@ -564,7 +583,7 @@ def build_variant_tag() -> str:
         if DDM_OPT_WEIGHT_DECAY > 0.0
         else ""
     )
-    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
+    return f"{CONDITION_PRESET}_{scope_tag}_{CONDITION_INPUT_MODE}_{progress_tag}_{step_tag}_{snr_tag}_{cond_mode_tag}_{closer_tag}_{RUN_VARIANT_TAG}{terminal_tag}{noise_aug_tag}{phase_balanced_tag}{rollout_consistency_tag}{rollout_condition_tag}{shrink_tag}{progress_reg_tag}{dirmag_tag}{aoa_tag}{isw_tag}{weight_decay_tag}"
 
 
 def _checkpoint_variant_for_filename(variant: str) -> str:
@@ -1821,6 +1840,8 @@ def train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_s
         f"RAW_CLOSER_LOSS_WEIGHT={RAW_CLOSER_LOSS_WEIGHT}, "
         f"DIRECTION_LOSS_WEIGHT={DIRECTION_LOSS_WEIGHT}, "
         f"LOG_MAG_LOSS_WEIGHT={LOG_MAG_LOSS_WEIGHT}, "
+        f"DIRMAG_SEPARATE_HEAD_ENABLED={DIRMAG_SEPARATE_HEAD_ENABLED}, "
+        f"DIRMAG_LOG_SCALE_CLIP={DIRMAG_LOG_SCALE_CLIP}, "
         f"PROGRESS_REG_ENABLED={PROGRESS_REG_ENABLED}, "
         f"PROGRESS_REG_WINDOW=({PROGRESS_REG_START}, {PROGRESS_REG_PEAK_START}, "
         f"{PROGRESS_REG_PEAK_END}, {PROGRESS_REG_END}), "
@@ -6422,6 +6443,16 @@ def main(prepared):
             },
             "sampler": SAMPLER_CFG,
             "unet": UNET_CFG,
+            "direction_magnitude_separation": {
+                "enabled": bool(DIRMAG_SEPARATE_HEAD_ENABLED),
+                "log_scale_clip": float(DIRMAG_LOG_SCALE_CLIP),
+                "eps": float(DIRMAG_EPS),
+                "definition": (
+                    "Optional UNet compose head: delta direction is normalized to unit "
+                    "length in centered delta space; a zero-initialized scalar log-scale "
+                    "head controls magnitude separately."
+                ),
+            },
             "progress_regularization": {
                 "enabled": bool(PROGRESS_REG_ENABLED),
                 "start": PROGRESS_REG_START,
