@@ -923,7 +923,13 @@ def compute_alpha_normalization(alpha_curr_np, alpha_next_np):
         axis=0,
     )
     mean = alpha_all.mean(axis=0).astype(np.float32)
-    scale = np.maximum(np.abs(alpha_all - mean.reshape(1, -1)).max(axis=0), 1e-6).astype(np.float32)
+    # 4-sigma std (not max-abs): same fix as compute_delta_normalization below, extended
+    # here for consistency. max-abs pins the whole [0,1] range to whichever single sample
+    # is furthest from the mean -- the outlier-fragility that function's own comment already
+    # diagnoses for the latent deltas. See modelABC.md, "Magnitude-Saettigung und
+    # AoA-Kollaps" (2026-06-08), for the measured fallout of this same scheme on the
+    # AoA-delta target computed in compute_alpha_delta_normalization just below.
+    scale = np.maximum(alpha_all.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
     return mean, scale
 
 
@@ -943,8 +949,15 @@ def compute_alpha_delta_normalization(alpha_curr_np, alpha_next_np):
         - np.asarray(alpha_curr_np, dtype=np.float32).reshape(-1, 1)
     )
     mean = alpha_delta.mean(axis=0).astype(np.float32)
+    # 4-sigma std (not max-abs): mirrors compute_delta_normalization below, now applied to
+    # the actual delta_x0 prediction target too. modelABC.md ("Magnitude-Saettigung und
+    # AoA-Kollaps", 2026-06-08) traced the AoA collapse to exactly this max-abs scale: set
+    # by a single ~11-sigma outlier pair, ~29% unstable across data slices (9.221 vs. the
+    # 7.147 baked into training norm_stats), and crushing the true AoA-delta IQR into ~6%
+    # of the [0,1] target range -- the same heavy-tail fragility already fixed below for
+    # the latent deltas (z).
     scale = np.maximum(
-        np.abs(alpha_delta - mean.reshape(1, -1)).max(axis=0), 1e-6
+        alpha_delta.std(axis=0).astype(np.float32) * 4.0, 1e-6
     ).astype(np.float32)
     return mean, scale
 

@@ -2890,3 +2890,766 @@ Erfolgskriterien:
   (`xy_rmse` ca. `0.00735`),
 - Magnitude-Ratio darf nicht wieder durch einen neuen Architekturpfad
   explodieren.
+
+#### Ergebnis AoA Near-Zero Bias Regularization
+
+Der Test war **kein guter Fix** -- mit einer wichtigen Einschraenkung, die
+erst im Nachhinein auffiel (siehe naechster Abschnitt: dieser Lauf war
+zusaetzlich konfundiert und hat den Zero-Bias-Loss damit nicht isoliert
+gemessen).
+
+| Metrik | Separate-Head-Lauf (Referenz) | AoA-Zero-Reg-Lauf | Interpretation |
+|---|---:|---:|---|
+| `aoa_mae` Rollout (DDIM-5) | `2.06°` | `2.585°` | **+25 %, schlechter** |
+| `aoa_bias` near-zero (Ziel des Tests) | Ueberpraediktion, `+1.33°` (`p90 ≈ 2.58`) | **Vorzeichen kippt auf Unterpraediktion** | Ziel verfehlt -- Bias drehte sich, statt Richtung `0` zu schrumpfen |
+| Praediktionsband near-zero | breit gestreut | **kollabiert auf schmale Spanne** | Verteilung kuenstlich verengt statt Bias beseitigt |
+
+Der zusaetzliche Zero-Bias-Loss (`AOA_ZERO_REG_WEIGHT=0.15`,
+`AOA_ZERO_BIAS_LOSS_WEIGHT=0.05`, Huber-Beta `0.50` auf den raw-AoA-Fehler
+fuer `|true_next_aoa| <= 0.25`) hat den near-zero-Bias also nicht Richtung
+`0` gezogen, sondern (a) ihm das Vorzeichen gedreht statt den Betrag zu
+verkleinern, und (b) die Streuung der Vorhersagen kuenstlich verengt --
+typische Symptome von zu hartem, am falschen Hebel ansetzendem
+Regularisierungsdruck auf ein Subset der Daten.
+
+(Hinweis zur Quellenlage: Die feingranularen near-zero-Bin-Kennzahlen dieses
+Laufs -- die exakten `pred_median`/`bias`/`p90`-Werte aus der "AoA Bias
+Audit" -- liessen sich nachtraeglich nicht mehr aus dem Cluster-Output
+rekonstruieren, weil der `outputs/`-Ordner zwischenzeitlich durch den
+naechsten, sauberen Lauf ueberschrieben wurde, bevor diese Tabelle ergaenzt
+werden konnte. Die hier dokumentierten Eckwerte -- `2.06° -> 2.585°`,
+Vorzeichenwechsel, Band-Kollaps -- stammen aus der diag_pipeline-Auswertung,
+die unmittelbar nach dem Lauf erstellt wurde, und sind zusaetzlich dauerhaft
+als Code-Kommentar in `model.py`, Commit `51af38c6`, archiviert -- so bleiben
+sie auch nach dem Ueberschreiben des Output-Ordners nachvollziehbar.)
+
+**Aber:** Wie der naechste Abschnitt zeigt, lief dieser Test nicht isoliert.
+Ein bereits verworfenes Regularisierungsgewicht aus einem knapp zwei Stunden
+zuvor abgeschlossenen Experiment war unbemerkt weiter aktiv. Das Urteil
+"kein guter Fix" fuer die Grundidee (Bias per zusaetzlichem Loss-Term auf
+`0` zu zwingen) wird dadurch nicht entkraeftet -- aber die genaue
+Groessenordnung dieser Verschlechterung ist mit Vorsicht zu geniessen, bis
+(falls ueberhaupt noch gewuenscht) ein wirklich isolierter Re-Test gefahren
+wird.
+
+---
+
+### model_b_newAE_kopie: Live-Default-Konfundierung entdeckt, gefixt, sauberer Referenzlauf (2026-06-08)
+
+**Befund: dasselbe Strukturproblem zweimal hintereinander.** Bei der
+Aufarbeitung des AoA-Zero-Reg-Ergebnisses fiel auf, dass sich die
+Verschlechterung nicht restlos durch den neuen Zero-Bias-Loss allein
+erklaeren liess. Die Durchsicht der `model.py`-Historie zeigte: Dasselbe
+strukturelle Problem trat **zweimal innerhalb von rund zwei Stunden**
+unabhaengig voneinander auf. Ein neuer, experimenteller
+Regularisierungs-Schalter wird mit seinem **zu testenden Wert als
+unbedingtem Python-Default** eingefuehrt -- statt `0.0`/aus mit explizitem
+Opt-in per Env-Var. Wird der Default nach Testende nicht aktiv
+zurueckgesetzt, lebt der Wert in jedem folgenden Lauf als stiller **Geist**
+weiter -- still aktiv, ohne dass es jemand beabsichtigt oder bemerkt:
+
+| # | Schalter | Default (lebendig im AoA-Zero-Reg-Lauf) | Commit / Zeitpunkt | Rolle in diesem Lauf |
+|---|---|---:|---|---|
+| 1 | `PROGRESS_REG_DIRECTION_EXTRA_WEIGHT` | `0.35` | `f69f6c73`, 8.6. 11:09 (Meaningful-Gate) | **unbeabsichtigter Geist** eines ~2 h aelteren, hier laengst als "kein guter Fix" verworfenen Experiments (`xy_rmse` `0.00735 -> 0.00823`) |
+| 2 | `AOA_ZERO_REG_WEIGHT` / `AOA_ZERO_BIAS_LOSS_WEIGHT` | `0.15` / `0.05` | `f567fec4`, 8.6. 13:08 (genau dieses Experiment) | fuer DIESEN Lauf beabsichtigt -- aber identisch angelegt wie Geist Nr. 1: waere ohne Eingriff zum naechsten stillen Geist im naechsten, voellig anderen Experiment geworden |
+
+Im Klartext: Der oben analysierte AoA-Zero-Reg-Lauf hat nicht den
+Zero-Bias-Loss isoliert gemessen, sondern den Zero-Bias-Loss **gemeinsam
+mit** dem bereits verworfenen Meaningful-Direction-Gate -- ein stiller,
+unbeabsichtigter Doppel-Konfund. Und waere nach diesem Lauf nicht
+eingegriffen worden, haette sich derselbe Mechanismus ein drittes Mal
+wiederholt: Das gerade erst gesetzte `AOA_ZERO_REG_WEIGHT=0.15` waere zum
+Geist im naechsten, unverwandten Experiment geworden.
+
+**Fix (Commit `51af38c6`, "split mag and direction", 8.6. 14:55 -- weniger
+als zwei Stunden nach `f567fec4`).** Beide Geister wurden in einem Aufwasch
+auf `0.0` zurueckgesetzt -- der alte (Gate) UND der gerade erst entstandene
+(Zero-Reg), bevor er ueberhaupt wirken konnte:
+
+```python
+AOA_ZERO_REG_WEIGHT = _env_float("MODEL_B_AOA_ZERO_REG_WEIGHT", 0.0)              # war 0.15
+AOA_ZERO_BIAS_LOSS_WEIGHT = _env_float("MODEL_B_AOA_ZERO_BIAS_LOSS_WEIGHT", 0.0)  # war 0.05
+PROGRESS_REG_DIRECTION_EXTRA_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT", 0.0)  # war 0.35
+```
+
+Der zugehoerige Code-Kommentar verweist explizit auf die diag_pipeline-Befunde
+beider verworfenen Experimente (inkl. der Eckzahlen aus der Tabelle oben),
+damit der Kontext beim naechsten Blick auf diese Zeilen nicht erneut
+verloren geht.
+
+**Ergebnis des sauberen Referenzlaufs** (`run_variant_tag =
+step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01`, generiert `2026-06-08 19:15:20`,
+Config-Fingerprint verifiziert: alle drei Gewichte `= 0.0` -- der erste
+wirklich unkonfundierte Lauf dieser Versuchsreihe seit Tagen):
+
+| Metrik | konfundierter Lauf (Zero-Reg + Gate, beide still aktiv) | sauberer Referenzlauf | Interpretation |
+|---|---:|---:|---|
+| `xy_rmse` Rollout (deployter Sampler, DDIM-5) | `0.00946` | `0.00773` | **-18.3 % -- deutlich besser** |
+| `aoa_mae` Rollout | `2.585°` | `1.024°` | **-60.4 % -- deutlich besser** |
+| `aoa_bias` Rollout (Betrag) | `2.585°` | `0.136°` | **-94.8 % -- Bias praktisch verschwunden** |
+| `aoa_rmse` Rollout | `2.944°` | `1.311°` | **-55.5 % -- deutlich besser** |
+| `latent_mse` | `0.000294` | `0.000306` | `+4.2 %`, im Rauschen, kein relevanter Unterschied |
+
+Bemerkenswert ist nicht nur der Mittelwert, sondern das Profil des Fehlers:
+Im konfundierten Lauf lagen `aoa_mae` (`2.585`) und `aoa_bias`-Betrag
+(`2.585`) praktisch exakt aufeinander -- der Mittelwert der Betraege kann nie
+kleiner sein als der Betrag des Mittelwerts, und Gleichheit gilt nur, wenn
+praktisch alle Fehler dasselbe Vorzeichen tragen. Der Fehler war hier also
+fast **reiner, einseitig konsistenter Bias**, kaum Streuung. Im sauberen Lauf
+liegen `aoa_mae` (`1.024`) und `aoa_bias`-Betrag (`0.136`) dagegen weit
+auseinander -- der verbleibende Fehler ist jetzt ueberwiegend **Streuung um
+einen fast verschwindenden systematischen Versatz**. Qualitativ ist das ein
+deutlich gesuenderes Fehlerprofil, selbst an der Stelle, an der der
+Mittelwert "nur" um 60 % gefallen ist.
+
+> Das Aufraeumen der beiden still aktiven Live-Defaults ist kein
+> Nullsummenspiel, sondern -- gemessen an `aoa_mae` und `aoa_bias` -- der mit
+> Abstand groesste Einzelgewinn in der gesamten bisherigen AoA-Geschichte
+> dieses Modells: groesser als jeder einzelne gezielte
+> Regularisierungsversuch zuvor, und das, ohne ueberhaupt eine neue Idee
+> auszuprobieren. **Guter Fortschritt** -- und der beste Beleg dafuer, warum
+> die Lehre am Ende dieses Abschnitts wichtig ist.
+
+**Strukturierte Findings, vorher -> nachher (diag_pipeline, automatisch
+erzeugt):**
+
+- *"Sampler path changes direction quality"*: faellt von `BAD` auf `WARN`.
+  Die Cosine-Luecke zwischen `terminal_x0` (Pro-Schritt-Richtungsqualitaet,
+  teacher-forced) und `DDIM-5` (deployter Sampler) ist von `0.082`
+  (`0.558` vs. `0.476`, ueber der `BAD`-Schwelle `> 0.08`) auf `0.063`
+  (`0.549` vs. `0.486`, im `WARN`-Band `0.02-0.08`) geschrumpft.
+- *"AoA rollout error is material"* / *"AoA error is large enough to
+  contaminate rollout geometry"*: bleiben `BAD`, aber nur noch hauchduenn --
+  beide haengen ausschliesslich an der festen Schwelle `aoa_mae < 1.0`. Der
+  aktuelle Wert `1.0244` verfehlt sie um lediglich `0.0244°` (`2.4 %`) --
+  bemerkenswert nah am Umschlagen nach `WARN`. Der `aoa_bias`-Teil derselben
+  Bedingungsklasse (`abs(aoa_bias) < 0.25`) ist mit `0.136` schon laengst
+  erfuellt -- es fehlt nur noch eine winzige Verbesserung des MAE.
+- *"Near-zero true AoA is overpredicted"*: bleibt `BAD`
+  (`bias=+0.935°`, `median=+0.854°`, `mae=0.963°`, `n=323`), aber das
+  **Vorzeichen ist zurueck auf Ueberpraediktion** -- wie im
+  Separate-Head-Lauf vor dem AoA-Zero-Reg-Experiment (`+1.33` near-zero /
+  `+1.87` Rollout), nicht mehr die Unterpraediktion des konfundierten
+  Laufs. Aufschlussreich: Insgesamt ist das Rollout-`aoa_bias` leicht
+  negativ (`-0.136°`), waehrend das near-zero-spezifische `bias` deutlich
+  positiv ist (`+0.935°`) -- Gesamt-Rollout-Bias und near-zero-Bias sind
+  unterschiedliche Groessen, gemittelt ueber unterschiedliche Teilmengen der
+  Trajektorie, und koennen durchaus entgegengesetzte Vorzeichen tragen.
+- Damit hat der near-zero-AoA-Bias jetzt **zum zweiten Mal** das Vorzeichen
+  gewechselt (Ueberpraediktion -> Unterpraediktion -> wieder
+  Ueberpraediktion) -- exakt wie es der Diagnosetext selbst vorhergesagt
+  hatte: *"the sign has already flipped once after a regularization change,
+  so re-check it on every run"*. Eine Selbstbeobachtung der Diagnostik, die
+  sich bestaetigt hat -- ein gutes Zeichen fuer deren Tragfaehigkeit als
+  Fruehwarnsystem.
+- Neu aufgefallen (kosmetisch, bewusst nicht behoben): Das Finding *"AoA
+  regularization configuration"* meldet jetzt faelschlich `WARN` ("This
+  should be non-zero for the AoA near-zero bias experiment") -- derselbe
+  "veraltete Annahme im Check eingebacken"-Pattern wie die zwei oben
+  gefundenen Live-Default-Geister, nur diesmal in der Diagnostik selbst
+  statt im Modell-Code. Inhaltlich bleibt die Meldung sogar richtig (die
+  Gewichte SIND `0`) -- nur die Erwartungshaltung des Checks ist veraltet.
+  Deshalb unkritisch und bewusst stehen gelassen.
+
+**Methodik-Absicherung: Ist die `xy_rmse`-Reihe in diesem Dokument ueberhaupt
+durchgehend vergleichbar?** Im Zuge dieser Analyse stellte sich die Frage,
+ob `auto_select_best_sampler` (der Mechanismus, der hier `DDIM-5` als
+deployten Sampler waehlt, weil er beim Voll-Rollout-`xy_rmse` gewinnt --
+obwohl `terminal_x0` pro Schritt die sauberere Richtung liefert, ein
+"exposure bias"-artiger Effekt) die `xy_rmse`-Werte ueber die
+Lauf-Generationen hinweg verzerrt oder gar erst kuerzlich neu eingefuehrt
+wurde. Per Commit-Archaeologie geklaert: Der Mechanismus
+(`ROLLOUT_AUTO_SELECT_BEST_SAMPLER`, Default `True`, Metrik `"xy_rmse"`,
+eingefuehrt in Commit `3298fc09` "L1", 3.6. 21:35) existiert seit **fuenf
+Tagen vor** der allerersten Existenz von Progress-Reg
+(`PROGRESS_REG_ENABLED`, Commit `6a1acab8`, 8.6. 10:35) und wurde nach einer
+kurzen Unterbrechung (7.6., 12:50-16:16, durch eine schlankere
+Analyse-Variante) wieder voll hergestellt (Commit `600522cf`, 7.6. 16:16) --
+**bevor** Progress-Reg ueberhaupt existieren konnte. Damit ist die komplette
+Vergleichskette in diesem Dokument -- Progress-Reg-v1 (`~0.00735`) ->
+Meaningful-Gate (`~0.00823`) -> AoA-Zero-Reg (`0.00946`) -> sauberer
+Referenzlauf (`0.00773`) -- unter identischer Selektionsmethodik gemessen.
+Keine versteckte Drift, alle vier Werte sind direkt vergleichbar.
+
+Diese Pruefung ist auch deshalb wichtig, weil teacher-forced
+Pro-Schritt-Cosine (wo `terminal_x0` gewinnt, siehe Finding oben) und
+autoregressiver Voll-Rollout-`xy_rmse` (wo `DDIM-5` gewinnt) zwei
+unterschiedliche, beide korrekte Messungen sind: Erstere zeigt, ob jeder
+einzelne Schritt fuer sich in die richtige Richtung zeigt; letztere zeigt,
+was nach Fehlerakkumulation ueber viele Schritte hinweg tatsaechlich am Ende
+ankommt. Fuers Deployment zaehlt zweiteres -- der Auto-Selector optimiert
+also genau das Richtige (Beispiel aus dem konfundierten Lauf: `terminal_x0`
+lag bei Rollout-`xy_rmse=0.01352`, der gewaehlte DDIM-5-Sampler bei
+`0.00946` -- ein Vorteil von **30 %**). Wer Direction-Engineering-Aenderungen
+beurteilen will, sollte trotzdem die teacher-forced Cosine heranziehen, nicht
+den Rollout-`xy_rmse` -- beide Metriken messen unterschiedliche Dinge und
+sollten einander nicht ersetzen.
+
+**Methodische Lehre fuer kuenftige Experimente:**
+
+> Neue, experimentelle Regularisierungs-Gewichte sollten als Code-Default
+> immer `0.0` (aus) sein -- der zu testende Wert gehoert ausschliesslich in
+> die Env-Var fuer den jeweiligen Lauf, niemals in den Quellcode-Default.
+> Sobald ein Test abgeschlossen ist (egal ob das Ergebnis "gut",
+> "kein guter Fix" oder "backfired" war), muss der Code-Default aktiv auf
+> `0.0` zurueckgesetzt werden. Nur so bedeutet "vergessen, die Env-Var zu
+> setzen" zuverlaessig "aus" -- nie "der zuletzt getestete, womoeglich
+> bereits verworfene Wert". Dieses exakte Muster trat unabhaengig
+> voneinander **zweimal innerhalb von rund zwei Stunden** in derselben Datei
+> auf; es lohnt sich, auch die aelteren `model.py`-Commits (vor `f69f6c73`)
+> stichprobenartig auf dasselbe Muster zu pruefen, falls dort noch
+> unentdeckte Geister schlummern.
+
+**Begleitende Code-Verbesserung (`diag_pipeline.py`):** Waehrend dieser
+Analyse wurde die Sampler-Audit-Funktion (`build_p1_rollout_audit`) um einen
+robusten Label-Matcher (`find_sampler_row`, matcht auf stabile Teilstrings
+statt exakter Keys, die sich bei Gain-Sweeps oder Schrittzahl-Aenderungen
+leicht verschieben koennen) sowie um einen direkten Vergleich von
+`terminal_x0`- und `rollout_selection`-gewaehlter Sampler-`xy_rmse`
+erweitert. Das Finding *"Sampler path changes direction quality"* erklaert
+dadurch jetzt selbst -- mit den tatsaechlichen Zahlen aus dem jeweiligen Lauf
+statt einer statischen Notiz --, **warum** der scheinbare Widerspruch
+(schlechtere Pro-Schritt-Cosine, aber dennoch als "bester Sampler" gewaehlt)
+keiner ist.
+
+### model_b_newAE_kopie: Root-Cause-Analyse -- Magnitude-Saettigung und AoA-Kollaps (2026-06-08)
+
+**Auftrag (Task #3):** Beide Scatter-Plots (Magnitude-Verhaeltnis und
+AoA-Vorhersage) zeigen ein "Regression-zur-Mitte-bei-Extremwerten"-Muster
+(Magnitude saettigt bei ca. `0.4-0.5`, obwohl `true ~ 1.0-1.07`; das
+AoA-Vorhersageband soll auf ca. `1.4 Grad` kollabieren, obwohl `true` ca.
+`5 Grad` Spannweite hat). Bevor eine neue AoA-spezifische Loesung entworfen
+wird (Task #4), soll geklaert werden, ob dahinter eine **gemeinsame
+systemische Ursache** steckt -- die Task selbst nennt drei Kandidaten:
+Normalisierung, Loss-Gewichtung, Kapazitaets-/Architektur-Engpass. Reine
+Analyse, kein Training; sie nutzt bewusst die frisch erzeugte saubere
+Baseline aus dem vorigen Abschnitt (`outputs/train748_seed42/...`,
+2286 Test-Pairs, `sampling_mode=terminal_x0`, `delta_gain=1.0`), um Effekte
+nicht mit Regularizer-Artefakten zu verwechseln.
+
+#### Bestaetigt: Magnitude-Saettigung ist real und folgt einem Lehrbuch-Muster
+
+Dezil-Analyse von `pred_delta_raw_l2` gegen `true_delta_raw_l2`
+(`outputs/train748_seed42/metrics/csv/one_step_all_pair_metrics.csv`):
+
+| Dezil (nach `true`) | true-Bereich | mean(true) | mean(pred) | Verhaeltnis pred/true |
+|---:|---:|---:|---:|---:|
+| 1 (kleinste true) | [0.000, 0.036] | 0.020 | 0.105 | **5.16x** |
+| 2 | [0.036, 0.085] | 0.056 | 0.135 | 2.40x |
+| 3 | [0.086, 0.139] | 0.114 | 0.151 | 1.32x |
+| 4 | [0.139, 0.176] | 0.158 | 0.164 | 1.04x |
+| 5 | [0.176, 0.208] | 0.193 | 0.184 | 0.96x |
+| 6 | [0.208, 0.239] | 0.224 | 0.197 | 0.88x |
+| 7 | [0.239, 0.280] | 0.260 | 0.214 | 0.82x |
+| 8 | [0.280, 0.325] | 0.301 | 0.249 | 0.83x |
+| 9 | [0.325, 0.398] | 0.358 | 0.257 | 0.72x |
+| 10 (groesste true) | [0.399, 1.068] | 0.511 | 0.328 | **0.64x** |
+
+Das ist die Lehrbuch-Signatur von "Regression zur Mitte": kleine true-Werte
+werden systematisch ueberschaetzt (5.16x im untersten Dezil), grosse
+true-Werte systematisch unterschaetzt (0.64x im obersten), dazwischen ein
+Kreuzungspunkt bei `true ~ 0.18-0.20` -- ziemlich genau am Median der
+true-Verteilung (`p50=0.208`). Noch deutlicher als das Verhaeltnis: ueber
+alle 2286 Pairs hinweg erreicht `pred_delta_raw_l2` **nie** einen Wert
+ueber `0.592`, waehrend `true_delta_raw_l2` bis `1.068` reicht
+(`p90=0.398`, `p95=0.474`, `max=1.068`) -- eine harte Decke ungefaehr in
+der Mitte des true-Bereichs.
+
+#### Transparenz-Hinweis zur AoA-Spannweite
+
+Die Task-Formulierung "AoA-Vorhersageband kollabiert auf ca. 1.4 Grad,
+obwohl true ca. 5 Grad umfasst" liess sich in den frischen
+Diagnose-Outputs der sauberen Baseline nicht eins-zu-eins wiederfinden --
+der naheliegende Plot (`diag_25pct/testC_aoa_correlation_test.png`) zeigt
+tatsaechlich "AoA-Fehler vs. Cosine", nicht "AoA pred-vs-true". Die
+globalen AoA-Spannweiten in den frischen Daten liegen naeher beieinander
+(`aoa_true` p5-p95 = 4.98 Grad, `aoa_pred` p5-p95 = 4.38 Grad) als die
+Formulierung suggeriert; die genaue Zahl stammt vermutlich aus einem
+aelteren oder anders gefilterten Analyse-Lauf und liess sich mit
+vertretbarem Aufwand nicht zurueckverfolgen.
+
+Das aendert nichts am eigentlichen Auftrag. Statt nach der einen Stelle zu
+suchen, an der "1.4 vs. 5 Grad" steht, lohnt es sich mehr, direkt den
+**Mechanismus** zu untersuchen, der ein solches Kollaps-Muster erzeugen
+wuerde -- und dort wird der Befund eindeutig (siehe naechste Abschnitte):
+Die gemessenen Normalisierungs-Konstanten erzwingen exakt die Art von
+Kompression, die ein kollabiertes Vorhersageband erzeugt, ganz unabhaengig
+davon, ob die wahre Spannweite gerade `1.4`, `2.1` oder `0.9` Grad betraegt.
+
+#### Gemeinsamer Mechanismus 1: globale Delta-Normalisierung mit Hard-Clamping auf [0,1]
+
+`model.py` normalisiert **beide** Vorhersageziele -- den Magnitude-/
+Richtungsvektor (`z_next - z_curr`, ueber `compute_delta_normalization` /
+`normalize_delta`) und das AoA-Delta (`alpha_next - alpha_curr`, ueber
+`compute_alpha_delta_normalization` / `normalize_alpha_delta`) -- nach
+demselben Grundschema (schematisch zusammengefasst, beide Funktionen sind
+strukturell identisch, nur numpy- vs. torch-Implementierung):
+
+```python
+centered    = (raw_delta - mean) / scale
+normalized  = clamp(0.5 * (centered + 1.0), 0.0, 1.0)   # -> hartes [0,1]
+```
+
+-- mit **einem einzigen, global ueber den gesamten Trainingssatz
+berechneten** `mean`/`scale`-Paar pro Kanal. Der Unterschied steckt allein
+in der Wahl von `scale`, und genau dieser Unterschied macht das Bild komplett:
+
+| Ziel | Funktion | Scale-Formel | Tatsaechliche Werte (`metrics_summary.json`, `kept_pairs=14346`) |
+|---|---|---|---:|
+| Magnitude (`z`-Delta, 96 Dim) | `compute_delta_normalization` | `4 * std` (per Dimension) | `delta_scale`: min=`1.00e-06` (Floor!), mean=`0.0703`, max=`0.2676` |
+| AoA-Delta (`alpha`-Delta, 1 Dim) | `compute_alpha_delta_normalization` | `max(Abstand vom Mittelwert)` ("max-abs") | `alpha_delta_mean=0.063`, `alpha_delta_scale=7.147` |
+| AoA absolut (Konditionierung) | `compute_alpha_normalization` | `max(Abstand vom Mittelwert)` ("max-abs") | `alpha_mean=2.10`, `alpha_scale=7.909` |
+
+Zwei unabhaengige Befunde aus diesen Zahlen -- einer pro Zielgroesse:
+
+**(a) Magnitude-Seite:** `delta_scale_min` trifft exakt den Floor-Wert
+`1e-6` (`np.maximum(..., 1e-6)`). Mindestens eine der 96 Latent-Dimensionen
+hat in den Trainingsdaten ein `4*std`, das kleiner als `1e-6` ist --
+praktisch keine messbare Streuung. Fuer diese Dimension mappt **jedes**
+nicht-winzige Delta weit ausserhalb von `[-1, 1]` und wird hart auf `0`
+oder `1` geklemmt: ein "totes"/"binaeres" Ziel, an dem das Netz nie etwas
+Nuanciertes lernen kann -- ein Mikrokosmos des gesamten
+Saettigungs-Phaenomens, eingebaut direkt in die Definition des
+Trainingsziels.
+
+**(b) AoA-Seite:** Ich habe `alpha_delta = alpha_next - alpha_curr` exakt so
+rekonstruiert, wie das Modell es sieht -- ueber `STEP_COMPRESSION=5`
+(`step_next = step_curr + 5`) und exakten Index-Abgleich von
+`alpha_curr`/`alpha_next` innerhalb jedes Test-Cases (1566 von 2286 Pairs
+eindeutig aufloesbar; `aoa_true` ist je `step_next` widerspruchsfrei, 0
+Konflikte in 2286 Eintraegen). Ergebnis auf dem Test-Split:
+
+| Kennzahl | Wert |
+|---|---:|
+| mean | 0.069 Grad |
+| std | 1.027 Grad |
+| IQR (p25-p75) | [-0.367, +0.530] Grad |
+| p10-p90 | [-1.161, +1.274] Grad |
+| p5-p95 | [-1.643, +1.767] Grad |
+| min / max | -5.261 / +9.290 Grad |
+| groesster Abstand vom Mittelwert ("max-abs"-Scale, frisch ermittelt) | **9.221** |
+| ... zum Vergleich: offizieller Trainings-Scale (`alpha_delta_scale`) | **7.147** |
+
+`mean=0.069` liegt nahe am offiziellen `alpha_delta_mean=0.063` -- die
+Rekonstruktion ist also korrekt kalibriert (kein Artefakt). Der
+"max-abs"-Scale schwankt zwischen Splits trotzdem um **+29%**
+(`7.147` -> `9.221`), weil er von **einer einzigen** Probe bestimmt wird.
+Ein robuster Streuungsschaetzer (IQR / 1.349) ergibt `sigma ~ 0.665 Grad`;
+der offizielle `scale=7.147` entspricht damit **rund 10.7 robusten
+Standardabweichungen**. Eine einzelne Trainingsprobe, die ~11 Sigma vom
+Bulk entfernt liegt, legt also die *gesamte* Spannweite fest, in die sich
+alle anderen rund 14000 Trainingsbeispiele hineinquetschen muessen:
+
+| Massenanteil der Daten | roher Bereich | normalisierter Bereich (mit offiziellem scale) | Anteil von [0,1] |
+|---|---:|---:|---:|
+| IQR (mittlere 50%) | [-0.367, +0.530] Grad | [0.4699, 0.5327] | **6.3 %** |
+| p10-p90 (mittlere 80%) | [-1.161, +1.274] Grad | [0.4144, 0.5847] | 17.0 % |
+| p5-p95 (mittlere 90%) | [-1.643, +1.767] Grad | [0.3807, 0.6192] | 23.9 % |
+
+Die Haelfte aller Trainingsbeispiele liegt in einem normalisierten Zielband
+von gerade einmal `[0.47, 0.53]` -- **6 Prozent** des darstellbaren
+Bereichs --, waehrend eine Handvoll Ausreisser den Rest des `[0,1]`-Raums
+fuer sich beansprucht. Damit bekommt das Netz fuer den allergroessten Teil
+der Faelle ein Lernsignal, das numerisch fast nicht von "der Mitte" zu
+unterscheiden ist: der Unterschied zwischen "wahres Delta `+0.1 Grad`" und
+"wahres Delta `+0.6 Grad`" -- geometrisch potenziell relevant -- schrumpft
+auf einen Unterschied von `0.007` im normalisierten Zielwert. **Genau das**
+ist ein Mechanismus, der zwangslaeufig ein AoA-Vorhersageband erzeugt, das
+sehr viel schmaler ist als die wahre Spannweite -- unabhaengig von der
+exakten Zahl, die die Task-Beschreibung nennt.
+
+#### Smoking Gun #1: dieses genaue Problem wurde im Code bereits gefunden -- und nur halb gefixt
+
+Der Kommentar in `compute_delta_normalization` liest sich fast wie ein Gestaendnis:
+
+```python
+# 4-sigma std: robust against outliers; maps ~99.99% of per-element deltas
+# into [-1,1] before the 0.5*(centered+1) shift. ~0.27% per-element clamp
+# vs 0% for max-abs, but max-abs was distorted by single outlier pairs
+# inflating the scale.
+```
+
+Der Autor/die Autorin hat **exakt dieses Phaenomen** -- "max-abs wird von
+einzelnen Ausreisser-Paaren verzerrt, die die Scale aufblaehen" -- bereits
+diagnostiziert und an dieser Stelle (Magnitude/Latent-Delta) behoben, durch
+Wechsel von "max-abs" zu "4-sigma". Aber `compute_alpha_delta_normalization`
+**und** `compute_alpha_normalization` verwenden bis heute exakt das alte,
+bereits-als-fragil-erkannte "max-abs"-Schema -- und mein frischer
+Test-Split-Vergleich (`7.147` -> `9.221`, **+29%**) reproduziert die im
+Kommentar beschriebene Instabilitaet praktisch in Echtzeit, an einer
+Nachbarstelle im selben File. Es ist also kein hypothetisches Risiko,
+sondern ein bereits einmal gefundener und gefixter Bug, der nebenan
+unbehoben weiterlebt.
+
+#### Gemeinsamer Mechanismus 2: punktschaetzende (mean-seeking) Trainingsziele
+
+Beide Koepfe werden mit quadratischen Verlustfunktionen trainiert, deren
+populationsoptimale Vorhersage der **bedingte Erwartungswert** ist:
+
+```python
+# AoA-Kopf, aktiver Modus AOA_TARGET_MODE == "delta_x0":
+loss_alpha = F.mse_loss(alpha_model_out, alpha_target)
+
+# Magnitude-/Noise-Kopf (PRED_MODE == "x0"):
+loss_noise = (snr_weight * (delta_pred - delta) ** 2).mean()
+```
+
+Unter Restunsicherheit -- und die ist hier unausweichlich: aus den
+Konditionierungsgroessen (Mach, Reynolds, `cl_target`, `progress`, ...)
+folgt nicht eindeutig, welches der vielen moeglichen naechsten Deltas
+tatsaechlich eintritt -- gilt nach dem Gesetz der totalen Varianz immer
+`Var(Vorhersage = E[true|x]) <= Var(true)`. Punktschaetzer, die mit
+quadratischen Verlusten trainiert werden, erzeugen dadurch **strukturell**
+schmalere Ausgabeverteilungen als die wahre Zielverteilung -- am
+staerksten bei seltenen Extremwerten, die im Loss von haeufigen
+Normalfaellen majorisiert werden. Das ist kein Implementierungsfehler,
+sondern eine mathematische Eigenschaft von MSE/Huber-Losses unter
+Unsicherheit.
+
+#### Smoking Gun #2: auch dieses Problem wurde im Code bereits benannt -- direkt daneben
+
+```python
+# min-SNR-gamma weighted MSE (Hang et al. 2023): clamp SNR(t) to gamma so
+# high-noise timesteps don't push the model toward predicting the mean.
+SNR_GAMMA = 5.0
+SNR_MIN_WEIGHT = 0.05
+```
+
+Hier hat der Autor/die Autorin das **exakt selbe Krankheitsbild** -- "Loss
+drueckt das Modell Richtung Vorhersage des Mittelwerts" -- bereits erkannt,
+benannt und fuer eine Achse (verrauschte Diffusions-Zeitschritte) mit
+einer dedizierten Gegenmassnahme behandelt (`min-SNR-gamma`-Gewichtung,
+`SNR_GAMMA=5.0`, `SNR_MIN_WEIGHT=0.05`). Die strukturell identische
+Pathologie auf der **Normalisierungs-/Zielraum-Achse** -- die laut den
+Zahlen oben **beide** Koepfe betrifft -- hat bislang keine analoge
+Gegenmassnahme erhalten. Dieses Projekt kennt das Phaenomen "MSE sucht den
+Mittelwert" also nachweislich und hat es einmal explizit bekaempft; es hat
+nur an einer strukturell verwandten Stelle (noch) nicht denselben Gegner
+wiedererkannt.
+
+#### Beweis, dass es kein Zufall ist: beide Kollapse haengen am selben Hebel
+
+Waeren Magnitude-Saettigung und AoA-Kollaps unabhaengige Bugs, sollten sie
+an unterschiedlichen, unkorrelierten Stellen im Datensatz auftreten.
+Tatsaechlich zeigen die 2286 Test-Pairs das Gegenteil: Beide haengen am
+selben strukturellen Hebel -- der **Progress-Position in der Trajektorie**,
+also genau der Achse, die das Projekt in der P0/P1-Analyse bereits als
+"stark heteroskedastische Zielverteilung" identifiziert hat (siehe
+`#### Warum dieses Gradient-Diffusion-Modell P0 nicht sauber hinbekommt`
+weiter oben):
+
+| Korrelation (ueber alle 2286 Test-Pairs) | r |
+|---|---:|
+| `progress_raw` <-> `true_delta_raw_l2` (Magnitude-Schwierigkeit) | **-0.310** |
+| `progress_raw` <-> `aoa_abs_error` (AoA-Schwierigkeit) | **-0.218** |
+| `true_delta_raw_l2` <-> `aoa_abs_error` | **+0.264** |
+
+| Progress-Dezil | mean(`true_delta_raw_l2`) | mean(`aoa_abs_error`) |
+|---:|---:|---:|
+| frueh, [0.00-0.06] | 0.290 | 0.932 Grad |
+| [0.13-0.21] | 0.246 | 0.741 Grad |
+| [0.36-0.44] | 0.209 | 0.567 Grad |
+| [0.53-0.62] | 0.183 | 0.621 Grad |
+| spaet, [0.73-0.96] | 0.135 | 0.422 Grad |
+
+Beide Groessen fallen ueber die Trajektorie nahezu parallel (fruehe Phasen:
+grosse Deltas **und** grosse AoA-Fehler; spaete Phasen: kleine Deltas
+**und** kleine AoA-Fehler), und Magnitude-Schwierigkeit korreliert
+**positiv** mit AoA-Schwierigkeit (`r=+0.264`). Genau dieses Muster wuerde
+man erwarten, wenn beide Symptome aus derselben Quelle stammen: dieselben
+(fruehen, "extremen") Trajektorien-Abschnitte sind sowohl fuer Magnitude
+als auch fuer AoA die seltenen, schwer lernbaren Faelle, die in einer
+global-normalisierten, MSE-optimierten Welt am staerksten Richtung Mitte
+gezogen werden. Die "Regression zur Mitte" in beiden Plots ist damit keine
+zufaellige Aehnlichkeit zweier separat entstandener Artefakte, sondern
+zwei Messpunkte auf derselben zugrundeliegenden Kurve -- exakt die Kurve,
+die das Projekt mit dem Satz "Zielverteilung stark heteroskedastisch"
+schon vor diesem Task beschrieben hatte.
+
+#### Was wahrscheinlich NICHT die Hauptursache ist: Architektur-Kapazitaet
+
+Die Task nennt "Kapazitaets-/Architektur-Engpass" als dritten Kandidaten.
+Dagegen sprechen mehrere Beobachtungen:
+
+- Die Netzausgaben sind nicht durch die Architektur auf einen engen Bereich
+  beschraenkt -- `[0,1]`-wertige Koepfe koennen nachweislich Werte nahe `0`
+  und nahe `1` ausgeben (genau diese Extremwerte definieren ja die
+  Normalisierungs-Skalen selbst). Das Problem ist nicht "das Netz kann das
+  nicht darstellen", sondern "das Trainingssignal gibt ihm so gut wie
+  keinen Anreiz, es zu tun".
+- Die vorherige Iteration von `model_b_newAE_kopie` mit groesserer
+  Architektur (`[64,128,256]`) zeigte laut Memory **mehr** Kapazitaet bei
+  **schlechterem** Generalisierungsergebnis (Overfitting 7x) -- ein
+  zusaetzlicher Kapazitaets-Hebel in dieselbe Richtung waere also
+  vermutlich kontraproduktiv, kein Loesungsweg.
+- Die Saettigung tritt **gleichermassen** in zwei strukturell komplett
+  unterschiedlichen Architektur-Teilen auf (grosser UNet-Hauptpfad fuer
+  Magnitude vs. kleiner separater Hilfskopf fuer AoA). Ein gemeinsamer
+  Architektur-Flaschenhals muesste an einer gemeinsamen Stelle sitzen --
+  aber diese beiden Pfade teilen sich praktisch nichts ausser dem
+  Normalisierungs-/Loss-Schema, das oben beschrieben ist.
+
+#### Zusatzfaktor beim AoA-Kopf: zwei Verstaerker obendrauf
+
+Der gemeinsame Mechanismus erklaert, *warum* beide Koepfe ueberhaupt
+saettigen/kollabieren. Dass der AoA-Kollaps in der Task-Beschreibung
+deutlich dramatischer klingt ("~1.4 Grad Spannweite", eine ~3.5-fache
+Verengung gegenueber "nur" 0.64x am oberen Ende der Magnitude-Saettigung)
+laesst sich durch zwei zusaetzliche, AoA-spezifische Verstaerker erklaeren,
+die exakt in dieselbe Richtung wirken wie der gemeinsame Mechanismus:
+
+1. **Schlechtere Normalisierung:** Wie oben gezeigt komprimiert das
+   "max-abs"-Schema (AoA) die mittleren 50% der Daten auf `6.3%` des
+   Zielraums; das robustere "4-sigma"-Schema (Magnitude) klemmt nur etwa
+   0.27% der Elemente und verzerrt den Rest dafuer kaum.
+2. **Geringeres Loss-Gewicht:** `ALPHA_NEXT_LOSS_WEIGHT = 0.1` --
+   der AoA-Loss zaehlt nur mit einem Zehntel des Gewichts der
+   Haupt-Rauschvorhersage (`total = loss_noise + 0.1 * loss_alpha`). Selbst
+   wenn das Netz in seltenen Faellen "Mut" zu einer Extremvorhersage
+   aufbraechte, traegt das zum Gesamtgradienten zehnmal weniger bei als ein
+   vergleichbarer Effekt auf der Magnitude-/Noise-Seite.
+
+Beide Verstaerker wirken **addierend auf denselben Grundmechanismus** --
+sie sind keine zweite, eigene Fehlerquelle, sondern Multiplikatoren auf
+die bereits gemeinsame.
+
+#### Fazit
+
+> **Ja -- es gibt eine gemeinsame, systemische Ursache, kein Zufalls-Duo
+> aus zwei unabhaengigen Bugs.** Beide Kollaps-Muster entstehen aus
+> derselben Kombination: (1) einer **global verteilungsblinden
+> Normalisierung** heavy-tailed, progress-heteroskedastischer Delta-Ziele
+> mit hartem Clamping auf `[0,1]` (beim AoA-Kopf zusaetzlich verschaerft
+> durch ein "max-abs"-Schema, das im selben File an einer Nachbarstelle
+> bereits als fragil erkannt und ersetzt wurde -- nur nicht hier), kombiniert
+> mit (2) **punktschaetzenden, quadratischen Trainingszielen** (MSE/Huber),
+> deren mathematisch unausweichliche Eigenschaft es ist, unter
+> Restunsicherheit Richtung bedingten Mittelwert zu kollabieren -- ein
+> Phaenomen, das dieses Projekt an anderer Stelle (`min-SNR-gamma`) bereits
+> einmal explizit als Gegner identifiziert und bekaempft hat. Beim AoA-Kopf
+> kommen zwei weitere Verstaerker (fragilere Normalisierung,
+> `ALPHA_NEXT_LOSS_WEIGHT=0.1`) addierend obendrauf -- das laesst seinen
+> Kollaps dramatischer wirken als die Magnitude-Saettigung, beide sind aber
+> zwei Messpunkte derselben Kurve, kein Zufall.
+
+#### Implikation fuer Task #4: woran man ansetzen sollte (und woran nicht)
+
+Genau weil eine gemeinsame Ursache vorliegt, waere ein erneuter
+AoA-spezifischer Bias-Patch (in der Art von `AOA_ZERO_REG`) wieder ein
+"Whack-a-Mole"-Versuch an einem Symptom -- mit demselben Risiko, das dort
+bereits eintrat (Vorhersageband kollabiert weiter, Bias-Vorzeichen kippt,
+`aoa_mae` verschlechtert sich um 25%). Stattdessen liefert diese Analyse
+konkrete, mechanismus-nahe Hebel fuer Task #4:
+
+- **Normalisierung harmonisieren:** `compute_alpha_delta_normalization`
+  (und `compute_alpha_normalization`) auf dasselbe robustere Schema heben,
+  das fuer Latent-Deltas bereits eingefuehrt wurde (4-sigma, oder noch
+  robuster: Quantile/MAD) -- die naheliegendste Korrektur, die der Code
+  selbst durch seinen eigenen Kommentar nahelegt.
+- **Heteroskedastizitaet ernst nehmen:** statt einer global-einheitlichen
+  Normalisierung eine progress- bzw. regime-bedingte (conditional)
+  Normalisierung pruefen. Die Korrelationsanalyse oben zeigt: "frueh vs.
+  spaet" ist der Hebel, an dem beide Symptome haengen -- nicht AoA per se.
+- **Zielraum-Transformation vor der Normalisierung:** z.B. eine monotone
+  Kompression (log/asinh/Quantil-Transform) auf die rohen Deltas anwenden,
+  bevor sie linear auf `[0,1]` gemappt werden -- das wuerde das Verhaeltnis
+  "Aufloesung im Bulk vs. Abdeckung der Extreme" entschaerfen, ohne
+  Extremwerte vollstaendig zu verwerfen.
+- **Loss-Gewichtung neu pruefen:** `ALPHA_NEXT_LOSS_WEIGHT=0.1` ist ein
+  stiller Verstaerker des Kollapses. Ein hoeherer oder
+  schwierigkeits-adaptiver Wert koennte helfen, ersetzt aber nicht die
+  Normalisierungs-Korrektur -- die bleibt die Wurzel.
+- **Vor jedem neuen Test:** die "Geister"-Lehre vom letzten Abschnitt
+  beachten -- jede neue experimentelle Stellschraube gehoert per Default
+  auf `0.0`/aus, und muss nach Testende aktiv zurueckgesetzt werden.
+
+
+### model_b_newAE_kopie: Umsetzung des Normalisierungs-Fixes -- max-abs durch 4-Sigma ersetzt (2026-06-08)
+
+> Direkter Folgeschritt zur Root-Cause-Analyse oben, ausgeloest durch den
+> expliziten Auftrag des Nutzers: *"jetzt loese die Probleme so dass ich
+> es pushen kann und du dir die Diagnose anschauen kannst, wenn ich sie
+> wieder zurueck lokal speichere"*. Umgesetzt als chirurgischer Eingriff
+> exakt an der Stelle, die die Analyse als gemeinsamen Mechanismus
+> identifiziert hat -- keine Architektur-Aenderung, kein neuer Loss-Zweig,
+> kein neuer Env-Var-Schalter.
+
+#### Was geaendert wurde
+
+Zwei Funktionen in `model.py`, beide bislang mit der fragilen
+"max-abs"-Skala (`scale = max(|x - mean|)`), wurden auf das robustere
+"4-sigma-std"-Schema umgestellt:
+
+| Funktion | Zeile (vorher) | Zeile (nachher) | Verwendung | Status |
+|---|---|---|---|---|
+| `compute_alpha_normalization` | 917-927 | 917-933 | Normalisierung der absoluten AoA (Konditionierungssignal) | **geaendert** |
+| `compute_alpha_delta_normalization` | 940-949 | 946-962 | Normalisierung von `alpha_next - alpha_curr` (das tatsaechliche `delta_x0`-Vorhersageziel) | **geaendert** |
+| `compute_delta_normalization` | 983-990 | 996-1003 | Normalisierung der Latent-Deltas `z_next - z_curr` | unveraendert -- war bereits der Referenz-Fix |
+| `compute_condition_normalization` | 844-849 | 844-849 | Konditionierungs-Inputs (z-Score, kein `[0,1]`-Clamping) | unveraendert -- anderes Schema, nicht betroffen |
+
+In beiden geaenderten Funktionen wurde dieselbe eine Zeile ersetzt
+(hier mit `x` fuer `alpha_all` bzw. `alpha_delta`):
+
+```python
+# vorher -- max-abs: Skala wird vom EINEN extremsten Sample im Datensatz definiert
+scale = np.maximum(np.abs(x - mean.reshape(1, -1)).max(axis=0), 1e-6).astype(np.float32)
+
+# nachher -- 4-sigma-std: robust gegen Ausreisser, identisch zum Schema, das
+# compute_delta_normalization fuer die Latent-Deltas seit jeher nutzt
+scale = np.maximum(x.std(axis=0).astype(np.float32) * 4.0, 1e-6).astype(np.float32)
+```
+
+Beide Stellen tragen jetzt neue Code-Kommentare (siehe `model.py` Zeilen
+~926-931 bzw. ~952-958), die die Aenderung mit konkreten Zahlen aus dieser
+Analyse begruenden und explizit auf diese Sektion verweisen -- damit der
+Zusammenhang spaeter, ohne Git-Historie oder dieses Dokument griffbereit,
+direkt im Code nachvollziehbar bleibt.
+
+#### Warum genau dieser Fix -- und kein anderer
+
+Die Root-Cause-Analyse oben fand zwei "Smoking Guns": Der Code selbst
+beweist an zwei Stellen, dass sein Autor die hier vorliegenden
+Fehlermuster bereits diagnostiziert *und behoben* hat -- nur eben nicht an
+dieser dritten, betroffenen Stelle:
+
+1. `compute_delta_normalization` nutzt seit jeher 4-sigma-std und
+   begruendet das im Code-Kommentar explizit damit, dass max-abs "von
+   einzelnen Ausreisser-Paaren verzerrt wurde, die die Skala aufblaehen".
+   Exakt dieses Muster -- Skala wird von einem einzigen ~11-sigma-Paar
+   definiert (praeziser: amtliche Skala `7.147` liegt ca. 10.7 robuste
+   Sigma vom Mittelwert entfernt), ist ueber Daten-Slices hinweg ~29%
+   instabil (`9.221` vs. `7.147`) und quetscht den IQR der wahren
+   AoA-Deltas auf ~6% des `[0,1]`-Zielraums zusammen -- wurde in dieser
+   Analyse fuer `alpha_delta` *quantitativ nachgewiesen* (Tabellen weiter
+   oben in diesem Dokument).
+2. Die `min-SNR-gamma`-Gewichtung (`SNR_GAMMA=5.0`, `SNR_MIN_WEIGHT=0.05`)
+   zeigt, dass derselbe Autor das Problem "MSE/Huber sucht den bedingten
+   Mittelwert" bereits kennt und an anderer Stelle aktiv dagegen steuert.
+
+Der gewaehlte Fix ist damit **nicht** "eine von vielen denkbaren
+Verbesserungen", sondern **die Korrektur, die der Code ueber seine eigenen
+Kommentare bereits selbst nahelegt** -- konsistent auf die einzige Stelle
+ausgeweitet, an der dasselbe Schema noch fehlte. Das minimiert sowohl das
+Risiko (kein neues, unerprobtes Verhalten -- 4-sigma laeuft im selben File
+seit Langem produktiv fuer `z`) als auch den Erklaerungsaufwand (ein
+einheitliches Normalisierungs-Idiom statt zwei stillschweigend
+konkurrierender).
+
+#### Was bewusst NICHT geaendert wurde (und warum)
+
+- **Kein Loss-Split nach AoA-Regime** (von Task #4 als Option genannt):
+  Die Korrelationsanalyse zeigt, dass die relevante Bruchlinie *progress*
+  ist, nicht ein AoA-Regime per se -- ein AoA-Regime-Split wuerde an der
+  falschen Achse schneiden und potenziell neue Verzerrungen einfuehren
+  (ein neues "Geister"-Risiko, noch dazu mit mehr Freiheitsgraden als die
+  Normalisierungsfrage).
+- **`ALPHA_NEXT_LOSS_WEIGHT` (aktuell `0.1`) unveraendert gelassen:** Der
+  Wert ist bereits ueber `MODEL_B_ALPHA_NEXT_LOSS_WEIGHT` per Env-Var
+  konfigurierbar. Anders als bei der Normalisierungsfrage gibt es hier
+  aber *keinen* code-internen Praezedenzfall (kein Kommentar, kein
+  Vorher/Nachher-Beleg fuer einen "richtigen" Wert) -- eine
+  Default-Aenderung waere eine Vermutung, kein evidenzbasierter Fix. Wer
+  damit experimentieren will, kann es ohne Code-Aenderung per Env-Var tun.
+- **Kein neuer Env-Var-Schalter fuer das Normalisierungsschema:**
+  `compute_delta_normalization` hat keinen Toggle -- 4-sigma ist dort
+  schlicht *die* Methode, kein experimentelles Extra. Ein Schalter nur
+  fuer die AoA-Normalisierung wuerde eine neue, dauerhafte Verzweigung
+  schaffen: exakt das "Geister"-Muster (vergessene Schalter, die auf
+  einem nicht-default Wert stehen bleiben), das der vorherige Abschnitt
+  dieses Dokuments dokumentiert.
+- **Keine Zielraum-Transformation (log/asinh/Quantile)** vorgenommen:
+  Das waere der naechste, staerkere Hebel (Implikations-Liste oben,
+  Option 3), aber eine groessere strukturelle Aenderung mit mehr
+  Freiheitsgraden (welche Transformation? welche Parametrisierung?) und
+  damit mehr Risiko und Erklaerungslast fuer einen ersten Validierungslauf.
+  Bleibt der naheliegende Kandidat fuer einen *zweiten* Schritt, falls
+  4-sigma allein die Diskriminierung nicht ausreichend wiederherstellt.
+
+#### Sicherheits-Check: Checkpoint-Kompatibilitaet
+
+`norm_stats` (das Dict mit `alpha_mean/scale`, `alpha_delta_mean/scale`,
+`delta_mean/scale`, `condition_mean/std`, `max_slice`) wird **nicht** auf
+Platte persistiert und zurueckgeladen. Es wird bei jedem Lauf frisch aus
+`train_split` berechnet (Aufrufe in Zeile 5745-5747, unmittelbar vor der
+Dict-Konstruktion in Zeile 5748) und danach rein als In-Memory-Objekt
+durch Training, Sampling und Evaluation gereicht. Die
+`_save_ddm_checkpoint`-Funktion (Zeile 1833) persistiert in
+`DDM_STATS_PATH` ausschliesslich `history`, `completed_epochs`,
+`variant_tag_full`, `state_checkpoint`, `selected_info` -- **keine**
+Normalisierungsstatistik. Sowohl das DDM- als auch das AE-Checkpoint
+speichern also nur Modellgewichte und Trainings-Metadaten, niemals
+`norm_stats`.
+
+Konsequenz: Fuer einen frischen Trainingslauf "from scratch"
+(`LOADING_DDM=False`, **Standardwert**, Zeile 38; ueberschreibbar per
+Env-Var `MODEL_B_LOAD_DDM`) ist der Fix vollstaendig risikofrei -- Modell
+und Normalisierung werden konsistent unter dem neuen Schema gemeinsam neu
+gelernt bzw. berechnet, es gibt nichts "Altes", das inkonsistent werden
+koennte. Einzige Vorsicht, rein hypothetisch: Ein **alter** DDM-Checkpoint,
+der unter dem alten max-abs-Schema trainiert wurde, waere nach diesem
+Code-Wechsel bei `LOADING_DDM=True` *inkonsistent* (das Netz hat gelernt,
+gegen die alte Skala zu de-normalisieren; zur Laufzeit wuerde nun aber die
+neue Skala verwendet, was zu einer systematischen Verzerrung der
+zurueckgerechneten `alpha`-Werte fuehren wuerde). Das ist fuer den
+geplanten naechsten Schritt irrelevant (ein neues Normalisierungsschema
+verdient ohnehin einen frischen, fairen Vergleichslauf, kein Fortsetzen
+eines alten Checkpoints) -- aber es lohnt sich, das im Hinterkopf zu
+behalten, falls je wieder ein *altes* Checkpoint geladen werden soll: dann
+muesste das mit dem *vorherigen* Code-Stand geschehen (oder die alten
+`norm_stats` muessten separat mit-archiviert und explizit injiziert
+werden).
+
+#### Worauf in der zurueckgebrachten Diagnose zu achten ist
+
+Eine kompakte Checkliste fuer den Soll/Ist-Abgleich, sobald der
+Trainingslauf zurueckkommt (Referenz-Baseline: `metrics_summary.json` /
+`metrics_summary_readable.json` / `one_step_all_pair_metrics.csv` aus
+`outputs/train748_seed42/`, dieselben Dateien, die in der Root-Cause-
+Analyse oben ausgewertet wurden):
+
+1. **`alpha_delta_scale`** (in `metrics_summary.json` -> Block
+   `normalization`): sollte deutlich kleiner ausfallen als der alte
+   max-abs-Wert `7.147` -- meiner Rekonstruktion nach in der
+   Groessenordnung von `~4` (4 x `std=1.027` ~ `4.1`; der exakte
+   Trainings-Split-Wert kann je nach genauer Sample-Zusammensetzung leicht
+   abweichen, sollte aber *strukturell* naeher an `4` als an `9` liegen).
+   Das ist der direkte, am leichtesten pruefbare Fingerabdruck des Fixes.
+2. **`pred_delta_raw_l2`-Spannweite** (Magnitude-Dezil-Tabelle): sollte in
+   den hohen Dezilen (9-10) naeher an `true_delta_raw_l2` heranreichen,
+   statt bei `0.592` zu saturieren, waehrend `true` bis `1.068` reicht --
+   das Verhaeltnis sollte sich Richtung `1.0` bewegen statt bei `0.64x`
+   (Dezil 10) zu kollabieren.
+3. **AoA-Diskriminierung -- der eigentliche Kern von Task #4:** Die
+   `aoa_pred`-Spannweite ueber den vollen Bereich sollte sich der
+   `aoa_true`-Spannweite annaehern. Laut Task #4-Beschreibung ist der
+   Ist-Zustand `pred_median`-Spannweite `~1.4°` bei `true ~5°` -- *diese*
+   Zahl ist die zentrale Erfolgsmetrik, die sich durch den Fix bewegen
+   sollte (mehr "Trauen" in extreme Vorhersagen, weil sie nun nicht mehr
+   in einem schmalen `[0,1]`-Band zusammengequetscht werden).
+4. **Korrelation `aoa_abs_error` <-> `progress_raw` / `true_delta_raw_l2`**
+   (aktuell `-0.218` / `+0.264`): sollte sich abschwaechen, wenn die
+   gemeinsame Ursache tatsaechlich getroffen wurde. Bleibt sie unveraendert
+   stark, deutet das auf einen zusaetzlichen, normalisierungs-unabhaengigen
+   Mechanismus hin -- am ehesten echte Heteroskedastizitaet, die eine
+   progress-bedingte/regime-bedingte Normalisierung braeuchte (Implikation
+   #2 der Liste oben, der naechste Eskalationsschritt).
+5. **Kontrollgroesse / Kanarienvogel:** `delta_mean`/`delta_scale` (Latent,
+   von diesem Fix unberuehrt, da `compute_delta_normalization` nicht
+   angefasst wurde) sollten sich gegenueber der alten Baseline nicht
+   veraendern. Tun sie es doch, deutet das auf einen unerwarteten
+   Seiteneffekt hin (z.B. eine veraenderte Datenaufteilung) und nicht auf
+   den hier vorgenommenen, isolierten Fix.
+
+#### Status
+
+Code-Aenderung abgeschlossen und syntaktisch verifiziert
+(`python3 -m py_compile model.py` -> `SYNTAX_OK`; ausserdem per `grep` auf
+verbleibende `max(axis=0)`-Skalenberechnungen geprueft -- keine mehr im
+File). Inhaltliche Validierung (Trainingslauf + Diagnose-Vergleich gegen
+die fuenf oben gelisteten Erwartungen) steht noch aus: Der Lauf erfolgt
+remote durch den Nutzer (Cluster/GPU-Maschine), die Diagnose wird
+anschliessend lokal zurueckgebracht und hier weitergefuehrt. Task #4
+bleibt bis dahin bewusst `in_progress` statt `completed` -- der Code-Teil
+ist fertig, der Wirksamkeitsnachweis (das eigentliche Ziel von Task #4:
+"sicherstellen, dass das Modell ueber den vollen AoA-Bereich diskriminieren
+kann") steht noch aus.
