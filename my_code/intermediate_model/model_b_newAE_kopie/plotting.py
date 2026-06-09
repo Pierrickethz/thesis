@@ -33,6 +33,35 @@ AIRFOIL_YLIM = (-0.18, 0.18)
 # Private Helpers (kein M-Import nötig)
 # ---------------------------------------------------------------------------
 
+def _latent_to_2d(latent):
+    """Reshape a latent tensor/array to 2D for imshow (identical to model_a)."""
+    arr = np.asarray(latent, dtype=np.float32)
+    if arr.ndim == 3 and arr.shape[0] == 1:
+        arr = arr[0]
+    elif arr.ndim == 3:
+        arr = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
+    elif arr.ndim == 1:
+        arr = arr[None, :]
+    elif arr.ndim == 0:
+        arr = arr.reshape(1, 1)
+    return arr
+
+
+def _plot_latent_heatmap(ax, latent, title="latent map"):
+    """Plasma latent heatmap — same colormap/normalization as model_a_newAE_kopie."""
+    arr = _latent_to_2d(latent)
+    vmax = float(np.max(np.abs(arr))) if arr.size > 0 else 1.0
+    if vmax < 1e-8:
+        vmax = 1.0
+    im = ax.imshow(arr, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax)
+    ax.set_title(title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    return im
+
+
 def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
     pts = np.asarray(xy, dtype=np.float32)
     if pts.ndim == 2 and pts.shape[1] == 2:
@@ -420,9 +449,9 @@ def plot_step_chain_inference(
         n_rev = 3
         n_cols_d = 1 + len(fwd_list) + n_rev + 2
         n_rows = len(step_indices)
-        fig, ax = plt.subplots(n_rows, n_cols_d, figsize=(2.4 * n_cols_d, 2.6 * n_rows))
-        if n_rows == 1:
-            ax = np.asarray(ax).reshape(1, n_cols_d)
+        # 2 rows per step: airfoils on top, latent heatmaps below (uniform with model_a)
+        fig, ax = plt.subplots(2 * n_rows, n_cols_d, figsize=(2.4 * n_cols_d, 2.6 * 2 * n_rows))
+        ax = np.asarray(ax).reshape(2 * n_rows, n_cols_d)
         inference_index_rows = []
         unet.eval()
         bae_model.eval()
@@ -461,6 +490,7 @@ def plot_step_chain_inference(
                     target_ae_xy = reference_xys[1]
                     delta_true_norm = M.normalize_delta(M.true_delta_from_z(z_curr, z_next), delta_mean_t, delta_scale_t)
                     fwd_xys = {}
+                    fwd_zs = {}
                     for t_value in fwd_list:
                         if int(t_value) == 0:
                             noisy_delta = delta_true_norm.detach().clone()
@@ -470,7 +500,9 @@ def plot_step_chain_inference(
                                 delta_true_norm, t_ten, device=device, noise_std=sampler.noise_std_x,
                             )
                         z_noisy = M.predicted_delta_to_z_next(noisy_delta, z_curr, delta_mean_t, delta_scale_t)
-                        fwd_xys[t_value] = M.decode_latents(bae_model, z_noisy.detach().cpu().numpy(), device=device)[0]
+                        z_noisy_np = z_noisy.detach().cpu().numpy()
+                        fwd_xys[t_value] = M.decode_latents(bae_model, z_noisy_np, device=device)[0]
+                        fwd_zs[t_value] = z_noisy_np[0]
                     noise_delta = M._build_initial_noise(sampler, z_curr, delta_mean_t, delta_scale_t, device)
                     # Run DDIM and capture intermediate x snapshots (start, 1/3, 2/3 of chain)
                     ddim_pred_norm, _, ddim_snapshots = M._sample_ddim_x0(
@@ -480,12 +512,16 @@ def plot_step_chain_inference(
                     # Decode snapshots: noisy delta state at those timesteps
                     rev_t_list = sorted(ddim_snapshots.keys(), reverse=True)  # high t → low t
                     rev_xys = {}
+                    rev_zs = {}
                     for t_val in rev_t_list:
                         snap_x = ddim_snapshots[t_val]
                         z_snap = M.predicted_delta_to_z_next(snap_x, z_curr, delta_mean_t, delta_scale_t)
-                        rev_xys[t_val] = M.decode_latents(bae_model, z_snap.detach().cpu().numpy(), device=device)[0]
+                        z_snap_np = z_snap.detach().cpu().numpy()
+                        rev_xys[t_val] = M.decode_latents(bae_model, z_snap_np, device=device)[0]
+                        rev_zs[t_val] = z_snap_np[0]
                     z_gen = M.predicted_delta_to_z_next(ddim_pred_norm, z_curr, delta_mean_t, delta_scale_t)
-                    gen_xy = M.decode_latents(bae_model, z_gen.detach().cpu().numpy(), device=device)
+                    z_gen_np = z_gen.detach().cpu().numpy()
+                    gen_xy = M.decode_latents(bae_model, z_gen_np, device=device)
                     delta_true_raw = z_next - z_curr
                     delta_pred_raw = z_gen - z_curr
                     latent_mse = torch.mean((z_gen - z_next) ** 2).item()
@@ -512,22 +548,25 @@ def plot_step_chain_inference(
                         "delta_cosine": float(delta_cosine.item()),
                         "pred_norm_clamp_frac": float(pred_clamp_frac),
                     })
-                columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black")]
+                columns = [(f"AE current x_{slice_curr_actual}", renorm_airfoil(curr_ae_xy), "black", z_curr_np[0])]
                 for t_value in fwd_list:
                     fwd_label = "delta t=0" if int(t_value) == 0 else f"fwd t={t_value}"
-                    columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c"))
+                    columns.append((fwd_label, renorm_airfoil(fwd_xys[t_value]), "#2ca02c", fwd_zs[t_value]))
                 for t_val in rev_t_list:
                     rev_label = f"rev start t={t_val}" if t_val == max(rev_t_list) else f"rev t={t_val}"
-                    columns.append((rev_label, renorm_airfoil(rev_xys[t_val]), "#9467bd"))
-                columns.append((f"ddim_{ddim_steps}s x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd"))
-                columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black"))
-                for col_idx, (title, xy, color) in enumerate(columns):
-                    axis = ax[row_idx, col_idx]
+                    columns.append((rev_label, renorm_airfoil(rev_xys[t_val]), "#9467bd", rev_zs[t_val]))
+                columns.append((f"ddim_{ddim_steps}s x_{slice_next_actual}", renorm_airfoil(gen_xy[0]), "#9467bd", z_gen_np[0]))
+                columns.append((f"target x_{slice_next_actual}", renorm_airfoil(target_ae_xy), "black", z_next_np[0]))
+                air_row = 2 * row_idx
+                heat_row = 2 * row_idx + 1
+                for col_idx, (title, xy, color, latent) in enumerate(columns):
+                    axis = ax[air_row, col_idx]
                     if xy is not None:
                         axis.plot(xy[0], xy[1], color=color, linewidth=1.4)
                     axis.set_title(title, fontsize=9)
                     axis.set_aspect("equal", adjustable="box")
                     axis.axis("off")
+                    _plot_latent_heatmap(ax[heat_row, col_idx], latent, title="latent map")
         finally:
             if hasattr(bae_model, "change_auto_batch"):
                 bae_model.change_auto_batch(old_auto_batch)

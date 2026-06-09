@@ -639,8 +639,8 @@ def plot_bezier_chain_comparison_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 10, 500, 999),
-    backward_steps=(999, 500, 10, 0),
+    forward_steps=(0, 100, 350, 500, 750),
+    backward_steps=(999, 749, 250),
     latent_mean_std=None,
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
@@ -746,11 +746,11 @@ def plot_bezier_chain_comparison_a_new(
 
     # Heatmaps are shown in the standardized (model) space so the noise level is
     # comparable across the chain and the Gaussian noise is visible at high t.
+    # Layout mirrors model_b's chainplot_inference (11 columns):
+    #   initial | 5x forward (green) | 3x backward (purple) | generated | target
     columns = [("initial", init_xy_plot, init_latent_model[0].detach().cpu().numpy())]
-    columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent_model[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
     columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
     columns.append(("xy target", target_xy_plot, target_latent_model[0].detach().cpu().numpy()))
 
@@ -759,7 +759,12 @@ def plot_bezier_chain_comparison_a_new(
         ax = np.asarray([[ax[0]], [ax[1]]])
 
     for j, (title, xy, latent) in enumerate(columns):
-        color = "black" if title in {"initial", "xy target"} else "#9467bd"
+        if title in {"initial", "xy target"}:
+            color = "black"
+        elif title.startswith("forward"):
+            color = "#2ca02c"   # green forward (matches model_b)
+        else:
+            color = "#9467bd"   # purple reverse / generated
         _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
         ax[0, j].set_title(title)
         _plot_latent_heatmap(ax[1, j], latent, title="latent map")
