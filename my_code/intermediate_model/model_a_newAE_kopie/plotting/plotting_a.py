@@ -641,6 +641,7 @@ def plot_bezier_chain_comparison_a_new(
     idx: int = 0,
     forward_steps=(0, 10, 500, 999),
     backward_steps=(999, 500, 10, 0),
+    latent_mean_std=None,
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
     init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
@@ -653,6 +654,23 @@ def plot_bezier_chain_comparison_a_new(
         init_recon_xy, _, _ = bae_model.decode_z(
             init_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
         )
+
+    # Hybrid handling of the DDM's standardized latent space:
+    #  - condition the reverse chain on the *standardized* init latent so the
+    #    final result is a correct generation (matches true_vs_generated),
+    #  - decode intermediate reverse snapshots directly (model_a-style noisy look
+    #    at high t), but de-standardize the *resolved* step / final latent so the
+    #    xy reconstruction shows a clean, correct airfoil.
+    if latent_mean_std is not None:
+        mean_t = torch.tensor(latent_mean_std[0], dtype=init_latent.dtype, device=init_latent.device)
+        std_t = torch.tensor(latent_mean_std[1], dtype=init_latent.dtype, device=init_latent.device)
+        init_latent_model = (init_latent - mean_t) / std_t
+    else:
+        mean_t = std_t = None
+        init_latent_model = init_latent
+
+    def _to_raw_latent(z):
+        return z * std_t + mean_t if latent_mean_std is not None else z
 
     forward_items = []
     for step in forward_steps:
@@ -676,7 +694,7 @@ def plot_bezier_chain_comparison_a_new(
             unet=unet,
             sampler=sampler,
             c_scaled=c_scaled,
-            init_latent=init_latent,
+            init_latent=init_latent_model,
             steps=backward_steps,
             device=device,
         )
@@ -687,21 +705,25 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
+        # Resolved step (t=0) is de-standardized to show the true airfoil;
+        # earlier steps are decoded directly so they look noisy at high t.
+        decode_latent = _to_raw_latent(snap["x"]) if int(step) == 0 else snap["x"]
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
-                snap["x"], z_ae_mode=False, denormalize_output=True, normalized_data=False
+                decode_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         backward_items.append(
             (
                 f"backward t={int(step)}",
                 renorm_airfoil(xy[0].detach().cpu().numpy()),
-                snap["x"][0].detach().cpu().numpy(),
+                decode_latent[0].detach().cpu().numpy(),
             )
         )
 
+    final_latent_raw = _to_raw_latent(final_latent)
     with torch.no_grad():
         final_decoded_xy, _, _ = bae_model.decode_z(
-            final_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
+            final_latent_raw, z_ae_mode=False, denormalize_output=True, normalized_data=False
         )
 
     init_xy_plot = renorm_airfoil(init_xy[0].detach().cpu().numpy())
@@ -712,8 +734,8 @@ def plot_bezier_chain_comparison_a_new(
     columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
-    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
+    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
+    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
     columns.append(("xy target", target_xy_plot, target_latent[0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))

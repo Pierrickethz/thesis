@@ -1696,6 +1696,7 @@ def main(prepared):
                 device=device,
                 filename="bezier_latent_chain_a_new.png",
                 idx=min(108, len(init_airfoils_test_np) - 1),
+                latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
     finally:
         sys.stdout = old_stdout
