@@ -10,21 +10,22 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "outputs"
+RUNS_DIR = DEFAULT_OUTPUT_DIR / "runs"
 
 # ── Model display configuration ────────────────────────────────────────────────
-# Model A = direct inverse design (analogous to "Vanilla Diffusion" in Gabe's paper)
-# Model B = trajectory / step-based design (analogous to "Gradient Diffusion")
+# Model A = direct inverse design  →  analogous to "Vanilla Diffusion" in Gabe's paper
+# Model B = trajectory step design →  analogous to "Gradient Diffusion"
 MODEL_LABELS = {
     "model_a": "Model A (Direct)",
     "model_b": "Model B (Trajectory)",
 }
 MODEL_STYLES = {
-    "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle  (= Vanilla Diffusion)
-    "model_b": {"color": "#1f77b4", "marker": "s"},   # blue   / square  (= Gradient Diffusion)
+    "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle
+    "model_b": {"color": "#1f77b4", "marker": "s"},   # blue   / square
 }
 
 
-# ── Metric helpers ──────────────────────────────────────────────────────────────
+# ── Metric extraction helpers ───────────────────────────────────────────────────
 
 def _as_float(value: Any) -> float | None:
     if value is None:
@@ -45,38 +46,58 @@ def _get_nested(data: dict[str, Any], path: tuple[str, ...]) -> Any:
     return cur
 
 
-def extract_xy_mse(summary: dict[str, Any]) -> tuple[float | None, str | None]:
-    """Primary metric: generated airfoil XY-MSE vs target airfoil.
+def extract_xy_mse(summary: dict) -> tuple[float | None, str | None]:
+    """Primary metric: generated airfoil XY-MSE vs target.
 
-    Model B stores the full-rollout metric under xy_mse_rollout; model A
-    stores it under xy_mse.  We try rollout first so model_b gets the right
-    end-to-end number (not the single-step diagnostic).
+    Model B: uses the full rollout (xy_mse_rollout = end-to-end trajectory result).
+    Model A: uses xy_mse (single direct generation).
+    We try rollout first so model_b gets the correct end-to-end number.
     """
     candidates = [
         ("DDM.generation_metrics.xy_mse_rollout", ("DDM", "generation_metrics", "xy_mse_rollout")),
-        ("DDM.generation_metrics.xy_mse",         ("DDM", "generation_metrics", "xy_mse")),
-        ("DDM.generation_metrics.rollout_xy_mse", ("DDM", "generation_metrics", "rollout_xy_mse")),
-        ("one_step.test_local_step.xy_mse",        ("one_step", "test_local_step", "xy_mse")),
-        ("one_step.direct_jump.xy_mse",            ("one_step", "direct_jump", "xy_mse")),
+        ("DDM.generation_metrics.xy_mse",          ("DDM", "generation_metrics", "xy_mse")),
+        ("DDM.generation_metrics.rollout_xy_mse",  ("DDM", "generation_metrics", "rollout_xy_mse")),
+        ("one_step.test_local_step.xy_mse",         ("one_step", "test_local_step", "xy_mse")),
+        ("one_step.direct_jump.xy_mse",             ("one_step", "direct_jump", "xy_mse")),
     ]
     for label, path in candidates:
-        value = _as_float(_get_nested(summary, path))
-        if value is not None:
-            return value, label
+        v = _as_float(_get_nested(summary, path))
+        if v is not None:
+            return v, label
     return None, None
 
 
-def extract_aoa_mae(summary: dict[str, Any]) -> tuple[float | None, str | None]:
-    """Secondary metric: angle-of-attack MAE (constraint-satisfaction proxy,
-    analogous to Volume Fraction Error in Gabe's paper Fig. 6)."""
+def extract_aoa_mae(summary: dict) -> tuple[float | None, str | None]:
+    """AoA MAE — constraint satisfaction proxy (analog of Volume Fraction Error, Gabe Fig. 6)."""
     candidates = [
         ("DDM.generation_metrics.aoa_mae", ("DDM", "generation_metrics", "aoa_mae")),
         ("DDM.aoa.aoa_mae",                ("DDM", "aoa", "aoa_mae")),
     ]
     for label, path in candidates:
-        value = _as_float(_get_nested(summary, path))
-        if value is not None:
-            return value, label
+        v = _as_float(_get_nested(summary, path))
+        if v is not None:
+            return v, label
+    return None, None
+
+
+def extract_contour_rate(summary: dict) -> tuple[float | None, str | None]:
+    """Contour extraction success rate (0–1).
+
+    After generation, renorm_airfoil() checks whether the airfoil contour is
+    geometrically valid (closed, non-self-intersecting, finite).  A rate < 1
+    means some generated designs were geometrically invalid and had to be
+    dropped.  Low-data regimes tend to produce more degenerate shapes.
+    """
+    candidates = [
+        (
+            "DDM.generation_metrics.contour_extraction_success_rate",
+            ("DDM", "generation_metrics", "contour_extraction_success_rate"),
+        ),
+    ]
+    for label, path in candidates:
+        v = _as_float(_get_nested(summary, path))
+        if v is not None:
+            return v, label
     return None, None
 
 
@@ -87,6 +108,19 @@ def _regime_sort_key(path: Path) -> tuple[int, int]:
     if stem == "full":
         return (1, 10 ** 9)
     return (0, int(stem))
+
+
+def _read_training_time(output_dir: Path, regime: str, seed: int, model_key: str) -> float | None:
+    """Read training_time.json saved by pipeline.py for a specific run."""
+    timing_path = output_dir / "runs" / f"train{regime}_seed{seed}" / model_key / "training_time.json"
+    if not timing_path.exists():
+        return None
+    try:
+        with timing_path.open("r", encoding="utf-8") as f:
+            d = json.load(f)
+        return _as_float(d.get("training_time_seconds"))
+    except Exception:
+        return None
 
 
 def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
@@ -101,8 +135,10 @@ def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
         for seed_key, seed_payload in regime_summary.get("seeds", {}).items():
             seed = int(seed_payload.get("seed", seed_key.replace("seed_", "")))
             for model_key, model_summary in seed_payload.get("models", {}).items():
-                xy_mse, xy_path = extract_xy_mse(model_summary)
-                aoa_mae, aoa_path = extract_aoa_mae(model_summary)
+                xy_mse,      xy_path  = extract_xy_mse(model_summary)
+                aoa_mae,     aoa_path = extract_aoa_mae(model_summary)
+                contour_rate, cr_path = extract_contour_rate(model_summary)
+                train_time            = _read_training_time(output_dir, regime, seed, model_key)
                 rows.append(
                     {
                         "regime": regime,
@@ -110,10 +146,12 @@ def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
                         "seed": seed,
                         "model": model_key,
                         "model_label": MODEL_LABELS.get(model_key, model_key),
-                        "xy_mse": "" if xy_mse is None else xy_mse,
-                        "xy_mse_path": "" if xy_path is None else xy_path,
-                        "aoa_mae": "" if aoa_mae is None else aoa_mae,
-                        "aoa_mae_path": "" if aoa_path is None else aoa_path,
+                        "xy_mse":       "" if xy_mse       is None else xy_mse,
+                        "aoa_mae":      "" if aoa_mae      is None else aoa_mae,
+                        "contour_rate": "" if contour_rate is None else contour_rate,
+                        "training_time_s": "" if train_time is None else train_time,
+                        "xy_mse_path":  "" if xy_path      is None else xy_path,
+                        "aoa_mae_path": "" if aoa_path     is None else aoa_path,
                         "summary_path": str(summary_path),
                     }
                 )
@@ -123,9 +161,9 @@ def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
 def aggregate_rows(seed_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     import numpy as np
 
-    metrics = ["xy_mse", "aoa_mae"]
+    metrics = ["xy_mse", "aoa_mae", "contour_rate", "training_time_s"]
     grouped: dict[tuple[str, int, str], dict[str, list[float]]] = {}
-    labels: dict[tuple[str, int, str], str] = {}
+    labels:  dict[tuple[str, int, str], str] = {}
 
     for row in seed_rows:
         key = (str(row["regime"]), int(row["n_train_case_nums"]), str(row["model"]))
@@ -150,10 +188,10 @@ def aggregate_rows(seed_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             vals = metric_lists[m]
             arr = np.asarray(vals, dtype=np.float64) if vals else np.array([], dtype=np.float64)
             entry[f"{m}_n_seeds"] = int(len(arr))
-            entry[f"{m}_mean"] = float(np.mean(arr)) if len(arr) else float("nan")
-            entry[f"{m}_std"] = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
-            entry[f"{m}_min"] = float(np.min(arr)) if len(arr) else float("nan")
-            entry[f"{m}_max"] = float(np.max(arr)) if len(arr) else float("nan")
+            entry[f"{m}_mean"] = float(np.mean(arr))    if len(arr) else float("nan")
+            entry[f"{m}_std"]  = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
+            entry[f"{m}_min"]  = float(np.min(arr))    if len(arr) else float("nan")
+            entry[f"{m}_max"]  = float(np.max(arr))    if len(arr) else float("nan")
         aggregate.append(entry)
     return aggregate
 
@@ -163,7 +201,7 @@ def aggregate_rows(seed_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def write_csv(rows: list[dict[str, Any]], path: Path, fieldnames: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -171,7 +209,7 @@ def write_csv(rows: list[dict[str, Any]], path: Path, fieldnames: list[str]) -> 
 # ── Plotting ────────────────────────────────────────────────────────────────────
 
 def _apply_paper_style() -> None:
-    """Replicate the visual style of Gabe's paper figures (Figs. 5 & 6)."""
+    """Replicate the visual style of Gabe's paper (Figs. 5 & 6)."""
     import matplotlib.pyplot as plt
 
     plt.rcParams.update(
@@ -185,8 +223,6 @@ def _apply_paper_style() -> None:
             "axes.axisbelow": True,
             "axes.spines.top": False,
             "axes.spines.right": False,
-            "axes.spines.left": True,
-            "axes.spines.bottom": True,
             "font.size": 11,
             "axes.labelsize": 12,
             "axes.titlesize": 12,
@@ -197,6 +233,10 @@ def _apply_paper_style() -> None:
     )
 
 
+def _has_any_finite(aggregate: list[dict], metric_key: str) -> bool:
+    return any(not math.isnan(r.get(f"{metric_key}_mean", float("nan"))) for r in aggregate)
+
+
 def plot_metric_curve(
     aggregate: list[dict[str, Any]],
     path: Path,
@@ -204,37 +244,35 @@ def plot_metric_curve(
     ylabel: str,
     title: str,
     log_scale: bool = True,
+    invert_better: bool = False,
 ) -> None:
-    """Plot one data-efficiency curve per model in Gabe's paper style."""
+    """One data-efficiency curve per model, Gabe's paper style."""
     import numpy as np
     import matplotlib.pyplot as plt
 
-    if not aggregate:
-        raise RuntimeError("No aggregate rows to plot. Run pipeline.py first.")
-
-    _apply_paper_style()
-
-    models_present = sorted({str(r["model"]) for r in aggregate if not math.isnan(r.get(f"{metric_key}_mean", float("nan")))})
-    if not models_present:
-        print(f"[plot] No finite values found for metric '{metric_key}', skipping plot.")
+    if not _has_any_finite(aggregate, metric_key):
+        print(f"[plot] No finite values for '{metric_key}', skipping {path.name}.")
         return
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _apply_paper_style()
     fig, ax = plt.subplots(figsize=(8.0, 5.2))
 
-    for model in models_present:
-        model_rows = [r for r in aggregate if r["model"] == model]
-        model_rows.sort(key=lambda r: int(r["n_train_case_nums"]))
+    models_present = sorted(
+        {str(r["model"]) for r in aggregate if not math.isnan(r.get(f"{metric_key}_mean", float("nan")))}
+    )
 
-        x    = np.asarray([int(r["n_train_case_nums"]) for r in model_rows], dtype=np.float64)
-        y    = np.asarray([float(r[f"{metric_key}_mean"]) for r in model_rows], dtype=np.float64)
-        yerr = np.asarray([float(r[f"{metric_key}_std"])  for r in model_rows], dtype=np.float64)
+    for model in models_present:
+        model_rows = sorted(
+            [r for r in aggregate if r["model"] == model],
+            key=lambda r: int(r["n_train_case_nums"]),
+        )
+        x    = np.asarray([int(r["n_train_case_nums"])       for r in model_rows], dtype=np.float64)
+        y    = np.asarray([float(r[f"{metric_key}_mean"])    for r in model_rows], dtype=np.float64)
+        yerr = np.asarray([float(r[f"{metric_key}_std"])     for r in model_rows], dtype=np.float64)
 
         style = MODEL_STYLES.get(model, {})
         ax.errorbar(
-            x,
-            y,
-            yerr=yerr,
+            x, y, yerr=yerr,
             marker=style.get("marker", "o"),
             color=style.get("color", None),
             linewidth=2.0,
@@ -247,7 +285,7 @@ def plot_metric_curve(
 
     xticks = sorted({int(r["n_train_case_nums"]) for r in aggregate})
     ax.set_xticks(xticks)
-    ax.set_xticklabels([str(t) for t in xticks], rotation=0)
+    ax.set_xticklabels([str(t) for t in xticks])
 
     if log_scale:
         ax.set_yscale("log")
@@ -260,43 +298,54 @@ def plot_metric_curve(
     ax.set_title(title)
     ax.legend(loc="upper right", framealpha=0.9)
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(path, dpi=300, bbox_inches="tight")
     plt.close(fig)
+    print(f"wrote {path}")
 
 
-def plot_all(aggregate: list[dict[str, Any]], output_dir: Path) -> list[Path]:
-    """Generate all plots (primary + secondary metric) and return paths."""
-    paths: list[Path] = []
-
-    # Fig. 5 analog: XY MSE vs Dataset Size (log scale)
-    p1 = output_dir / "data_efficiency_xy_mse.png"
+def plot_all(aggregate: list[dict[str, Any]], output_dir: Path) -> None:
+    """Generate all data-efficiency plots."""
+    # ── Fig. 5 analog: XY MSE vs Dataset Size (log scale) ──
     plot_metric_curve(
         aggregate,
-        p1,
+        output_dir / "data_efficiency_xy_mse.png",
         metric_key="xy_mse",
         ylabel="Generated Airfoil XY MSE",
         title="Airfoil XY MSE vs. Dataset Size",
         log_scale=True,
     )
-    paths.append(p1)
-    print(f"wrote {p1}")
 
-    # Fig. 6 analog: AoA MAE vs Dataset Size (linear scale)
-    if any(not math.isnan(r.get("aoa_mae_mean", float("nan"))) for r in aggregate):
-        p2 = output_dir / "data_efficiency_aoa_mae.png"
-        plot_metric_curve(
-            aggregate,
-            p2,
-            metric_key="aoa_mae",
-            ylabel="Angle-of-Attack MAE (°)",
-            title="AoA MAE vs. Dataset Size",
-            log_scale=False,
-        )
-        paths.append(p2)
-        print(f"wrote {p2}")
+    # ── Fig. 6 analog: AoA MAE vs Dataset Size (linear scale) ──
+    plot_metric_curve(
+        aggregate,
+        output_dir / "data_efficiency_aoa_mae.png",
+        metric_key="aoa_mae",
+        ylabel="Angle-of-Attack MAE (°)",
+        title="AoA MAE vs. Dataset Size",
+        log_scale=False,
+    )
 
-    return paths
+    # ── Contour Extraction Rate (geometric validity, higher = better) ──
+    plot_metric_curve(
+        aggregate,
+        output_dir / "data_efficiency_contour_rate.png",
+        metric_key="contour_rate",
+        ylabel="Contour Extraction Success Rate",
+        title="Geometric Validity vs. Dataset Size",
+        log_scale=False,
+    )
+
+    # ── Training Time vs Dataset Size ──
+    plot_metric_curve(
+        aggregate,
+        output_dir / "data_efficiency_training_time.png",
+        metric_key="training_time_s",
+        ylabel="Training Time (seconds)",
+        title="Training Time vs. Dataset Size",
+        log_scale=True,
+    )
 
 
 # ── CLI entry point ─────────────────────────────────────────────────────────────
@@ -314,27 +363,28 @@ def main() -> None:
             f"No metric_summary_*.json files found in {args.output_dir}. "
             "Run pipeline.py first."
         )
-    aggregate = aggregate_rows(seed_rows)
 
-    # Write CSVs
-    seed_csv = args.output_dir / "data_efficiency_seed_metrics.csv"
-    agg_csv  = args.output_dir / "data_efficiency_aggregate.csv"
+    aggregate = aggregate_rows(seed_rows)
 
     seed_fieldnames = [
         "regime", "n_train_case_nums", "seed", "model", "model_label",
-        "xy_mse", "xy_mse_path", "aoa_mae", "aoa_mae_path", "summary_path",
+        "xy_mse", "aoa_mae", "contour_rate", "training_time_s",
+        "xy_mse_path", "aoa_mae_path", "summary_path",
     ]
     agg_fieldnames = [
         "regime", "n_train_case_nums", "model", "model_label",
-        "xy_mse_n_seeds", "xy_mse_mean", "xy_mse_std", "xy_mse_min", "xy_mse_max",
-        "aoa_mae_n_seeds", "aoa_mae_mean", "aoa_mae_std", "aoa_mae_min", "aoa_mae_max",
+        "xy_mse_n_seeds",       "xy_mse_mean",       "xy_mse_std",       "xy_mse_min",       "xy_mse_max",
+        "aoa_mae_n_seeds",      "aoa_mae_mean",      "aoa_mae_std",      "aoa_mae_min",      "aoa_mae_max",
+        "contour_rate_n_seeds", "contour_rate_mean", "contour_rate_std", "contour_rate_min", "contour_rate_max",
+        "training_time_s_n_seeds", "training_time_s_mean", "training_time_s_std",
+        "training_time_s_min", "training_time_s_max",
     ]
-    write_csv(seed_rows, seed_csv, seed_fieldnames)
-    write_csv(aggregate, agg_csv,  agg_fieldnames)
-    print(f"wrote {seed_csv}")
-    print(f"wrote {agg_csv}")
 
-    # Generate plots
+    write_csv(seed_rows, args.output_dir / "data_efficiency_seed_metrics.csv", seed_fieldnames)
+    write_csv(aggregate, args.output_dir / "data_efficiency_aggregate.csv",    agg_fieldnames)
+    print(f"wrote {args.output_dir / 'data_efficiency_seed_metrics.csv'}")
+    print(f"wrote {args.output_dir / 'data_efficiency_aggregate.csv'}")
+
     plot_all(aggregate, args.output_dir)
 
 

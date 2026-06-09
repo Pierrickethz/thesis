@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -78,11 +79,11 @@ def existing_run_summary(output_dir: Path) -> dict | None:
 
 
 def _subset_prepared_a(prepared: dict, train_case_nums) -> dict:
-    """Filter model_a prepared data to only include the given case_nums.
+    """Filter model_a training pairs to the given case_nums.
 
-    The AE trains on all_airfoils_*_np (unfiltered, so it sees the full
-    geometry space). Only the DDM training pairs are subsampled, which is
-    the correct setup for a data-efficiency ablation.
+    all_airfoils_*_np (used to train the AE) is kept unfiltered — the AE
+    should see the full geometry space regardless of regime size.
+    Only the DDM training pairs (one per case) are subsampled.
     """
     import numpy as np
 
@@ -100,7 +101,6 @@ def _subset_prepared_a(prepared: dict, train_case_nums) -> dict:
         )
 
     out = dict(prepared)
-    # Pair-level arrays: one entry per (initial, final) case pair
     pair_keys = [
         "init_airfoils_train_np",
         "target_airfoils_train_np",
@@ -142,23 +142,40 @@ def run_model_a(
 
     prepared = pipe_a.prepare_data_a()
     prepared_sub = _subset_prepared_a(prepared, train_case_nums)
+    n_pairs = len(prepared_sub["case_nums_train_np"])
 
     load_ae = mod_a.AE_STATE_PATH.exists()
     print(
         f"[dataefficiency] regime={regime_label(regime)} seed={seed} | model_a | "
-        f"AE={'load' if load_ae else 'train'} | DDM=train "
-        f"| pairs={len(prepared_sub['case_nums_train_np'])}"
+        f"AE={'load' if load_ae else 'train'} | DDM=train | pairs={n_pairs}"
     )
 
-    # Override module-level globals that model_a.main() reads
     mod_a.OUTPUT_DIR = str(output_dir)
     mod_a.LOADING_AE = load_ae
     mod_a.LOADING_DDM = False
     mod_a.SEED = seed
     mod_a.BATCH_SIZE = 32
-    mod_a.SAVE_DIFFUSION_PLOTS = False  # skip per-run visual plots for speed
+    mod_a.SAVE_DIFFUSION_PLOTS = True  # generate qualitative visuals per run
 
+    t0 = time.time()
     mod_a.main(prepared_sub)
+    elapsed = time.time() - t0
+
+    # Save training time separately (preserved across re-runs since it's only
+    # written here, not when the run is loaded from cache)
+    save_json(
+        {
+            "training_time_seconds": round(elapsed, 1),
+            "n_training_pairs": n_pairs,
+            "regime": regime_label(regime),
+            "seed": seed,
+        },
+        output_dir / "training_time.json",
+    )
+    print(
+        f"[dataefficiency] model_a done | regime={regime_label(regime)} seed={seed} "
+        f"| elapsed={elapsed / 60:.1f} min"
+    )
 
     summary_path = output_dir / "metrics" / "metrics_summary.json"
     if summary_path.exists():
@@ -185,18 +202,33 @@ def run_model_b(
             )
             return existing
 
-    # model_b falls back to model_a's AE checkpoint if its own doesn't exist
+    # model_b falls back to model_a's AE checkpoint when its own is missing
     load_ae = mod_b.AE_STATE_PATH.exists() or mod_b.MODEL_A_AE_STATE_PATH.exists()
     print(
         f"[dataefficiency] regime={regime_label(regime)} seed={seed} | model_b | "
         f"AE={'load' if load_ae else 'train'} | DDM=train"
     )
 
+    t0 = time.time()
     pipe_b.main(
         output_dir=str(output_dir),
         load_ae=load_ae,
         train_case_nums=train_case_nums,
         seed_override=seed,
+    )
+    elapsed = time.time() - t0
+
+    save_json(
+        {
+            "training_time_seconds": round(elapsed, 1),
+            "regime": regime_label(regime),
+            "seed": seed,
+        },
+        output_dir / "training_time.json",
+    )
+    print(
+        f"[dataefficiency] model_b done | regime={regime_label(regime)} seed={seed} "
+        f"| elapsed={elapsed / 60:.1f} min"
     )
 
     summary_path = output_dir / "metrics" / "metrics_summary.json"

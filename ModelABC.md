@@ -4912,3 +4912,128 @@ grep -R "\[wandb-final-b\] done" logs/wandb_final_model_b | wc -l
 
 Das Launch-Script zeigt diese Zahlen auch automatisch alle 60 Sekunden an,
 solange `MONITOR=1` gesetzt ist.
+
+---
+
+## O3 Data-Ablation Experiment
+
+### Ziel und Motivation
+
+Das Data-Ablation Experiment misst, wie viele Trainings-Optimierungsläufe (sogenannte "optimization runs" oder Fälle) jedes Modell benötigt, um eine akzeptable Generierungsqualität zu erreichen. Die Kernfrage ist: Wie **data-effizient** ist Model B (Trajektorie/Step-basiert) gegenüber Model A (direktes inverses Design)?
+
+Die Motivation kommt direkt aus Gabes Paper (*"Gradient-Based Inverse Design of Aerodynamic Shapes"*), der denselben Vergleich für Strukturoptimierung durchgeführt hat (seine Figs. 5 & 6). Dort zeigt sich, dass das trajektorienbasierte Modell ("Gradient Diffusion") mit deutlich weniger Trainingsdaten ähnliche oder bessere Ergebnisse erzielt als das direkte Modell ("Vanilla Diffusion"), weil es pro Optimierungslauf viel mehr Trainingspaare extrahiert.
+
+### Analogie zu Gabes Paper
+
+| Gabe (Strukturoptimierung) | Unser Experiment (Airfoil-Design) |
+|---|---|
+| "Vanilla Diffusion" | **Model A** (`model_a_newAE_kopie`) — generiert direkt Initial→Finales Airfoil |
+| "Gradient Diffusion" | **Model B** (`model_b_newAE_kopie`) — lernt Optimizer-Steps/Latent-Deltas entlang der Trajektorie |
+| Structural Compliance (Fig. 5) | **XY MSE** — mittlerer quadratischer Fehler zwischen generiertem und Ziel-Airfoil |
+| Volume Fraction Error (Fig. 6) | **AoA MAE** — mittlerer absoluter Fehler des Anstellwinkels (Constraint-Satisfaction) |
+| — | **Contour Extraction Rate** — geometrische Validität generierter Airfoils |
+| — | **Training Time** — Wall-Clock-Trainingszeit pro Regime/Seed |
+
+Der zentrale Datenvorteil von Model B: Jeder Optimierungslauf liefert eine ganze Trajektorie mit typischerweise 20–50 Zwischen-Slices. Bei Step-Compression von 5 werden daraus ~4–10 Trainingspaare **pro Optimierungslauf**. Model A hingegen nutzt nur 1 Paar (Initial→Final) pro Lauf. Bei gleicher Anzahl an Optimierungsläufen hat Model B also einen ~20–50× höheren Datendurchsatz.
+
+### Experimentaufbau
+
+**Regime-Grössen** (Anzahl einzigartiger Trainings-`case_nums`, d.h. Optimierungsläufe):
+
+```
+["full", 700, 500, 300, 200, 100, 50]
+```
+
+**Seeds**: `[1, 2, 3]` pro Regime für statistische Absicherung (Mittelwert + Standardabweichung).
+
+**Autoencoder**: Der AE (`model_a_newAE_kopie/checkpoint_ae`) wird **einmalig** auf dem vollen Datensatz trainiert und für alle Regime/Seed-Runs **gemeinsam genutzt**. Nur der DDM wird pro Regime und Seed neu trainiert. Dadurch ist der AE kein Konfounder im Vergleich.
+
+**Modell-Zuordnung**:
+- Model A (orange/Kreis in Plots): direktes inverses Design, 1 Paar pro Optimierungslauf
+- Model B (blau/Quadrat in Plots): trajektorienbasiertes Design, viele Schrittpaare pro Optimierungslauf
+
+### Metriken und Vergleichskriterien
+
+#### 1. XY MSE — Primärmetrik (Analog zu Gabes Fig. 5)
+
+Mittlerer quadratischer Fehler zwischen den generierten Airfoil-Koordinaten und den Ziel-Koordinaten. Kleiner ist besser. Wird auf **log-skalierten** Plots dargestellt (wie Gabes Fig. 5).
+
+- Model A: `DDM.generation_metrics.xy_mse` (Direkt-Generierung)
+- Model B: `DDM.generation_metrics.xy_mse_rollout` (End-to-End Rollout-Ergebnis)
+
+Der Rollout bei Model B ist entscheidend: nicht der Einzel-Schritt-MSE, sondern das Ergebnis des gesamten Trajektorien-Rollouts vom Initialairfoil bis zum Finalairfoil.
+
+#### 2. AoA MAE — Sekundärmetrik (Analog zu Gabes Fig. 6)
+
+Mittlerer absoluter Fehler des Anstellwinkels zwischen generiertem Airfoil und dem gewünschten Ziel-Anstellwinkel. Misst, wie gut das Modell die aerodynamische Randbedingung (Cl-Ziel / AoA-Ziel) einhält. Auf **linearer** Skala dargestellt.
+
+- Pfad: `DDM.generation_metrics.aoa_mae` oder `DDM.aoa.aoa_mae`
+
+#### 3. Contour Extraction Rate — Geometrische Validität
+
+Anteil der generierten Airfoils, die `renorm_airfoil()` erfolgreich passieren (gültige, geschlossene Kontur, keine Selbstüberschneidung, kein NaN). Wert 1.0 = alle gültig; < 1.0 = degenerierende Designs wurden verworfen.
+
+Erwartet: In kleinen Regimes (50, 100) mehr ungültige Geometrien, weil das Modell zu wenig Trainingsdaten hat. Model B sollte durch mehr Datenpunkte robuster bleiben.
+
+- Pfad: `DDM.generation_metrics.contour_extraction_success_rate`
+
+#### 4. Training Time
+
+Wall-Clock-Zeit (Sekunden) des DDM-Trainings pro Regime/Seed-Run. Wird in `training_time.json` je Run gespeichert und auf log-skaliertem Plot dargestellt. Wichtig für die Effizienzbeurteilung: Model B hat durch mehr Trainingspaar mehr Rechenaufwand pro Epoch, aber profitiert dafür von mehr Daten.
+
+### Ausgabe-Struktur
+
+```
+dataefficiency/
+  outputs/
+    runs/
+      train50_seed1/
+        model_a/   ←  DDM-Checkpoints, metrics/, plots/, training_time.json
+        model_b/   ←  DDM-Checkpoints, metrics/, plots/, training_time.json
+      train50_seed2/  ...
+      train100_seed1/ ...
+      ...
+      trainfull_seed3/
+    metric_summary_50.json        ←  alle Seeds & Modelle für Regime 50
+    metric_summary_100.json
+    ...
+    metric_summary_full.json
+    metric_summary_index.json
+    data_efficiency_seed_metrics.csv    ←  rohe Seed-Zeilen
+    data_efficiency_aggregate.csv       ←  Mittelwert/Std pro Regime/Modell
+    data_efficiency_xy_mse.png          ←  Fig. 5-Analog (log-Skala)
+    data_efficiency_aoa_mae.png         ←  Fig. 6-Analog (linear)
+    data_efficiency_contour_rate.png    ←  Geometrische Validität
+    data_efficiency_training_time.png   ←  Trainingszeit (log-Skala)
+```
+
+### Ausführung
+
+```bash
+cd my_code/intermediate_model/dataefficiency
+
+# Vollständiger Lauf (alle Regimes, alle Seeds, beide Modelle)
+python pipeline.py
+
+# Nur bestimmte Regimes/Seeds/Modelle
+python pipeline.py --regimes 50 100 200 --seeds 1 2 --models a
+
+# Nur Plots neu generieren (alle Runs bereits vorhanden)
+python pipeline.py --skip-training
+# oder direkt:
+python plot_data_efficiency.py
+```
+
+### Plot-Stil (Gabes Paper-Stil)
+
+- **Grauer Hintergrund** (`#e8e8e8`) mit weissem Gitter
+- **Model A**: Orange (`#ff7f0e`), Kreis-Marker (analog "Vanilla Diffusion" in Gabes Fig. 5/6)
+- **Model B**: Blau (`#1f77b4`), Quadrat-Marker (analog "Gradient Diffusion")
+- Error-Bars über 3 Seeds (Std-Abweichung), mit Caps
+- X-Achse: Anzahl Trainings-Optimierungsläufe (nicht Trainingspaare)
+- Y-Achse XY MSE und Training Time: **log-skaliert** — wie Gabes Fig. 5
+- Y-Achse AoA MAE und Contour Rate: linear
+
+### Was noch aussteht: CFD/EngiBench-Validierung
+
+Gabe evaluiert zusätzlich die generierten Designs mit einem echten CFD-Solver (FEA/FEniCS für Strukturoptimierung). Das Äquivalent für Airfoils wäre XFoil oder EngiBench, um den tatsächlichen Cl/Cd der generierten Airfoils zu berechnen. Dieser Schritt ist noch nicht implementiert — Pierrick muss EngiBench zuerst explorieren. Er würde den Vergleich vervollständigen: nicht nur XY-Koordinaten-Ähnlichkeit, sondern echte aerodynamische Performance-Metriken der generierten Designs.
