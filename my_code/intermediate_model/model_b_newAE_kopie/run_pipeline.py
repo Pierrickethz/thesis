@@ -26,12 +26,7 @@ LOAD_AE = _env_flag("MODEL_B_LOAD_AE", True)
 LOAD_DDM = _env_flag("MODEL_B_LOAD_DDM", True)
 # Checkpoint stem override: loads ddm_model_b_<STEM>_unet_state_dict.pt from checkpoint_ddm/.
 # Empty string → use the auto-generated variant name (normal training path).
-DDM_CHECKPOINT_STEM = os.environ.get(
-    "MODEL_B_DDM_CHECKPOINT_STEM",
-    # Full stem of the bestcase checkpoint (rollout=0.00753, post-Task-4).
-    # Exists on both cluster and local under this exact name — no rename needed.
-    "cashen_progress_area_dynamic_deployable_current_noprog_nostepcond_snrmin0.05_snrmax5.00_condfilm_nocloser_step1_ex0p002_d1_zdel_s42_newAE_gn8_clip01_pureterm0.05_rawshrink0.010thr0.50_aoadeltax0_isw2-1-1-1",
-).strip()
+DDM_CHECKPOINT_STEM = os.environ.get("MODEL_B_DDM_CHECKPOINT_STEM", "model_b_newAE_bestcase_0.00753").strip()
 if DDM_CHECKPOINT_STEM:
     os.environ["MODEL_B_DDM_CHECKPOINT_STEM"] = DDM_CHECKPOINT_STEM
 
