@@ -5093,3 +5093,61 @@ Ergänzung zur detaillierten Config-Tabelle weiter oben ("Architekturvergleich: 
 - 🎯 **Die faire Vergleichs-Ebene ist das Data-Efficiency-Experiment:** gleiche Regime-Größen (Case-Anzahl), gleiche 10 fixe Test-Cases, gleiche CFD-Metriken — dort ist der Vergleich *kontrolliert*, weil beide dasselbe Datenbudget bekommen und identisch evaluiert werden. Die unterschiedliche Paar-Zahl pro Run (1 vs viele) ist dabei **genau der zu messende Data-Efficiency-Vorteil von B**, kein Störfaktor.
 
 > **Für die Thesis-Methodik:** A und B teilen Repräsentation (AE) und Backbone, unterscheiden sich aber bewusst in der Aufgabenstellung. Head-to-head-Metriken sind als Vergleich zweier Ansätze zu lesen; die kontrollierte Aussage kommt aus den Data-Efficiency-Kurven (XY-MSE / AoA-MAE / CFD vs. Datenbudget) bei identischem Evaluations-Protokoll.
+
+---
+
+## model_b_newAE_kopie: Best Final Model B festgelegt (2026-06-10)
+
+Nach dem finalen W&B-Sweep wurde `uwjnowxa` als **Best Final Model B** ausgewaehlt und ersetzt den vorherigen Arbeitsstand `_visuallybest`.
+
+Die Entscheidung ist bewusst nicht nur nach `xy_rmse` getroffen:
+
+| Kandidat | xy_rmse_rollout | xy_mse_rollout | AoA_MAE | AoA_RMSE | AoA_Bias | Einschätzung |
+|---|---:|---:|---:|---:|---:|---|
+| `_visuallybest` / h7 | 0.007359 | 5.416e-05 | 0.680 | 0.863 | -0.384 | minimal besser in XY, aber staerkerer AoA-Bias |
+| `o7nyhz7h` | 0.007452 | 5.553e-05 | 2.380 | 2.639 | -2.374 | verworfen wegen AoA |
+| `ww0uiz6c` | 0.007470 | 5.579e-05 | 1.124 | 1.381 | +0.575 | verworfen wegen AoA |
+| **`uwjnowxa`** | **0.007576** | **5.740e-05** | **0.589** | **0.809** | **+0.082** | **Best Final Model B: bester AoA-Kompromiss bei weiterhin guter Geometrie** |
+
+Interpretation:
+
+- `_visuallybest` bleibt historisch relevant, aber ist nicht mehr der finale Checkpoint.
+- `uwjnowxa` hat eine leicht schlechtere XY-RMSE, ist aber AoA-seitig klar stabiler und fast bias-frei.
+- Fuer die Thesis ist dieser Kompromiss besser, weil Model B nicht nur Geometrie, sondern auch AoA-Entwicklung entlang der Trajektorie plausibel abbilden soll.
+
+Finale Default-Konfiguration in `model_b_newAE_kopie`:
+
+```bash
+MODEL_B_DDM_CHECKPOINT_STEM=model_b_newAE_best_final_model_b_uwjnowxa
+MODEL_B_LOAD_DDM=1
+MODEL_B_SAMPLER_END_X=0.0015
+MODEL_B_SAMPLER_END_ALPHA=0.00035
+MODEL_B_ALPHA_NEXT_LOSS_WEIGHT=0.3
+MODEL_B_PURE_TERMINAL_FRACTION=0.10
+MODEL_B_ROLLOUT_DELTA_CLIP=0.075
+MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=ddim_x0
+MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS=5
+MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER=0
+MODEL_B_PROGRESS_REG_ENABLED=0
+MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT=0
+MODEL_B_RUN_DIAGNOSTICS=0
+```
+
+Lokal werden im aktiven DDM-Checkpoint-Ordner nur noch diese beiden Dateien behalten:
+
+```text
+my_code/intermediate_model/model_b_newAE_kopie/checkpoint_ddm/
+  ddm_model_b_model_b_newAE_best_final_model_b_uwjnowxa_unet_state_dict.pt
+  ddm_model_b_model_b_newAE_best_final_model_b_uwjnowxa_stats.pt
+```
+
+Damit kann der Cluster ebenfalls bereinigt werden: alle anderen Model-B-DDM-Sweep-Checkpoints sind nicht mehr benoetigt, solange diese beiden finalen Dateien erhalten bleiben.
+
+`run_pipeline.py` ist ab jetzt der schlanke Final-Runner: er laedt den finalen
+DDM-Checkpoint, rendert die normalen Plots und schreibt `metrics_summary.json`
+sowie `metrics_summary_readable.json`. Diagnose-/Audit-Bloecke wie Fixed-t
+Audit, Split-Coverage, Sampler-Sweep, Rollout-Dropout, Phase-A-Prints und
+Condition-Importance laufen dort **nicht mehr** automatisch. Fuer diese Analysen
+bleibt `diag_pipeline.py` die vorgesehene Stelle. Falls ein alter Audit doch
+direkt im Pipeline-Run gebraucht wird, muss er explizit mit
+`MODEL_B_RUN_DIAGNOSTICS=1` eingeschaltet werden.

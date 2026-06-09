@@ -4,6 +4,8 @@ outputs/
 __pycache__/
 *.py[cod]
 *.pt
+!my_code/intermediate_model/model_b_newAE_kopie/checkpoint_ddm/ddm_model_b_model_b_newAE_best_final_model_b_uwjnowxa_unet_state_dict.pt
+!my_code/intermediate_model/model_b_newAE_kopie/checkpoint_ddm/ddm_model_b_model_b_newAE_best_final_model_b_uwjnowxa_stats.pt
 *.pth
 *.npy
 *.pkl

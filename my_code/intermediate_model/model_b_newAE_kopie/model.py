@@ -212,12 +212,12 @@ ROLLOUT_EARLY_STOP_THRESHOLD = _env_float("MODEL_B_ROLLOUT_EARLY_STOP_THRESHOLD"
 # Delta clip: cap per-step raw-latent delta L2 at this value to prevent
 # magnitude explosions at late steps.  Set to 0.0 to disable.
 # Typical step L2 ~ 0.22; explosions reach 16000×.  0.5 ≈ 2× typical.
-ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.10)  # was 0.5; 1step-model zeigt dass 0.1 NaN-z eliminiert
+ROLLOUT_DELTA_CLIP = _env_float("MODEL_B_ROLLOUT_DELTA_CLIP", 0.075)  # Best Final Model B (uwjnowxa)
 # z_prev momentum clip: limits z_curr - z_prev before feeding z_prev into the UNet.
 # This is independent from delta_clip: it does not reduce the predicted rollout step,
 # only caps the previous-step momentum signal to the range seen during training.
 ROLLOUT_ZPREV_MOMENTUM_CLIP = _env_float("MODEL_B_ROLLOUT_ZPREV_MOMENTUM_CLIP", 0.30)
-ALPHA_NEXT_LOSS_WEIGHT = _env_float("MODEL_B_ALPHA_NEXT_LOSS_WEIGHT", 0.1)
+ALPHA_NEXT_LOSS_WEIGHT = _env_float("MODEL_B_ALPHA_NEXT_LOSS_WEIGHT", 0.3)
 # AoA-Zero-Reg @0.15/0.05 (introduced commit f567fec4): diag_pipeline on the run that
 # carried this config shows it backfired -- MAE +25% worse (2.06 -> 2.585 deg), sign
 # flipped from over- to underprediction, and the prediction band collapsed to a narrow
@@ -274,7 +274,7 @@ if DIRMAG_EPS <= 0.0:
 # Progress-targeted regularization from diag_progress_delta_regularization:
 # the 0.20-0.25 progress window has the weakest direction and most unstable
 # magnitude ratios, while the first 0.15 is already relatively learnable.
-PROGRESS_REG_ENABLED = _env_bool("MODEL_B_PROGRESS_REG_ENABLED", True)
+PROGRESS_REG_ENABLED = _env_bool("MODEL_B_PROGRESS_REG_ENABLED", False)
 PROGRESS_REG_START = _env_float("MODEL_B_PROGRESS_REG_START", 0.15)
 PROGRESS_REG_PEAK_START = _env_float("MODEL_B_PROGRESS_REG_PEAK_START", 0.20)
 PROGRESS_REG_PEAK_END = _env_float("MODEL_B_PROGRESS_REG_PEAK_END", 0.25)
@@ -288,10 +288,10 @@ PROGRESS_REG_DIRECTION_MULT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_MULT", 
 PROGRESS_REG_DIRECTION_EXTRA_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_EXTRA_WEIGHT", 0.0)
 PROGRESS_REG_DIRECTION_MIN_TRUE_L2 = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_MIN_TRUE_L2", 0.05)
 PROGRESS_REG_DIRECTION_RAMP_L2 = _env_float("MODEL_B_PROGRESS_REG_DIRECTION_RAMP_L2", 0.10)
-PROGRESS_REG_RAW_LOGMAG_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_RAW_LOGMAG_WEIGHT", 0.02)
+PROGRESS_REG_RAW_LOGMAG_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_RAW_LOGMAG_WEIGHT", 0.0)
 PROGRESS_REG_RAW_LOGMAG_CLIP = _env_float("MODEL_B_PROGRESS_REG_RAW_LOGMAG_CLIP", 1.5)
 PROGRESS_REG_TINY_TRUE_FLOOR = _env_float("MODEL_B_PROGRESS_REG_TINY_TRUE_FLOOR", 0.025)
-PROGRESS_REG_TINY_L2_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_TINY_L2_WEIGHT", 0.05)
+PROGRESS_REG_TINY_L2_WEIGHT = _env_float("MODEL_B_PROGRESS_REG_TINY_L2_WEIGHT", 0.025)
 PROGRESS_REG_TINY_L2_BETA = _env_float("MODEL_B_PROGRESS_REG_TINY_L2_BETA", 0.05)
 if not (0.0 <= PROGRESS_REG_START <= PROGRESS_REG_PEAK_START <= PROGRESS_REG_PEAK_END <= PROGRESS_REG_END <= 1.0):
     raise ValueError(
@@ -324,7 +324,7 @@ if PROGRESS_REG_TINY_L2_BETA <= 0.0:
 # Operates in RAW (unnormalized) latent space — normalization inflates small raw deltas
 # to normal-sized normalized ones, so shrinkage in normalized space has no effect.
 # Threshold is in raw L2 units: overall mean ≈ 0.22, late-step mean ≈ 0.13.
-LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.01)
+LATE_STEP_L1_SHRINK_WEIGHT = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_WEIGHT", 0.0)
 LATE_STEP_L1_SHRINK_THRESHOLD = _env_float("MODEL_B_LATE_STEP_L1_SHRINK_THRESHOLD", 0.5)
 LATE_RATIO_FILTER_QUANTILE = _env_float("MODEL_B_LATE_RATIO_FILTER_QUANTILE", 0.10)
 if not 0.0 <= LATE_RATIO_FILTER_QUANTILE < 1.0:
@@ -382,12 +382,12 @@ DDIM_INTERMEDIATE_REVERSE_STEPS = (1, 5)
 TERMINAL_X0_GAIN_AUDIT_VALUES = _env_float_tuple("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES", (1.0, 1.15, 1.30, 1.45))
 ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN = _env_float("MODEL_B_ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN", 1.0)
 ROLLOUT_DDIM_CANDIDATE_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS", "5"))
-DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE = "terminal_x0" if AOA_TARGET_MODE == "delta_x0" else "ddim_x0"
+DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE = "ddim_x0"
 ROLLOUT_GEOMETRY_SAMPLING_MODE = os.environ.get(
     "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE",
     DEFAULT_ROLLOUT_GEOMETRY_SAMPLING_MODE,
 ).strip().lower()
-ROLLOUT_AUTO_SELECT_BEST_SAMPLER = _env_bool("MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER", True)
+ROLLOUT_AUTO_SELECT_BEST_SAMPLER = _env_bool("MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER", False)
 ROLLOUT_SELECTION_METRIC = os.environ.get("MODEL_B_ROLLOUT_SELECTION_METRIC", "xy_rmse").strip()
 ROLLOUT_GEOMETRY_DELTA_GAIN = _env_float("MODEL_B_ROLLOUT_GEOMETRY_DELTA_GAIN", 1.0)
 ROLLOUT_GEOMETRY_DDIM_STEPS = int(os.environ.get("MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS", "5"))
@@ -396,7 +396,9 @@ ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", 
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS", (2, 3, 5, 10))
+RUN_DIAGNOSTICS = _env_bool("MODEL_B_RUN_DIAGNOSTICS", False)
 LASTSWEEP_FAST_EVAL = _env_bool("MODEL_B_LASTSWEEP_FAST", False)
+DIAGNOSTICS_ENABLED = RUN_DIAGNOSTICS and not LASTSWEEP_FAST_EVAL
 if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:raise ValueError("Deployable condition audit sample counts must be positive.")
 if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
 if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
@@ -411,9 +413,9 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": _env_float("MODEL_B_SAMPLER_END_X", 2.0e-3),  # 2e-2 zu aggressiv: noise_amp=0.69 bei t=250, early stop @44
+    "end_x": _env_float("MODEL_B_SAMPLER_END_X", 1.5e-3),  # Best Final Model B (uwjnowxa)
     "start_alpha": 1e-5,
-    "end_alpha": _env_float("MODEL_B_SAMPLER_END_ALPHA", 2.3e-4),
+    "end_alpha": _env_float("MODEL_B_SAMPLER_END_ALPHA", 3.5e-4),
     "noise_std_x": 1.0,       
     "noise_std_alpha": 0.01,
 }
@@ -426,7 +428,7 @@ INFERENCE_AVERAGE_STEPS = False
 DEFAULT_NOISE_AUG_SIGMA_FACTOR = 0.0  # Exp.1 clean: NoiseAug deaktiviert
 NOISE_AUG_SIGMA_FACTOR = _env_float("MODEL_B_NOISE_AUG_SIGMA_FACTOR", DEFAULT_NOISE_AUG_SIGMA_FACTOR)
 if NOISE_AUG_SIGMA_FACTOR < 0.0:raise ValueError(f"MODEL_B_NOISE_AUG_SIGMA_FACTOR must be non-negative, got {NOISE_AUG_SIGMA_FACTOR}.")
-PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.05)
+PURE_TERMINAL_FRACTION = _env_float("MODEL_B_PURE_TERMINAL_FRACTION", 0.10)
 if not 0.0 <= PURE_TERMINAL_FRACTION <= 1.0:raise ValueError(f"MODEL_B_PURE_TERMINAL_FRACTION must be in [0, 1], got {PURE_TERMINAL_FRACTION}.")
 if PURE_TERMINAL_FRACTION > 0.0 and PRED_MODE != "x0":raise ValueError("MODEL_B_PURE_TERMINAL_FRACTION is defined only for PRED_MODE='x0'; ""a replaced random prior has no supervised epsilon target.")
 PHASE_BALANCED_TRAINING = _env_bool("MODEL_B_PHASE_BALANCED_TRAINING", False)
@@ -528,8 +530,12 @@ DDM_STATS_PATH = None
 DDM_CHECKPOINT_FILENAME_MAX = 240
 # When set, overrides the computed variant stem and loads ddm_model_b_<STEM>_unet_state_dict.pt
 # directly.  Used to replay a specific named checkpoint (e.g. "model_b_newAE_bestcase_0.00753")
-# without changing any model hyper-parameters.  Leave empty to use the auto-generated name.
-DDM_CHECKPOINT_STEM_OVERRIDE: str = os.environ.get("MODEL_B_DDM_CHECKPOINT_STEM", "").strip()
+# without changing any model hyper-parameters.
+BEST_FINAL_MODEL_B_CHECKPOINT_STEM = "model_b_newAE_best_final_model_b_uwjnowxa"
+DDM_CHECKPOINT_STEM_OVERRIDE: str = os.environ.get(
+    "MODEL_B_DDM_CHECKPOINT_STEM",
+    BEST_FINAL_MODEL_B_CHECKPOINT_STEM,
+).strip()
 
 
 def _condition_names_for_preset(preset: str):
@@ -5932,9 +5938,9 @@ def main(prepared):
         norm_stats["delta_mean_bins"] = _delta_mean_bins   # [n_bins, channels, n_dim]
         norm_stats["delta_scale_bins"] = _delta_scale_bins  # [n_bins, channels, n_dim]
         norm_stats["progress_norm_bins"] = PROGRESS_NORM_BINS
-    split_coverage_audit = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
-    condition_signal_audit = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
-    if not LASTSWEEP_FAST_EVAL:
+    split_coverage_audit = {"available": False, "reason": "Skipped: diagnostics disabled for run_pipeline."}
+    condition_signal_audit = {"available": False, "reason": "Skipped: diagnostics disabled for run_pipeline."}
+    if DIAGNOSTICS_ENABLED:
         split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
         print_split_coverage_audit(split_coverage_audit)
         condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
@@ -5972,8 +5978,8 @@ def main(prepared):
     unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
     set_seed(SEED)
-    fixed_t_audit = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
-    if not LASTSWEEP_FAST_EVAL:
+    fixed_t_audit = {"available": False, "reason": "Skipped: diagnostics disabled for run_pipeline."}
+    if DIAGNOSTICS_ENABLED:
         fixed_t_audit = evaluate_fixed_t_denoising(
             unet=unet,
             sampler=sampler,
@@ -5996,20 +6002,26 @@ def main(prepared):
             f"aoa_mode={ROLLOUT_AOA_SAMPLING_MODE}, "
             f"aoa_target={AOA_TARGET_MODE}"
         )
-        test_metrics = evaluate_generation(
-            bae_model,
-            unet,
-            sampler,
-            test_traj,
-            norm_stats,
-            device,
-            plot_dir=None,
-            geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
-            geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
-            ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
-            ddim_start_t=BOOTSTRAP_DDIM_START_T,
-            aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
-        )
+        if DIAGNOSTICS_ENABLED:
+            test_metrics = evaluate_generation(
+                bae_model,
+                unet,
+                sampler,
+                test_traj,
+                norm_stats,
+                device,
+                plot_dir=None,
+                geometry_sampling_mode=ROLLOUT_GEOMETRY_SAMPLING_MODE,
+                geometry_delta_gain=ROLLOUT_GEOMETRY_DELTA_GAIN,
+                ddim_steps=ROLLOUT_GEOMETRY_DDIM_STEPS,
+                ddim_start_t=BOOTSTRAP_DDIM_START_T,
+                aoa_sampling_mode=ROLLOUT_AOA_SAMPLING_MODE,
+            )
+        else:
+            test_metrics = {
+                "available": False,
+                "reason": "Deferred to final plot/metrics rollout because diagnostics are disabled.",
+            }
     else:
         test_metrics = {
             "available": False,
@@ -6043,10 +6055,10 @@ def main(prepared):
             else:
                 selected_label = f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}"
             precomputed_rows_by_sampler[selected_label] = test_metrics
-        if LASTSWEEP_FAST_EVAL:
+        if not DIAGNOSTICS_ENABLED:
             rollout_sampler_sweep = {
                 "available": True,
-                "reason": "Fast lastsweep eval: sampler sweep skipped; configured rollout reused.",
+                "reason": "Diagnostics disabled: sampler sweep skipped; configured rollout used.",
                 "rows_by_sampler": precomputed_rows_by_sampler,
             }
         else:
@@ -6061,7 +6073,7 @@ def main(prepared):
             )
             rollout_sampler_sweep["available"] = True
             print_rollout_sampler_sweep(rollout_sampler_sweep)
-        if ROLLOUT_AUTO_SELECT_BEST_SAMPLER and not LASTSWEEP_FAST_EVAL:
+        if ROLLOUT_AUTO_SELECT_BEST_SAMPLER and DIAGNOSTICS_ENABLED:
             selected_label, selected_metrics = select_best_rollout_sampler_metrics(
                 rollout_sampler_sweep,
                 metric_name=ROLLOUT_SELECTION_METRIC,
@@ -6100,7 +6112,7 @@ def main(prepared):
                 test_metrics["rollout_selection_label"] = str(selected_rollout_label)
                 test_metrics["rollout_selection_metric"] = str(ROLLOUT_SELECTION_METRIC)
                 test_metrics["rollout_selection_metric_value"] = float(test_metrics[ROLLOUT_SELECTION_METRIC])
-            if not LASTSWEEP_FAST_EVAL:
+            if DIAGNOSTICS_ENABLED:
                 # Dropout-Analyse: warum und wann werden Cases invalid?
                 set_seed(SEED)
                 analyze_rollout_drops(
@@ -6172,7 +6184,7 @@ def main(prepared):
     )
 
     phase_a_breakdown = compute_phase_a_breakdown(all_one_step_rows)
-    if not LASTSWEEP_FAST_EVAL and "by_slice_bucket" in phase_a_breakdown:
+    if DIAGNOSTICS_ENABLED and "by_slice_bucket" in phase_a_breakdown:
         print("\n=== Phase A diagnostics ===")
         print("by trajectory phase:")
         for bucket, m in phase_a_breakdown["by_slice_bucket"].items():
@@ -6194,7 +6206,7 @@ def main(prepared):
                 f"A_feas={macro['area_feasible_frac']:.2f}  "
                 f"A_short={macro['area_shortfall_rel_mean']:.3f}"
             )
-    if not LASTSWEEP_FAST_EVAL and "by_mach_bucket" in phase_a_breakdown:
+    if DIAGNOSTICS_ENABLED and "by_mach_bucket" in phase_a_breakdown:
         print("by Mach:")
         for bucket, m in phase_a_breakdown["by_mach_bucket"].items():
             if m.get("n", 0):
@@ -6212,7 +6224,7 @@ def main(prepared):
     ddim_bootstrap_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_teacher_forced_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     deployable_sampler_condition_importance = {"available": False, "reason": "PRED_MODE is not x0"}
-    if PRED_MODE == "x0" and not LASTSWEEP_FAST_EVAL:
+    if PRED_MODE == "x0" and DIAGNOSTICS_ENABLED:
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
             bae_model=bae_model,
@@ -6325,9 +6337,9 @@ def main(prepared):
             ddim_bootstrap_start_probe = {"available": False, "reason": abs_probe_skip}
             ddim_teacher_forced_start_probe = {"available": False, "reason": abs_probe_skip}
 
-    cond_test = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
-    per_cond_test = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
-    if not LASTSWEEP_FAST_EVAL:
+    cond_test = {"available": False, "reason": "Skipped: diagnostics disabled for run_pipeline."}
+    per_cond_test = {"available": False, "reason": "Skipped: diagnostics disabled for run_pipeline."}
+    if DIAGNOSTICS_ENABLED:
         set_seed(SEED)
         cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
         if cond_test.get("available"):
@@ -6347,7 +6359,7 @@ def main(prepared):
                     f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
                 )
 
-    if PRED_MODE == "x0" and not LASTSWEEP_FAST_EVAL:
+    if PRED_MODE == "x0" and DIAGNOSTICS_ENABLED:
         set_seed(SEED)
         deployable_sampler_condition_importance = evaluate_deployable_sampler_condition_importance(
             bae_model=bae_model,
@@ -6362,7 +6374,7 @@ def main(prepared):
         )
         print_deployable_sampler_condition_importance(deployable_sampler_condition_importance)
 
-    if not LASTSWEEP_FAST_EVAL:
+    if DIAGNOSTICS_ENABLED:
         print("=== end Phase A ===\n")
     one_step_metrics = evaluate_one_step_transitions(
         bae_model=bae_model,

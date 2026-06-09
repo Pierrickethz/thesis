@@ -18,11 +18,7 @@ LOCAL_ROOT = Path(__file__).resolve().parent
 CHECKPOINT_DIR = LOCAL_ROOT / "checkpoint_ddm"
 OUTPUT_ROOT = LOCAL_ROOT / "outputs" / "lastsweep"
 DEFAULT_CSV = Path("/Users/pierrickdeboer/Downloads/wandb_export_2026-06-09T23_13_37.243+02_00.csv")
-VISUALLYBEST_STEM = (
-    "cashen_progress_area_dynamic_deployable_current_noprog_nostepcond_"
-    "snrmin0.05_snrmax5.00_condfilm__h7de564196aa9__rm0.05_rawshrink0.010thr0.50_"
-    "preg0.15-0.25d1.0de0e00df0.05rlm2e-02tl25e-02_aoadeltax0_isw2-1-1-1"
-)
+BEST_FINAL_MODEL_B_STEM = "model_b_newAE_best_final_model_b_uwjnowxa"
 FALLBACK_TOP_CSV_RUNS = [
     {
         "run_id": "o7nyhz7h",
@@ -213,21 +209,21 @@ def load_top_csv_candidates(csv_path: Path, limit: int = 3) -> list[Candidate]:
     return candidates
 
 
-def visuallybest_candidate() -> Candidate:
-    if not _checkpoint_pair_exists(VISUALLYBEST_STEM):
+def best_final_model_b_candidate() -> Candidate:
+    if not _checkpoint_pair_exists(BEST_FINAL_MODEL_B_STEM):
         raise FileNotFoundError(
-            "visuallybest/source h7 checkpoint pair is missing:\n"
-            f"  {CHECKPOINT_DIR / ('ddm_model_b_' + VISUALLYBEST_STEM + '_unet_state_dict.pt')}\n"
-            f"  {CHECKPOINT_DIR / ('ddm_model_b_' + VISUALLYBEST_STEM + '_stats.pt')}"
+            "Best Final Model B checkpoint pair is missing:\n"
+            f"  {CHECKPOINT_DIR / ('ddm_model_b_' + BEST_FINAL_MODEL_B_STEM + '_unet_state_dict.pt')}\n"
+            f"  {CHECKPOINT_DIR / ('ddm_model_b_' + BEST_FINAL_MODEL_B_STEM + '_stats.pt')}"
         )
     return Candidate(
-        label="visuallybest_h7de564196aa9",
-        stem=VISUALLYBEST_STEM,
-        seed=42,
-        csv_name="visuallybest",
-        csv_rmse=None,
-        csv_mse=None,
-        config={},
+        label="best_final_model_b_uwjnowxa",
+        stem=BEST_FINAL_MODEL_B_STEM,
+        seed=11,
+        csv_name="smart-sweep-24",
+        csv_rmse=0.007576135468767355,
+        csv_mse=0.00005739782864111475,
+        config=FALLBACK_TOP_CSV_RUNS[2],
     )
 
 
@@ -376,17 +372,18 @@ def write_summary(results: list[dict]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Validate visuallybest plus top local W&B checkpoints into outputs/lastsweep.")
+    parser = argparse.ArgumentParser(description="Validate Best Final Model B into outputs/lastsweep.")
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV)
-    parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--list-only", action="store_true")
     args = parser.parse_args()
 
-    candidates = [visuallybest_candidate()]
-    candidates.extend(load_top_csv_candidates(args.csv, limit=args.top_k))
-    if len(candidates) < args.top_k + 1:
-        raise RuntimeError(f"Only found {len(candidates) - 1} local CSV checkpoints, expected {args.top_k}.")
+    candidates = [best_final_model_b_candidate()]
+    if args.top_k > 0:
+        candidates.extend(load_top_csv_candidates(args.csv, limit=args.top_k))
+        if len(candidates) < args.top_k + 1:
+            raise RuntimeError(f"Only found {len(candidates) - 1} local CSV checkpoints, expected {args.top_k}.")
 
     print("Lasttest candidates:")
     for cand in candidates:

@@ -21,7 +21,7 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 LOAD_AE = _env_flag("MODEL_B_LOAD_AE", True)
-LOAD_DDM = _env_flag("MODEL_B_LOAD_DDM", False)
+LOAD_DDM = _env_flag("MODEL_B_LOAD_DDM", True)
 
 
 def _default_fractions() -> list[int]:

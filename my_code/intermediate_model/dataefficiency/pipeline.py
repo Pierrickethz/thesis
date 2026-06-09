@@ -19,6 +19,28 @@ if str(INTERMEDIATE_MODEL_DIR) not in sys.path:
     sys.path.insert(0, str(INTERMEDIATE_MODEL_DIR))
 
 
+def prepare_model_import(model_dir_name: str) -> None:
+    """Avoid cross-talk between model_a/model_b absolute helper imports.
+
+    The copied model folders both import local modules with top-level names like
+    `metrics`, `plotting`, `bezier_ae`, and `ddm`. When A and B run in the same
+    Python process, whichever model imports first can poison sys.modules for the
+    other. Put the requested model directory first and clear those shared helper
+    names before importing the next model.
+    """
+    model_dir = INTERMEDIATE_MODEL_DIR / model_dir_name
+    model_dir_str = str(model_dir)
+    sys.path[:] = [p for p in sys.path if p != model_dir_str]
+    sys.path.insert(0, model_dir_str)
+    for name in list(sys.modules):
+        if (
+            name in {"metrics", "plotting", "bezier_ae", "anna_bezier_ae"}
+            or name == "ddm"
+            or name.startswith("ddm.")
+        ):
+            sys.modules.pop(name, None)
+
+
 def _json_default(obj: Any) -> Any:
     import numpy as np
 
@@ -128,6 +150,7 @@ def run_model_a(
     output_dir: Path,
     force: bool = False,
 ) -> dict:
+    prepare_model_import("model_a_newAE_kopie")
     from model_a_newAE_kopie import model as mod_a
     from model_a_newAE_kopie import pipeline as pipe_a
 
@@ -190,6 +213,7 @@ def run_model_b(
     output_dir: Path,
     force: bool = False,
 ) -> dict:
+    prepare_model_import("model_b_newAE_kopie")
     from model_b_newAE_kopie import model as mod_b
     from model_b_newAE_kopie import pipeline as pipe_b
 
@@ -208,6 +232,13 @@ def run_model_b(
         f"[dataefficiency] regime={regime_label(regime)} seed={seed} | model_b | "
         f"AE={'load' if load_ae else 'train'} | DDM=train"
     )
+
+    # Data-efficiency runs must train their own DDMs. The production model_b
+    # default points at the final uwjnowxa checkpoint; clear that override here
+    # so regime/seed runs cannot load or overwrite the final model checkpoint.
+    mod_b.LOADING_DDM = False
+    mod_b.DDM_CHECKPOINT_STEM_OVERRIDE = ""
+    mod_b.set_run_variant_tag(f"dataeff_train{regime_label(regime)}_s{int(seed)}")
 
     t0 = time.time()
     pipe_b.main(
@@ -240,6 +271,7 @@ def run_model_b(
 def load_train_case_nums():
     import numpy as np
 
+    prepare_model_import("model_a_newAE_kopie")
     from model_a_newAE_kopie import pipeline as pipe_a
 
     prepared = pipe_a.prepare_data_a()
