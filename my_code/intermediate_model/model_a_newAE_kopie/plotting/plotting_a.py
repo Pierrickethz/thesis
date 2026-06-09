@@ -641,6 +641,7 @@ def plot_bezier_chain_comparison_a_new(
     idx: int = 0,
     forward_steps=(0, 10, 500, 999),
     backward_steps=(999, 500, 10, 0),
+    latent_mean_std=None,
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
     init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
@@ -653,6 +654,21 @@ def plot_bezier_chain_comparison_a_new(
         init_recon_xy, _, _ = bae_model.decode_z(
             init_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
         )
+
+    # The DDM operates in a standardized latent space (z_norm = (z - mean) / std).
+    # Build the standardized conditioning and a helper to map sampler outputs back
+    # to raw AE-latent space before decoding (otherwise the reverse chain decodes
+    # standardized latents as if they were raw -> garbled shapes).
+    if latent_mean_std is not None:
+        mean_t = torch.tensor(latent_mean_std[0], dtype=init_latent.dtype, device=init_latent.device)
+        std_t = torch.tensor(latent_mean_std[1], dtype=init_latent.dtype, device=init_latent.device)
+        init_latent_model = (init_latent - mean_t) / std_t
+    else:
+        mean_t = std_t = None
+        init_latent_model = init_latent
+
+    def _to_raw_latent(z):
+        return z * std_t + mean_t if latent_mean_std is not None else z
 
     forward_items = []
     for step in forward_steps:
@@ -676,7 +692,7 @@ def plot_bezier_chain_comparison_a_new(
             unet=unet,
             sampler=sampler,
             c_scaled=c_scaled,
-            init_latent=init_latent,
+            init_latent=init_latent_model,
             steps=backward_steps,
             device=device,
         )
@@ -687,21 +703,23 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
+        snap_latent_raw = _to_raw_latent(snap["x"])
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
-                snap["x"], z_ae_mode=False, denormalize_output=True, normalized_data=False
+                snap_latent_raw, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         backward_items.append(
             (
                 f"backward t={int(step)}",
                 renorm_airfoil(xy[0].detach().cpu().numpy()),
-                snap["x"][0].detach().cpu().numpy(),
+                snap_latent_raw[0].detach().cpu().numpy(),
             )
         )
 
+    final_latent_raw = _to_raw_latent(final_latent)
     with torch.no_grad():
         final_decoded_xy, _, _ = bae_model.decode_z(
-            final_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
+            final_latent_raw, z_ae_mode=False, denormalize_output=True, normalized_data=False
         )
 
     init_xy_plot = renorm_airfoil(init_xy[0].detach().cpu().numpy())
@@ -712,8 +730,8 @@ def plot_bezier_chain_comparison_a_new(
     columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
-    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
+    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
+    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
     columns.append(("xy target", target_xy_plot, target_latent[0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))
