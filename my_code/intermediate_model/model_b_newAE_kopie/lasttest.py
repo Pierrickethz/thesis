@@ -23,6 +23,71 @@ VISUALLYBEST_STEM = (
     "snrmin0.05_snrmax5.00_condfilm__h7de564196aa9__rm0.05_rawshrink0.010thr0.50_"
     "preg0.15-0.25d1.0de0e00df0.05rlm2e-02tl25e-02_aoadeltax0_isw2-1-1-1"
 )
+FALLBACK_TOP_CSV_RUNS = [
+    {
+        "run_id": "o7nyhz7h",
+        "Name": "chocolate-sweep-9",
+        "seed": "57",
+        "xy_rmse_rollout": "0.007451669369299994",
+        "xy_mse_rollout": "0.00005552737638936378",
+        "alpha_next_loss_weight": "0.1",
+        "aoa_zero_norm_weight": "0.05",
+        "direction_loss_weight": "1.5",
+        "isw_phase_weights": "1.5,1,1,1",
+        "late_step_l1_shrink_weight": "0",
+        "log_mag_loss_weight": "0.015",
+        "progress_norm_bins": "0",
+        "progress_reg_enabled": "false",
+        "progress_reg_raw_logmag_weight": "0.04",
+        "progress_reg_tiny_l2_weight": "0.025",
+        "pure_terminal_fraction": "0.025",
+        "rollout_delta_clip": "0.1",
+        "sampler_end_alpha": "0.00035",
+        "sampler_end_x": "0.003",
+    },
+    {
+        "run_id": "ww0uiz6c",
+        "Name": "dutiful-sweep-16",
+        "seed": "42",
+        "xy_rmse_rollout": "0.007469538152935343",
+        "xy_mse_rollout": "0.000055794000218156725",
+        "alpha_next_loss_weight": "0.2",
+        "aoa_zero_norm_weight": "0",
+        "direction_loss_weight": "2",
+        "isw_phase_weights": "1,1,1.5,2",
+        "late_step_l1_shrink_weight": "0.05",
+        "log_mag_loss_weight": "0.0025",
+        "progress_norm_bins": "8",
+        "progress_reg_enabled": "false",
+        "progress_reg_raw_logmag_weight": "0.01",
+        "progress_reg_tiny_l2_weight": "0",
+        "pure_terminal_fraction": "0.1",
+        "rollout_delta_clip": "0.05",
+        "sampler_end_alpha": "0.00023",
+        "sampler_end_x": "0.003",
+    },
+    {
+        "run_id": "uwjnowxa",
+        "Name": "smart-sweep-24",
+        "seed": "11",
+        "xy_rmse_rollout": "0.007576135468767355",
+        "xy_mse_rollout": "0.00005739782864111475",
+        "alpha_next_loss_weight": "0.3",
+        "aoa_zero_norm_weight": "0",
+        "direction_loss_weight": "1.5",
+        "isw_phase_weights": "2,1,1,1",
+        "late_step_l1_shrink_weight": "0",
+        "log_mag_loss_weight": "0.01",
+        "progress_norm_bins": "0",
+        "progress_reg_enabled": "false",
+        "progress_reg_raw_logmag_weight": "0",
+        "progress_reg_tiny_l2_weight": "0.025",
+        "pure_terminal_fraction": "0.1",
+        "rollout_delta_clip": "0.075",
+        "sampler_end_alpha": "0.00035",
+        "sampler_end_x": "0.0015",
+    },
+]
 
 
 @dataclass(frozen=True)
@@ -88,16 +153,28 @@ def _checkpoint_stem_for_run_id(run_id: str) -> str | None:
 
 def load_top_csv_candidates(csv_path: Path, limit: int = 3) -> list[Candidate]:
     rows: list[tuple[float, dict[str, str], str, str]] = []
-    with csv_path.open(newline="", encoding="utf-8-sig") as handle:
-        for row in csv.DictReader(handle):
+    if csv_path.exists():
+        with csv_path.open(newline="", encoding="utf-8-sig") as handle:
+            csv_rows = list(csv.DictReader(handle))
+    else:
+        print(f"[lasttest] CSV not found at {csv_path}; using embedded fallback top runs.")
+        csv_rows = FALLBACK_TOP_CSV_RUNS
+
+    for row in csv_rows:
+        if "run_id" in row:
+            run_id = row["run_id"]
+            rmse = _safe_float(row.get("xy_rmse_rollout"))
+            if rmse is None or rmse >= 9:
+                continue
+        else:
             rmse = _safe_float(row.get("xy_rmse_rollout"))
             if row.get("State") != "finished" or rmse is None or rmse >= 9:
                 continue
             run_id = _run_id_from_output_dir(row.get("output_dir", ""))
-            stem = _checkpoint_stem_for_run_id(run_id)
-            if stem is None:
-                continue
-            rows.append((rmse, row, run_id, stem))
+        stem = _checkpoint_stem_for_run_id(run_id)
+        if stem is None:
+            continue
+        rows.append((rmse, row, run_id, stem))
 
     rows.sort(key=lambda item: item[0])
     candidates: list[Candidate] = []
