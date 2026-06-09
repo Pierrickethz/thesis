@@ -297,15 +297,38 @@ def run_candidate(candidate: Candidate, overwrite: bool = False) -> dict:
     code = (
         "import json; "
         "from pathlib import Path; "
+        "import model as M; "
         "import pipeline; "
+        "M.LOADING_AE = True; "
+        "M.LOADING_DDM = True; "
+        f"M.DDM_CHECKPOINT_STEM_OVERRIDE = {candidate.stem!r}; "
+        "M.refresh_checkpoint_paths(); "
+        "print('[lasttest-subprocess] LOAD_DDM=', M.LOADING_DDM, flush=True); "
+        "print('[lasttest-subprocess] DDM_STATE_PATH=', M.DDM_STATE_PATH, flush=True); "
+        "print('[lasttest-subprocess] DDM_STATS_PATH=', M.DDM_STATS_PATH, flush=True); "
         f"summary = pipeline.main(fraction=100, output_dir={str(output_dir)!r}, seed_override={candidate.seed}); "
         f"Path({str(output_dir / 'summary_returned.json')!r}).write_text(json.dumps(summary, indent=2))"
     )
+    print(f"[lasttest] log: {log_path}", flush=True)
     with log_path.open("w") as log:
-        process = subprocess.run([sys.executable, "-u", "-c", code], cwd=LOCAL_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-    if process.returncode != 0:
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", code],
+            cwd=LOCAL_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert process.stdout is not None
+        for line in process.stdout:
+            log.write(line)
+            log.flush()
+            print(f"[{candidate.label}] {line}", end="", flush=True)
+        returncode = process.wait()
+    if returncode != 0:
         tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-80:])
-        raise RuntimeError(f"{candidate.label} failed with exit code {process.returncode}\n{tail}")
+        raise RuntimeError(f"{candidate.label} failed with exit code {returncode}\n{tail}")
 
     metrics_path = output_dir / "metrics" / "metrics_summary.json"
     if not metrics_path.exists():
