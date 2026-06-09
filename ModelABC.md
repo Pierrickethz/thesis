@@ -4849,7 +4849,7 @@ Diese Dateien sind bytegleich mit dem Lauf:
 
 - `ddm_model_b_cashen_progress_area_dynamic_deployable_current_noprog_nostepcond_snrmin0.05_snrmax5.00_condfilm__h7de564196aa9__rm0.05_rawshrink0.010thr0.50_preg0.15-0.25d1.0de0e00df0.05rlm2e-02tl25e-02_aoadeltax0_isw2-1-1-1_*`
 
-### Finaler W&B-Sweep: `sweep final model b`
+### Finaler W&B-Sweep: `sweep-final-model-b`
 
 Ziel des finalen Sweeps ist nicht mehr `val_total`, sondern deploybare
 Rollout-Qualitaet. Das Hauptziel in W&B ist:
@@ -4873,8 +4873,10 @@ Sweep-Dateien:
 - `my_code/intermediate_model/model_b_newAE_kopie/launch_wandb_sweep_final_model_b_200.sh`
 
 Die 200 Jobs werden als 20 W&B-Agenten mit je 10 Runs gestartet. Das Projekt
-wird beim ersten `wandb sweep` automatisch unter dem Namen
-`sweep final model b` angelegt:
+wird beim ersten `wandb sweep` automatisch unter dem technisch sicheren
+Projekt-Slug `sweep-final-model-b` angelegt. Gemeint ist weiterhin der finale
+Sweep "sweep final model b"; der Bindestrich-Name vermeidet Probleme mit
+W&B-Sweep-IDs im Format `entity/project/sweep_id`.
 
 ```bash
 ssh pdeboer@ethz.ch

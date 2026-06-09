@@ -5,7 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 WANDB_ENTITY="${WANDB_ENTITY:-pdeboer-ethz}"
-WANDB_PROJECT="${WANDB_PROJECT:-sweep final model b}"
+# W&B sweep IDs have the form entity/project/sweep_id. Keep the project slug
+# shell/URL-safe; this is the canonical project for "sweep final model b".
+WANDB_PROJECT="${WANDB_PROJECT:-sweep-final-model-b}"
 SWEEP_CONFIG="${SWEEP_CONFIG:-sweep_config_final_model_b.yaml}"
 N_AGENTS="${N_AGENTS:-20}"
 RUNS_PER_AGENT="${RUNS_PER_AGENT:-10}"
@@ -40,9 +42,11 @@ echo "[wandb] logs: $LOG_DIR"
 for i in $(seq 1 "$N_AGENTS"); do
   LOG_FILE="$LOG_DIR/agent_${i}.log"
   echo "[wandb] start agent $i/$N_AGENTS -> $LOG_FILE"
-  nohup python3 -u run_wandb_sweep_agent_final_model_b.py \
-    --sweep-id "$SWEEP_ID" \
+  nohup wandb agent \
     --count "$RUNS_PER_AGENT" \
+    --project "$WANDB_PROJECT" \
+    --entity "$WANDB_ENTITY" \
+    "$SWEEP_ID" \
     > "$LOG_FILE" 2>&1 &
   echo "  pid=$!"
   sleep 2
@@ -53,7 +57,7 @@ echo "[wandb] project:"
 echo "  https://wandb.ai/$WANDB_ENTITY"
 echo "[wandb] monitor commands:"
 echo "  tail -f $LOG_DIR/agent_1.log"
-echo "  ps -u pdeboer -f | grep run_wandb_sweep_agent_final_model_b.py"
+echo "  ps -u pdeboer -f | grep \"wandb agent\""
 echo "  grep -R \"\\[wandb-final-b\\] done\" $LOG_DIR | wc -l"
 echo
 
@@ -62,7 +66,7 @@ if [[ "$MONITOR" == "1" ]]; then
   while true; do
     echo
     echo "===== $(date '+%F %T') ====="
-    RUNNING="$(pgrep -af run_wandb_sweep_agent_final_model_b.py | wc -l | tr -d ' ')"
+    RUNNING="$(pgrep -af "wandb agent" | wc -l | tr -d ' ')"
     DONE="$(grep -R "\\[wandb-final-b\\] done" "$LOG_DIR" 2>/dev/null | wc -l | tr -d ' ')"
     FAILED="$(grep -R "\\[wandb-final-b\\] failed" "$LOG_DIR" 2>/dev/null | wc -l | tr -d ' ')"
     echo "agents_running=$RUNNING  completed_runs=$DONE/$TOTAL_RUNS  failed_runs=$FAILED"
