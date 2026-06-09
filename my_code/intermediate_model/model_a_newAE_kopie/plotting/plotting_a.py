@@ -656,8 +656,10 @@ def plot_bezier_chain_comparison_a_new(
         )
 
     # The DDM operates in standardized latent space, while the Bezier AE decoder
-    # expects raw latent control parameters. Keep heatmaps in model space, but
-    # always de-standardize before decoding curves.
+    # expects raw latent control parameters. Low-t panels should therefore decode
+    # raw latents. For high-t panels, keep the older diagnostic decode so the plot
+    # visibly communicates that those states are heavily noised.
+    raw_decode_max_t = 5
     if latent_mean_std is not None:
         mean_t = torch.tensor(latent_mean_std[0], dtype=init_latent.dtype, device=init_latent.device)
         std_t = torch.tensor(latent_mean_std[1], dtype=init_latent.dtype, device=init_latent.device)
@@ -684,7 +686,7 @@ def plot_bezier_chain_comparison_a_new(
         t = torch.tensor([step_i], device=device, dtype=torch.long)
         with torch.no_grad():
             noisy_latent_model, _ = sampler.schedule_x.forward_diffusion_sample(target_latent_model, t, device=device)
-            fwd_decode = _to_raw_latent(noisy_latent_model)
+            fwd_decode = _to_raw_latent(noisy_latent_model) if step_i <= raw_decode_max_t else noisy_latent_model
             noisy_xy, _, _ = bae_model.decode_z(
                 fwd_decode, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
@@ -712,7 +714,7 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
-        decode_latent = _to_raw_latent(snap["x"])
+        decode_latent = _to_raw_latent(snap["x"]) if step_i <= raw_decode_max_t else snap["x"]
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
                 decode_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
