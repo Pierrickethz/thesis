@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+WANDB_ENTITY="${WANDB_ENTITY:-pdeboer-ethz}"
+WANDB_PROJECT="${WANDB_PROJECT:-sweep final model b}"
+SWEEP_CONFIG="${SWEEP_CONFIG:-sweep_config_final_model_b.yaml}"
+N_AGENTS="${N_AGENTS:-20}"
+RUNS_PER_AGENT="${RUNS_PER_AGENT:-10}"
+MONITOR="${MONITOR:-1}"
+LOG_DIR="$SCRIPT_DIR/logs/wandb_final_model_b"
+
+mkdir -p "$LOG_DIR"
+
+if [[ -n "${1:-}" ]]; then
+  SWEEP_ID="$1"
+  echo "[wandb] using existing sweep: $SWEEP_ID"
+else
+  echo "[wandb] creating sweep in project: $WANDB_PROJECT"
+  CREATE_LOG="$LOG_DIR/create_sweep_$(date +%Y%m%d_%H%M%S).log"
+  wandb sweep "$SWEEP_CONFIG" \
+    --project "$WANDB_PROJECT" \
+    --entity "$WANDB_ENTITY" 2>&1 | tee "$CREATE_LOG"
+  SWEEP_ID="$(grep "wandb agent" "$CREATE_LOG" | awk '{print $NF}' | tail -1 || true)"
+  if [[ -z "$SWEEP_ID" ]]; then
+    echo "ERROR: could not parse sweep id from $CREATE_LOG"
+    echo "Run manually:"
+    echo "  wandb sweep $SWEEP_CONFIG --project \"$WANDB_PROJECT\" --entity \"$WANDB_ENTITY\""
+    exit 1
+  fi
+fi
+
+TOTAL_RUNS=$((N_AGENTS * RUNS_PER_AGENT))
+echo "[wandb] sweep id: $SWEEP_ID"
+echo "[wandb] launching $N_AGENTS agents x $RUNS_PER_AGENT runs = $TOTAL_RUNS W&B jobs"
+echo "[wandb] logs: $LOG_DIR"
+
+for i in $(seq 1 "$N_AGENTS"); do
+  LOG_FILE="$LOG_DIR/agent_${i}.log"
+  echo "[wandb] start agent $i/$N_AGENTS -> $LOG_FILE"
+  nohup python3 -u run_wandb_sweep_agent_final_model_b.py \
+    --sweep-id "$SWEEP_ID" \
+    --count "$RUNS_PER_AGENT" \
+    > "$LOG_FILE" 2>&1 &
+  echo "  pid=$!"
+  sleep 2
+done
+
+echo
+echo "[wandb] project:"
+echo "  https://wandb.ai/$WANDB_ENTITY"
+echo "[wandb] monitor commands:"
+echo "  tail -f $LOG_DIR/agent_1.log"
+echo "  ps -u pdeboer -f | grep run_wandb_sweep_agent_final_model_b.py"
+echo "  grep -R \"\\[wandb-final-b\\] done\" $LOG_DIR | wc -l"
+echo
+
+if [[ "$MONITOR" == "1" ]]; then
+  echo "[wandb] live monitor is active. Stop only the monitor with Ctrl-C; agents keep running."
+  while true; do
+    echo
+    echo "===== $(date '+%F %T') ====="
+    RUNNING="$(pgrep -af run_wandb_sweep_agent_final_model_b.py | wc -l | tr -d ' ')"
+    DONE="$(grep -R "\\[wandb-final-b\\] done" "$LOG_DIR" 2>/dev/null | wc -l | tr -d ' ')"
+    FAILED="$(grep -R "\\[wandb-final-b\\] failed" "$LOG_DIR" 2>/dev/null | wc -l | tr -d ' ')"
+    echo "agents_running=$RUNNING  completed_runs=$DONE/$TOTAL_RUNS  failed_runs=$FAILED"
+    echo "--- latest agent output ---"
+    tail -20 "$LOG_DIR"/agent_*.log 2>/dev/null | tail -80 || true
+    sleep 60
+  done
+fi

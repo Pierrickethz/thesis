@@ -410,9 +410,9 @@ if any(step < 1 for step in DEPLOYABLE_CONDITION_DDIM_STEPS):
 SAMPLER_CFG = {
     "T": 1000,
     "start_x": 1e-4,
-    "end_x": 2.0e-3,           # 2e-2 zu aggressiv: noise_amp=0.69 bei t=250, early stop @44
+    "end_x": _env_float("MODEL_B_SAMPLER_END_X", 2.0e-3),  # 2e-2 zu aggressiv: noise_amp=0.69 bei t=250, early stop @44
     "start_alpha": 1e-5,
-    "end_alpha": 2.3e-4,
+    "end_alpha": _env_float("MODEL_B_SAMPLER_END_ALPHA", 2.3e-4),
     "noise_std_x": 1.0,       
     "noise_std_alpha": 0.01,
 }

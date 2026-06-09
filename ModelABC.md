@@ -4810,3 +4810,85 @@ Empfehlung:
 **Benchmark fuer naechste Iterationen:**
 - Rollout-Baseline: **0.007528** (unbeaten)
 - AoA-Baseline (rollout bias): +0.037° (pnorm8 ist neuer Best fuer AoA-Kalibrierung)
+
+### Korrektur: Arbeitsstand `_visuallybest` statt Commit `best` (2026-06-09)
+
+**Status-Korrektur:** Die Aussage "Baseline bleibt das beste Modell" war fuer
+die reine Zahl `xy_rmse` verstaendlich, aber fuer die weitere Arbeit
+missverstaendlich. Der aktuelle Arbeitsstand ist der visuell bessere Lauf aus
+`outputs/train748_seed42`, nicht der Commit/Checkpoint `best`.
+
+Der Unterschied ist wichtig:
+
+| Kandidat | Rolle | Quantitativ | Qualitativ / Plot |
+|----------|-------|-------------|-------------------|
+| `best` / alte Baseline | bisheriger Zahlen-Benchmark | `xy_rmse` ca. `0.00753` | im Chainplot weniger ueberzeugend |
+| aktueller Lauf `h7de564196aa9` | **Arbeitsstand ab jetzt** | `xy_rmse_rollout=0.00816`, `dropped_invalid_samples=0/140`, `aoa_bias=+0.037°` | **sichtbar besserer Verlauf**, deshalb weiterverfolgen |
+
+Interpretation: `best` bleibt eine numerische Referenz, aber nicht mehr der
+praktische Favorit. Fuer die Thesis/Modellauswahl soll die finale Entscheidung
+nicht nur ueber `xy_rmse` laufen. `xy_rmse` waehlt Kandidaten vor; die
+Chainplots (`chainplot_inference.png`, `chainplot_direct_jump.png`) entscheiden,
+ob ein Kandidat wirklich plausibel wirkt. Ein minimal besserer RMSE mit
+schlechterem Verlauf soll nicht als finaler Sieger dokumentiert werden.
+
+Der visuell beste Checkpoint wurde lokal unter einem stabilen Namen gespeichert:
+
+```bash
+MODEL_B_DDM_CHECKPOINT_STEM=model_b_newAE_visuallybest \
+MODEL_B_LOAD_DDM=True \
+python3 /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_kopie/run_pipeline.py
+```
+
+Lokale Dateien:
+
+- `my_code/intermediate_model/model_b_newAE_kopie/checkpoint_ddm/ddm_model_b_model_b_newAE_visuallybest_unet_state_dict.pt`
+- `my_code/intermediate_model/model_b_newAE_kopie/checkpoint_ddm/ddm_model_b_model_b_newAE_visuallybest_stats.pt`
+
+Diese Dateien sind bytegleich mit dem Lauf:
+
+- `ddm_model_b_cashen_progress_area_dynamic_deployable_current_noprog_nostepcond_snrmin0.05_snrmax5.00_condfilm__h7de564196aa9__rm0.05_rawshrink0.010thr0.50_preg0.15-0.25d1.0de0e00df0.05rlm2e-02tl25e-02_aoadeltax0_isw2-1-1-1_*`
+
+### Finaler W&B-Sweep: `sweep final model b`
+
+Ziel des finalen Sweeps ist nicht mehr `val_total`, sondern deploybare
+Rollout-Qualitaet. Das Hauptziel in W&B ist:
+
+```text
+minimize xy_rmse_rollout
+```
+
+Pflicht-Gates fuer die finale Auswahl:
+
+- `dropped_invalid_samples == 0`
+- `generated_samples == 140`
+- `rollout_selection_label` dokumentieren (`terminal_x0` vs. `ddim_5`)
+- `aoa_mae` und `aoa_bias` nicht ignorieren
+- Chainplots visuell pruefen, bevor ein Run als final gilt
+
+Sweep-Dateien:
+
+- `my_code/intermediate_model/model_b_newAE_kopie/sweep_config_final_model_b.yaml`
+- `my_code/intermediate_model/model_b_newAE_kopie/run_wandb_sweep_agent_final_model_b.py`
+- `my_code/intermediate_model/model_b_newAE_kopie/launch_wandb_sweep_final_model_b_200.sh`
+
+Die 200 Jobs werden als 20 W&B-Agenten mit je 10 Runs gestartet. Das Projekt
+wird beim ersten `wandb sweep` automatisch unter dem Namen
+`sweep final model b` angelegt:
+
+```bash
+ssh pdeboer@ethz.ch
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_kopie
+bash launch_wandb_sweep_final_model_b_200.sh
+```
+
+Monitoring im Cluster-Terminal:
+
+```bash
+tail -f logs/wandb_final_model_b/agent_1.log
+ps -u pdeboer -f | grep run_wandb_sweep_agent_final_model_b.py
+grep -R "\[wandb-final-b\] done" logs/wandb_final_model_b | wc -l
+```
+
+Das Launch-Script zeigt diese Zahlen auch automatisch alle 60 Sekunden an,
+solange `MONITOR=1` gesetzt ist.
