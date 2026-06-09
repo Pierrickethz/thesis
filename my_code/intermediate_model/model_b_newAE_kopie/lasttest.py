@@ -241,6 +241,7 @@ def build_env(candidate: Candidate, output_dir: Path) -> dict[str, str]:
             "MODEL_B_DDM_CHECKPOINT_STEM": candidate.stem,
             "MODEL_B_RUN_VARIANT_TAG": f"lasttest_{candidate.label}",
             "MODEL_B_OUTPUT_DIR": str(output_dir),
+            "MODEL_B_LASTSWEEP_FAST": "1",
             "MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER": "0",
             "MODEL_B_ROLLOUT_SELECTION_METRIC": "xy_rmse",
             "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE": "ddim_x0",

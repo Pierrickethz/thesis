@@ -396,6 +396,7 @@ ROLLOUT_AOA_SAMPLING_MODE = os.environ.get("MODEL_B_ROLLOUT_AOA_SAMPLING_MODE", 
 DEPLOYABLE_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES = int(os.environ.get("MODEL_B_DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES", "256"))
 DEPLOYABLE_CONDITION_DDIM_STEPS = _env_int_tuple("MODEL_B_DEPLOYABLE_CONDITION_DDIM_STEPS", (2, 3, 5, 10))
+LASTSWEEP_FAST_EVAL = _env_bool("MODEL_B_LASTSWEEP_FAST", False)
 if DEPLOYABLE_CONDITION_AUDIT_SAMPLES < 1 or DEPLOYABLE_PER_CONDITION_AUDIT_SAMPLES < 1:raise ValueError("Deployable condition audit sample counts must be positive.")
 if any(gain <= 0.0 for gain in TERMINAL_X0_GAIN_AUDIT_VALUES):raise ValueError("MODEL_B_TERMINAL_X0_GAIN_AUDIT_VALUES entries must be positive.")
 if ROLLOUT_TERMINAL_X0_CANDIDATE_GAIN <= 0.0 or ROLLOUT_DDIM_CANDIDATE_STEPS < 1:raise ValueError("Rollout sampler candidate gain and DDIM step count must be positive.")
@@ -5931,23 +5932,26 @@ def main(prepared):
         norm_stats["delta_mean_bins"] = _delta_mean_bins   # [n_bins, channels, n_dim]
         norm_stats["delta_scale_bins"] = _delta_scale_bins  # [n_bins, channels, n_dim]
         norm_stats["progress_norm_bins"] = PROGRESS_NORM_BINS
-    split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
-    print_split_coverage_audit(split_coverage_audit)
-    condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
-    audit_models = condition_signal_audit.get("models", {})
-    if audit_models:
-        print("condition signal audit (ridge -> normalized delta_z):")
-        for name in ("condition_only", "z_curr_only", "z_curr_plus_condition"):
-            metrics = audit_models.get(name)
-            if metrics:
-                print(
-                    f"  {name:>22}  r2={metrics['r2_vs_mean']:+.3f}  "
-                    f"mse={metrics['mse']:.3e}  features={metrics['n_features']}"
-                )
-        print(
-            f"  {'extra condition r2':>22}  "
-            f"{audit_models.get('condition_extra_r2_over_z_curr', float('nan')):+.3f}"
-        )
+    split_coverage_audit = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
+    condition_signal_audit = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
+    if not LASTSWEEP_FAST_EVAL:
+        split_coverage_audit = run_split_coverage_audit(train_split, val_split, test_split)
+        print_split_coverage_audit(split_coverage_audit)
+        condition_signal_audit = run_condition_signal_audit(train_split, test_split, norm_stats, max_slice=max_slice)
+        audit_models = condition_signal_audit.get("models", {})
+        if audit_models:
+            print("condition signal audit (ridge -> normalized delta_z):")
+            for name in ("condition_only", "z_curr_only", "z_curr_plus_condition"):
+                metrics = audit_models.get(name)
+                if metrics:
+                    print(
+                        f"  {name:>22}  r2={metrics['r2_vs_mean']:+.3f}  "
+                        f"mse={metrics['mse']:.3e}  features={metrics['n_features']}"
+                    )
+            print(
+                f"  {'extra condition r2':>22}  "
+                f"{audit_models.get('condition_extra_r2_over_z_curr', float('nan')):+.3f}"
+            )
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -5968,15 +5972,17 @@ def main(prepared):
     unet, history, loaded_ddm = train_or_load_ddm(bae_model, unet, sampler, train_loader, val_loader, norm_stats, device, csv_dir)
     plot_model_b_loss_history(history, plot_dir)
     set_seed(SEED)
-    fixed_t_audit = evaluate_fixed_t_denoising(
-        unet=unet,
-        sampler=sampler,
-        loader=test_loader,
-        norm_stats=norm_stats,
-        device=device,
-        max_samples=len(test_split["z_curr"]),
-    )
-    print_fixed_t_denoising_audit(fixed_t_audit)
+    fixed_t_audit = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
+    if not LASTSWEEP_FAST_EVAL:
+        fixed_t_audit = evaluate_fixed_t_denoising(
+            unet=unet,
+            sampler=sampler,
+            loader=test_loader,
+            norm_stats=norm_stats,
+            device=device,
+            max_samples=len(test_split["z_curr"]),
+        )
+        print_fixed_t_denoising_audit(fixed_t_audit)
     set_seed(SEED)
 
     selected_rollout_label = None
@@ -6037,18 +6043,25 @@ def main(prepared):
             else:
                 selected_label = f"ddim_{ROLLOUT_DDIM_CANDIDATE_STEPS}"
             precomputed_rows_by_sampler[selected_label] = test_metrics
-        rollout_sampler_sweep = evaluate_rollout_sampler_sweep(
-            bae_model=bae_model,
-            unet=unet,
-            sampler=sampler,
-            trajectory=test_traj,
-            norm_stats=norm_stats,
-            device=device,
-            precomputed_rows_by_sampler=precomputed_rows_by_sampler,
-        )
-        rollout_sampler_sweep["available"] = True
-        print_rollout_sampler_sweep(rollout_sampler_sweep)
-        if ROLLOUT_AUTO_SELECT_BEST_SAMPLER:
+        if LASTSWEEP_FAST_EVAL:
+            rollout_sampler_sweep = {
+                "available": True,
+                "reason": "Fast lastsweep eval: sampler sweep skipped; configured rollout reused.",
+                "rows_by_sampler": precomputed_rows_by_sampler,
+            }
+        else:
+            rollout_sampler_sweep = evaluate_rollout_sampler_sweep(
+                bae_model=bae_model,
+                unet=unet,
+                sampler=sampler,
+                trajectory=test_traj,
+                norm_stats=norm_stats,
+                device=device,
+                precomputed_rows_by_sampler=precomputed_rows_by_sampler,
+            )
+            rollout_sampler_sweep["available"] = True
+            print_rollout_sampler_sweep(rollout_sampler_sweep)
+        if ROLLOUT_AUTO_SELECT_BEST_SAMPLER and not LASTSWEEP_FAST_EVAL:
             selected_label, selected_metrics = select_best_rollout_sampler_metrics(
                 rollout_sampler_sweep,
                 metric_name=ROLLOUT_SELECTION_METRIC,
@@ -6087,21 +6100,22 @@ def main(prepared):
                 test_metrics["rollout_selection_label"] = str(selected_rollout_label)
                 test_metrics["rollout_selection_metric"] = str(ROLLOUT_SELECTION_METRIC)
                 test_metrics["rollout_selection_metric_value"] = float(test_metrics[ROLLOUT_SELECTION_METRIC])
-            # Dropout-Analyse: warum und wann werden Cases invalid?
-            set_seed(SEED)
-            analyze_rollout_drops(
-                bae_model=bae_model,
-                unet=unet,
-                sampler=sampler,
-                trajectory=test_traj,
-                norm_stats=norm_stats,
-                device=device,
-                geometry_sampling_mode=selected_rollout_config["geometry_sampling_mode"],
-                ddim_steps=selected_rollout_config["ddim_steps"],
-                plot_dir=plot_dir,
-                output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
-                seed=SEED,
-            )
+            if not LASTSWEEP_FAST_EVAL:
+                # Dropout-Analyse: warum und wann werden Cases invalid?
+                set_seed(SEED)
+                analyze_rollout_drops(
+                    bae_model=bae_model,
+                    unet=unet,
+                    sampler=sampler,
+                    trajectory=test_traj,
+                    norm_stats=norm_stats,
+                    device=device,
+                    geometry_sampling_mode=selected_rollout_config["geometry_sampling_mode"],
+                    ddim_steps=selected_rollout_config["ddim_steps"],
+                    plot_dir=plot_dir,
+                    output_dir=Path(OUTPUT_DIR or LOCAL_ROOT / "outputs" / f"frac{TRAIN_FRACTION:g}") / "metrics",
+                    seed=SEED,
+                )
     all_test_pair_indices = np.arange(len(test_traj["pair_curr_airfoils_np"]), dtype=np.int64)
     all_one_step_rows, _ = evaluate_pair_indices(
         bae_model=bae_model,
@@ -6157,9 +6171,9 @@ def main(prepared):
         "one-step prediction from curr vs trajectory final target — global optimization quality"
     )
 
-    print("\n=== Phase A diagnostics ===")
     phase_a_breakdown = compute_phase_a_breakdown(all_one_step_rows)
-    if "by_slice_bucket" in phase_a_breakdown:
+    if not LASTSWEEP_FAST_EVAL and "by_slice_bucket" in phase_a_breakdown:
+        print("\n=== Phase A diagnostics ===")
         print("by trajectory phase:")
         for bucket, m in phase_a_breakdown["by_slice_bucket"].items():
             if m.get("n", 0):
@@ -6180,7 +6194,7 @@ def main(prepared):
                 f"A_feas={macro['area_feasible_frac']:.2f}  "
                 f"A_short={macro['area_shortfall_rel_mean']:.3f}"
             )
-    if "by_mach_bucket" in phase_a_breakdown:
+    if not LASTSWEEP_FAST_EVAL and "by_mach_bucket" in phase_a_breakdown:
         print("by Mach:")
         for bucket, m in phase_a_breakdown["by_mach_bucket"].items():
             if m.get("n", 0):
@@ -6198,7 +6212,7 @@ def main(prepared):
     ddim_bootstrap_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     ddim_teacher_forced_start_probe = {"available": False, "reason": "PRED_MODE is not x0"}
     deployable_sampler_condition_importance = {"available": False, "reason": "PRED_MODE is not x0"}
-    if PRED_MODE == "x0":
+    if PRED_MODE == "x0" and not LASTSWEEP_FAST_EVAL:
         set_seed(SEED)
         terminal_x0_rows, _ = evaluate_pair_indices(
             bae_model=bae_model,
@@ -6311,26 +6325,29 @@ def main(prepared):
             ddim_bootstrap_start_probe = {"available": False, "reason": abs_probe_skip}
             ddim_teacher_forced_start_probe = {"available": False, "reason": abs_probe_skip}
 
-    set_seed(SEED)
-    cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
-    if cond_test.get("available"):
-        print(
-            f"condition importance: cos_true={cond_test['cos_true_mean']:.3f}  "
-            f"cos_shuf={cond_test['cos_shuf_mean']:.3f}  uplift={cond_test['cos_uplift_true_minus_shuf']:+.3f}  "
-            f"(larger positive uplift means stronger measured condition use)"
-        )
-
-    set_seed(SEED)
-    per_cond_test = run_per_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=32)
-    if per_cond_test.get("available"):
-        print("per-condition importance (shuffle one condition; positive drop means used):")
-        for row in per_cond_test["by_condition"]:
+    cond_test = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
+    per_cond_test = {"available": False, "reason": "Skipped by MODEL_B_LASTSWEEP_FAST."}
+    if not LASTSWEEP_FAST_EVAL:
+        set_seed(SEED)
+        cond_test = run_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=64)
+        if cond_test.get("available"):
             print(
-                f"  {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}  "
-                f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
+                f"condition importance: cos_true={cond_test['cos_true_mean']:.3f}  "
+                f"cos_shuf={cond_test['cos_shuf_mean']:.3f}  uplift={cond_test['cos_uplift_true_minus_shuf']:+.3f}  "
+                f"(larger positive uplift means stronger measured condition use)"
             )
 
-    if PRED_MODE == "x0":
+        set_seed(SEED)
+        per_cond_test = run_per_condition_importance_test(bae_model, unet, sampler, test_traj, norm_stats, device, n_samples=32)
+        if per_cond_test.get("available"):
+            print("per-condition importance (shuffle one condition; positive drop means used):")
+            for row in per_cond_test["by_condition"]:
+                print(
+                    f"  {row['condition']:>16}  drop={row['cos_drop_true_minus_shuffled']:+.3f}  "
+                    f"cos_shuf={row['cos_shuffled_mean']:.3f}  std={row['normalized_std']:.3f}"
+                )
+
+    if PRED_MODE == "x0" and not LASTSWEEP_FAST_EVAL:
         set_seed(SEED)
         deployable_sampler_condition_importance = evaluate_deployable_sampler_condition_importance(
             bae_model=bae_model,
@@ -6345,7 +6362,8 @@ def main(prepared):
         )
         print_deployable_sampler_condition_importance(deployable_sampler_condition_importance)
 
-    print("=== end Phase A ===\n")
+    if not LASTSWEEP_FAST_EVAL:
+        print("=== end Phase A ===\n")
     one_step_metrics = evaluate_one_step_transitions(
         bae_model=bae_model,
         unet=unet,
