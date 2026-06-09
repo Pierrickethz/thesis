@@ -687,8 +687,12 @@ def plot_bezier_chain_comparison_a_new(
         t = torch.tensor([step_i], device=device, dtype=torch.long)
         with torch.no_grad():
             noisy_latent_model, _ = sampler.schedule_x.forward_diffusion_sample(target_latent_model, t, device=device)
+            # t=0 is the clean target (de-standardized); t>0 is decoded in the model
+            # (standardized) space so the injected noise is visible, exactly like
+            # model_b's chainplot_inference (out-of-distribution latent -> noisy shape).
+            fwd_decode = _to_raw_latent(noisy_latent_model) if int(step) == 0 else noisy_latent_model
             noisy_xy, _, _ = bae_model.decode_z(
-                _to_raw_latent(noisy_latent_model), z_ae_mode=False, denormalize_output=True, normalized_data=False
+                fwd_decode, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         forward_items.append(
             (
@@ -714,11 +718,13 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
-        # Decode the de-standardized latent (the true airfoil at this step); the
-        # heatmap shows the standardized latent so the Gaussian noise is visible.
+        # t=0 (resolved) is de-standardized -> true generated airfoil; t>0 is decoded
+        # in the model (standardized) space so the diffusion noise is visible, just
+        # like model_b's chainplot (out-of-distribution latent -> noisy shape).
+        decode_latent = _to_raw_latent(snap["x"]) if int(step) == 0 else snap["x"]
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
-                _to_raw_latent(snap["x"]), z_ae_mode=False, denormalize_output=True, normalized_data=False
+                decode_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         backward_items.append(
             (
