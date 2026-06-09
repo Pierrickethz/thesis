@@ -672,20 +672,29 @@ def plot_bezier_chain_comparison_a_new(
     def _to_raw_latent(z):
         return z * std_t + mean_t if latent_mean_std is not None else z
 
+    def _to_model_latent(z):
+        return (z - mean_t) / std_t if latent_mean_std is not None else z
+
+    # Forward diffusion runs in the SAME standardized space the model trains in
+    # (noise the standardized target latent), then is de-standardized for decoding
+    # so forward and backward live in one consistent space and look symmetric.
+    # Heatmaps show the standardized latent, where the injected Gaussian noise is
+    # actually visible at high t.
+    target_latent_model = _to_model_latent(target_latent)
     forward_items = []
     for step in forward_steps:
         step_i = min(max(int(step), 0), sampler.T - 1)
         t = torch.tensor([step_i], device=device, dtype=torch.long)
         with torch.no_grad():
-            noisy_latent, _ = sampler.schedule_x.forward_diffusion_sample(target_latent, t, device=device)
+            noisy_latent_model, _ = sampler.schedule_x.forward_diffusion_sample(target_latent_model, t, device=device)
             noisy_xy, _, _ = bae_model.decode_z(
-                noisy_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
+                _to_raw_latent(noisy_latent_model), z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         forward_items.append(
             (
                 f"forward t={int(step)}",
                 renorm_airfoil(noisy_xy[0].detach().cpu().numpy()),
-                noisy_latent[0].detach().cpu().numpy(),
+                noisy_latent_model[0].detach().cpu().numpy(),
             )
         )
 
@@ -705,19 +714,17 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
-        # Faithful chain: every reverse step is de-standardized back to raw AE
-        # latent space before decoding, so each column shows the true airfoil
-        # the model represents at that timestep (no scale artifacts).
-        decode_latent = _to_raw_latent(snap["x"])
+        # Decode the de-standardized latent (the true airfoil at this step); the
+        # heatmap shows the standardized latent so the Gaussian noise is visible.
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
-                decode_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
+                _to_raw_latent(snap["x"]), z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         backward_items.append(
             (
                 f"backward t={int(step)}",
                 renorm_airfoil(xy[0].detach().cpu().numpy()),
-                decode_latent[0].detach().cpu().numpy(),
+                snap["x"][0].detach().cpu().numpy(),
             )
         )
 
@@ -731,13 +738,15 @@ def plot_bezier_chain_comparison_a_new(
     target_xy_plot = renorm_airfoil(target_xy[0].detach().cpu().numpy())
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
-    columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
-    columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent[0].detach().cpu().numpy()))
+    # Heatmaps are shown in the standardized (model) space so the noise level is
+    # comparable across the chain and the Gaussian noise is visible at high t.
+    columns = [("initial", init_xy_plot, init_latent_model[0].detach().cpu().numpy())]
+    columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent_model[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
-    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
-    columns.append(("xy target", target_xy_plot, target_latent[0].detach().cpu().numpy()))
+    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
+    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
+    columns.append(("xy target", target_xy_plot, target_latent_model[0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))
     if len(columns) == 1:
