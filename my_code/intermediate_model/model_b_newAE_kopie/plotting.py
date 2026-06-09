@@ -433,7 +433,7 @@ def plot_step_chain_inference(
 
     T = int(sampler.T)
     if forward_steps is None:
-        forward_steps = (0, 100, 350, 500, 750)   # t=100 leicht verrauscht; t=750 ≈ DDIM-Startpunkt
+        forward_steps = (0, 5, 350, 999)   # uniform layout with model_a chainplot (forward 0,5,350,999)
     fwd_list = M._resolve_chain_step_list(forward_steps, T)
 
     delta_mean_t = torch.from_numpy(norm_stats["delta_mean"]).to(device)

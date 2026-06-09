@@ -639,8 +639,8 @@ def plot_bezier_chain_comparison_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 100, 350, 500, 750),
-    backward_steps=(999, 749, 250),
+    forward_steps=(0, 5, 350, 999),
+    backward_steps=(999, 350, 5, 0),
     latent_mean_std=None,
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
