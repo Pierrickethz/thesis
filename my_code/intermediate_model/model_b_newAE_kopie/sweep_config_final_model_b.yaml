@@ -1,4 +1,9 @@
 program: run_wandb_sweep_agent_final_model_b.py
+command:
+  - ${env}
+  - python3
+  - -u
+  - ${program}
 method: bayes
 metric:
   name: xy_rmse_rollout

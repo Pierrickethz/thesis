@@ -70,6 +70,8 @@ echo "[wandb] monitor commands:"
 echo "  tail -f $LOG_DIR/agent_1.log"
 echo "  ps -u pdeboer -f | grep \"wandb agent\""
 echo "  grep -R \"\\[wandb-final-b\\] done\" $LOG_DIR | wc -l"
+echo "  # smoke test before a full launch:"
+echo "  # N_AGENTS=1 RUNS_PER_AGENT=1 MONITOR=0 bash launch_wandb_sweep_final_model_b_200.sh"
 echo
 
 if [[ "$MONITOR" == "1" ]]; then

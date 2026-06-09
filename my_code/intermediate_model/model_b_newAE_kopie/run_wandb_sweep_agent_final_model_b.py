@@ -82,16 +82,38 @@ def extract_metrics(summary: dict) -> dict:
     hist = ddm.get("history", {})
 
     return {
+        "xy_mse_rollout": float(gen.get("xy_mse_rollout", gen.get("xy_mse", 9.99))),
         "xy_rmse_rollout": float(gen.get("xy_rmse_rollout", gen.get("xy_rmse", 9.99))),
         "xy_mae_rollout": float(gen.get("xy_mae_rollout", gen.get("xy_mae", 9.99))),
+        "xy_mse_sample_mean": float(gen.get("xy_mse_sample_mean", 9.99)),
+        "xy_mse_sample_median": float(gen.get("xy_mse_sample_median", 9.99)),
+        "xy_mse_sample_p90": float(gen.get("xy_mse_sample_p90", 9.99)),
+        "xy_mse_sample_p95": float(gen.get("xy_mse_sample_p95", 9.99)),
+        "xy_mse_sample_max": float(gen.get("xy_mse_sample_max", 9.99)),
+        "xy_mae_sample_mean": float(gen.get("xy_mae_sample_mean", 9.99)),
+        "xy_mae_sample_median": float(gen.get("xy_mae_sample_median", 9.99)),
+        "xy_closer_frac_raw_data": float(gen.get("xy_closer_frac_raw_data", -1.0)),
+        "close_xy": float(gen.get("xy_closer_frac_raw_data", -1.0)),
         "ddm_index": float(ae_floor.get("ddm_index", 99.0)),
         "aoa_mae": float(gen.get("aoa_mae", 99.0)),
+        "aoa_rmse": float(gen.get("aoa_rmse", 99.0)),
         "aoa_bias": float(gen.get("aoa_bias", 99.0)),
         "latent_mse": float(gen.get("latent_mse", 99.0)),
+        "latent_closer_frac": float(gen.get("latent_closer_frac", -1.0)),
+        "close_z": float(gen.get("latent_closer_frac", -1.0)),
+        "shape_mse": float(gen.get("shape_mse", 99.0)),
+        "shape_mae": float(gen.get("shape_mae", 99.0)),
+        "tip_error_l2": float(gen.get("tip_error_l2", 99.0)),
+        "tip_upper_1_error_l2": float(gen.get("tip_upper_1_error_l2", 99.0)),
+        "tip_lower_1_error_l2": float(gen.get("tip_lower_1_error_l2", 99.0)),
+        "contour_extraction_success_rate": float(gen.get("contour_extraction_success_rate", -1.0)),
         "generated_samples": int(gen.get("generated_samples", gen.get("generated_cases", 0))),
         "dropped_invalid_samples": int(gen.get("dropped_invalid_samples", gen.get("dropped_invalid_cases", 999))),
         "selected_epoch": int(hist.get("selected_epoch", -1)),
         "rollout_selection_label": str(gen.get("rollout_selection_label", "unknown")),
+        "rollout_selection_metric_value": float(
+            gen.get("rollout_selection_metric_value", gen.get("xy_rmse_rollout", gen.get("xy_rmse", 99.0)))
+        ),
     }
 
 
