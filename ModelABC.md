@@ -4879,9 +4879,23 @@ Sweep "sweep final model b"; der Bindestrich-Name vermeidet Probleme mit
 W&B-Sweep-IDs im Format `entity/project/sweep_id`.
 
 ```bash
-ssh pdeboer@ethz.ch
 cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_kopie
 bash launch_wandb_sweep_final_model_b_200.sh
+```
+
+Wenn man bereits auf einem Cluster-Node wie `eu-g6-042` ist, **nicht** nochmal
+`ssh pdeboer@ethz.ch` ausfuehren. Bei W&B zuerst pruefen:
+
+```bash
+wandb whoami
+wandb status
+```
+
+Das Launch-Script nutzt standardmaessig die eingeloggte W&B-Entity. Falls W&B
+explizit eine Team-/User-Entity braucht, dann:
+
+```bash
+WANDB_ENTITY=<entity-aus-wandb-whoami> bash launch_wandb_sweep_final_model_b_200.sh
 ```
 
 Monitoring im Cluster-Terminal:

@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-WANDB_ENTITY="${WANDB_ENTITY:-pdeboer-ethz}"
+WANDB_ENTITY="${WANDB_ENTITY:-}"
 # W&B sweep IDs have the form entity/project/sweep_id. Keep the project slug
 # shell/URL-safe; this is the canonical project for "sweep final model b".
 WANDB_PROJECT="${WANDB_PROJECT:-sweep-final-model-b}"
@@ -16,6 +16,11 @@ LOG_DIR="$SCRIPT_DIR/logs/wandb_final_model_b"
 
 mkdir -p "$LOG_DIR"
 
+ENTITY_ARGS=()
+if [[ -n "$WANDB_ENTITY" ]]; then
+  ENTITY_ARGS=(--entity "$WANDB_ENTITY")
+fi
+
 if [[ -n "${1:-}" ]]; then
   SWEEP_ID="$1"
   echo "[wandb] using existing sweep: $SWEEP_ID"
@@ -24,12 +29,14 @@ else
   CREATE_LOG="$LOG_DIR/create_sweep_$(date +%Y%m%d_%H%M%S).log"
   wandb sweep "$SWEEP_CONFIG" \
     --project "$WANDB_PROJECT" \
-    --entity "$WANDB_ENTITY" 2>&1 | tee "$CREATE_LOG"
+    "${ENTITY_ARGS[@]}" 2>&1 | tee "$CREATE_LOG"
   SWEEP_ID="$(grep "wandb agent" "$CREATE_LOG" | awk '{print $NF}' | tail -1 || true)"
   if [[ -z "$SWEEP_ID" ]]; then
     echo "ERROR: could not parse sweep id from $CREATE_LOG"
     echo "Run manually:"
-    echo "  wandb sweep $SWEEP_CONFIG --project \"$WANDB_PROJECT\" --entity \"$WANDB_ENTITY\""
+    echo "  wandb sweep $SWEEP_CONFIG --project \"$WANDB_PROJECT\""
+    echo "  # or, if you know your W&B entity:"
+    echo "  WANDB_ENTITY=<your-entity> wandb sweep $SWEEP_CONFIG --project \"$WANDB_PROJECT\" --entity <your-entity>"
     exit 1
   fi
 fi
@@ -45,7 +52,7 @@ for i in $(seq 1 "$N_AGENTS"); do
   nohup wandb agent \
     --count "$RUNS_PER_AGENT" \
     --project "$WANDB_PROJECT" \
-    --entity "$WANDB_ENTITY" \
+    "${ENTITY_ARGS[@]}" \
     "$SWEEP_ID" \
     > "$LOG_FILE" 2>&1 &
   echo "  pid=$!"
@@ -54,7 +61,11 @@ done
 
 echo
 echo "[wandb] project:"
-echo "  https://wandb.ai/$WANDB_ENTITY"
+if [[ -n "$WANDB_ENTITY" ]]; then
+  echo "  https://wandb.ai/$WANDB_ENTITY/$WANDB_PROJECT"
+else
+  echo "  using default entity from: wandb whoami"
+fi
 echo "[wandb] monitor commands:"
 echo "  tail -f $LOG_DIR/agent_1.log"
 echo "  ps -u pdeboer -f | grep \"wandb agent\""
