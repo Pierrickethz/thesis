@@ -705,9 +705,10 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
-        # Resolved step (t=0) is de-standardized to show the true airfoil;
-        # earlier steps are decoded directly so they look noisy at high t.
-        decode_latent = _to_raw_latent(snap["x"]) if int(step) == 0 else snap["x"]
+        # Faithful chain: every reverse step is de-standardized back to raw AE
+        # latent space before decoding, so each column shows the true airfoil
+        # the model represents at that timestep (no scale artifacts).
+        decode_latent = _to_raw_latent(snap["x"])
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
                 decode_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
