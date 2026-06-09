@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -78,6 +79,33 @@ def load_summary(output_dir: Path) -> dict:
     return json.loads(summary_path.read_text())
 
 
+def _first_present(mapping: dict, *keys: str):
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _safe_float(value, default: float) -> float:
+    try:
+        if value is None or value == "":
+            return float(default)
+        result = float(value)
+        return result if math.isfinite(result) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _safe_int(value, default: int) -> int:
+    try:
+        if value is None or value == "":
+            return int(default)
+        return int(float(value))
+    except (TypeError, ValueError):
+        return int(default)
+
+
 def extract_metrics(summary: dict) -> dict:
     ddm = summary.get("DDM", {})
     gen = ddm.get("generation_metrics", {})
@@ -85,37 +113,41 @@ def extract_metrics(summary: dict) -> dict:
     hist = ddm.get("history", {})
 
     return {
-        "xy_mse_rollout": float(gen.get("xy_mse_rollout", gen.get("xy_mse", 9.99))),
-        "xy_rmse_rollout": float(gen.get("xy_rmse_rollout", gen.get("xy_rmse", 9.99))),
-        "xy_mae_rollout": float(gen.get("xy_mae_rollout", gen.get("xy_mae", 9.99))),
-        "xy_mse_sample_mean": float(gen.get("xy_mse_sample_mean", 9.99)),
-        "xy_mse_sample_median": float(gen.get("xy_mse_sample_median", 9.99)),
-        "xy_mse_sample_p90": float(gen.get("xy_mse_sample_p90", 9.99)),
-        "xy_mse_sample_p95": float(gen.get("xy_mse_sample_p95", 9.99)),
-        "xy_mse_sample_max": float(gen.get("xy_mse_sample_max", 9.99)),
-        "xy_mae_sample_mean": float(gen.get("xy_mae_sample_mean", 9.99)),
-        "xy_mae_sample_median": float(gen.get("xy_mae_sample_median", 9.99)),
-        "xy_closer_frac_raw_data": float(gen.get("xy_closer_frac_raw_data", -1.0)),
-        "close_xy": float(gen.get("xy_closer_frac_raw_data", -1.0)),
-        "ddm_index": float(ae_floor.get("ddm_index", 99.0)),
-        "aoa_mae": float(gen.get("aoa_mae", 99.0)),
-        "aoa_rmse": float(gen.get("aoa_rmse", 99.0)),
-        "aoa_bias": float(gen.get("aoa_bias", 99.0)),
-        "latent_mse": float(gen.get("latent_mse", 99.0)),
-        "latent_closer_frac": float(gen.get("latent_closer_frac", -1.0)),
-        "close_z": float(gen.get("latent_closer_frac", -1.0)),
-        "shape_mse": float(gen.get("shape_mse", 99.0)),
-        "shape_mae": float(gen.get("shape_mae", 99.0)),
-        "tip_error_l2": float(gen.get("tip_error_l2", 99.0)),
-        "tip_upper_1_error_l2": float(gen.get("tip_upper_1_error_l2", 99.0)),
-        "tip_lower_1_error_l2": float(gen.get("tip_lower_1_error_l2", 99.0)),
-        "contour_extraction_success_rate": float(gen.get("contour_extraction_success_rate", -1.0)),
-        "generated_samples": int(gen.get("generated_samples", gen.get("generated_cases", 0))),
-        "dropped_invalid_samples": int(gen.get("dropped_invalid_samples", gen.get("dropped_invalid_cases", 999))),
-        "selected_epoch": int(hist.get("selected_epoch", -1)),
+        "xy_mse_rollout": _safe_float(_first_present(gen, "xy_mse_rollout", "xy_mse"), 9.99),
+        "xy_rmse_rollout": _safe_float(_first_present(gen, "xy_rmse_rollout", "xy_rmse"), 9.99),
+        "xy_mae_rollout": _safe_float(_first_present(gen, "xy_mae_rollout", "xy_mae"), 9.99),
+        "xy_mse_sample_mean": _safe_float(gen.get("xy_mse_sample_mean"), 9.99),
+        "xy_mse_sample_median": _safe_float(gen.get("xy_mse_sample_median"), 9.99),
+        "xy_mse_sample_p90": _safe_float(gen.get("xy_mse_sample_p90"), 9.99),
+        "xy_mse_sample_p95": _safe_float(gen.get("xy_mse_sample_p95"), 9.99),
+        "xy_mse_sample_max": _safe_float(gen.get("xy_mse_sample_max"), 9.99),
+        "xy_mae_sample_mean": _safe_float(gen.get("xy_mae_sample_mean"), 9.99),
+        "xy_mae_sample_median": _safe_float(gen.get("xy_mae_sample_median"), 9.99),
+        "xy_closer_frac_raw_data": _safe_float(gen.get("xy_closer_frac_raw_data"), -1.0),
+        "close_xy": _safe_float(gen.get("xy_closer_frac_raw_data"), -1.0),
+        "ddm_index": _safe_float(ae_floor.get("ddm_index"), 99.0),
+        "aoa_mae": _safe_float(gen.get("aoa_mae"), 99.0),
+        "aoa_rmse": _safe_float(gen.get("aoa_rmse"), 99.0),
+        "aoa_bias": _safe_float(gen.get("aoa_bias"), 99.0),
+        "latent_mse": _safe_float(gen.get("latent_mse"), 99.0),
+        "latent_closer_frac": _safe_float(gen.get("latent_closer_frac"), -1.0),
+        "close_z": _safe_float(gen.get("latent_closer_frac"), -1.0),
+        "shape_mse": _safe_float(gen.get("shape_mse"), 99.0),
+        "shape_mae": _safe_float(gen.get("shape_mae"), 99.0),
+        "tip_error_l2": _safe_float(gen.get("tip_error_l2"), 99.0),
+        "tip_upper_1_error_l2": _safe_float(gen.get("tip_upper_1_error_l2"), 99.0),
+        "tip_lower_1_error_l2": _safe_float(gen.get("tip_lower_1_error_l2"), 99.0),
+        "contour_extraction_success_rate": _safe_float(gen.get("contour_extraction_success_rate"), -1.0),
+        "generated_samples": _safe_int(_first_present(gen, "generated_samples", "generated_cases"), 0),
+        "dropped_invalid_samples": _safe_int(
+            _first_present(gen, "dropped_invalid_samples", "dropped_invalid_cases"), 999
+        ),
+        "selected_epoch": _safe_int(hist.get("selected_epoch"), -1),
+        "geometry_sampling_mode": str(gen.get("geometry_sampling_mode", "unknown")),
+        "ddim_steps": _safe_int(gen.get("ddim_steps"), 5),
         "rollout_selection_label": str(gen.get("rollout_selection_label", "unknown")),
-        "rollout_selection_metric_value": float(
-            gen.get("rollout_selection_metric_value", gen.get("xy_rmse_rollout", gen.get("xy_rmse", 99.0)))
+        "rollout_selection_metric_value": _safe_float(
+            _first_present(gen, "rollout_selection_metric_value", "xy_rmse_rollout", "xy_rmse"), 99.0
         ),
     }
 
@@ -178,7 +210,6 @@ def main() -> None:
             print(f"[wandb-final-b] failed: {exc}", flush=True)
             wandb.log({"xy_rmse_rollout": 9.99, "ddm_index": 99.0, "error": str(exc)})
             run.summary["error"] = str(exc)
-            raise
         finally:
             wandb.finish()
 
