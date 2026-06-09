@@ -5047,3 +5047,49 @@ python plot_data_efficiency.py
 ### Was noch aussteht: CFD/EngiBench-Validierung
 
 Gabe evaluiert zusätzlich die generierten Designs mit einem echten CFD-Solver (FEA/FEniCS für Strukturoptimierung). Das Äquivalent für Airfoils wäre XFoil oder EngiBench, um den tatsächlichen Cl/Cd der generierten Airfoils zu berechnen. Dieser Schritt ist noch nicht implementiert — Pierrick muss EngiBench zuerst explorieren. Er würde den Vergleich vervollständigen: nicht nur XY-Koordinaten-Ähnlichkeit, sondern echte aerodynamische Performance-Metriken der generierten Designs.
+
+---
+
+## Architektur-Vergleich kompakt + Vergleichbarkeits-Verdikt (2026-06-09)
+
+Ergänzung zur detaillierten Config-Tabelle weiter oben ("Architekturvergleich: Model A newAE vs. Model B newAE-Kopie"). Diese Zusammenfassung enthält die Zahlen, die dort fehlen (DDM-Epochs, Trainings-Paar-Zahlen, `pred_mode`, Sampling-Verfahren, Noise-Schedule, Loss-Terme), und beantwortet die Kernfrage: **Können wir A und B fair vergleichen?**
+
+### 🟢 Identisch / geteilt (die Vergleichsbasis)
+
+| Komponente | Wert (beide) | Anmerkung |
+|---|---|---|
+| **Bézier-AE** | 32 CP, 192 Punkte, CP/W-Layers `[64,32]`, 3 Latent-Kanäle, Latent-dim 32, soft-tip, global decoder | **Geteilte Weights**: `model_b` lädt/kopiert `model_a`'s AE-Checkpoint (`build_ae`, Zeile 1385–87) → **identischer Latent-Raum** |
+| AE-Training | 500 Epochs, LR 1e-3, Batch 64, reg 2e-4 | identisch |
+| Diffusions-Schritte `T` | 1000 | identisch |
+| UNet-Backbone | down `[64,128,256]`, mid 256, up `[256,128,64]`, time_emb 64, kernel 3, GELU, circular padding | identisch |
+| Konditions-Roh-dim | 4 (Mach, Re, cl_target, area) | identisch |
+| Loss-Basis | Huber (δ=0.5) | identisch |
+| Batch / Optimizer / Scheduler | 64, Adam 1e-3, ReduceLROnPlateau (Patience 600), weight_decay 0 | identisch |
+
+### 🔴 Unterschiedlich (die kritischen Punkte)
+
+| Aspekt | model_a (Vanilla) | model_b (Trajektorie) |
+|---|---|---|
+| **Task-Formulierung** | One-shot **direkt**: init → finales Target | **iterativ**: z_curr → z_next pro Schritt |
+| **Diffusions-Target** | absolutes Target-Latent | **Delta** (z_next − z_curr), normiert → [0,1] |
+| **`pred_mode`** | `epsilon` (Rauschen vorhersagen) | `x0` (saubere Vorhersage) |
+| **AoA-Handling** | separater Skalar mit eigenem AoA-Schedule | **als 4. Kanal** (3 Latent + 1 AoA) |
+| **UNet `c_dim`** | 4 (Condition-Net) | **0** (Konditionierung via `z_prev` + progress) |
+| **Noise-Schedule `end_x`** | 0.02 | **2e-3** (10× weniger Terminal-Rauschen) |
+| **`noise_std_alpha`** | 1.0 | 0.01 |
+| **Sampling** | DDPM ancestral (`use_ddim=False`) | **DDIM** (5 Schritte) |
+| **AoA-Schedule `end_alpha`** | 0.26 | 2.3e-4 |
+| **DDM Train-Epochs** | **4500** | **500** |
+| **Trainings-Paare (full)** | **≈ 748** (1 Paar / Optimierungslauf) | **14 346** (alle Trajektorien-Schritte, step=5) → **~19× mehr** |
+| **Loss-Terme** | Huber(ε_x)·1.0 + Huber(ε_α)·0.2 + Geom-Reg (Faktor 10) | x0/Delta-Loss + **direction loss** + **log-mag loss** + **progress reg** + ISW-Phasen-Gewichte + … (deutlich komplexer) |
+| **Latent-Norm (DDM)** | z-Score (std 0.01–0.15) | Delta → [0,1] (mean/scale) |
+
+### Verdikt: Können wir A und B vergleichen?
+
+**Ja — aber als zwei *Design-Philosophien*, nicht als kontrollierte 1-Variablen-Ablation.**
+
+- ✅ **Vergleichbar auf System-Ebene:** geteilter AE (identischer Latent-Raum!), nahezu identisches UNet-Backbone, gleiches T=1000-DDPM-Fundament, gleiche Datenquelle & Konditionen, gleiche Loss-Basis. Genau die Analogie *Vanilla (A) vs Gradient/Trajektorie (B)* wie in Gabes Paper.
+- ⚠️ **NICHT vergleichbar als „gleiches Modell, ein Knopf gedreht":** Task (one-shot vs delta), `pred_mode` (ε vs x0), Loss, Noise-Schedule, Sampling (DDPM vs DDIM), **Datenmenge (748 vs 14 346)** und **Epochs (4500 vs 500)** unterscheiden sich alle gleichzeitig.
+- 🎯 **Die faire Vergleichs-Ebene ist das Data-Efficiency-Experiment:** gleiche Regime-Größen (Case-Anzahl), gleiche 10 fixe Test-Cases, gleiche CFD-Metriken — dort ist der Vergleich *kontrolliert*, weil beide dasselbe Datenbudget bekommen und identisch evaluiert werden. Die unterschiedliche Paar-Zahl pro Run (1 vs viele) ist dabei **genau der zu messende Data-Efficiency-Vorteil von B**, kein Störfaktor.
+
+> **Für die Thesis-Methodik:** A und B teilen Repräsentation (AE) und Backbone, unterscheiden sich aber bewusst in der Aufgabenstellung. Head-to-head-Metriken sind als Vergleich zweier Ansätze zu lesen; die kontrollierte Aussage kommt aus den Data-Efficiency-Kurven (XY-MSE / AoA-MAE / CFD vs. Datenbudget) bei identischem Evaluations-Protokoll.
