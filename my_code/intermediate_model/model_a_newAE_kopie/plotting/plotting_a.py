@@ -670,29 +670,20 @@ def plot_bezier_chain_comparison_a_new(
     def _to_raw_latent(z):
         return z * std_t + mean_t if latent_mean_std is not None else z
 
-    def _to_model_latent(z):
-        return (z - mean_t) / std_t if latent_mean_std is not None else z
-
-    # Forward diffusion must run in the SAME standardized space the model was
-    # trained in: noise the standardized target latent, then map back to raw
-    # space for decoding. Heatmaps show the standardized (model-space) latent so
-    # the injected noise is actually visible at high t (in raw space the tiny
-    # std collapses the noise onto the mean latent and hides it).
-    target_latent_model = _to_model_latent(target_latent)
     forward_items = []
     for step in forward_steps:
         step_i = min(max(int(step), 0), sampler.T - 1)
         t = torch.tensor([step_i], device=device, dtype=torch.long)
         with torch.no_grad():
-            noisy_latent_model, _ = sampler.schedule_x.forward_diffusion_sample(target_latent_model, t, device=device)
+            noisy_latent, _ = sampler.schedule_x.forward_diffusion_sample(target_latent, t, device=device)
             noisy_xy, _, _ = bae_model.decode_z(
-                _to_raw_latent(noisy_latent_model), z_ae_mode=False, denormalize_output=True, normalized_data=False
+                noisy_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         forward_items.append(
             (
                 f"forward t={int(step)}",
                 renorm_airfoil(noisy_xy[0].detach().cpu().numpy()),
-                noisy_latent_model[0].detach().cpu().numpy(),
+                noisy_latent[0].detach().cpu().numpy(),
             )
         )
 
@@ -712,16 +703,16 @@ def plot_bezier_chain_comparison_a_new(
         snap = reverse_snapshots.get(step_i)
         if snap is None:
             continue
-        snap_latent_model = snap["x"]
+        snap_latent_raw = _to_raw_latent(snap["x"])
         with torch.no_grad():
             xy, _, _ = bae_model.decode_z(
-                _to_raw_latent(snap_latent_model), z_ae_mode=False, denormalize_output=True, normalized_data=False
+                snap_latent_raw, z_ae_mode=False, denormalize_output=True, normalized_data=False
             )
         backward_items.append(
             (
                 f"backward t={int(step)}",
                 renorm_airfoil(xy[0].detach().cpu().numpy()),
-                snap_latent_model[0].detach().cpu().numpy(),
+                snap_latent_raw[0].detach().cpu().numpy(),
             )
         )
 
@@ -735,15 +726,13 @@ def plot_bezier_chain_comparison_a_new(
     target_xy_plot = renorm_airfoil(target_xy[0].detach().cpu().numpy())
     init_recon_xy_plot = renorm_airfoil(init_recon_xy[0].detach().cpu().numpy())
 
-    # All latent heatmaps are shown in the standardized (model) space so the
-    # noise level is comparable and visible across the whole chain.
-    columns = [("initial", init_xy_plot, init_latent_model[0].detach().cpu().numpy())]
-    columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent_model[0].detach().cpu().numpy()))
+    columns = [("initial", init_xy_plot, init_latent[0].detach().cpu().numpy())]
+    columns.append(("bezier encoded initial", init_recon_xy_plot, init_latent[0].detach().cpu().numpy()))
     columns.extend(forward_items)
     columns.extend(backward_items)
-    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
-    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
-    columns.append(("xy target", target_xy_plot, target_latent_model[0].detach().cpu().numpy()))
+    columns.append(("bezier decoded", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
+    columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent_raw[0].detach().cpu().numpy()))
+    columns.append(("xy target", target_xy_plot, target_latent[0].detach().cpu().numpy()))
 
     fig, ax = plt.subplots(2, len(columns), figsize=(2.8 * len(columns), 5.6))
     if len(columns) == 1:
