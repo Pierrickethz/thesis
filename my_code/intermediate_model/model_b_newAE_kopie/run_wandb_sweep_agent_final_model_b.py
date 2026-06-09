@@ -178,6 +178,7 @@ def main() -> None:
             print(f"[wandb-final-b] failed: {exc}", flush=True)
             wandb.log({"xy_rmse_rollout": 9.99, "ddm_index": 99.0, "error": str(exc)})
             run.summary["error"] = str(exc)
+            raise
         finally:
             wandb.finish()
 

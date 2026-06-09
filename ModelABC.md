@@ -4876,7 +4876,11 @@ Sweep-Dateien:
 - `my_code/intermediate_model/model_b_newAE_kopie/run_wandb_sweep_agent_final_model_b.py`
 - `my_code/intermediate_model/model_b_newAE_kopie/launch_wandb_sweep_final_model_b_200.sh`
 
-Die 200 Jobs werden als 20 W&B-Agenten mit je 10 Runs gestartet. Das Projekt
+Die 200 W&B-Runs werden aus Stabilitaetsgruenden standardmaessig als **ein
+Agent mit 200 seriellen Runs pro Node** gestartet. Nicht 20 Agenten auf einem
+einzigen Node starten: das erzeugt 20 gleichzeitige Trainingsprozesse und fuehrt
+typisch zu `exit code -9` (OOM/Resource-Kill). Fuer echte Parallelitaet das
+Script auf mehreren Nodes jeweils mit kleiner Agentenzahl starten. Das Projekt
 wird beim ersten `wandb sweep` automatisch unter dem technisch sicheren
 Projekt-Slug `sweep-final-model-b` angelegt. Gemeint ist weiterhin der finale
 Sweep "sweep final model b"; der Bindestrich-Name vermeidet Probleme mit
@@ -4885,6 +4889,12 @@ W&B-Sweep-IDs im Format `entity/project/sweep_id`.
 ```bash
 cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/model_b_newAE_kopie
 bash launch_wandb_sweep_final_model_b_200.sh
+```
+
+Sicherer Full-Launch auf einem Node:
+
+```bash
+N_AGENTS=1 RUNS_PER_AGENT=200 MONITOR=1 bash launch_wandb_sweep_final_model_b_200.sh
 ```
 
 Wenn man bereits auf einem Cluster-Node wie `eu-g6-042` ist, **nicht** nochmal
