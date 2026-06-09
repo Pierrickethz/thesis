@@ -4852,7 +4852,11 @@ Diese Dateien sind bytegleich mit dem Lauf:
 ### Finaler W&B-Sweep: `sweep-final-model-b`
 
 Ziel des finalen Sweeps ist nicht mehr `val_total`, sondern deploybare
-Rollout-Qualitaet. Das Hauptziel in W&B ist:
+Rollout-Qualitaet. Ab dem letzten Entscheid wird der Sweep **DDIM-5-only**
+gefahren: `MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER=0`,
+`MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE=ddim_x0`,
+`MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS=5`. `terminal_x0` wird also nicht mehr
+als Kandidat selektiert. Das Hauptziel in W&B ist:
 
 ```text
 minimize xy_rmse_rollout
@@ -4862,7 +4866,7 @@ Pflicht-Gates fuer die finale Auswahl:
 
 - `dropped_invalid_samples == 0`
 - `generated_samples == 140`
-- `rollout_selection_label` dokumentieren (`terminal_x0` vs. `ddim_5`)
+- `geometry_sampling_mode == ddim_x0` und `ddim_steps == 5`
 - `aoa_mae` und `aoa_bias` nicht ignorieren
 - Chainplots visuell pruefen, bevor ein Run als final gilt
 

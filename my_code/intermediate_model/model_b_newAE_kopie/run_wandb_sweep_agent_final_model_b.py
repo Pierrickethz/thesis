@@ -60,8 +60,11 @@ def build_env(config: dict, run_id: str, output_dir: Path) -> dict[str, str]:
             "MODEL_B_AOA_ZERO_NORM_WEIGHT": str(_float_config(config, "aoa_zero_norm_weight", 0.0)),
             "MODEL_B_ALPHA_NEXT_LOSS_WEIGHT": str(_float_config(config, "alpha_next_loss_weight", 0.10)),
             "MODEL_B_PROGRESS_NORM_BINS": str(_int_config(config, "progress_norm_bins", 0)),
-            "MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER": "1",
+            "MODEL_B_ROLLOUT_AUTO_SELECT_BEST_SAMPLER": "0",
             "MODEL_B_ROLLOUT_SELECTION_METRIC": "xy_rmse",
+            "MODEL_B_ROLLOUT_GEOMETRY_SAMPLING_MODE": "ddim_x0",
+            "MODEL_B_ROLLOUT_GEOMETRY_DDIM_STEPS": "5",
+            "MODEL_B_ROLLOUT_DDIM_CANDIDATE_STEPS": "5",
             "MODEL_B_OUTPUT_DIR": str(output_dir),
         }
     )
