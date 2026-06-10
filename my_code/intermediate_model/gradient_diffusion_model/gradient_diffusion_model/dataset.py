@@ -7,6 +7,12 @@ from torch.utils.data import Dataset
 
 from .utils import standardize_np
 
+# Floor for near-zero-variance latent dimensions, mirroring model_a_newAE_kopie's
+# DDM_LATENT_STD_EPS. Several latent dims (fixed Bezier endpoints) are constant in
+# training; with a 1e-8 floor their normalized delta explodes on slightly different
+# test pairs, which wrecks the noise-prediction metric. 1e-2 keeps it well-behaved.
+LATENT_STD_EPS = 1e-2
+
 
 def resolve_existing_dir(*candidates):
     for candidate in candidates:
@@ -120,8 +126,8 @@ class GradientTrajectoryDataset(Dataset):
         if stats is None:
             c, c_mean, c_std = standardize_np(c)
             a, a_mean, a_std = standardize_np(a)
-            d, d_mean, d_std = standardize_np(self.delta)
-            g, g_mean, g_std = standardize_np(self.grad)
+            d, d_mean, d_std = standardize_np(self.delta, eps=LATENT_STD_EPS)
+            g, g_mean, g_std = standardize_np(self.grad, eps=LATENT_STD_EPS)
             self.stats = {"c_mean": c_mean, "c_std": c_std, "a_mean": a_mean, "a_std": a_std, "d_mean": d_mean, "d_std": d_std, "g_mean": g_mean, "g_std": g_std}
         else:
             c = ((c - stats["c_mean"]) / stats["c_std"]).astype(np.float32)

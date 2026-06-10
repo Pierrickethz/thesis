@@ -96,6 +96,75 @@ def renorm_airfoil(points_xy):
     return pts.astype(np.float32)
 
 
+def _close_loop(points_xy):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[0] != 2 or pts.shape[1] < 4:
+        return None
+    if not np.all(np.isfinite(pts)):
+        return None
+    if np.linalg.norm(pts[:, 0] - pts[:, -1]) > 1e-6:
+        pts = np.concatenate([pts, pts[:, :1]], axis=1)
+    return pts
+
+
+def _roll_start(points_xy, start_idx):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    core = pts[:, :-1]
+    rolled = np.roll(core, -int(start_idx), axis=1)
+    return np.concatenate([rolled, rolled[:, :1]], axis=1)
+
+
+def _resample_closed_loop(points_xy, n_points):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    seg = np.diff(pts, axis=1)
+    seg_len = np.sqrt((seg ** 2).sum(axis=0))
+    total = float(seg_len.sum())
+    if total <= 1e-8:
+        return None
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    sample_s = np.linspace(0.0, total, int(n_points) + 1, dtype=np.float32)
+    x = np.interp(sample_s, cum, pts[0]).astype(np.float32)
+    y = np.interp(sample_s, cum, pts[1]).astype(np.float32)
+    return np.vstack([x, y]).astype(np.float32)
+
+
+def _select_te_start(points_xy):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    core = pts[:, :-1]
+    x = core[0]
+    y = core[1]
+    max_x = float(np.max(x))
+    mask = x >= (max_x - 0.01 * max(1e-6, np.ptp(x)))
+    idxs = np.where(mask)[0]
+    if len(idxs) == 0:
+        return int(np.argmax(x))
+    return int(idxs[np.argmin(np.abs(y[idxs]))])
+
+
+def _choose_upper_first(points_xy):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    core = pts[:, :-1]
+    half = max(2, core.shape[1] // 2)
+    return float(np.mean(core[1, :half])) >= float(np.mean(core[1, half:]))
+
+
+def canonicalize_airfoil_loop(points_xy, n_points=399):
+    """Closed contour with TE start, upper side first, resampled to n_points."""
+    pts = _close_loop(points_xy)
+    if pts is None:
+        return None
+    start_idx = _select_te_start(pts)
+    candidate_a = _roll_start(pts, start_idx)
+    candidate_b = _roll_start(pts[:, ::-1], pts.shape[1] - 2 - start_idx)
+    if _choose_upper_first(candidate_a):
+        chosen = candidate_a
+    elif _choose_upper_first(candidate_b):
+        chosen = candidate_b
+    else:
+        chosen = candidate_a
+    return _resample_closed_loop(chosen, n_points=n_points)
+
+
 def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3, n_grid=200):
     pts = _normalize_xy(points_xy)
     if pts is None or pts.shape[1] < 20: return None

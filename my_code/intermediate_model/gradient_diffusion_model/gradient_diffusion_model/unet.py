@@ -56,7 +56,8 @@ class SimpleGradientUNet1D(nn.Module):
         self.down1 = ConvBlock(in_ch, base)
         self.down2 = ConvBlock(base, base * 2)
         self.mid = ConvBlock(base * 2, base * 2)
-        self.up1 = ConvBlock(base * 4, base)
+        # up1 sees the skip concat of mid output (base*2) and s1 (base) -> base*3 channels.
+        self.up1 = ConvBlock(base * 3, base)
         self.out = nn.Conv1d(base, z_channels, 1)
         self.pool = nn.AvgPool1d(2)
 

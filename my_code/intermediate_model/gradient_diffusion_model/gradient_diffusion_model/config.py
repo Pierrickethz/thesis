@@ -9,7 +9,7 @@ class Config:
 
     seed: int = 42
     batch_size: int = 32
-    epochs: int = 200
+    epochs: int = 4500
     lr: float = 1e-4
     num_workers: int = 0
 

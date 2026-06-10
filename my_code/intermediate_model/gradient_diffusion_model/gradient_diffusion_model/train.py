@@ -18,9 +18,14 @@ from .metrics import (
     smooth_train_test_loss_plot, plateau_summary, test_evaluation_delta,
     evaluate_generation_delta,
 )
+from .plotting import (
+    plot_ae_reconstructions, plot_true_vs_generated, plot_chain_comparison,
+)
 
 
 def load_ae(cfg: Config, device):
+    import hashlib
+
     ae = BezierAutoencoder(
         n_control_points=cfg.n_control_points,
         n_data_points=cfg.n_data_points,
@@ -28,9 +33,22 @@ def load_ae(cfg: Config, device):
         auto_batch=True,
     ).to(device)
     if cfg.ae_checkpoint:
+        ckpt_path = Path(cfg.ae_checkpoint)
+        print(f"[AE] loading checkpoint : {ckpt_path}")
+        print(f"[AE] checkpoint exists  : {ckpt_path.exists()}")
+        if ckpt_path.exists():
+            md5 = hashlib.md5(ckpt_path.read_bytes()).hexdigest()
+            print(f"[AE] checkpoint md5={md5} size={ckpt_path.stat().st_size} bytes")
         ckpt = torch.load(cfg.ae_checkpoint, map_location=device)
         state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
-        ae.load_state_dict(state, strict=False)
+        result = ae.load_state_dict(state, strict=False)
+        missing = list(getattr(result, "missing_keys", []))
+        unexpected = list(getattr(result, "unexpected_keys", []))
+        print(f"[AE] loaded weights: missing_keys={missing} unexpected_keys={unexpected}")
+        if not missing and not unexpected:
+            print("[AE] checkpoint fully matched the Bezier AE architecture.")
+    else:
+        print("[AE] WARNING: cfg.ae_checkpoint is not set -> using a RANDOMLY INITIALIZED AE.")
     return ae
 
 
@@ -152,6 +170,25 @@ def train(cfg: Config):
         "prediction_mode": "epsilon noise prediction for delta_z diffusion",
         "note": "No alpha prediction head is used; alpha is only a conditioning scalar.",
     }, out / "run_summary.json")
+
+    # Evaluation plots mirroring model_a_newAE_kopie (chain plot + true_vs_reconstruction).
+    bezier_plot_dir = out / "plots" / "bezier_test"
+    bezier_plot_dir.mkdir(parents=True, exist_ok=True)
+    print("[plots] rendering evaluation plots (AE recon, true_vs_reconstruction, chain) ...")
+    plot_ae_reconstructions(
+        ae, test_pairs["next_airfoils_np"], cfg, device,
+        bezier_plot_dir / "bezier_ae_reconstructions_gradient_ddpm.png", seed=cfg.seed,
+    )
+    plot_true_vs_generated(
+        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
+        bezier_plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png", seed=cfg.seed,
+    )
+    plot_chain_comparison(
+        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
+        bezier_plot_dir / "bezier_latent_chain_gradient_ddpm.png",
+        idx=min(108, len(test_ds) - 1), seed=cfg.seed,
+    )
+    print(f"[plots] saved to {bezier_plot_dir}")
     print(f"saved to {out}")
 
 
