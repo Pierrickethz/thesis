@@ -88,6 +88,10 @@ def train(cfg: Config):
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
     best_val = float("inf")
+    best_epoch = 0
+    epochs_since_improve = 0
+    stopped_early = False
+    patience = int(cfg.early_stop_patience or 0)
     history = {"train_loss_epoch": [], "train_loss": [], "val_loss_epoch": [], "val_loss": []}
     for epoch in range(1, cfg.epochs + 1):
         net.train()
@@ -119,9 +123,46 @@ def train(cfg: Config):
             "z_shape": (z_channels, n_points),
         }
         torch.save(ckpt, out / "last.pt")
-        if va < best_val:
+        if va < best_val - float(cfg.early_stop_min_delta):
             best_val = va
+            best_epoch = epoch
+            epochs_since_improve = 0
             torch.save(ckpt, out / "best.pt")
+        else:
+            epochs_since_improve += 1
+
+        # Generous early stopping: only fire after a long plateau with no real improvement.
+        if patience > 0 and epochs_since_improve >= patience:
+            stopped_early = True
+            print(
+                f"[early-stop] no val improvement > {cfg.early_stop_min_delta:g} for "
+                f"{epochs_since_improve} epochs (patience={patience}); stopping at epoch {epoch}. "
+                f"best_val={best_val:.6e} @ epoch {best_epoch}."
+            )
+            break
+
+    if not stopped_early:
+        print(f"[early-stop] not triggered; ran full {cfg.epochs} epochs. best_val={best_val:.6e} @ epoch {best_epoch}.")
+
+    # Restore the best checkpoint so the evaluation / plots use the best model, not the
+    # (possibly degraded) final-epoch weights.
+    if cfg.restore_best_weights and (out / "best.pt").exists():
+        best_ckpt = torch.load(out / "best.pt", map_location=device, weights_only=False)
+        net.load_state_dict(best_ckpt["model_state_dict"])
+        net.eval()
+        print(f"[early-stop] restored best weights from epoch {best_epoch} (val={best_val:.6e}) for evaluation.")
+
+    early_stop_info = {
+        "enabled": bool(patience > 0),
+        "patience": patience,
+        "min_delta": float(cfg.early_stop_min_delta),
+        "restore_best_weights": bool(cfg.restore_best_weights),
+        "stopped_early": bool(stopped_early),
+        "best_epoch": int(best_epoch),
+        "best_val_loss": float(best_val),
+        "epochs_run": int(history["val_loss_epoch"][-1]) if history["val_loss_epoch"] else 0,
+        "max_epochs": int(cfg.epochs),
+    }
 
     with open(out / "stats.pkl", "wb") as f:
         pickle.dump(train_ds.stats, f)
@@ -152,6 +193,7 @@ def train(cfg: Config):
             "gradient_condition": "proxy previous latent step: z_i - z_{i-k}; replace with real SLSQP gradient when saved",
             "test_noise_metrics": test_metrics,
             "generation_metrics": gen_metrics,
+            "early_stopping": early_stop_info,
             "plateau": plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=20, future_window=20),
             "history": {
                 "train_loss_csv": "csv/train_loss_ddm.csv",
