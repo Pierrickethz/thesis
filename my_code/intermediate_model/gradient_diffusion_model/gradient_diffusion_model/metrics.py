@@ -1,0 +1,201 @@
+from __future__ import annotations
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+
+try:
+    import scienceplots  # noqa: F401
+    plt.style.use("science")
+except Exception:
+    pass
+
+
+def save_json(obj, path):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    def _default(o):
+        if isinstance(o, (np.integer,)): return int(o)
+        if isinstance(o, (np.floating,)): return float(o)
+        if isinstance(o, np.ndarray): return o.tolist()
+        return str(o)
+    with open(path, "w") as f:
+        json.dump(obj, f, indent=2, default=_default)
+
+
+def save_loss_csv(path, epochs, values):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"epoch": list(epochs), "loss": list(values)}).to_csv(path, index=False)
+
+
+def train_test_loss_plot(train_csv, test_csv, out_png, title="Train vs Test Loss"):
+    tr = pd.read_csv(train_csv); te = pd.read_csv(test_csv)
+    out_png = Path(out_png); out_png.parent.mkdir(parents=True, exist_ok=True)
+    plt.figure(figsize=(6,4))
+    plt.plot(tr["epoch"], tr["loss"], label="train")
+    plt.plot(te["epoch"], te["loss"], label="test")
+    plt.xlabel("epoch"); plt.ylabel("loss"); plt.title(title); plt.legend(); plt.tight_layout()
+    plt.savefig(out_png, dpi=250); plt.close()
+
+
+def train_loss_plot(train_csv, out_png, title="Train Loss", y_max=None):
+    tr = pd.read_csv(train_csv)
+    out_png = Path(out_png); out_png.parent.mkdir(parents=True, exist_ok=True)
+    plt.figure(figsize=(6,4))
+    plt.plot(tr["epoch"], tr["loss"])
+    if y_max is not None: plt.ylim(top=y_max)
+    plt.xlabel("epoch"); plt.ylabel("loss"); plt.title(title); plt.tight_layout()
+    plt.savefig(out_png, dpi=250); plt.close()
+
+
+def smooth_train_test_loss_plot(train_csv, test_csv, out_png, title="Smoothed Train vs Test Loss", y_max=None, window=20):
+    tr = pd.read_csv(train_csv); te = pd.read_csv(test_csv)
+    tr_s = tr["loss"].rolling(window=max(1, int(window)), min_periods=1).mean()
+    te_s = te["loss"].rolling(window=max(1, int(window)), min_periods=1).mean()
+    out_png = Path(out_png); out_png.parent.mkdir(parents=True, exist_ok=True)
+    plt.figure(figsize=(6,4))
+    plt.plot(tr["epoch"], tr_s, label="train smooth")
+    plt.plot(te["epoch"], te_s, label="test smooth")
+    if y_max is not None: plt.ylim(top=y_max)
+    plt.xlabel("epoch"); plt.ylabel("loss"); plt.title(title); plt.legend(); plt.tight_layout()
+    plt.savefig(out_png, dpi=250); plt.close()
+
+
+def plateau_summary(epochs, losses, smooth_window=20, future_window=20):
+    vals = np.asarray(losses, dtype=np.float64)
+    if vals.size == 0: return {"plateau_epoch": None, "best_loss": None}
+    best_idx = int(np.nanargmin(vals))
+    tail = vals[-min(len(vals), int(future_window)):]
+    head = vals[:min(len(vals), int(future_window))]
+    return {
+        "best_epoch": int(list(epochs)[best_idx]),
+        "best_loss": float(vals[best_idx]),
+        "last_loss": float(vals[-1]),
+        "early_mean": float(np.nanmean(head)),
+        "tail_mean": float(np.nanmean(tail)),
+        "tail_std": float(np.nanstd(tail)),
+    }
+
+
+def _normalize_xy(points_xy):
+    pts = np.asarray(points_xy, dtype=np.float32)
+    if pts.ndim != 2: return None
+    if pts.shape[0] == 2: return pts
+    if pts.shape[1] == 2: return pts.T
+    return None
+
+
+def renorm_airfoil(points_xy):
+    pts = _normalize_xy(points_xy)
+    if pts is None or pts.shape[1] < 4 or not np.all(np.isfinite(pts)): return None
+    pts = pts.copy(); x = pts[0]; y = pts[1]
+    x = x - np.min(x); chord = max(float(np.max(x)), 1e-8)
+    pts[0] = x / chord; pts[1] = y / chord - 0.5 * (y[0] + y[-1]) / chord
+    return pts.astype(np.float32)
+
+
+def split_upper_lower(points_xy, x_min=0.0, x_max=1.0, tol=1e-3, n_grid=200):
+    pts = _normalize_xy(points_xy)
+    if pts is None or pts.shape[1] < 20: return None
+    x, y = pts[0], pts[1]
+    idx = np.argsort(x); x = x[idx]; y = y[idx]
+    xu=[]; yu=[]; yl=[]; i=0; n=len(x)
+    while i<n:
+        j=i+1
+        while j<n and abs(x[j]-x[i])<tol: j+=1
+        xu.append(float(np.mean(x[i:j]))); yu.append(float(np.max(y[i:j]))); yl.append(float(np.min(y[i:j]))); i=j
+    xu=np.asarray(xu,np.float32); yu=np.asarray(yu,np.float32); yl=np.asarray(yl,np.float32)
+    mask=(xu>=x_min)&(xu<=x_max); xu=xu[mask]; yu=yu[mask]; yl=yl[mask]
+    if len(xu)<20: return None
+    grid=np.linspace(float(xu.min()), float(xu.max()), n_grid, dtype=np.float32)
+    return grid, np.interp(grid,xu,yu).astype(np.float32), np.interp(grid,xu,yl).astype(np.float32)
+
+
+def shape_distance(points_a, points_b, n_grid=200):
+    a = split_upper_lower(points_a, n_grid=n_grid); b = split_upper_lower(points_b, n_grid=n_grid)
+    if a is None or b is None: return None
+    xa,yua,yla=a; xb,yub,ylb=b
+    xmin=max(float(xa.min()),float(xb.min())); xmax=min(float(xa.max()),float(xb.max()))
+    if xmax<=xmin: return None
+    grid=np.linspace(xmin,xmax,n_grid,dtype=np.float32)
+    diff=np.stack([np.interp(grid,xa,yua)-np.interp(grid,xb,yub), np.interp(grid,xa,yla)-np.interp(grid,xb,ylb)],axis=0)
+    return {"mse": float(np.mean(diff**2)), "mae": float(np.mean(np.abs(diff))), "numel": int(diff.size)}
+
+
+def airfoil_statistics(points_xy):
+    s = split_upper_lower(points_xy)
+    if s is None: return None
+    x,yu,yl=s; th=yu-yl; cam=0.5*(yu+yl)
+    return {
+        "max_thickness": float(np.max(th)), "mean_thickness": float(np.mean(th)),
+        "x_max_thickness": float(x[np.argmax(th)]), "max_camber_abs": float(np.max(np.abs(cam))),
+        "mean_camber": float(np.mean(cam)), "x_max_camber_abs": float(x[np.argmax(np.abs(cam))]),
+    }
+
+
+def mean_stat(dicts, key):
+    vals=[d[key] for d in dicts if d is not None and key in d and np.isfinite(d[key])]
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+@torch.no_grad()
+def test_evaluation_delta(unet, sampler, test_loader, device="cpu"):
+    unet.eval(); total=0.0; n=0
+    for batch in test_loader:
+        batch={k:v.to(device) for k,v in batch.items()}
+        loss=sampler.loss(unet,batch)
+        bs=batch["delta"].shape[0]
+        total += float(loss.item())*bs; n += bs
+    return {"test_delta_noise_loss": total/max(n,1), "n_test": int(n), "pred_mode": "epsilon_on_delta_z"}
+
+
+@torch.no_grad()
+def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="cpu", max_samples=None, seed=42):
+    if seed is not None: torch.manual_seed(int(seed))
+    unet.eval(); ae.eval()
+    n = len(ds) if max_samples is None else min(int(max_samples), len(ds))
+    batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device) for k in ["grad","z_current","c","alpha"]}
+    z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    delta_norm = sampler.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
+    d_mean = torch.as_tensor(stats["d_mean"], dtype=delta_norm.dtype, device=device)
+    d_std = torch.as_tensor(stats["d_std"], dtype=delta_norm.dtype, device=device)
+    delta = delta_norm * d_std + d_mean
+    z_pred = batch["z_current"] + delta
+    z_true = torch.as_tensor(pairs["z_next"][:n], dtype=z_pred.dtype, device=device)
+    latent_delta_mse = float(F.mse_loss(z_pred, z_true).item())
+    try: ae.change_auto_batch(True)
+    except Exception: pass
+    decoded = ae.decode_z(z_pred, z_ae_mode=cfg.z_ae_mode, normalized_data=cfg.normalize_z, denormalize_output=True)[0].detach().cpu().numpy()
+    try: ae.change_auto_batch(False)
+    except Exception: pass
+    target = pairs["next_airfoils_np"][:n]
+    rows=[]; xy_mses=[]; xy_maes=[]; shape_mses=[]; shape_maes=[]; gen_stats=[]; true_stats=[]; success=0
+    for i in range(n):
+        gen = renorm_airfoil(decoded[i]); tru = renorm_airfoil(target[i])
+        row={"sample_idx": i, "case_num": int(pairs["case_nums_np"][i]) if "case_nums_np" in pairs else i}
+        if gen is not None and tru is not None:
+            success += 1
+            if gen.shape == tru.shape:
+                diff=gen-tru; row["xy_mse"]=float(np.mean(diff**2)); row["xy_mae"]=float(np.mean(np.abs(diff)))
+                xy_mses.append(row["xy_mse"]); xy_maes.append(row["xy_mae"])
+            sd=shape_distance(gen, tru)
+            if sd is not None:
+                row["shape_mse"]=sd["mse"]; row["shape_mae"]=sd["mae"]; shape_mses.append(sd["mse"]); shape_maes.append(sd["mae"])
+            gs=airfoil_statistics(gen); ts=airfoil_statistics(tru); gen_stats.append(gs); true_stats.append(ts)
+        rows.append(row)
+    stat_keys=["max_thickness","mean_thickness","x_max_thickness","max_camber_abs","mean_camber","x_max_camber_abs"]
+    stat_summary={k:{"generated_mean": mean_stat(gen_stats,k), "true_mean": mean_stat(true_stats,k)} for k in stat_keys}
+    metrics={
+        "latent_delta_mse": latent_delta_mse,
+        "xy_mse": float(np.mean(xy_mses)) if xy_mses else float("nan"),
+        "xy_mae": float(np.mean(xy_maes)) if xy_maes else float("nan"),
+        "xy_rmse": float(np.sqrt(np.mean(xy_mses))) if xy_mses else float("nan"),
+        "shape_mse": float(np.mean(shape_mses)) if shape_mses else float("nan"),
+        "shape_mae": float(np.mean(shape_maes)) if shape_maes else float("nan"),
+        "contour_extraction_success_rate": float(success/max(n,1)),
+        "airfoil_statistics_generated_vs_true": stat_summary,
+        "n_generation": int(n),
+    }
+    return metrics, pd.DataFrame(rows)

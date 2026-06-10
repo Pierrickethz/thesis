@@ -1,0 +1,40 @@
+from __future__ import annotations
+import torch
+import torch.nn.functional as F
+
+
+class DDPM:
+    def __init__(self, timesteps=1000, beta_start=1e-4, beta_end=2e-2, device="cpu"):
+        self.timesteps = int(timesteps)
+        self.device = torch.device(device)
+        self.betas = torch.linspace(beta_start, beta_end, self.timesteps, device=self.device)
+        self.alphas = 1.0 - self.betas
+        self.alpha_bars = torch.cumprod(self.alphas, dim=0)
+
+    def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None):
+        if noise is None:
+            noise = torch.randn_like(x0)
+        a_bar = self.alpha_bars[t].view(-1, 1, 1)
+        return torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise, noise
+
+    def loss(self, model, batch):
+        x0 = batch["delta"]
+        b = x0.shape[0]
+        t = torch.randint(0, self.timesteps, (b,), device=x0.device).long()
+        x_t, noise = self.q_sample(x0, t)
+        pred = model(x_t, batch["grad"], batch["z_current"], batch["c"], batch["alpha"], t)
+        return F.mse_loss(pred, noise)
+
+    @torch.no_grad()
+    def sample(self, model, shape, grad, z_current, c, alpha):
+        x = torch.randn(shape, device=self.device)
+        for i in reversed(range(self.timesteps)):
+            t = torch.full((shape[0],), i, device=self.device, dtype=torch.long)
+            eps = model(x, grad, z_current, c, alpha, t)
+            beta = self.betas[i]
+            alpha_i = self.alphas[i]
+            alpha_bar = self.alpha_bars[i]
+            x = (1.0 / torch.sqrt(alpha_i)) * (x - (beta / torch.sqrt(1.0 - alpha_bar)) * eps)
+            if i > 0:
+                x = x + torch.sqrt(beta) * torch.randn_like(x)
+        return x

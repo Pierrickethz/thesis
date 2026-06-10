@@ -1,0 +1,173 @@
+from __future__ import annotations
+from pathlib import Path
+import argparse
+import pickle
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+import pandas as pd
+
+from .config import Config
+from .utils import set_seed, pick_device
+from .bezier_autoencoder import BezierAutoencoder
+from .dataset import load_raw_splits, build_trajectory_pairs, encode_airfoils, GradientTrajectoryDataset
+from .unet import SimpleGradientUNet1D
+from .diffusion import DDPM
+from .metrics import (
+    save_json, save_loss_csv, train_test_loss_plot, train_loss_plot,
+    smooth_train_test_loss_plot, plateau_summary, test_evaluation_delta,
+    evaluate_generation_delta,
+)
+
+
+def load_ae(cfg: Config, device):
+    ae = BezierAutoencoder(
+        n_control_points=cfg.n_control_points,
+        n_data_points=cfg.n_data_points,
+        batch_size=cfg.batch_size,
+        auto_batch=True,
+    ).to(device)
+    if cfg.ae_checkpoint:
+        ckpt = torch.load(cfg.ae_checkpoint, map_location=device)
+        state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+        ae.load_state_dict(state, strict=False)
+    return ae
+
+
+def prepare_split(df, airfoils, ae, cfg, device):
+    pairs = build_trajectory_pairs(df, airfoils, step=cfg.step)
+    pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    pairs["z_next"] = encode_airfoils(ae, pairs["next_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    # proxy gradient in z-space: previous step direction. Not the true SLSQP adjoint gradient.
+    prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
+    z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
+    return pairs
+
+
+def train(cfg: Config):
+    set_seed(cfg.seed)
+    device = pick_device(cfg.device)
+    out = cfg.output_path
+    out.mkdir(parents=True, exist_ok=True)
+
+    ae = load_ae(cfg, device)
+    (df_train, af_train), (df_val, af_val), (df_test, af_test) = load_raw_splits(cfg.data_dir)
+    train_pairs = prepare_split(df_train, af_train, ae, cfg, device)
+    val_pairs = prepare_split(df_val, af_val, ae, cfg, device)
+    test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
+
+    train_ds = GradientTrajectoryDataset(train_pairs)
+    val_ds = GradientTrajectoryDataset(val_pairs, stats=train_ds.stats)
+    test_ds = GradientTrajectoryDataset(test_pairs, stats=train_ds.stats)
+    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, drop_last=True)
+    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
+    test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
+
+    z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2]
+    net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim, cfg.base_channels, cfg.time_dim).to(device)
+    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device)
+    opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
+
+    best_val = float("inf")
+    history = {"train_loss_epoch": [], "train_loss": [], "val_loss_epoch": [], "val_loss": []}
+    for epoch in range(1, cfg.epochs + 1):
+        net.train()
+        train_losses = []
+        for batch in train_loader:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            loss = ddpm.loss(net, batch)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            train_losses.append(loss.item())
+
+        net.eval()
+        val_losses = []
+        with torch.no_grad():
+            for batch in val_loader:
+                batch = {k: v.to(device) for k, v in batch.items()}
+                val_losses.append(ddpm.loss(net, batch).item())
+        tr = float(np.mean(train_losses))
+        va = float(np.mean(val_losses))
+        print(f"epoch {epoch:04d} train={tr:.6e} val={va:.6e}")
+        history["train_loss_epoch"].append(epoch); history["train_loss"].append(tr)
+        history["val_loss_epoch"].append(epoch); history["val_loss"].append(va)
+
+        ckpt = {
+            "model_state_dict": net.state_dict(),
+            "config": cfg.__dict__,
+            "stats": train_ds.stats,
+            "z_shape": (z_channels, n_points),
+        }
+        torch.save(ckpt, out / "last.pt")
+        if va < best_val:
+            best_val = va
+            torch.save(ckpt, out / "best.pt")
+
+    with open(out / "stats.pkl", "wb") as f:
+        pickle.dump(train_ds.stats, f)
+
+    csv_dir = out / "csv"
+    metrics_dir = out / "metrics"
+    csv_dir.mkdir(parents=True, exist_ok=True); metrics_dir.mkdir(parents=True, exist_ok=True)
+    save_loss_csv(csv_dir / "train_loss_ddm.csv", history["train_loss_epoch"], history["train_loss"])
+    save_loss_csv(csv_dir / "test_loss_ddm.csv", history["val_loss_epoch"], history["val_loss"])
+    pd.DataFrame(history).to_csv(csv_dir / "training_history_gradient_ddpm.csv", index=False)
+    train_test_loss_plot(csv_dir / "train_loss_ddm.csv", csv_dir / "test_loss_ddm.csv", metrics_dir / "train_test_loss_plot_ddm.png", title="Gradient-DDPM Train vs Val Loss")
+    train_loss_plot(csv_dir / "train_loss_ddm.csv", metrics_dir / "train_loss_plot_ddm.png", title="Gradient-DDPM Train Loss", y_max=None)
+    smooth_train_test_loss_plot(csv_dir / "train_loss_ddm.csv", csv_dir / "test_loss_ddm.csv", metrics_dir / "train_test_loss_plot_ddm_smooth.png", title="Gradient-DDPM Smoothed Train vs Val Loss", window=20)
+
+    test_metrics = test_evaluation_delta(net, ddpm, test_loader, device=device)
+    gen_metrics, airfoil_stats_df = evaluate_generation_delta(
+        unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=train_ds.stats, cfg=cfg,
+        device=device, max_samples=cfg.max_generation_metric_samples, seed=cfg.seed,
+    )
+    airfoil_stats_df.to_csv(csv_dir / "gradient_ddpm_airfoil_statistics_per_sample.csv", index=False)
+    if "xy_mse" in airfoil_stats_df.columns:
+        airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(csv_dir / "gradient_ddpm_xy_mse_outliers.csv", index=False)
+
+    metrics_summary = {
+        "DDM": {
+            "task": "stepwise delta_z prediction on trajectory pairs",
+            "pairing": {"stepcompression": int(cfg.step), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
+            "gradient_condition": "proxy previous latent step: z_i - z_{i-k}; replace with real SLSQP gradient when saved",
+            "test_noise_metrics": test_metrics,
+            "generation_metrics": gen_metrics,
+            "plateau": plateau_summary(history["train_loss_epoch"], history["train_loss"], smooth_window=20, future_window=20),
+            "history": {
+                "train_loss_csv": "csv/train_loss_ddm.csv",
+                "test_loss_csv": "csv/test_loss_ddm.csv",
+                "training_history_csv": "csv/training_history_gradient_ddpm.csv",
+                "airfoil_statistics_per_sample_csv": "csv/gradient_ddpm_airfoil_statistics_per_sample.csv",
+            },
+        }
+    }
+    save_json(metrics_summary, metrics_dir / "metrics_summary.json")
+    save_json({
+        "data_root": str(cfg.data_dir),
+        "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
+        "target": "delta_z = z_{i+k} - z_i",
+        "stepcompression": int(cfg.step),
+        "prediction_mode": "epsilon noise prediction for delta_z diffusion",
+        "note": "No alpha prediction head is used; alpha is only a conditioning scalar.",
+    }, out / "run_summary.json")
+    print(f"saved to {out}")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data_dir", type=str, default=Config.data_dir)
+    p.add_argument("--output_dir", type=str, default=Config.output_dir)
+    p.add_argument("--ae_checkpoint", type=str, default=None)
+    p.add_argument("--epochs", type=int, default=Config.epochs)
+    p.add_argument("--batch_size", type=int, default=Config.batch_size)
+    p.add_argument("--step", type=int, default=Config.step)
+    p.add_argument("--device", type=str, default=Config.device)
+    args = p.parse_args()
+    cfg = Config(**vars(args))
+    train(cfg)
+
+
+if __name__ == "__main__":
+    main()
