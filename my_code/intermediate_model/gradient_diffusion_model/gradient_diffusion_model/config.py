@@ -16,7 +16,7 @@ class Config:
     # Early stopping (generous): stop only after a long validation-loss plateau,
     # so a slow-converging DDPM is never cut off prematurely. Set patience to 0/None
     # to disable. min_delta is the minimum val-loss improvement that counts as progress.
-    early_stop_patience: int = 1000
+    early_stop_patience: int = 500
     early_stop_min_delta: float = 1e-5
     restore_best_weights: bool = True
 
