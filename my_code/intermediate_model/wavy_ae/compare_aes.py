@@ -32,14 +32,32 @@ from wavy_ae.metrics import ae_roundtrip, shape_distance
 
 
 def load_ae(ckpt_path, device, n_control_points=None):
+    """Rebuild the AE with the SAME architecture it was trained with (read from the
+    checkpoint's stored config), then load the weights. Falls back to the model_a
+    defaults (32 CP, [64,32] encoder) for a bare state_dict like model_a's."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    cp_layers, w_layers, w_multiplier, w_min = [64, 32], [64, 32], 2.0, 0.1
     if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
         state = ckpt["model_state_dict"]
-        ncp = n_control_points or ckpt.get("n_control_points") or 32
+        cfg = ckpt.get("config", {}) or {}
+        ncp = n_control_points or cfg.get("n_control_points") or ckpt.get("n_control_points") or 32
+        if cfg.get("cp_layers"):
+            cp_layers = list(cfg["cp_layers"])
+        if cfg.get("w_layers"):
+            w_layers = list(cfg["w_layers"])
+        if cfg.get("w_multiplier") is not None:
+            w_multiplier = cfg["w_multiplier"]
+        if cfg.get("w_min") is not None:
+            w_min = cfg["w_min"]
     else:
         state = ckpt
         ncp = n_control_points or 32
-    ae = BezierAutoencoder(n_control_points=int(ncp), n_data_points=192, batch_size=64, auto_batch=True).to(device)
+    ae = BezierAutoencoder(
+        n_control_points=int(ncp), n_data_points=192,
+        cp_layers=cp_layers, w_layers=w_layers,
+        w_multiplier=w_multiplier, w_min=w_min,
+        batch_size=64, auto_batch=True,
+    ).to(device)
     res = ae.load_state_dict(state, strict=False)
     if res.missing_keys or res.unexpected_keys:
         print(f"[load {ckpt_path}] missing={list(res.missing_keys)} unexpected={list(res.unexpected_keys)}")
