@@ -61,7 +61,10 @@ def main():
             ae_checkpoint=str(ae_checkpoint),  # wavy_ae 128-CP-wide AE (architecture auto-read from ckpt)
             batch_size=32,
             epochs=4500,
-            step=1,
+            step=1,             # canonical single-step task (next recorded slice; pairs are overlapping/stride-1).
+            beta_end=0.02,      # baseline schedule; the beta_end=0.002 hypothesis is a separate CLI experiment.
+            eval_ddim_steps=5,  # fast generation eval: DDIM-5 x8 ~= DDPM-1000 quality at ~200x fewer model calls.
+            eval_n_avg=8,
             device="cuda",
         )
         train(cfg)
