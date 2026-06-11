@@ -39,6 +39,13 @@ try:
 except Exception:
     pass
 
+# Allow running as a plain script (python diag_analyse.py) as well as `python -m …`.
+if __package__ in (None, ""):
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "gradient_diffusion_model"
+
 from .config import Config
 from .utils import pick_device
 from .unet import SimpleGradientUNet1D

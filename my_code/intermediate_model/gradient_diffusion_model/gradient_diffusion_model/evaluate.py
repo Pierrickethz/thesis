@@ -14,6 +14,13 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
+# Allow running as a plain script (python evaluate.py) as well as `python -m …`.
+if __package__ in (None, ""):
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "gradient_diffusion_model"
+
 from .utils import pick_device
 from .diag_analyse import load_from_checkpoint
 from .metrics import save_json, test_evaluation_delta, evaluate_generation_delta
