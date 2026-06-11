@@ -25,13 +25,13 @@ class Config:
     use_prev_delta_as_gradient: bool = True
 
     # Bezier AE architecture. Must match the trained AE checkpoint. These defaults
-    # are the wavy_ae "64-CP wide" AE (much better on wavy/mid-section contours).
+    # are the wavy_ae "128-CP wide" AE (best reconstruction on wavy/mid-section contours).
     # load_ae also reads the architecture from the checkpoint's stored config, so a
     # mismatch is auto-corrected; keep these in sync for clarity.
-    n_control_points: int = 64
+    n_control_points: int = 128
     n_data_points: int = 192
-    cp_layers: tuple = (256, 256, 128)
-    w_layers: tuple = (256, 128)
+    cp_layers: tuple = (384, 384, 256)
+    w_layers: tuple = (384, 256)
     w_multiplier: float = 2.0
     w_min: float = 0.1
     z_ae_mode: bool = True
