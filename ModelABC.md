@@ -5151,3 +5151,52 @@ Condition-Importance laufen dort **nicht mehr** automatisch. Fuer diese Analysen
 bleibt `diag_pipeline.py` die vorgesehene Stelle. Falls ein alter Audit doch
 direkt im Pipeline-Run gebraucht wird, muss er explizit mit
 `MODEL_B_RUN_DIAGNOSTICS=1` eingeschaltet werden.
+
+## Mid-Section Waviness als AE-Limit + wavy_ae Experiment (2026-06-11)
+
+### Entdeckung: die Mid-Section ist das Problem bei welligen Airfoils
+
+Am Gradient-Diffusion-Modell (`gradient_diffusion_model`, delta-z DDPM, teilt sich den newAE-Checkpoint mit `model_a_newAE_kopie`) haben wir untersucht, ob die **mittlere Sektion** (mid-chord, renorm-x in `[0.2, 0.8]`) der welligen Airfoils sauber getroffen wird. Werkzeug: `gradient_diffusion_model/analyze_ae.py` — es rekonstruiert die Test-Konturen mit dem AE und misst `shape_mse` (parameterisierungs-invariant, Upper/Lower-Surface), stratifiziert nach Welligkeit, plus Worst-20-Plots.
+
+Kernbefund: **Nicht das DDPM, sondern der gemeinsame Bezier-AE ist der Flaschenhals für die Wellen.**
+
+- Der AE-`shape_mse`-Floor **wächst stark mit der Welligkeit** (glatt deutlich besser als wellig) — d.h. der AE glättet genau die Mid-Section-Wellen.
+- Die Generation des Gradient-Modells liegt praktisch **auf** dem AE-Floor → mehr DDPM-Training/-Loss bringt für die Wellen kaum etwas.
+- Nur ~83% der Mid-Chord-Wellen-Amplitude bleiben beim AE-Roundtrip erhalten.
+
+**Frame-Hinweis (hat uns einmal verwirrt):** Die früher zitierte „6e-6" ist der **per-Punkt-Rekonstruktions-MSE**, NICHT der wellen-relevante `shape_mse`. Außerdem ist `shape_mse` frame-abhängig: roh gefüttert ist der Floor aufgebläht (TE-/Chord-Mismatch), auf **renormierten** Konturen (TE bei `(1,0)`) ist er fair. Immer renormieren, bevor man `shape_mse` vergleicht.
+
+### Was wir jetzt verbessern: `wavy_ae`
+
+Neuer Ordner `my_code/intermediate_model/wavy_ae/`: **derselbe 32-CP-Bezier-AE**, aber gezielt auf wellige Airfoils trainiert.
+
+- Per-Sample-Gewichtung ∝ `(Welligkeit/Median)^1.5`, geclippt `[1, 6]`
+- Mid-Chord-Krümmungs-Loss (matched die 2. Ableitung = die Wellen)
+- niedrigere Regularisierung (`reg_fac=5e-5` statt `2e-4`)
+- Warm-Start vom `model_a`-AE-Checkpoint
+- Train/Eval auf **renormierten** Konturen; Baseline-vs-Neu `shape_mse` nach Welligkeit
+
+**Ergebnis (800 Epochen, renorm `shape_mse`):**
+
+| Gruppe | Baseline (model_a-AE) | Neu (wavy_ae) | Δ |
+|---|---:|---:|---:|
+| smooth_third | 4.25e-4 | 4.33e-4 | −2.0% |
+| middle_third | 7.30e-4 | 7.40e-4 | −1.4% |
+| wavy_third | 1.045e-3 | 9.65e-4 | **+7.7%** |
+| waviest_10% | 1.003e-3 | 9.57e-4 | **+4.7%** |
+| all | 7.37e-4 | 7.15e-4 | +2.9% |
+
+→ Das wellen-fokussierte Training verbessert **genau die welligen Konturen (+5–8%)**, mit kleinem Trade-off bei den glatten (−2%). Real, aber **moderat** — die 32-CP-Architektur ist nahe ihrem Kapazitätslimit; Gewichtung/Krümmungs-Loss *verschieben* Kapazität, *fügen* aber keine hinzu. (Kleine Vorsicht: `shape_mse` schwankt ~±5% zwischen Evals; das beste Checkpoint wurde per Minimum gewählt → leicht optimistisch, aber der Trend ab Epoch ~350 ist konsistent unter dem Baseline.)
+
+### Auswirkungen auf Model B — zu prüfen
+
+`model_b_newAE_kopie` nutzt **denselben** shared Bezier-AE (siehe Architektur-Tabelle oben, „AE-Architektur: gleich"). Damit gilt das Mid-Section-Limit genauso für Model B: dieselbe Glättung der welligen Zwischenformen. Die früheren Model-B-Checks auf echten Zwischen-Slices (Case `52`, Slices `1/7/19`) hatten bereits gezeigt, dass der shared AE wavy/intermediate Shapes **global** besser trifft als der alte AE, aber **lokal die Welligkeit glättet** (Waviness-Second-Difference nur leicht besser). Offene Frage: Bringt ein wellen-optimierter / kapazitätsstärkerer AE auch Model B etwas?
+
+### Wie wir fortfahren
+
+1. **Stärkerer Hebel — mehr Kapazität:** `wavy_ae` mit `n_control_points=48/64` laufen lassen (kein Warm-Start möglich → von Grund auf, mehr Epochen `1200–1500`). Das ist der eigentliche Kapazitäts-Hebel für hochfrequente Wellen.
+2. **Bei Erfolg integrieren:** verbesserter AE → neu encodieren → DDM neu trainieren. Da der AE **shared** ist, betrifft das **A und B gemeinsam** (gleiche Repräsentation bleibt erhalten).
+3. **Model B gezielt nachmessen:** dieselben welligen Zwischen-Slices (Case `52`, `1/7/19`) und den Rollout mit dem neuen AE re-evaluieren — verbessert sich die Mid-Section-Rekonstruktion, **ohne** Tip/Tail zu verschlechtern?
+4. **Trade-off im Auge behalten:** wellen-Fokus kostet minimal glatte Konturen; sicherstellen, dass die globalen A/B-Metriken (`xy_mse`, Tip) nicht leiden.
+
+Werkzeuge: `gradient_diffusion_model/analyze_ae.py` (Diagnose), `wavy_ae/` (Re-Training + Baseline-Vergleich).
