@@ -38,3 +38,27 @@ class DDPM:
             if i > 0:
                 x = x + torch.sqrt(beta) * torch.randn_like(x)
         return x
+
+    @torch.no_grad()
+    def ddim_sample(self, model, shape, grad, z_current, c, alpha, num_steps=5, eta=0.0):
+        """Deterministic (eta=0) DDIM sampling on a sub-sequence of `num_steps`
+        timesteps — far fewer model calls and no per-step injected noise, so the
+        single-shot estimate is much less variable than ancestral DDPM."""
+        x = torch.randn(shape, device=self.device)
+        seq = torch.linspace(self.timesteps - 1, 0, int(num_steps) + 1).round().long().to(self.device)
+        for i in range(int(num_steps)):
+            t = int(seq[i].item())
+            t_prev = int(seq[i + 1].item())
+            tt = torch.full((shape[0],), t, device=self.device, dtype=torch.long)
+            eps = model(x, grad, z_current, c, alpha, tt)
+            a_bar = self.alpha_bars[t]
+            a_bar_prev = self.alpha_bars[t_prev]
+            x0 = (x - torch.sqrt(1.0 - a_bar) * eps) / torch.sqrt(a_bar)
+            if eta > 0.0 and t_prev > 0:
+                sigma = eta * torch.sqrt((1.0 - a_bar_prev) / (1.0 - a_bar) * (1.0 - a_bar / a_bar_prev))
+                x = (torch.sqrt(a_bar_prev) * x0
+                     + torch.sqrt(torch.clamp(1.0 - a_bar_prev - sigma ** 2, min=0.0)) * eps
+                     + sigma * torch.randn_like(x))
+            else:
+                x = torch.sqrt(a_bar_prev) * x0 + torch.sqrt(torch.clamp(1.0 - a_bar_prev, min=0.0)) * eps
+        return x
