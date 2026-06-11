@@ -227,7 +227,19 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
     n = len(ds) if max_samples is None else min(int(max_samples), len(ds))
     batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device) for k in ["grad","z_current","c","alpha"]}
     z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
-    delta_norm = sampler.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
+    ddim_steps = getattr(cfg, "eval_ddim_steps", None)
+    n_avg = max(1, int(getattr(cfg, "eval_n_avg", 1) or 1))
+
+    def _one():
+        if ddim_steps:
+            return sampler.ddim_sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"],
+                                       batch["c"], batch["alpha"], num_steps=int(ddim_steps))
+        return sampler.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
+
+    delta_norm = _one()
+    for _ in range(n_avg - 1):
+        delta_norm = delta_norm + _one()
+    delta_norm = delta_norm / n_avg
     d_mean = torch.as_tensor(stats["d_mean"], dtype=delta_norm.dtype, device=device)
     d_std = torch.as_tensor(stats["d_std"], dtype=delta_norm.dtype, device=device)
     delta = delta_norm * d_std + d_mean

@@ -42,6 +42,11 @@ class Config:
     beta_start: float = 1e-4
     beta_end: float = 2e-2
 
+    # fast generation eval: use DDIM with this many steps (None = full ancestral
+    # DDPM) and average eval_n_avg samples (reduces single-shot variance).
+    eval_ddim_steps: int | None = None
+    eval_n_avg: int = 1
+
     # simple model
     base_channels: int = 64
     time_dim: int = 64
