@@ -1,0 +1,71 @@
+"""Load a trained gradient-DDPM checkpoint and re-run the full evaluation
+(metrics + all plots) WITHOUT retraining — the 'load_ddm' path.
+
+    python -m gradient_diffusion_model.evaluate \
+        --checkpoint outputs/gradient_ddpm_cp128_frac100/best.pt \
+        --out outputs/gradient_ddpm_cp128_frac100/eval --device cuda
+
+Reuses the same checkpoint loader as diag_analyse (rebuilds AE + UNet + DDPM +
+test set from best.pt's stored config / stats / z_shape).
+"""
+from __future__ import annotations
+import argparse
+from pathlib import Path
+import torch
+from torch.utils.data import DataLoader
+
+from .utils import pick_device
+from .diag_analyse import load_from_checkpoint
+from .metrics import save_json, test_evaluation_delta, evaluate_generation_delta
+from .plotting import (
+    plot_ae_reconstructions, plot_true_vs_generated,
+    plot_chain_comparison, plot_chainplot_inference,
+)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--checkpoint", required=True, help="best.pt / last.pt from a training run")
+    p.add_argument("--data_dir", default=None, help="override data dir (default: from checkpoint config)")
+    p.add_argument("--out", default=None, help="output dir (default: <checkpoint_dir>/eval)")
+    p.add_argument("--max_samples", type=int, default=None, help="cap generation-metric samples")
+    p.add_argument("--device", default="cuda")
+    args = p.parse_args()
+
+    device = pick_device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
+    cfg, ae, net, ddpm, stats, test_ds, test_pairs = load_from_checkpoint(args.checkpoint, device, args.data_dir)
+    out = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "eval"
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"[eval] checkpoint={args.checkpoint}  device={device}  out={out}  test_pairs={len(test_ds)}")
+
+    # ---- metrics (no retraining) ----
+    test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False)
+    test_metrics = test_evaluation_delta(net, ddpm, test_loader, device=device)
+    max_gen = args.max_samples if args.max_samples is not None else cfg.max_generation_metric_samples
+    gen_metrics, airfoil_df = evaluate_generation_delta(
+        unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=stats, cfg=cfg,
+        device=device, max_samples=max_gen, seed=cfg.seed,
+    )
+    save_json({"DDM": {"test_noise_metrics": test_metrics, "generation_metrics": gen_metrics}},
+              out / "metrics_summary.json")
+    csv_dir = out / "csv"; csv_dir.mkdir(parents=True, exist_ok=True)
+    airfoil_df.to_csv(csv_dir / "gradient_ddpm_airfoil_statistics_per_sample.csv", index=False)
+    print(f"[eval] generation: xy_mse={gen_metrics['xy_mse']:.3e}  xy_mae={gen_metrics['xy_mae']:.3e}  "
+          f"shape_mse={gen_metrics['shape_mse']:.3e}")
+
+    # ---- plots (re-rendered from the loaded model) ----
+    plot_dir = out / "plots" / "bezier_test"; plot_dir.mkdir(parents=True, exist_ok=True)
+    plot_ae_reconstructions(ae, test_pairs["next_airfoils_np"], cfg, device,
+                            plot_dir / "bezier_ae_reconstructions_gradient_ddpm.png", seed=cfg.seed)
+    plot_true_vs_generated(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+                           plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png", seed=cfg.seed)
+    plot_chain_comparison(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+                          plot_dir / "bezier_latent_chain_gradient_ddpm.png",
+                          idx=min(108, len(test_ds) - 1), seed=cfg.seed)
+    plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+                             plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed)
+    print(f"[eval] plots -> {plot_dir}")
+
+
+if __name__ == "__main__":
+    main()
