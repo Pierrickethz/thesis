@@ -1,0 +1,358 @@
+"""Single-step diagnostic analysis for the gradient delta_z DDPM.
+
+Loads a trained checkppoint (best.pt) — NO retraining — and runs a diagnostic
+suite to understand *why* the single-step delta predictions are imperfect.
+Mirrors the magnitude / direction / conditioning diagnostics of
+model_b_newAE_kopie (debug_delta_learning.py) and adds the items from our plan:
+
+  MODEL-level (need the trained UNet):
+    A  per-timestep noise-prediction loss  (which noise levels are under-learned)
+    B  magnitude + direction of the generated step vs the true step
+    C  conditioning sensitivity (shuffle c / grad / z_current -> does it matter?)
+    D  sample diversity per condition       (mode collapse / determinism)
+    E  error vs step magnitude               (which steps are hard)
+    F  dispersion / exposure-bias proxy      (std(pred) vs std(true))
+
+  DATA-level (no UNet, task well-posedness — from model_b debug_delta_learning):
+    G1 linear predictability of delta from conditions (R^2)
+    G2 delta SNR vs diffusion noise floor
+    G3 K-NN delta coherence (similar conditions -> similar deltas?)
+
+Run:
+    python -m gradient_diffusion_model.diag_analyse \
+        --checkpoint outputs/gradient_ddpm_cp128_frac100/best.pt \
+        --out outputs/gradient_ddpm_cp128_frac100/diag --max_samples 256
+"""
+from __future__ import annotations
+import argparse
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn.functional as F
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+try:
+    import scienceplots  # noqa: F401
+    plt.style.use("science")
+except Exception:
+    pass
+
+from .config import Config
+from .utils import pick_device
+from .unet import SimpleGradientUNet1D
+from .diffusion import DDPM
+from .dataset import load_raw_splits, GradientTrajectoryDataset
+from .metrics import renorm_airfoil, shape_distance
+from .train import load_ae, prepare_split
+
+
+# --------------------------------------------------------------------------- #
+# checkpoint loader (reusable for a future evaluate.py)
+# --------------------------------------------------------------------------- #
+def load_from_checkpoint(checkpoint, device, data_dir=None):
+    ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+    cfg = Config(**{**Config().__dict__, **ckpt.get("config", {})})
+    if data_dir:
+        cfg.data_dir = data_dir
+    cfg.device = str(device)
+    ae = load_ae(cfg, device)
+    z_channels, n_points = ckpt["z_shape"]
+    net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim,
+                               cfg.base_channels, cfg.time_dim).to(device)
+    net.load_state_dict(ckpt["model_state_dict"])
+    net.eval()
+    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device)
+    stats = ckpt["stats"]
+    (_, _), (_, _), (df_test, af_test) = load_raw_splits(cfg.data_dir)
+    test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
+    test_ds = GradientTrajectoryDataset(test_pairs, stats=stats)
+    return cfg, ae, net, ddpm, stats, test_ds, test_pairs
+
+
+def _batch(ds, idxs, device):
+    return {k: torch.stack([ds[i][k] for i in idxs]).to(device)
+            for k in ["delta", "grad", "z_current", "c", "alpha"]}
+
+
+def _cos(a, b, eps=1e-12):
+    a = a.reshape(a.shape[0], -1)
+    b = b.reshape(b.shape[0], -1)
+    num = (a * b).sum(1)
+    den = torch.clamp(a.norm(dim=1) * b.norm(dim=1), min=eps)
+    return (num / den).cpu().numpy()
+
+
+# --------------------------------------------------------------------------- #
+# A. per-timestep noise loss
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def diag_per_timestep_loss(net, ddpm, ds, device, out_dir, n_t=25, max_samples=1024, seed=0):
+    torch.manual_seed(seed)
+    n = min(max_samples, len(ds))
+    idxs = np.linspace(0, len(ds) - 1, n).astype(int)
+    b = _batch(ds, idxs, device)
+    delta0 = b["delta"]
+    ts = np.linspace(0, ddpm.timesteps - 1, n_t).astype(int)
+    losses, snr_losses = [], []
+    for t in ts:
+        tt = torch.full((delta0.shape[0],), int(t), device=device, dtype=torch.long)
+        x_t, noise = ddpm.q_sample(delta0, tt)
+        pred = net(x_t, b["grad"], b["z_current"], b["c"], b["alpha"], tt)
+        l = F.mse_loss(pred, noise).item()
+        a_bar = float(ddpm.alpha_bars[int(t)])
+        snr = a_bar / max(1.0 - a_bar, 1e-8)
+        losses.append(l)
+        snr_losses.append(l * min(snr, 5.0))  # min-SNR-ish weighted
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    ax[0].plot(ts, losses, "o-"); ax[0].set_xlabel("timestep t"); ax[0].set_ylabel("eps MSE")
+    ax[0].set_title("A. per-timestep noise loss"); ax[0].grid(alpha=0.3)
+    ax[1].plot(ts, snr_losses, "o-", color="tomato"); ax[1].set_xlabel("timestep t")
+    ax[1].set_ylabel("min-SNR weighted loss"); ax[1].set_title("A. SNR-weighted"); ax[1].grid(alpha=0.3)
+    plt.tight_layout(); plt.savefig(out_dir / "A_per_timestep_loss.png", dpi=200); plt.close(fig)
+    worst_t = int(ts[int(np.argmax(losses))])
+    return {"timesteps": ts.tolist(), "eps_mse": losses, "worst_t": worst_t,
+            "mean_eps_mse": float(np.mean(losses))}
+
+
+# --------------------------------------------------------------------------- #
+# B/E/F. generate steps -> magnitude, direction, error-vs-stepsize, dispersion
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def diag_magnitude_direction(net, ddpm, ae, ds, pairs, stats, cfg, device, out_dir,
+                             max_samples=256, seed=42):
+    torch.manual_seed(seed)
+    n = min(max_samples, len(ds))
+    idxs = np.linspace(0, len(ds) - 1, n).astype(int)
+    b = _batch(ds, idxs, device)
+    zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
+    d_std = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=device)
+
+    delta_pred_norm = ddpm.sample(net, (n, zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"])
+    delta_pred = delta_pred_norm * d_std + d_mean                  # raw latent delta
+    delta_true = b["delta"] * d_std + d_mean
+    mag_ratio = (delta_pred.reshape(n, -1).norm(dim=1) /
+                 torch.clamp(delta_true.reshape(n, -1).norm(dim=1), min=1e-12)).cpu().numpy()
+    cos = _cos(delta_pred, delta_true)
+    true_l2 = delta_true.reshape(n, -1).norm(dim=1).cpu().numpy()
+
+    # decoded error per sample vs step magnitude (E)
+    z_pred = b["z_current"] + delta_pred
+    decoded = _decode(ae, z_pred, cfg)
+    target = pairs["next_airfoils_np"][idxs]
+    xy_mse = np.full(n, np.nan, np.float32)
+    for i in range(n):
+        g = renorm_airfoil(decoded[i]); t = renorm_airfoil(target[i])
+        if g is not None and t is not None and g.shape == t.shape:
+            xy_mse[i] = float(np.mean((g - t) ** 2))
+
+    # dispersion / exposure-bias proxy (F): std(pred) vs std(true) per dim
+    disp = (delta_pred.std(dim=0) / torch.clamp(delta_true.std(dim=0), min=1e-12)).cpu().numpy()
+
+    fig, ax = plt.subplots(2, 2, figsize=(11, 8))
+    ax[0, 0].hist(mag_ratio, bins=40, color="steelblue"); ax[0, 0].axvline(1.0, color="k", ls="--")
+    ax[0, 0].axvline(np.median(mag_ratio), color="tomato", label=f"median={np.median(mag_ratio):.2f}")
+    ax[0, 0].set_title("B. magnitude ratio ||pred||/||true||"); ax[0, 0].legend(); ax[0, 0].set_xlabel("ratio")
+    ax[0, 1].hist(cos, bins=40, color="seagreen"); ax[0, 1].axvline(float(np.median(cos)), color="tomato",
+                  label=f"median={np.median(cos):.2f}")
+    ax[0, 1].set_title("B. direction cosine(pred, true)"); ax[0, 1].legend(); ax[0, 1].set_xlabel("cosine")
+    ax[1, 0].scatter(true_l2, xy_mse, s=6, alpha=0.4); ax[1, 0].set_xlabel("true step ||delta|| (latent)")
+    ax[1, 0].set_ylabel("decoded xy_mse"); ax[1, 0].set_title("E. error vs step magnitude"); ax[1, 0].grid(alpha=0.3)
+    ax[1, 1].hist(disp.reshape(-1), bins=40, color="purple"); ax[1, 1].axvline(1.0, color="k", ls="--")
+    ax[1, 1].set_title("F. per-dim dispersion std(pred)/std(true)"); ax[1, 1].set_xlabel("ratio")
+    plt.tight_layout(); plt.savefig(out_dir / "B_magnitude_direction.png", dpi=200); plt.close(fig)
+    return {
+        "magnitude_ratio_median": float(np.median(mag_ratio)),
+        "magnitude_ratio_mean": float(np.mean(mag_ratio)),
+        "direction_cosine_median": float(np.median(cos)),
+        "direction_cosine_mean": float(np.mean(cos)),
+        "dispersion_median": float(np.nanmedian(disp)),
+        "xy_mse_mean": float(np.nanmean(xy_mse)),
+        "interpretation": ("magnitude_ratio<1 => under-shoots step size (regression to mean); "
+                           "cosine~1 => direction ok; dispersion<1 => under-dispersed."),
+        "n": int(n),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# C. conditioning sensitivity (shuffle each conditioning source)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def diag_conditioning(net, ddpm, ds, stats, device, out_dir, max_samples=128, seed=42):
+    torch.manual_seed(seed)
+    n = min(max_samples, len(ds))
+    idxs = np.linspace(0, len(ds) - 1, n).astype(int)
+    b = _batch(ds, idxs, device)
+    zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    perm = torch.randperm(n, device=device)
+
+    def gen(grad, z_current, c, alpha):
+        return ddpm.sample(net, (n, zc, npnts), grad, z_current, c, alpha)
+
+    base = gen(b["grad"], b["z_current"], b["c"], b["alpha"])
+    base_norm = torch.clamp(base.reshape(n, -1).norm(dim=1), min=1e-12)
+    variants = {
+        "shuffle_c": gen(b["grad"], b["z_current"], b["c"][perm], b["alpha"]),
+        "shuffle_grad": gen(b["grad"][perm], b["z_current"], b["c"], b["alpha"]),
+        "zero_grad": gen(torch.zeros_like(b["grad"]), b["z_current"], b["c"], b["alpha"]),
+        "shuffle_z_current": gen(b["grad"], b["z_current"][perm], b["c"], b["alpha"]),
+    }
+    out = {}
+    for k, v in variants.items():
+        rel = ((v - base).reshape(n, -1).norm(dim=1) / base_norm).mean().item()
+        out[k] = float(rel)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.bar(list(out.keys()), list(out.values()), color="slateblue")
+    ax.set_ylabel("relative output change ||Δ|| / ||base||")
+    ax.set_title("C. conditioning sensitivity (higher = more used)")
+    plt.xticks(rotation=20); plt.tight_layout()
+    plt.savefig(out_dir / "C_conditioning_sensitivity.png", dpi=200); plt.close(fig)
+    out["interpretation"] = ("~0 relative change => that input is ignored. z_current usually dominates; "
+                             "if shuffle_c and shuffle_grad are both ~0 the model ignores the condition.")
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# D. sample diversity per condition (mode collapse / determinism)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def diag_diversity(net, ddpm, ds, stats, device, out_dir, n_cond=16, k_samples=8, seed=42, max_samples=None):
+    torch.manual_seed(seed)
+    if max_samples is not None:
+        n_cond = min(n_cond, max_samples)
+    n_cond = min(n_cond, len(ds))
+    idxs = np.linspace(0, len(ds) - 1, n_cond).astype(int)
+    b = _batch(ds, idxs, device)
+    zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    # repeat each condition k times
+    rep = lambda x: x.repeat_interleave(k_samples, dim=0)
+    big = ddpm.sample(net, (n_cond * k_samples, zc, npnts),
+                      rep(b["grad"]), rep(b["z_current"]), rep(b["c"]), rep(b["alpha"]))
+    big = big.reshape(n_cond, k_samples, -1)
+    within_std = big.std(dim=1).mean(dim=1)                       # per-condition spread
+    delta_scale = big.mean(dim=1).norm(dim=1)                     # per-condition magnitude
+    rel = (within_std * np.sqrt(big.shape[-1]) / torch.clamp(delta_scale, min=1e-12)).cpu().numpy()
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(rel, bins=20, color="darkorange")
+    ax.set_xlabel("within-condition spread / step magnitude")
+    ax.set_title(f"D. sample diversity ({k_samples} draws/condition)")
+    plt.tight_layout(); plt.savefig(out_dir / "D_diversity.png", dpi=200); plt.close(fig)
+    return {"rel_spread_median": float(np.median(rel)), "rel_spread_mean": float(np.mean(rel)),
+            "interpretation": "near 0 => near-deterministic / collapsed; the true step is ~deterministic so small is expected."}
+
+
+# --------------------------------------------------------------------------- #
+# G. data-level (no UNet): is the task well-posed?
+# --------------------------------------------------------------------------- #
+def diag_data_level(ds, ddpm, device, out_dir):
+    delta = ds.delta.reshape(len(ds), -1).astype(np.float32)      # raw latent delta
+    c = ds.c.astype(np.float32)
+    delta_l2 = np.linalg.norm(delta, axis=1)
+
+    # G1 linear predictability R^2 (delta from conditions), per-target averaged
+    X = np.concatenate([c, np.ones((len(c), 1), np.float32)], axis=1)
+    coef, _, _, _ = np.linalg.lstsq(X, delta, rcond=None)
+    pred = X @ coef
+    ss_res = np.sum((delta - pred) ** 2)
+    ss_tot = np.sum((delta - delta.mean(0, keepdims=True)) ** 2)
+    r2 = float(1.0 - ss_res / max(ss_tot, 1e-12))
+
+    # G2 SNR of the *normalized* delta (the quantity actually diffused) vs the
+    # noise floor. Per standardized dim the signal has ~unit variance, so SNR≈1 is
+    # expected/healthy; many dims << 1 would mean the step is buried in diffusion noise.
+    delta_norm = ds.delta_norm.reshape(len(ds), -1).astype(np.float32)
+    sigma_T = float(np.sqrt(1.0 - float(ddpm.alpha_bars[-1])))
+    snr = np.linalg.norm(delta_norm, axis=1) / (np.sqrt(delta_norm.shape[1]) * sigma_T)
+    frac_low = float(np.mean(snr < 1.0))
+
+    # G3 K-NN delta coherence (optional, needs sklearn)
+    knn_mean = None
+    try:
+        from sklearn.neighbors import NearestNeighbors
+        cz = (c - c.mean(0)) / (c.std(0) + 1e-8)
+        K = 10
+        nn = NearestNeighbors(n_neighbors=K + 1).fit(cz)
+        _, nbr = nn.kneighbors(cz)
+        dn = delta / (np.linalg.norm(delta, axis=1, keepdims=True) + 1e-12)
+        coh = np.array([float(np.mean(dn[i] @ dn[nbr[i, 1:]].T)) for i in range(len(ds))], np.float32)
+        knn_mean = float(coh.mean())
+    except Exception:
+        coh = None
+
+    fig, ax = plt.subplots(1, 3, figsize=(14, 4))
+    ax[0].hist(delta_l2, bins=60, color="steelblue"); ax[0].set_title("G. true delta ||L2|| distribution")
+    ax[0].set_xlabel("||delta_z||")
+    ax[1].hist(snr, bins=60, color="seagreen"); ax[1].axvline(1.0, color="tomato", ls="--")
+    ax[1].set_title(f"G2. delta SNR vs noise floor ({frac_low:.0%} < 1)"); ax[1].set_xlabel("||delta||/noise_floor")
+    if coh is not None:
+        ax[2].hist(coh, bins=60, color="slateblue"); ax[2].set_title(f"G3. K-NN delta coherence (mean={knn_mean:.2f})")
+        ax[2].set_xlabel("cosine among condition-neighbours")
+    else:
+        ax[2].text(0.5, 0.5, "K-NN: sklearn unavailable", ha="center", va="center")
+        ax[2].axis("off")
+    plt.tight_layout(); plt.savefig(out_dir / "G_data_level.png", dpi=200); plt.close(fig)
+    return {
+        "linear_R2_delta_from_conditions": r2,
+        "delta_l2_mean": float(delta_l2.mean()),
+        "delta_snr_mean": float(snr.mean()),
+        "frac_delta_below_noise_floor": frac_low,
+        "knn_delta_coherence_mean": knn_mean,
+        "interpretation": ("low R^2 + low KNN coherence => conditions barely determine the step (ambiguous task); "
+                           "high frac below noise floor => steps buried in diffusion noise."),
+    }
+
+
+def main():
+    from .metrics import save_json
+    p = argparse.ArgumentParser()
+    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--data_dir", default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--max_samples", type=int, default=256)
+    p.add_argument("--device", default="cuda")
+    args = p.parse_args()
+
+    device = pick_device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
+    cfg, ae, net, ddpm, stats, test_ds, test_pairs = load_from_checkpoint(args.checkpoint, device, args.data_dir)
+    out_dir = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "diag"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[diag] checkpoint={args.checkpoint}  device={device}  out={out_dir}  test_pairs={len(test_ds)}")
+
+    results = {}
+    print("[diag] A per-timestep noise loss ...")
+    results["A_per_timestep_loss"] = diag_per_timestep_loss(net, ddpm, test_ds, device, out_dir, max_samples=min(1024, args.max_samples * 4))
+    print("[diag] B/E/F magnitude, direction, error-vs-stepsize, dispersion ...")
+    results["B_magnitude_direction"] = diag_magnitude_direction(net, ddpm, ae, test_ds, test_pairs, stats, cfg, device, out_dir, max_samples=args.max_samples)
+    print("[diag] C conditioning sensitivity ...")
+    results["C_conditioning"] = diag_conditioning(net, ddpm, test_ds, stats, device, out_dir, max_samples=min(128, args.max_samples))
+    print("[diag] D diversity ...")
+    results["D_diversity"] = diag_diversity(net, ddpm, test_ds, stats, device, out_dir, max_samples=args.max_samples)
+    print("[diag] G data-level (well-posedness) ...")
+    results["G_data_level"] = diag_data_level(test_ds, ddpm, device, out_dir)
+
+    save_json(results, out_dir / "diag_analyse.json")
+    print(f"[diag] saved -> {out_dir}")
+    # short console verdict
+    b = results["B_magnitude_direction"]
+    print(f"\n=== SHORT VERDICT ===")
+    print(f"  magnitude ratio (median): {b['magnitude_ratio_median']:.3f}  (<1 = under-shoots step size)")
+    print(f"  direction cosine (median): {b['direction_cosine_median']:.3f}  (1 = perfect direction)")
+    print(f"  per-dim dispersion: {b['dispersion_median']:.3f}  (<1 = under-dispersed / mean-reverting)")
+    g = results["G_data_level"]
+    print(f"  task: linear R2(delta|cond)={g['linear_R2_delta_from_conditions']:.3f}  "
+          f"KNN coherence={g['knn_delta_coherence_mean']}  frac<noise={g['frac_delta_below_noise_floor']:.0%}")
+
+
+def _decode(ae, z, cfg):
+    try:
+        ae.change_auto_batch(True)
+    except Exception:
+        pass
+    return ae.decode_z(z, z_ae_mode=cfg.z_ae_mode, normalized_data=cfg.normalize_z,
+                       denormalize_output=True)[0].detach().cpu().numpy().astype(np.float32)
+
+
+if __name__ == "__main__":
+    main()

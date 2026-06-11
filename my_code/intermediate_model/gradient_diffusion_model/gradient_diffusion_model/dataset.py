@@ -57,12 +57,14 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
             cur = g.iloc[j]
             nxt = g.iloc[j + step]
             prev = g.iloc[j - step] if j - step >= 0 else cur
-            rows.append((case_num, int(cur["_row_idx"]), int(nxt["_row_idx"]), int(prev["_row_idx"])))
+            rows.append((case_num, int(cur["_row_idx"]), int(nxt["_row_idx"]), int(prev["_row_idx"]),
+                         int(cur["slice_num"]), int(nxt["slice_num"])))
 
     if not rows:
         raise RuntimeError(f"No trajectory pairs found. Check step={step} and dataframe columns.")
 
-    pair_rows = pd.DataFrame(rows, columns=["case_num", "idx_current", "idx_next", "idx_prev"])
+    pair_rows = pd.DataFrame(rows, columns=["case_num", "idx_current", "idx_next", "idx_prev",
+                                            "slice_curr", "slice_next"])
     idx_current = pair_rows["idx_current"].to_numpy(np.int64)
     idx_next = pair_rows["idx_next"].to_numpy(np.int64)
     idx_prev = pair_rows["idx_prev"].to_numpy(np.int64)
@@ -99,6 +101,8 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "case_nums_np": pair_rows["case_num"].to_numpy(np.int64),
         "idx_current_np": idx_current,
         "idx_next_np": idx_next,
+        "slice_curr_np": pair_rows["slice_curr"].to_numpy(np.int64),
+        "slice_next_np": pair_rows["slice_next"].to_numpy(np.int64),
     }
 
 

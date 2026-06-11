@@ -301,16 +301,25 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
         return
     torch.manual_seed(int(seed))
     case_nums = np.asarray(pairs.get("case_nums_np", np.zeros(n_total, dtype=np.int64)))
+    slice_curr = np.asarray(pairs.get("slice_curr_np", np.full(n_total, -1, dtype=np.int64)))
+    slice_next = np.asarray(pairs.get("slice_next_np", np.full(n_total, -1, dtype=np.int64)))
 
-    # default case = the one with the longest trajectory; pick early/mid/late steps
-    if case_num is None:
-        vals, counts = np.unique(case_nums, return_counts=True)
-        case_num = int(vals[int(np.argmax(counts))])
-    case_pos = np.where(case_nums == int(case_num))[0]
-    if case_pos.size == 0:
-        case_pos = np.arange(min(n_total, n_steps))
-    k = min(int(n_steps), len(case_pos))
-    sel = sorted({int(case_pos[int(round(p))]) for p in np.linspace(0, len(case_pos) - 1, k)})
+    # Each row = a DIFFERENT case at a DIFFERENT trajectory depth (slice), so the
+    # single-step prediction is shown across diverse cases instead of one trajectory.
+    rng = np.random.default_rng(int(seed))
+    if case_num is not None:  # explicit single-case override (old behaviour)
+        pos = np.where(case_nums == int(case_num))[0]
+        k = min(int(n_steps), len(pos)) or 1
+        sel = sorted({int(pos[int(round(p))]) for p in np.linspace(0, len(pos) - 1, k)})
+    else:
+        uniq = np.unique(case_nums)
+        rng.shuffle(uniq)
+        depths = np.linspace(0.15, 0.85, int(n_steps))  # early / mid / late, one per row
+        sel = []
+        for cse, frac in zip(uniq[: int(n_steps)], depths):
+            pos = np.where(case_nums == cse)[0]  # already in trajectory (slice) order
+            if pos.size:
+                sel.append(int(pos[int(round(frac * (len(pos) - 1)))]))
 
     z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
     d_mean = _stat_tensor(stats, "d_mean", torch.zeros(1, device=device))
@@ -334,20 +343,30 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
         alpha = item["alpha"][None].to(device)
         delta0 = item["delta"][None].to(device)
         z_next = torch.as_tensor(ds.z_next[idx], dtype=torch.float32, device=device)[None]
+        cse, sc, sn = int(case_nums[idx]), int(slice_curr[idx]), int(slice_next[idx])
 
-        def _decode_delta(dn):
-            return renorm_airfoil(_decode_z(ae, z_current + dn * d_std + d_mean, cfg)[0])
+        # Airfoil row decodes the ABSOLUTE latent z = z_current + denorm(delta_state).
+        # The middle-column heatmaps show the DELTA being diffused (clean true delta at
+        # t=0 -> pure noise at t=999), so the diffusion is visible in the section between
+        # current and next. "AE current"/"target" show the absolute z_current/z_next.
+        def _abs_z(dn):
+            return z_current + dn * d_std + d_mean
 
-        cols = [("AE current", renorm_airfoil(_decode_z(ae, z_current, cfg)[0]), COLOR_INITIAL,
-                 z_current[0].detach().cpu().numpy())]
+        def _col(label, dn, color):
+            z_abs = _abs_z(dn)
+            return (label, renorm_airfoil(_decode_z(ae, z_abs, cfg)[0]), color,
+                    dn[0].detach().cpu().numpy())
+
+        cols = [(f"AE current\ncase {cse} · s{sc}", renorm_airfoil(_decode_z(ae, z_current, cfg)[0]),
+                 COLOR_INITIAL, z_current[0].detach().cpu().numpy())]
         for t in fwd:
             if t == 0:
                 nd = delta0
-                lbl = "delta t=0"
+                lbl = "delta t=0 (clean)"
             else:
                 nd, _ = ddpm.q_sample(delta0, torch.tensor([t], device=device, dtype=torch.long))
                 lbl = f"fwd t={t}"
-            cols.append((lbl, _decode_delta(nd), COLOR_FORWARD, nd[0].detach().cpu().numpy()))
+            cols.append(_col(lbl, nd, COLOR_FORWARD))
 
         _, snaps = _reverse_chain_with_snapshots(
             ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, rev_req, device)
@@ -356,10 +375,10 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
             if snap is None:
                 continue
             lbl = f"rev start t={t}" if t == rev_req[0] else f"rev t={t}"
-            cols.append((lbl, _decode_delta(snap), COLOR_REVERSE, snap[0].detach().cpu().numpy()))
+            cols.append(_col(lbl, snap, COLOR_REVERSE))
 
-        cols.append(("generated", _decode_delta(snaps[0]), COLOR_REVERSE, snaps[0][0].detach().cpu().numpy()))
-        cols.append(("target", renorm_airfoil(_decode_z(ae, z_next, cfg)[0]), COLOR_INITIAL,
+        cols.append(_col("generated", snaps[0], COLOR_REVERSE))
+        cols.append((f"target\ns{sn}", renorm_airfoil(_decode_z(ae, z_next, cfg)[0]), COLOR_INITIAL,
                      z_next[0].detach().cpu().numpy()))
 
         for cidx, (title, xy, color, latent) in enumerate(cols[:n_cols]):
@@ -370,7 +389,7 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
             a.set_aspect("equal", adjustable="box")
             _plot_latent_heatmap(ax[2 * r + 1, cidx], latent, title="latent map")
 
-    fig.suptitle(f"Gradient-DDPM inference chain (single steps) | case {case_num}", fontsize=11)
+    fig.suptitle("Gradient-DDPM single-step inference chains (one diverse case + slice per row)", fontsize=11)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
