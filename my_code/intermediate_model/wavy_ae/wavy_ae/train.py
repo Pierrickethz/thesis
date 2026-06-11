@@ -178,6 +178,10 @@ def _print_one(new):
         print(f"  {k:<16}{new.get(k, float('nan')):.3e}")
 
 
+def _parse_layers(s):
+    return tuple(int(x) for x in str(s).split(",") if x.strip())
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data_dir", type=str, default=WavyAEConfig.data_dir)
@@ -185,9 +189,21 @@ def main():
     p.add_argument("--baseline_ae_checkpoint", type=str, default=None)
     p.add_argument("--epochs", type=int, default=WavyAEConfig.epochs)
     p.add_argument("--n_control_points", type=int, default=WavyAEConfig.n_control_points)
+    # sweepable wave levers
+    p.add_argument("--cp_layers", type=str, default=None, help="encoder widths, comma-sep e.g. 256,256,128")
+    p.add_argument("--w_layers", type=str, default=None, help="weight-encoder widths, comma-sep")
+    p.add_argument("--curvature_loss_weight", type=float, default=None)
+    p.add_argument("--wavy_weight_power", type=float, default=None)
+    p.add_argument("--reg_fac", type=float, default=None)
     p.add_argument("--device", type=str, default=WavyAEConfig.device)
     args = p.parse_args()
-    train(WavyAEConfig(**{k: v for k, v in vars(args).items() if v is not None}))
+    kw = {k: v for k, v in vars(args).items()
+          if v is not None and k not in ("cp_layers", "w_layers")}
+    if args.cp_layers:
+        kw["cp_layers"] = _parse_layers(args.cp_layers)
+    if args.w_layers:
+        kw["w_layers"] = _parse_layers(args.w_layers)
+    train(WavyAEConfig(**kw))
 
 
 if __name__ == "__main__":
