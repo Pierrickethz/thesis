@@ -5232,3 +5232,49 @@ Der **64-CP-wide AE** ist jetzt der Default des Gradient-Modells:
 Smoke-Test (1 Epoche, CPU) erfolgreich: AE lädt sauber (missing/unexpected = leer), DDPM trainiert, Plots + Metriken laufen.
 
 **Offener entscheidender Test:** Lernt das DDPM den **größeren `[3,62]`-Latent** noch gut? Der AE-Rekonstruktions-Gewinn ist notwendig, aber erst der Generation-`shape_mse` auf welligen Konturen (nach dem 4500-Epochen-DDPM-Lauf) zeigt, ob es beim Endprodukt ankommt.
+
+### Gap wavy↔smooth als Fairness-Kriterium für (a) vs. (b)
+
+**Motivation.** Wir wollen ein klassisches conditional Diffusion-Modell **(a)** gegen das Gradient-Diffusion-Modell **(b)** vergleichen. (a) erzeugt nur die **glatten Finalformen**; (b) muss auch die **welligen Zwischenformen** der Trajektorie darstellen. Wenn der AE wellige Konturen deutlich schlechter rekonstruiert als glatte, ist (b) schon durch den **AE** benachteiligt — nicht durch den Diffusions-Ansatz. Ein **kleiner Gap bei niedrigem Niveau auf beiden Seiten** heißt: der AE-Floor ist formunabhängig → der Vergleich misst die Diffusion, nicht die AE-Schwäche.
+
+Relevantester Gap: **wavy vs. smooth** (nicht wavy vs. all — „all" enthält die welligen mit und dämpft den Gap).
+
+**Gap vorher (32-CP) vs. jetzt (64-CP-wide)** (`shape_mse`, renorm Test):
+
+| Vergleich | vorher (32-CP) | jetzt (64-CP) |
+|---|---:|---:|
+| wavy_third vs smooth | **2.46×** (Δ 6.2e-4) | 1.63× (Δ 2.3e-4) |
+| waviest_10 % vs smooth | 2.36× (Δ 5.8e-4) | 1.73× (Δ 2.7e-4) |
+| wavy_third vs all | 1.42× (Δ 3.1e-4) | 1.20× (Δ 1.0e-4) |
+| waviest_10 % vs all | 1.36× (Δ 2.7e-4) | 1.28× (Δ 1.4e-4) |
+
+(32-CP absolut: smooth 4.25e-4, wavy_third 1.045e-3, waviest 1.003e-3, all 7.37e-4 · 64-CP absolut: smooth 3.66e-4, wavy_third 5.96e-4, waviest 6.35e-4, all 4.96e-4)
+
+**Kernaussage.** Der absolute Gap **wavy−smooth schrumpfte von 6.2e-4 → 2.3e-4 (~2.7× kleiner)**, das Verhältnis von **2.46× → 1.63×**. Der AE ist also nicht nur überall besser, sondern auch **deutlich formunabhängiger** — genau die Voraussetzung für den fairen (a)-vs-(b)-Vergleich. Mehr Kapazität schließt den Gap (der 96/128-CP-Sweep sollte ihn weiter drücken).
+
+**Wichtig — *wie* man den Gap schließt:**
+- **Wavy runterziehen über Kapazität (CP):** der saubere Weg — senkt wavy, lässt smooth ~gleich, beide niedrig. ✅
+- **Smooth raufziehen über aggressive wavy-Gewichtung:** schließt den Gap auch, aber indem es smooth *verschlechtert* → handicapt dann Modell (a). ❌
+
+Achtung: von 48→64-CP ist smooth leicht *gestiegen* (3.45e-4 → 3.66e-4), weil der 64-Lauf aggressiver gewichtet war (`curvature_loss_weight 0.5→3.0`, `wavy_weight_power 1.5→2.5`). Für den fairen Vergleich beim 96/128-Sweep die Gewichtung **wieder milder** stellen (z. B. `curvature 1.0`, `wavy_power 1.5`) und den Gap rein über **Kapazität** schließen, damit smooth niedrig bleibt. Den Gap (wavy/smooth **und** wavy/all) als *primäre* Sweep-Metrik mitverfolgen.
+
+### Experiment AE Controlpoint — Sättigung bei 96, warum kein 128 (Entscheidung: 64-CP behalten)
+
+Wir haben den Kontrollpunkt-Sweep weiter nach oben getrieben (96-CP, `cp_layers=[384,384,256]`, `w_layers=[384,256]`, sonst wie 64-CP-wide). Ergebnis (`shape_mse`, renorm Test):
+
+| Gruppe | 32-CP | 48-CP | **64-CP** | 96-CP |
+|---|---:|---:|---:|---:|
+| smooth_third | 4.25e-4 | 3.45e-4 | 3.66e-4 | **2.19e-4** |
+| middle_third | 7.30e-4 | — | 5.22e-4 | 4.16e-4 |
+| **wavy_third** | 1.045e-3 | 7.82e-4 | **5.96e-4** | **5.75e-4** |
+| waviest_10 % | 1.003e-3 | 8.15e-4 | 6.35e-4 | 5.72e-4 |
+| all | 7.37e-4 | 5.80e-4 | 4.96e-4 | 4.05e-4 |
+| **wavy/smooth Gap** | 2.46× | 2.27× | **1.63×** | **2.63×** |
+
+**Was wir bei 96 merken:** smooth fällt stark (−40 %), aber **wavy bewegt sich kaum** (−3.5 %). Die wavy_third-Reihe sättigt sichtbar: `1.045e-3 → 7.82e-4 → 5.96e-4 → 5.75e-4` — der letzte Schritt ist winzig trotz +50 % CP. **`wavy` hat seinen Boden erreicht (~5.7e-4) = die Bezier/Bernstein-Basis-Decke für das hochfrequente Mid-Section-Detail.** Smooth dagegen hat noch Headroom und läuft mit mehr Kapazität davon → **der Gap kippt zurück (1.63× → 2.63×)**.
+
+**Konsequenz / Entscheidung:** Für unser Fairness-Ziel (kleiner Gap auf niedrigem Niveau) ist mehr Kapazität ab hier **kontraproduktiv** — sie senkt nur noch smooth/all und vergrößert den Gap. **`64-CP` ist der Sweet-Spot** (kleinster Gap 1.63× bei gutem absolutem Niveau) und bleibt der gewählte AE für das Gradient-Modell.
+
+**Warum wir 128-CP nicht mehr brauchen:** wavy ist bereits zwischen 64 und 96 (gleiche Gewichtung) flach → 128 würde mit hoher Wahrscheinlichkeit nur dasselbe wavy (~5.7e-4) liefern, smooth weiter senken und damit den Gap **noch größer** machen. Kein Nutzen fürs Ziel, nur größerer Latent (`[3,126]`) und schwerere DDPM-Lernbarkeit → **gespart**.
+
+**Der eigentliche Hebel für einen niedrigeren wavy-Boden** ist damit nicht mehr Kapazität, sondern die **Repräsentation**: ein Decoder mit **lokaler Stützung (B-Spline)** könnte den wavy-Floor gezielt senken (lokale Wellen brauchen nur Nachbar-Kontrollpunkte statt globaler Bernstein-Auslöschung). Festgehalten als nächster möglicher Schritt, falls der kleine Gap *auf niedrigem Niveau* zwingend gebraucht wird; für jetzt bleibt 64-CP.

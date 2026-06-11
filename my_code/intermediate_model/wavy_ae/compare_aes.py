@@ -79,7 +79,7 @@ def main():
     p.add_argument("--data_dir", required=True)
     p.add_argument("--ckpt_a", required=True, help="baseline AE (e.g. model_a 32-CP)")
     p.add_argument("--ckpt_b", required=True, help="new AE (e.g. wavy_ae_cp48 best)")
-    p.add_argument("--ncp_a", type=int, default=32)
+    p.add_argument("--ncp_a", type=int, default=None, help="default: read from ckpt_a (fallback 32 for a bare state_dict like model_a)")
     p.add_argument("--ncp_b", type=int, default=None, help="default: read from ckpt_b")
     p.add_argument("--label_a", default="AE A")
     p.add_argument("--label_b", default="AE B")

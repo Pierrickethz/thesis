@@ -20,6 +20,7 @@ from .metrics import (
 )
 from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated, plot_chain_comparison,
+    plot_chainplot_inference,
 )
 
 
@@ -258,6 +259,10 @@ def train(cfg: Config):
         ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
         bezier_plot_dir / "bezier_latent_chain_gradient_ddpm.png",
         idx=min(108, len(test_ds) - 1), seed=cfg.seed,
+    )
+    plot_chainplot_inference(
+        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
+        bezier_plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed,
     )
     print(f"[plots] saved to {bezier_plot_dir}")
     print(f"saved to {out}")

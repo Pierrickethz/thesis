@@ -286,3 +286,92 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
     plt.tight_layout()
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
+
+
+# --------------------------------------------------------------------------- #
+# chainplot_inference (model_b layout): several SINGLE steps along a trajectory,
+# each row = AE current | forward(true delta) | reverse(sampling) | generated | target
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
+                             case_num=None, n_steps=3, forward_steps=(0, 5, 350, 999),
+                             n_reverse=3, seed=42):
+    n_total = len(ds)
+    if n_total == 0:
+        return
+    torch.manual_seed(int(seed))
+    case_nums = np.asarray(pairs.get("case_nums_np", np.zeros(n_total, dtype=np.int64)))
+
+    # default case = the one with the longest trajectory; pick early/mid/late steps
+    if case_num is None:
+        vals, counts = np.unique(case_nums, return_counts=True)
+        case_num = int(vals[int(np.argmax(counts))])
+    case_pos = np.where(case_nums == int(case_num))[0]
+    if case_pos.size == 0:
+        case_pos = np.arange(min(n_total, n_steps))
+    k = min(int(n_steps), len(case_pos))
+    sel = sorted({int(case_pos[int(round(p))]) for p in np.linspace(0, len(case_pos) - 1, k)})
+
+    z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    d_mean = _stat_tensor(stats, "d_mean", torch.zeros(1, device=device))
+    d_std = _stat_tensor(stats, "d_std", torch.zeros(1, device=device))
+    T = ddpm.timesteps
+    fwd = [min(max(int(s), 0), T - 1) for s in forward_steps]
+    rev_req = sorted({min(max(int(round(x)), 0), T - 1) for x in np.linspace(T - 1, T // 3, int(n_reverse))}, reverse=True)
+
+    n_rows = len(sel)
+    n_cols = 1 + len(fwd) + len(rev_req) + 2
+    fig, ax = plt.subplots(2 * n_rows, n_cols, figsize=(2.4 * n_cols, 2.7 * 2 * n_rows))
+    ax = np.asarray(ax).reshape(2 * n_rows, n_cols)
+    for a in ax.ravel():
+        a.axis("off")
+
+    for r, idx in enumerate(sel):
+        item = ds[idx]
+        grad = item["grad"][None].to(device)
+        z_current = item["z_current"][None].to(device)
+        c = item["c"][None].to(device)
+        alpha = item["alpha"][None].to(device)
+        delta0 = item["delta"][None].to(device)
+        z_next = torch.as_tensor(ds.z_next[idx], dtype=torch.float32, device=device)[None]
+
+        def _decode_delta(dn):
+            return renorm_airfoil(_decode_z(ae, z_current + dn * d_std + d_mean, cfg)[0])
+
+        cols = [("AE current", renorm_airfoil(_decode_z(ae, z_current, cfg)[0]), COLOR_INITIAL,
+                 z_current[0].detach().cpu().numpy())]
+        for t in fwd:
+            if t == 0:
+                nd = delta0
+                lbl = "delta t=0"
+            else:
+                nd, _ = ddpm.q_sample(delta0, torch.tensor([t], device=device, dtype=torch.long))
+                lbl = f"fwd t={t}"
+            cols.append((lbl, _decode_delta(nd), COLOR_FORWARD, nd[0].detach().cpu().numpy()))
+
+        _, snaps = _reverse_chain_with_snapshots(
+            ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, rev_req, device)
+        for t in rev_req:
+            snap = snaps.get(t)
+            if snap is None:
+                continue
+            lbl = f"rev start t={t}" if t == rev_req[0] else f"rev t={t}"
+            cols.append((lbl, _decode_delta(snap), COLOR_REVERSE, snap[0].detach().cpu().numpy()))
+
+        cols.append(("generated", _decode_delta(snaps[0]), COLOR_REVERSE, snaps[0][0].detach().cpu().numpy()))
+        cols.append(("target", renorm_airfoil(_decode_z(ae, z_next, cfg)[0]), COLOR_INITIAL,
+                     z_next[0].detach().cpu().numpy()))
+
+        for cidx, (title, xy, color, latent) in enumerate(cols[:n_cols]):
+            a = ax[2 * r, cidx]
+            if xy is not None:
+                a.plot(xy[0], xy[1], color=color, linewidth=1.4)
+            a.set_title(title, fontsize=9)
+            a.set_aspect("equal", adjustable="box")
+            _plot_latent_heatmap(ax[2 * r + 1, cidx], latent, title="latent map")
+
+    fig.suptitle(f"Gradient-DDPM inference chain (single steps) | case {case_num}", fontsize=11)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
+    plt.savefig(out_png, dpi=200)
+    plt.close(fig)
+    print(f"[plot] {out_png}")
