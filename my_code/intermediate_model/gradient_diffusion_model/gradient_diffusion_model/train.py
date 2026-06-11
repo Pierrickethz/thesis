@@ -26,12 +26,14 @@ from .plotting import (
 def load_ae(cfg: Config, device):
     import hashlib
 
-    ae = BezierAutoencoder(
-        n_control_points=cfg.n_control_points,
-        n_data_points=cfg.n_data_points,
-        batch_size=cfg.batch_size,
-        auto_batch=True,
-    ).to(device)
+    # Resolve the AE architecture: prefer the architecture stored in the checkpoint
+    # (so a wide-encoder / different-CP AE loads correctly), fall back to cfg.
+    n_cp = cfg.n_control_points
+    cp_layers = list(cfg.cp_layers)
+    w_layers = list(cfg.w_layers)
+    w_multiplier = cfg.w_multiplier
+    w_min = cfg.w_min
+    state = None
     if cfg.ae_checkpoint:
         ckpt_path = Path(cfg.ae_checkpoint)
         print(f"[AE] loading checkpoint : {ckpt_path}")
@@ -39,8 +41,35 @@ def load_ae(cfg: Config, device):
         if ckpt_path.exists():
             md5 = hashlib.md5(ckpt_path.read_bytes()).hexdigest()
             print(f"[AE] checkpoint md5={md5} size={ckpt_path.stat().st_size} bytes")
-        ckpt = torch.load(cfg.ae_checkpoint, map_location=device)
-        state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+        ckpt = torch.load(cfg.ae_checkpoint, map_location=device, weights_only=False)
+        if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+            state = ckpt["model_state_dict"]
+            ac = ckpt.get("config", {}) or {}
+            n_cp = ac.get("n_control_points", n_cp)
+            if ac.get("cp_layers"):
+                cp_layers = list(ac["cp_layers"])
+            if ac.get("w_layers"):
+                w_layers = list(ac["w_layers"])
+            if ac.get("w_multiplier") is not None:
+                w_multiplier = ac["w_multiplier"]
+            if ac.get("w_min") is not None:
+                w_min = ac["w_min"]
+        else:
+            state = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+        print(f"[AE] architecture: n_control_points={n_cp} cp_layers={cp_layers} w_layers={w_layers}")
+
+    ae = BezierAutoencoder(
+        n_control_points=int(n_cp),
+        n_data_points=cfg.n_data_points,
+        cp_layers=cp_layers,
+        w_layers=w_layers,
+        w_multiplier=w_multiplier,
+        w_min=w_min,
+        batch_size=cfg.batch_size,
+        auto_batch=True,
+    ).to(device)
+
+    if state is not None:
         result = ae.load_state_dict(state, strict=False)
         missing = list(getattr(result, "missing_keys", []))
         unexpected = list(getattr(result, "unexpected_keys", []))

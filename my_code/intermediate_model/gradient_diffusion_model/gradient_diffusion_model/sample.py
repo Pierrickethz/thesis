@@ -31,11 +31,8 @@ def main():
     cfg.ae_checkpoint = args.ae_checkpoint or cfg.ae_checkpoint
     cfg.device = args.device
 
-    ae = BezierAutoencoder(cfg.n_control_points, cfg.n_data_points, batch_size=cfg.batch_size, auto_batch=True).to(device)
-    if cfg.ae_checkpoint:
-        ae_ckpt = torch.load(cfg.ae_checkpoint, map_location=device)
-        state = ae_ckpt.get("model_state_dict", ae_ckpt.get("state_dict", ae_ckpt)) if isinstance(ae_ckpt, dict) else ae_ckpt
-        ae.load_state_dict(state, strict=False)
+    from .train import load_ae
+    ae = load_ae(cfg, device)
     ae.eval()
 
     splits = load_raw_splits(cfg.data_dir)

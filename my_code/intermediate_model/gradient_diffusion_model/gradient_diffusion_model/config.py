@@ -16,7 +16,7 @@ class Config:
     # Early stopping (generous): stop only after a long validation-loss plateau,
     # so a slow-converging DDPM is never cut off prematurely. Set patience to 0/None
     # to disable. min_delta is the minimum val-loss improvement that counts as progress.
-    early_stop_patience: int = 500
+    early_stop_patience: int = 600
     early_stop_min_delta: float = 1e-5
     restore_best_weights: bool = True
 
@@ -24,9 +24,16 @@ class Config:
     step: int = 1                 # z_k -> z_{k+step}
     use_prev_delta_as_gradient: bool = True
 
-    # Bezier AE defaults. Must match your trained AE if you load a checkpoint.
-    n_control_points: int = 32
+    # Bezier AE architecture. Must match the trained AE checkpoint. These defaults
+    # are the wavy_ae "64-CP wide" AE (much better on wavy/mid-section contours).
+    # load_ae also reads the architecture from the checkpoint's stored config, so a
+    # mismatch is auto-corrected; keep these in sync for clarity.
+    n_control_points: int = 64
     n_data_points: int = 192
+    cp_layers: tuple = (256, 256, 128)
+    w_layers: tuple = (256, 128)
+    w_multiplier: float = 2.0
+    w_min: float = 0.1
     z_ae_mode: bool = True
     normalize_z: bool = True
 

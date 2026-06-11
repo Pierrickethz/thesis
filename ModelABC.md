@@ -5200,3 +5200,35 @@ Neuer Ordner `my_code/intermediate_model/wavy_ae/`: **derselbe 32-CP-Bezier-AE**
 4. **Trade-off im Auge behalten:** wellen-Fokus kostet minimal glatte Konturen; sicherstellen, dass die globalen A/B-Metriken (`xy_mse`, Tip) nicht leiden.
 
 Werkzeuge: `gradient_diffusion_model/analyze_ae.py` (Diagnose), `wavy_ae/` (Re-Training + Baseline-Vergleich).
+
+### Kapazitäts-Sweep: 32 → 48 → 64 CP (wide encoder)
+
+Wir haben die wavy-AE über die Kapazität hochskaliert. Wichtigste Erkenntnis: **der Encoder-Flaschenhals war der Hauptlimiter, nicht die Bernstein-Basis** (meine „Bezier ist eine harte Decke"-Vermutung war zu pessimistisch — `shape_mse` sinkt monoton mit Kapazität).
+
+`shape_mse` auf renormierten Test-Konturen:
+
+| Gruppe | erster AE (32-CP) | 32-CP wavy | 48-CP wavy | **64-CP wide** | 64-CP vs erster |
+|---|---:|---:|---:|---:|---:|
+| smooth_third | 4.25e-4 | 4.33e-4 | 3.45e-4 | **3.66e-4** | −14 % |
+| middle_third | 7.30e-4 | 7.40e-4 | 6.06e-4 | **5.22e-4** | −28 % |
+| **wavy_third** | 1.045e-3 | 9.65e-4 | 7.82e-4 | **5.96e-4** | **−43 %** |
+| **waviest_10 %** | 1.003e-3 | 9.57e-4 | 8.15e-4 | **6.35e-4** | **−37 % (1.58×)** |
+| all | 7.37e-4 | 7.15e-4 | 5.80e-4 | **4.96e-4** | −33 % |
+
+Per-Punkt-Recon-MSE: 32-CP ~6e-6 → 48-CP ~2.0e-6 → **64-CP ~7.1e-7** (~8.5× besser).
+
+- **64-CP wide:** `n_control_points=64`, Encoder `cp_layers=[256,256,128]`, `w_layers=[256,128]`, `curvature_loss_weight=3.0`, `wavy_weight_power=2.5`, `reg_fac=1e-5`, 1800 Epochen, von Grund auf (kein Warm-Start). Checkpoint: `wavy_ae/outputs/wavy_ae_cp64_wide/wavy_ae_best.pt`.
+- Wichtig: Die Hebel sind jetzt per CLI sweepbar (`--cp_layers`, `--w_layers`, `--curvature_loss_weight`, `--wavy_weight_power`, `--reg_fac`). Vergleichs-Plot: `wavy_ae/compare_aes.py` (target | 32-CP | 64-CP, full + Mid-Chord-Zoom).
+
+### Integration in `gradient_diffusion_model` (2026-06-11)
+
+Der **64-CP-wide AE** ist jetzt der Default des Gradient-Modells:
+
+- `config.py`: `n_control_points=64`, `cp_layers=(256,256,128)`, `w_layers=(256,128)`. `load_ae` liest die Architektur **direkt aus der `config` im Checkpoint** (robust gegen Mismatch), `sample.py` nutzt dieselbe `load_ae`.
+- `run_train.py`: `ae_checkpoint` → `wavy_ae/outputs/wavy_ae_cp64_wide/wavy_ae_best.pt` (liegt unter `outputs/`, also gitignored → muss auf der Maschine vorhanden sein).
+- **Latent wächst** von `[3, 30]` (90 Dims) auf `[3, 62]` (186 Dims). Das UNet adaptiert automatisch (liest die Form aus den encodierten Latents).
+- **Frame-Check:** die rohen Datensatz-Airfoils sind bereits chord-`[0,1]` / TE-zentriert (RMS(renorm−raw)=1.3e-4 ≪ AE-Recon-rmse), deshalb **keine Renorm-Anpassung** im Gradient-Modell nötig.
+
+Smoke-Test (1 Epoche, CPU) erfolgreich: AE lädt sauber (missing/unexpected = leer), DDPM trainiert, Plots + Metriken laufen.
+
+**Offener entscheidender Test:** Lernt das DDPM den **größeren `[3,62]`-Latent** noch gut? Der AE-Rekonstruktions-Gewinn ist notwendig, aber erst der Generation-`shape_mse` auf welligen Konturen (nach dem 4500-Epochen-DDPM-Lauf) zeigt, ob es beim Endprodukt ankommt.
