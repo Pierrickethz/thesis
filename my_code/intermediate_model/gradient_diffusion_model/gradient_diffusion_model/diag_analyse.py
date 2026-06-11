@@ -184,6 +184,53 @@ def diag_magnitude_direction(net, ddpm, ae, ds, pairs, stats, cfg, device, out_d
 
 
 # --------------------------------------------------------------------------- #
+# E2. step magnitude vs trajectory position: TRUE (bars) vs PREDICTED (line)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def diag_magnitude_vs_trajectory(net, ddpm, ds, pairs, stats, cfg, device, out_dir,
+                                 max_samples=1024, n_bins=20, seed=42):
+    torch.manual_seed(seed)
+    case = np.asarray(pairs.get("case_nums_np", np.zeros(len(ds), dtype=np.int64)))
+    # position-based fraction within each case -> even 0..100% coverage
+    frac_all = np.zeros(len(ds), dtype=np.float32)
+    for c in np.unique(case):
+        idx = np.where(case == c)[0]
+        if len(idx) > 1:
+            frac_all[idx] = np.linspace(0.0, 1.0, len(idx))
+    # TRUE |Δz| (raw latent) for ALL pairs
+    true_l2_all = np.linalg.norm(ds.delta.reshape(len(ds), -1), axis=1)
+    # PREDICTED |Δz| on a subset (DDIM-5 for speed)
+    d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
+    d_std = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=device)
+    n = min(max_samples, len(ds))
+    idxs = np.linspace(0, len(ds) - 1, n).astype(int)
+    b = _batch(ds, idxs, device)
+    zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    dp = ddpm.ddim_sample(net, (n, zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"], num_steps=5)
+    pred_l2 = (dp * d_std + d_mean).reshape(n, -1).norm(dim=1).cpu().numpy()
+    frac_sub = frac_all[idxs]
+
+    bins = np.linspace(0, 1, n_bins + 1)
+    centers = (bins[:-1] + bins[1:]) / 2 * 100
+    bi_all = np.clip(np.digitize(frac_all, bins) - 1, 0, n_bins - 1)
+    bi_sub = np.clip(np.digitize(frac_sub, bins) - 1, 0, n_bins - 1)
+    true_bin = np.array([np.nanmean(true_l2_all[bi_all == k]) if (bi_all == k).any() else np.nan for k in range(n_bins)])
+    pred_bin = np.array([np.nanmean(pred_l2[bi_sub == k]) if (bi_sub == k).any() else np.nan for k in range(n_bins)])
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.bar(centers, true_bin, width=100 / n_bins * 0.9, color="steelblue", alpha=0.6, label="true |Δz| (all pairs)")
+    ax.plot(centers, pred_bin, "o-", color="tomato", lw=2, markersize=4, label="predicted |Δz| (DDIM-5)")
+    ax.set_xlabel("% location in trajectory (position in case)")
+    ax.set_ylabel("step magnitude ||Δz|| (latent)")
+    ax.set_title("E2. step magnitude vs trajectory position — true (bars) vs predicted (line)")
+    ax.legend(); ax.grid(alpha=0.3)
+    plt.tight_layout(); plt.savefig(out_dir / "E2_magnitude_vs_trajectory.png", dpi=200); plt.close(fig)
+    return {"trajectory_pct": [float(x) for x in centers],
+            "true_mag": [float(x) for x in true_bin],
+            "pred_mag": [float(x) for x in pred_bin]}
+
+
+# --------------------------------------------------------------------------- #
 # C. conditioning sensitivity (shuffle each conditioning source)
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
@@ -332,6 +379,8 @@ def main():
     results["A_per_timestep_loss"] = diag_per_timestep_loss(net, ddpm, test_ds, device, out_dir, max_samples=min(1024, args.max_samples * 4))
     print("[diag] B/E/F magnitude, direction, error-vs-stepsize, dispersion ...")
     results["B_magnitude_direction"] = diag_magnitude_direction(net, ddpm, ae, test_ds, test_pairs, stats, cfg, device, out_dir, max_samples=args.max_samples)
+    print("[diag] E2 magnitude vs trajectory position ...")
+    results["E2_magnitude_vs_trajectory"] = diag_magnitude_vs_trajectory(net, ddpm, test_ds, test_pairs, stats, cfg, device, out_dir, max_samples=min(2048, args.max_samples * 4))
     print("[diag] C conditioning sensitivity ...")
     results["C_conditioning"] = diag_conditioning(net, ddpm, test_ds, stats, device, out_dir, max_samples=min(128, args.max_samples))
     print("[diag] D diversity ...")

@@ -117,6 +117,24 @@ def train(cfg: Config):
     ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device)
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
+    # Schedule sanity check: sampling starts the reverse from N(0,1), so the forward
+    # process must END (t=T-1) at ~N(0,1) too — same mean (0) and std (1) — else the
+    # model is trained on x_T that never occurs at sampling (train/sample mismatch).
+    # The full criterion is zero terminal SNR: sqrt(alpha_bar_{T-1}) -> 0.
+    with torch.no_grad():
+        signal_share = float(ddpm.alpha_bars[-1] ** 0.5)
+        d0 = torch.from_numpy(train_ds.delta_norm[: min(512, len(train_ds))]).to(device)
+        tT = torch.full((d0.shape[0],), ddpm.timesteps - 1, device=device, dtype=torch.long)
+        x_end, _ = ddpm.q_sample(d0, tT)
+        print(f"[schedule] beta_end={cfg.beta_end} | forward t={ddpm.timesteps - 1}: "
+              f"signal_share=sqrt(abar_T)={signal_share:.3f} (want ~0) | "
+              f"x_end mean={x_end.mean().item():.3f} std={x_end.std().item():.3f} "
+              f"(reverse start N(0,1): mean 0 / std 1)")
+        if signal_share > 0.1:
+            print(f"[schedule] WARNING: terminal SNR not ~0 ({signal_share:.0%} signal retained at t=T-1). "
+                  f"Reverse starts from N(0,1) but forward ends elsewhere -> train/sample MISMATCH. "
+                  f"Raise beta_end (or enforce zero terminal SNR).")
+
     best_val = float("inf")
     best_epoch = 0
     epochs_since_improve = 0
