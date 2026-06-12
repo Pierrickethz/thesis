@@ -80,6 +80,7 @@ def _plot_latent_heatmap(ax, latent, title="latent map"):
     if vmax < 1e-8:
         vmax = 1.0
     ax.imshow(arr, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax)
+    ax.set_box_aspect(1)  # force a SQUARE box so every heatmap looks identical regardless of grid geometry
     ax.set_title(title)
     ax.set_xticks([])
     ax.set_yticks([])
