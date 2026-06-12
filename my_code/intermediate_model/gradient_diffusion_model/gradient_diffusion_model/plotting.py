@@ -298,7 +298,7 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
 @torch.no_grad()
 def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
                              case_num=None, n_steps=3, forward_steps=(0, 5, 350, 999),
-                             n_reverse=3, seed=42):
+                             n_reverse=3, seed=42, slice_range=None):
     n_total = len(ds)
     if n_total == 0:
         return
@@ -310,10 +310,18 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
     # Each row = a DIFFERENT case at a DIFFERENT trajectory depth (slice), so the
     # single-step prediction is shown across diverse cases instead of one trajectory.
     rng = np.random.default_rng(int(seed))
-    if case_num is not None:  # explicit single-case override (old behaviour)
+    if case_num is not None:  # explicit single-case override
         pos = np.where(case_nums == int(case_num))[0]
-        k = min(int(n_steps), len(pos)) or 1
-        sel = sorted({int(pos[int(round(p))]) for p in np.linspace(0, len(pos) - 1, k)})
+        pos = pos[np.argsort(slice_curr[pos])]  # trajectory (slice) order
+        if slice_range is not None:  # show the single-step rows whose CURRENT slice is in [lo, hi)
+            lo, hi = slice_range
+            pos = pos[(slice_curr[pos] >= int(lo)) & (slice_curr[pos] < int(hi))]
+            sel = [int(p) for p in (pos[: int(n_steps)] if n_steps else pos)]
+        else:
+            k = min(int(n_steps), len(pos)) or 1
+            sel = sorted({int(pos[int(round(p))]) for p in np.linspace(0, len(pos) - 1, k)})
+        if not sel and len(np.where(case_nums == int(case_num))[0]):
+            sel = [int(np.where(case_nums == int(case_num))[0][0])]
     else:
         uniq = np.unique(case_nums)
         rng.shuffle(uniq)
@@ -323,6 +331,10 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
             pos = np.where(case_nums == cse)[0]  # already in trajectory (slice) order
             if pos.size:
                 sel.append(int(pos[int(round(frac * (len(pos) - 1)))]))
+
+    if not sel:  # nothing to draw (e.g. requested case/slice-range not in this split)
+        print(f"[plot] chainplot skipped (no rows for case_num={case_num} slice_range={slice_range})")
+        return
 
     z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
     d_mean = _stat_tensor(stats, "d_mean", torch.zeros(1, device=device))

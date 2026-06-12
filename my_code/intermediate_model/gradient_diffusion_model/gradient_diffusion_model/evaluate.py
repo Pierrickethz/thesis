@@ -75,6 +75,14 @@ def main():
                           idx=min(108, len(test_ds) - 1), seed=cfg.seed)
     plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
                              plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed)
+    # wavy-case probe: case 1017 across its wavy slices (s5->s10), one single-step row each,
+    # to see whether the model captures the mid-section waves.
+    try:
+        plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+                                 plot_dir / "chainplot_inference_case1017_wavy.png",
+                                 case_num=1017, slice_range=(5, 11), n_steps=6, seed=cfg.seed)
+    except Exception as e:
+        print(f"[eval] wavy chainplot skipped ({type(e).__name__}: {e})")
     # autoregressive rollout (init -> +Δ -> ... -> final, DDIM-5) for a few cases — never fatal
     try:
         from .rollout import plot_rollout

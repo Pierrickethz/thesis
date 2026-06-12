@@ -40,7 +40,7 @@ if __package__ in (None, ""):
 
 from .utils import pick_device
 from .diag_analyse import load_from_checkpoint
-from .plotting import _decode_z, _plot_airfoil
+from .plotting import _decode_z, _plot_airfoil, COLOR_INITIAL, COLOR_REVERSE
 from .metrics import renorm_airfoil, save_json
 
 
@@ -95,10 +95,10 @@ def _final_xy_mse(ae, latent_final, true_final_np, cfg):
 
 @torch.no_grad()
 def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
-                 n_cases=4, n_snapshots=6, n_select=48, ddim_steps=5, seed=42):
+                 n_cases=4, n_snapshots=5, n_select=48, ddim_steps=5, seed=42):
     """Roll out a sample of cases, pick `n_cases` spanning the final-mse spread, and
-    render each as a row: init -> intermediate rollout snapshots -> final_pred, with the
-    true final airfoil overlaid (gray) for reference."""
+    render each as a chainplot-style row: initial (black) | n_snapshots rollout steps
+    (purple, last = generated final) | true final (black) as its own column."""
     order = _case_order(pairs)
     cases = list(order)
     rng = np.random.default_rng(seed)
@@ -118,30 +118,35 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
         picks = valid or sel[:n_cases]
     picks = list(dict.fromkeys(picks))  # dedupe, keep order
 
-    cmap = plt.get_cmap("viridis")
-    fig, axes = plt.subplots(len(picks), n_snapshots, figsize=(2.1 * n_snapshots, 2.1 * len(picks)),
-                             squeeze=False)
+    # chainplot-style layout: initial | n_snapshots rolled steps (last = generated) | true final
+    ncols = 2 + int(n_snapshots)
+    fig, axes = plt.subplots(len(picks), ncols, figsize=(2.1 * ncols, 2.2 * len(picks)), squeeze=False)
     for r, cn in enumerate(picks):
         lat, tf, mse = rolled[cn]
-        K = len(lat)
-        cols = np.unique(np.linspace(0, K - 1, n_snapshots).round().astype(int))
-        # pad to n_snapshots if a short trajectory collapsed the unique indices
-        while len(cols) < n_snapshots:
-            cols = np.append(cols, K - 1)
-        for cidx, k in enumerate(cols[:n_snapshots]):
-            ax = axes[r, cidx]
-            _plot_airfoil(ax, renorm_airfoil(tf), color="lightgray", linewidth=2.2)   # true final reference
-            frac = k / max(K - 1, 1)
-            col = "gray" if k == 0 else cmap(frac)
-            _plot_airfoil(ax, _decode_z(ae, lat[k], cfg)[0], color=col, linewidth=1.4)
+        K = len(lat) - 1                       # lat[0]=init, lat[K]=generated final
+        steps = np.unique(np.linspace(1, K, int(n_snapshots)).round().astype(int))
+        while len(steps) < int(n_snapshots):
+            steps = np.append(steps, K)
+        steps = steps[: int(n_snapshots)]
+        # col 0: initial (black)
+        _plot_airfoil(axes[r, 0], _decode_z(ae, lat[0], cfg)[0], color=COLOR_INITIAL, linewidth=1.4)
+        if r == 0:
+            axes[r, 0].set_title("initial", fontsize=9)
+        # cols 1..n: rolled steps (purple); last one is the generated final
+        for j, k in enumerate(steps):
+            ax = axes[r, 1 + j]
+            _plot_airfoil(ax, _decode_z(ae, lat[int(k)], cfg)[0], color=COLOR_REVERSE, linewidth=1.4)
             if r == 0:
-                ax.set_title("init" if k == 0 else ("final" if k == K - 1 else f"{frac:.0%}"), fontsize=9)
-        # case label to the left of the row (ax.axis('off') hides set_ylabel, so use text)
-        axes[r, 0].text(-0.18, 0.5, f"case {cn}\nxy_mse={mse:.2e}", transform=axes[r, 0].transAxes,
+                ax.set_title("generated" if int(k) == K else f"{k / max(K, 1):.0%}", fontsize=9)
+        # last col: true final (black), its own column (not overlaid)
+        _plot_airfoil(axes[r, ncols - 1], renorm_airfoil(tf), color=COLOR_INITIAL, linewidth=1.4)
+        if r == 0:
+            axes[r, ncols - 1].set_title("true final", fontsize=9)
+        axes[r, 0].text(-0.22, 0.5, f"case {cn}\nxy_mse={mse:.2e}", transform=axes[r, 0].transAxes,
                         fontsize=8, ha="right", va="center")
-    fig.suptitle(f"Rollout (DDIM-{ddim_steps}): initial → +Δ → ... → final  "
-                 f"(gray = true final)  ·  {len(picks)} cases", fontsize=11)
-    fig.tight_layout(rect=(0.04, 0, 1, 0.97))
+    fig.suptitle(f"Rollout (DDIM-{ddim_steps}): initial → rollout steps → generated   vs   true final  ·  {len(picks)} cases",
+                 fontsize=11)
+    fig.tight_layout(rect=(0.05, 0, 1, 0.96))
     Path(out_png).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=180); plt.close(fig)
 
