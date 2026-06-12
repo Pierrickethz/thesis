@@ -415,7 +415,10 @@ def main():
     b = results["B_magnitude_direction"]
     print(f"\n=== SHORT VERDICT ===")
     print(f"  magnitude ratio (median): {b['magnitude_ratio_median']:.3f}  (<1 = under-shoots step size)")
-    print(f"  direction cosine (median): {b['direction_cosine_median']:.3f}  (1 = perfect direction)")
+    print(f"  cos_raw  (median): {b['direction_cosine_median']:.3f}  (raw latent direction; 1 = perfect)")
+    print(f"  cos_norm (median): {b['direction_cosine_norm_median']:.3f}  (normalized-space direction)")
+    print(f"  raw/norm amplification: {b['raw_vs_norm_amplification']:.1f}x  "
+          f"(>>1 + high cos_norm => AE dimension-scale wall: direction-loss/progress won't help)")
     print(f"  per-dim dispersion: {b['dispersion_median']:.3f}  (<1 = under-dispersed / mean-reverting)")
     g = results["G_data_level"]
     print(f"  task: linear R2(delta|cond)={g['linear_R2_delta_from_conditions']:.3f}  "

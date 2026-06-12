@@ -5380,3 +5380,42 @@ oder Progress-Conditioning bauen, muss `diag_analyse` erst `cos_norm` (normierte
 nichts (nur AE-/Format-Aenderung). Liegt `cos_norm ≈ 0.6` ⇒ echte lernbare Luecke ⇒ Direction-
 Loss + Progress lohnen sich. Dieser eine Test entscheidet, ob wir Model Bs negatives Task #6
 wiederholen oder nicht.
+
+### cos_norm-Gate: ENTSCHEIDUNG (2026-06-12) — KEINE AE-Wand, Richtung ist lernbar ✅
+
+`diag_analyse.py` (B-Diagnostik, jetzt mit `cos_norm` neben `cos_raw`) auf der Baseline
+`outputs/gradient_ddpm_cp128_frac100/best.pt` (128-CP wavy AE):
+
+```
+cos_raw  (median) = 0.546   (Richtung im rohen, denormalisierten Latent)
+cos_norm (median) = 0.443   (Richtung im normierten Latent, dem Vorhersageraum)
+raw_vs_norm_amplification = 0.815   = (1 - cos_raw)/(1 - cos_norm)
+magnitude_ratio (median)  = 0.911
+```
+
+**Das ist das GEGENTEIL von Model B — und es ist die gute Nachricht:**
+
+1. **Keine AE-Dimensions-Skalen-Wand.** Model B: `cos_norm ≈ 0.98 ≫ cos_raw ≈ 0.46`,
+   Amplifikation **45×** — Denormalisierung zerstoerte die Richtung. Hier: amp = **0.815 < 1**,
+   und `cos_norm` (0.44) ist sogar *niedriger* als `cos_raw` (0.55). Die Ruecktransformation
+   verschlechtert die Richtung **nicht** (sie attenuiert sie minimal). Der neue **128-CP-wavy-AE
+   hat homogene Latent-Dimensionsskalen** — Model Bs strukturelle Pathologie existiert hier
+   schlicht nicht. (Plausibler Mechanismus: der Roh-Raum gewichtet die High-`delta_scale`-Dims
+   staerker, und genau die sagt das Modell besser vorher ⇒ cos_raw > cos_norm.)
+
+2. **Die Richtungs-Luecke ist echt lernbar.** `cos_norm = 0.44` ist *im eigenen Vorhersageraum
+   des Modells* niedrig ⇒ das Modell hat noch nicht alles verfuegbare Richtungssignal extrahiert.
+   Das ist ein **Modell-/Conditioning-/Trainings-Problem, kein Geometrie-Artefakt**.
+
+3. **ENTSCHEIDUNG: Direction-Loss und Progress-Conditioning sind hier gerechtfertigt.** Genau
+   der `cos_norm`-niedrig-Fall ⇒ die Richtungs-Arme (`dirloss`, `progress`) haben echte Luft.
+   Wir wiederholen Model Bs negatives Task #6 NICHT, weil die Root-Cause eine andere ist
+   (lernbar statt strukturell). Magnitude bleibt leicht unter 1 (`0.911`) + F unter-dispers
+   (~0.8) ⇒ auch die Magnitude-Arme (`x0`, `isw2`, `logmag`) sind gerechtfertigt. E (decoded
+   `xy_mse` klein ueber alle Schrittgroessen) ⇒ Richtungsfehler schlaegt geometrisch kaum durch.
+
+**Konsequenz fuer das Experiment:** alle fuenf Ein-Variablen-Arme (`isw2`, `x0`, `logmag`,
+`dirloss`, `progress`; + Interaktion `isw2_x0`) sind sinnvoll und laufen parallel gegen diese
+Baseline. Launcher: `run_arm.py <arm>`; jeder Arm = Baseline + genau ein Lever (Flags in
+`config.py`: `prediction_type`, `isw_phase_weights`, `direction_loss_weight`,
+`log_mag_loss_weight`, `use_progress_condition`).

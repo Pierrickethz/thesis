@@ -44,15 +44,20 @@ WAVY_AE_CHECKPOINT = resolve_existing_dir(
     repo_root.parent / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt",
 )
 
-# Each arm = baseline + exactly one lever (isw2_x0 is the intentional 2-lever interaction arm).
+# Each arm = baseline + exactly one lever (the *_x0 / *_progress combos are intentional
+# multi-lever arms). dirloss_x0: direction loss is computed on the DIRECT x0 output (no
+# explosive eps->x0 reconstruction), fixing the dirloss-in-epsilon geometry blow-up.
 ARMS = {
-    "baseline": dict(),
-    "isw2":     dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0)),
-    "x0":       dict(prediction_type="x0"),
-    "isw2_x0":  dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0), prediction_type="x0"),
-    "logmag":   dict(log_mag_loss_weight=0.005),
-    "dirloss":  dict(direction_loss_weight=1.0),
-    "progress": dict(use_progress_condition=True),
+    "baseline":    dict(),
+    "isw2":        dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0)),
+    "x0":          dict(prediction_type="x0"),
+    "isw2_x0":     dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0), prediction_type="x0"),
+    "logmag":      dict(log_mag_loss_weight=0.005),
+    "dirloss":     dict(direction_loss_weight=1.0),
+    "progress":    dict(use_progress_condition=True),
+    # second wave: stabilized direction loss + stacking the two clean winners
+    "dirloss_x0":  dict(prediction_type="x0", direction_loss_weight=1.0),
+    "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
 }
 
 
