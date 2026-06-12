@@ -5569,3 +5569,33 @@ Zwei Kombi-Arme abgeschlossen (`isw2_x0` laeuft noch):
 vs. `x0_progress` −25.3 %) fuer den finalen Lauf mit 1–2 Seeds bestaetigen. Der grosse Trend
 (x0 + progress helfen, stapeln sauber; direction-loss schadet/limitiert) ist ueber median/mean
 und die Richtungsmetriken konsistent. Offen: `isw2_x0` (erwartet marginal, isw allein nur −6.6 %).
+
+### Seed-Bestaetigung + FINALES MODELL (2026-06-12)
+
+Die zwei Top-Kandidaten wurden mit zusaetzlichen Seeds wiederholt (`run_arm.py <arm> --seed N`,
+eigene Output-Ordner `..._s<N>`), Median-`xy_mse` aus dem per-sample-CSV je Seed:
+
+| Arm | per-seed median xy_mse | mean | std |
+|---|---|---|---|
+| **x0_progress** | 3.689e-05 / 3.576e-05 / 3.664e-05 (seed 42/1/2) | **3.643e-05** | 4.82e-07 |
+| **x0** | 3.799e-05 / 3.928e-05 (seed 42/1) | 3.863e-05 | 6.44e-07 |
+| baseline | 4.940e-05 (seed 42) | 4.940e-05 | — |
+
+**Entscheidung — `x0_progress` gewinnt robust:**
+- Abstand x0_progress→x0 = 2.20e-06 ≈ **2.7× die kombinierte Seed-std** (~0.8e-06) → kein Rauschen.
+- **Nicht-ueberlappende Seed-Bereiche:** schlechtester x0_progress-Seed (3.689e-05) < bester
+  x0-Seed (3.799e-05). Saubere Trennung.
+
+**FINALES MODELL = `x0_progress`** (`prediction_type="x0"` + `use_progress_condition=True`):
+- Seed-bestaetigt **−26.3 % vs Baseline**, **−5.7 % vs x0** (median xy_mse, 3-Seed-Mittel 3.64e-05 ± 0.05e-05).
+- Mechanik: x0-Prediction loest die Magnitude-Regression-to-Mean; progress-conditioning liefert
+  das fehlende Richtungssignal (cos_norm 0.443→0.553); beide stapeln geometrie-positiv.
+- **Rollout (autoregressiv, init→…→final, DDIM-5, `rollout.py`):** final xy_mse mean = 8.53e-05
+  ≈ 1.6× one-step (5.32e-05) → Fehler akkumulieren NICHT katastrophal, der Rollout ist stabil.
+- **Verworfen:** `dirloss` (epsilon: Geometrie ×11.7 kaputt; x0-stabilisiert nur −14.8 %, schlechter
+  als x0_progress). `isw2`/`logmag` schwaechere optionale Magnitude-Hebel.
+
+**Kanonischer Checkpoint fuer die Thesis:** der seed-42-Lauf (`outputs/gradient_ddpm_cp128_x0_progress_frac100/`),
+Median 3.689e-05 ≈ 3-Seed-Mittel. `evaluate.py` darauf erzeugt die finalen Outputs:
+`metrics_summary_readable.json` (model_a-Schema, AE_floor + DDM; AoA/tip = NaN, kein AoA-Kopf) +
+`plots/bezier_test/{chainplot_inference,true_vs_generated_*}.png` + `plots/rollout_inference.png`.
