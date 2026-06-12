@@ -40,7 +40,8 @@ if __package__ in (None, ""):
 
 from .utils import pick_device
 from .diag_analyse import load_from_checkpoint
-from .plotting import _decode_z, _plot_airfoil, COLOR_INITIAL, COLOR_REVERSE
+from .plotting import (_decode_z, _plot_airfoil, _plot_latent_heatmap,
+                       COLOR_INITIAL, COLOR_REVERSE, AIRFOIL_XLIM, AIRFOIL_YLIM)
 from .metrics import renorm_airfoil, save_json
 
 
@@ -118,35 +119,46 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
         picks = valid or sel[:n_cases]
     picks = list(dict.fromkeys(picks))  # dedupe, keep order
 
-    # chainplot-style layout: initial | n_snapshots rolled steps (last = generated) | true final
+    # bezier_latent_chain layout: per case an AIRFOIL row + a LATENT-MAP row below it.
+    # columns = initial | n_snapshots rollout steps (purple, last = generated) | true final.
+    case_nums = np.asarray(pairs.get("case_nums_np", np.zeros(len(ds), dtype=np.int64)))
+    slice_curr = np.asarray(pairs.get("slice_curr_np", np.full(len(ds), -1, dtype=np.int64)))
     ncols = 2 + int(n_snapshots)
-    fig, axes = plt.subplots(len(picks), ncols, figsize=(2.1 * ncols, 2.2 * len(picks)), squeeze=False)
+    fig, ax = plt.subplots(2 * len(picks), ncols, figsize=(2.3 * ncols, 2.7 * 2 * len(picks)))
+    ax = np.asarray(ax).reshape(2 * len(picks), ncols)
+    for a in ax.ravel():
+        a.axis("off")
     for r, cn in enumerate(picks):
         lat, tf, mse = rolled[cn]
+        first_pair, last_pair = int(order[cn][0]), int(order[cn][-1])
+        tf_latent = np.asarray(pairs["z_next"][last_pair], dtype=np.float32)
+        sc = int(slice_curr[first_pair])
         K = len(lat) - 1                       # lat[0]=init, lat[K]=generated final
         steps = np.unique(np.linspace(1, K, int(n_snapshots)).round().astype(int))
         while len(steps) < int(n_snapshots):
             steps = np.append(steps, K)
         steps = steps[: int(n_snapshots)]
-        # col 0: initial (black)
-        _plot_airfoil(axes[r, 0], _decode_z(ae, lat[0], cfg)[0], color=COLOR_INITIAL, linewidth=1.4)
-        if r == 0:
-            axes[r, 0].set_title("initial", fontsize=9)
-        # cols 1..n: rolled steps (purple); last one is the generated final
-        for j, k in enumerate(steps):
-            ax = axes[r, 1 + j]
-            _plot_airfoil(ax, _decode_z(ae, lat[int(k)], cfg)[0], color=COLOR_REVERSE, linewidth=1.4)
-            if r == 0:
-                ax.set_title("generated" if int(k) == K else f"{k / max(K, 1):.0%}", fontsize=9)
-        # last col: true final (black), its own column (not overlaid)
-        _plot_airfoil(axes[r, ncols - 1], renorm_airfoil(tf), color=COLOR_INITIAL, linewidth=1.4)
-        if r == 0:
-            axes[r, ncols - 1].set_title("true final", fontsize=9)
-        axes[r, 0].text(-0.22, 0.5, f"case {cn}\nxy_mse={mse:.2e}", transform=axes[r, 0].transAxes,
-                        fontsize=8, ha="right", va="center")
-    fig.suptitle(f"Rollout (DDIM-{ddim_steps}): initial → rollout steps → generated   vs   true final  ·  {len(picks)} cases",
-                 fontsize=11)
-    fig.tight_layout(rect=(0.05, 0, 1, 0.96))
+        # build columns: (title, airfoil_xy, color, latent_2d)
+        cols = [(f"initial\ncase {cn} · s{sc}", renorm_airfoil(_decode_z(ae, lat[0], cfg)[0]),
+                 COLOR_INITIAL, lat[0][0].detach().cpu().numpy())]
+        for k in steps:
+            lbl = "generated" if int(k) == K else f"{k / max(K, 1):.0%}"
+            cols.append((lbl, renorm_airfoil(_decode_z(ae, lat[int(k)], cfg)[0]),
+                         COLOR_REVERSE, lat[int(k)][0].detach().cpu().numpy()))
+        cols.append(("true final", renorm_airfoil(tf), COLOR_INITIAL, tf_latent))
+        for cidx, (title, xy, color, latent) in enumerate(cols[:ncols]):
+            a = ax[2 * r, cidx]
+            if xy is not None:
+                a.plot(xy[0], xy[1], color=color, linewidth=1.4)
+            a.set_title(title, fontsize=9)
+            a.set_aspect("equal", adjustable="box")
+            a.set_xlim(*AIRFOIL_XLIM); a.set_ylim(*AIRFOIL_YLIM)
+            _plot_latent_heatmap(ax[2 * r + 1, cidx], latent, title="latent map")
+        ax[2 * r, 0].text(-0.30, 0.5, f"xy_mse\n{mse:.2e}", transform=ax[2 * r, 0].transAxes,
+                          fontsize=8, ha="right", va="center")
+    fig.suptitle(f"Rollout (DDIM-{ddim_steps}): initial → rollout steps → generated   vs   true final  "
+                 f"(airfoil + latent map per row)  ·  {len(picks)} cases", fontsize=11)
+    fig.tight_layout(rect=(0.04, 0, 1, 0.96))
     Path(out_png).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=180); plt.close(fig)
 
