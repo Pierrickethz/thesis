@@ -24,7 +24,7 @@ if __package__ in (None, ""):
 from .utils import pick_device
 from .diag_analyse import load_from_checkpoint
 from .metrics import (save_json, test_evaluation_delta, evaluate_generation_delta,
-                      ae_reconstruction_floor, readabilify)
+                      safe_ae_floor, readabilify)
 from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated,
     plot_chain_comparison, plot_chainplot_inference,
@@ -54,11 +54,7 @@ def main():
         unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=stats, cfg=cfg,
         device=device, max_samples=max_gen, seed=cfg.seed,
     )
-    ae_floor = {
-        "description": "AE encode->decode recon error on test airfoils; the DDM's decoded xy_mse cannot beat this.",
-        "target": ae_reconstruction_floor(ae, test_pairs["next_airfoils_np"], cfg, device),
-        "init": ae_reconstruction_floor(ae, test_pairs["current_airfoils_np"], cfg, device),
-    }
+    ae_floor = safe_ae_floor(ae, test_pairs, cfg, device)
     metrics_summary = {"AE_floor": ae_floor,
                        "DDM": {"test_noise_metrics": test_metrics, "generation_metrics": gen_metrics}}
     save_json(metrics_summary, out / "metrics_summary.json")
@@ -79,12 +75,15 @@ def main():
                           idx=min(108, len(test_ds) - 1), seed=cfg.seed)
     plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
                              plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed)
-    # autoregressive rollout (init -> +Δ -> ... -> final, DDIM-5) for a few cases
-    from .rollout import plot_rollout
-    roll_summary = plot_rollout(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
-                                out / "plots" / "rollout_inference.png", n_cases=4, ddim_steps=5)
-    save_json(roll_summary, out / "plots" / "rollout_summary.json")
-    print(f"[eval] plots -> {plot_dir}  | rollout final xy_mse mean={roll_summary['rollout_final_xy_mse_mean']:.3e}")
+    # autoregressive rollout (init -> +Δ -> ... -> final, DDIM-5) for a few cases — never fatal
+    try:
+        from .rollout import plot_rollout
+        roll_summary = plot_rollout(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+                                    out / "plots" / "rollout_inference.png", n_cases=4, ddim_steps=5)
+        save_json(roll_summary, out / "plots" / "rollout_summary.json")
+        print(f"[eval] plots -> {plot_dir}  | rollout final xy_mse mean={roll_summary['rollout_final_xy_mse_mean']:.3e}")
+    except Exception as e:
+        print(f"[eval] plots -> {plot_dir}  | rollout SKIPPED ({type(e).__name__}: {e})")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ from .diffusion import DDPM
 from .metrics import (
     save_json, save_loss_csv, train_test_loss_plot, train_loss_plot,
     smooth_train_test_loss_plot, plateau_summary, test_evaluation_delta,
-    evaluate_generation_delta, ae_reconstruction_floor, readabilify,
+    evaluate_generation_delta, safe_ae_floor, readabilify,
 )
 from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated, plot_chain_comparison,
@@ -264,11 +264,7 @@ def train(cfg: Config):
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(csv_dir / "gradient_ddpm_xy_mse_outliers.csv", index=False)
 
     # AE reconstruction floor on the test target/init airfoils (fair lower bound for the DDM).
-    ae_floor = {
-        "description": "AE encode->decode recon error on test airfoils; the DDM's decoded xy_mse cannot beat this.",
-        "target": ae_reconstruction_floor(ae, test_pairs["next_airfoils_np"], cfg, device),
-        "init": ae_reconstruction_floor(ae, test_pairs["current_airfoils_np"], cfg, device),
-    }
+    ae_floor = safe_ae_floor(ae, test_pairs, cfg, device)
 
     metrics_summary = {
         "AE_floor": ae_floor,

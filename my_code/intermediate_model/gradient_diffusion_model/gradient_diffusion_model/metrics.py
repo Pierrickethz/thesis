@@ -312,15 +312,16 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
 
 
 @torch.no_grad()
-def ae_reconstruction_floor(ae, airfoils_np, cfg, device, batch_size=64, max_samples=512):
-    """AE recon floor: encode then decode the given airfoils and measure the xy recon error.
-    This is the fair LOWER BOUND for the DDM's decoded xy_mse (the DDM cannot beat the AE).
-    Mirrors model_a's AE_floor section."""
-    from .dataset import encode_airfoils
+def ae_reconstruction_floor(ae, z_latents_np, airfoils_np, cfg, device, max_samples=512):
+    """AE recon floor: DECODE the already-encoded latents and compare to the original
+    airfoils (= the AE encode->decode roundtrip error). Fair LOWER BOUND for the DDM's
+    decoded xy_mse. Reuses the latents the pipeline already encoded, so it does NOT
+    re-encode (avoids the AE's fixed batch-buffer issue). Mirrors model_a's AE_floor."""
+    z = np.asarray(z_latents_np, dtype=np.float32)
     a = np.asarray(airfoils_np, dtype=np.float32)
-    if max_samples and len(a) > max_samples:
-        a = a[np.linspace(0, len(a) - 1, max_samples).astype(int)]
-    z = encode_airfoils(ae, a, device, batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    n = min(len(z), len(a)); z = z[:n]; a = a[:n]
+    if max_samples and n > max_samples:
+        idx = np.linspace(0, n - 1, max_samples).astype(int); z = z[idx]; a = a[idx]
     zt = torch.as_tensor(z, dtype=torch.float32, device=device)
     try: ae.change_auto_batch(True)
     except Exception: pass
@@ -335,12 +336,23 @@ def ae_reconstruction_floor(ae, airfoils_np, cfg, device, batch_size=64, max_sam
             d = g - t; mses.append(float(np.mean(d ** 2))); maes.append(float(np.mean(np.abs(d))))
     _nan = float("nan")
     return {
-        "description": "AE encode->decode on test target airfoils; fair lower bound for DDM decoded xy_mse.",
         "ae_floor_n": int(len(mses)),
         "ae_floor_xy_recon_mse": float(np.mean(mses)) if mses else _nan,
         "ae_floor_xy_recon_rmse": float(np.sqrt(np.mean(mses))) if mses else _nan,
         "ae_floor_xy_recon_mae": float(np.mean(maes)) if maes else _nan,
     }
+
+
+def safe_ae_floor(ae, test_pairs, cfg, device):
+    """Compute the AE_floor section but never let it break the evaluation."""
+    try:
+        return {
+            "description": "AE encode->decode recon error on test airfoils; the DDM's decoded xy_mse cannot beat this.",
+            "target": ae_reconstruction_floor(ae, test_pairs["z_next"], test_pairs["next_airfoils_np"], cfg, device),
+            "init": ae_reconstruction_floor(ae, test_pairs["z_current"], test_pairs["current_airfoils_np"], cfg, device),
+        }
+    except Exception as e:  # never fatal — the rest of the eval must still run
+        return {"description": "AE_floor skipped", "error": f"{type(e).__name__}: {e}"}
 
 
 def readabilify(obj, thresh=1e-3):
