@@ -70,11 +70,18 @@ def load_from_checkpoint(checkpoint, device, data_dir=None):
                                cfg.base_channels, cfg.time_dim).to(device)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
-    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device)
     stats = ckpt["stats"]
+    # prediction_type drives the reverse process; the aux-loss stats/weights and the
+    # progress condition must match the trained arm so sampling + c-width are correct.
+    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
+                prediction_type=getattr(cfg, "prediction_type", "epsilon"),
+                delta_mean=stats["d_mean"], delta_std=stats["d_std"],
+                direction_loss_weight=getattr(cfg, "direction_loss_weight", 0.0),
+                log_mag_loss_weight=getattr(cfg, "log_mag_loss_weight", 0.0))
     (_, _), (_, _), (df_test, af_test) = load_raw_splits(cfg.data_dir)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
-    test_ds = GradientTrajectoryDataset(test_pairs, stats=stats)
+    test_ds = GradientTrajectoryDataset(test_pairs, stats=stats,
+                                        use_progress_condition=getattr(cfg, "use_progress_condition", False))
     return cfg, ae, net, ddpm, stats, test_ds, test_pairs
 
 
@@ -107,7 +114,9 @@ def diag_per_timestep_loss(net, ddpm, ds, device, out_dir, n_t=25, max_samples=1
         tt = torch.full((delta0.shape[0],), int(t), device=device, dtype=torch.long)
         x_t, noise = ddpm.q_sample(delta0, tt)
         pred = net(x_t, b["grad"], b["z_current"], b["c"], b["alpha"], tt)
-        l = F.mse_loss(pred, noise).item()
+        # compare against the model's actual target (noise for epsilon, clean delta for x0)
+        target = delta0 if getattr(ddpm, "prediction_type", "epsilon") == "x0" else noise
+        l = F.mse_loss(pred, target).item()
         a_bar = float(ddpm.alpha_bars[int(t)])
         snr = a_bar / max(1.0 - a_bar, 1e-8)
         losses.append(l)
@@ -142,7 +151,8 @@ def diag_magnitude_direction(net, ddpm, ae, ds, pairs, stats, cfg, device, out_d
     delta_true = b["delta"] * d_std + d_mean
     mag_ratio = (delta_pred.reshape(n, -1).norm(dim=1) /
                  torch.clamp(delta_true.reshape(n, -1).norm(dim=1), min=1e-12)).cpu().numpy()
-    cos = _cos(delta_pred, delta_true)
+    cos = _cos(delta_pred, delta_true)                 # cos_raw: direction in raw (denormalized) latent
+    cos_norm = _cos(delta_pred_norm, b["delta"])       # cos_norm: direction in NORMALIZED latent
     true_l2 = delta_true.reshape(n, -1).norm(dim=1).cpu().numpy()
 
     # decoded error per sample vs step magnitude (E)
@@ -162,9 +172,13 @@ def diag_magnitude_direction(net, ddpm, ae, ds, pairs, stats, cfg, device, out_d
     ax[0, 0].hist(mag_ratio, bins=40, color="steelblue"); ax[0, 0].axvline(1.0, color="k", ls="--")
     ax[0, 0].axvline(np.median(mag_ratio), color="tomato", label=f"median={np.median(mag_ratio):.2f}")
     ax[0, 0].set_title("B. magnitude ratio ||pred||/||true||"); ax[0, 0].legend(); ax[0, 0].set_xlabel("ratio")
-    ax[0, 1].hist(cos, bins=40, color="seagreen"); ax[0, 1].axvline(float(np.median(cos)), color="tomato",
-                  label=f"median={np.median(cos):.2f}")
-    ax[0, 1].set_title("B. direction cosine(pred, true)"); ax[0, 1].legend(); ax[0, 1].set_xlabel("cosine")
+    med_raw = float(np.median(cos)); med_norm = float(np.median(cos_norm))
+    amp = (1.0 - med_raw) / max(1.0 - med_norm, 1e-6)   # model_b's raw/norm amplification factor
+    ax[0, 1].hist(cos, bins=40, color="seagreen", alpha=0.7, label=f"cos_raw med={med_raw:.2f}")
+    ax[0, 1].hist(cos_norm, bins=40, color="darkorange", alpha=0.6, label=f"cos_norm med={med_norm:.2f}")
+    ax[0, 1].axvline(med_raw, color="seagreen", ls="--"); ax[0, 1].axvline(med_norm, color="darkorange", ls="--")
+    ax[0, 1].set_title(f"B. direction cosine: raw vs norm (amp {amp:.0f}x)")
+    ax[0, 1].legend(fontsize=7); ax[0, 1].set_xlabel("cosine")
     ax[1, 0].scatter(true_l2, xy_mse, s=6, alpha=0.4); ax[1, 0].set_xlabel("true step ||delta|| (latent)")
     ax[1, 0].set_ylabel("decoded xy_mse"); ax[1, 0].set_title("E. error vs step magnitude"); ax[1, 0].grid(alpha=0.3)
     ax[1, 1].hist(disp.reshape(-1), bins=40, color="purple"); ax[1, 1].axvline(1.0, color="k", ls="--")
@@ -173,12 +187,19 @@ def diag_magnitude_direction(net, ddpm, ae, ds, pairs, stats, cfg, device, out_d
     return {
         "magnitude_ratio_median": float(np.median(mag_ratio)),
         "magnitude_ratio_mean": float(np.mean(mag_ratio)),
-        "direction_cosine_median": float(np.median(cos)),
+        "direction_cosine_median": float(np.median(cos)),       # cos_raw (denormalized latent)
         "direction_cosine_mean": float(np.mean(cos)),
+        "direction_cosine_norm_median": med_norm,                # cos_norm (normalized latent)
+        "direction_cosine_norm_mean": float(np.mean(cos_norm)),
+        "raw_vs_norm_amplification": float(amp),                 # (1-cos_raw)/(1-cos_norm)
         "dispersion_median": float(np.nanmedian(disp)),
         "xy_mse_mean": float(np.nanmean(xy_mse)),
         "interpretation": ("magnitude_ratio<1 => under-shoots step size (regression to mean); "
-                           "cosine~1 => direction ok; dispersion<1 => under-dispersed."),
+                           "cos_raw~1 => raw-space direction ok; dispersion<1 => under-dispersed. "
+                           "DECISIVE: if cos_norm>=~0.95 while cos_raw~0.6 (amp>>1) => the gap is "
+                           "AE latent dimension-scale heterogeneity (model_b Task#6 wall) -> loss "
+                           "engineering won't help, only AE/parameterization change. If cos_norm~0.6 "
+                           "too => genuine learnable direction gap -> direction-loss + progress worth it."),
         "n": int(n),
     }
 

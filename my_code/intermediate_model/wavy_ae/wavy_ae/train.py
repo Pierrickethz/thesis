@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 from .config import WavyAEConfig
 from .bezier_autoencoder import BezierAutoencoder
 from .data import load_raw_splits, renorm_batch, waviness_scores, sample_weights, WavyAirfoilDataset
-from .metrics import shape_floor_by_waviness, save_json
+from .metrics import floors_by_waviness, save_json
 from .plotting import plot_waviest_reconstructions, plot_loss_curve
 
 
@@ -80,8 +80,9 @@ def train(cfg: WavyAEConfig):
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.epochs) if cfg.use_scheduler else None
 
     x_te = torch.from_numpy(te).to(device)
-    history = {"epoch": [], "train_loss": [], "test_recon_mse": [], "test_wavy_shape_mse": []}
-    best_wavy = float("inf")
+    history = {"epoch": [], "train_loss": [], "test_recon_mse": [],
+               "test_wavy_xy_mse": [], "test_wavy_shape_mse": []}
+    best_wavy = float("inf")  # tracked on xy_mse (the chosen comparison criterion)
 
     for epoch in range(1, cfg.epochs + 1):
         ae.train()
@@ -113,16 +114,19 @@ def train(cfg: WavyAEConfig):
             print(f"epoch {epoch:04d} train={train_loss:.6e} test_recon_mse={test_recon:.6e}")
 
         if epoch % cfg.eval_interval == 0 or epoch == cfg.epochs:
-            _, recon_te, summ = shape_floor_by_waviness(ae, te, wav_te, device)
+            floors, recon_te, _, _ = floors_by_waviness(ae, te, wav_te, device)
+            xy = floors["xy_mse"]
+            sh = floors["shape_mse"]
             test_recon_eval = float(np.mean((recon_te - te) ** 2))
             history["epoch"].append(epoch)
             history["train_loss"].append(train_loss)
             history["test_recon_mse"].append(test_recon_eval)
-            history["test_wavy_shape_mse"].append(summ["wavy_third"])
-            print(f"   [eval {epoch}] shape_mse all={summ['all']:.3e} wavy_third={summ['wavy_third']:.3e} "
-                  f"waviest10%={summ['waviest_10pct']:.3e}")
-            if summ["wavy_third"] < best_wavy:
-                best_wavy = summ["wavy_third"]
+            history["test_wavy_xy_mse"].append(xy["wavy_third"])
+            history["test_wavy_shape_mse"].append(sh["wavy_third"])
+            print(f"   [eval {epoch}] xy_mse all={xy['all']:.3e} wavy={xy['wavy_third']:.3e} "
+                  f"waviest10%={xy['waviest_10pct']:.3e} | shape_mse wavy={sh['wavy_third']:.3e}")
+            if xy["wavy_third"] < best_wavy:
+                best_wavy = xy["wavy_third"]
                 torch.save({"model_state_dict": ae.state_dict(), "config": cfg.__dict__,
                             "n_control_points": cfg.n_control_points}, out / "wavy_ae_best.pt")
 
@@ -135,19 +139,19 @@ def train(cfg: WavyAEConfig):
     if (out / "wavy_ae_best.pt").exists():
         ae.load_state_dict(_load_state(out / "wavy_ae_best.pt", device))
         ae.eval()
-    _, recon_new, summ_new = shape_floor_by_waviness(ae, te, wav_te, device)
+    floors_new, recon_new, _, _ = floors_by_waviness(ae, te, wav_te, device)
 
-    summary = {"new_ae": summ_new, "config": cfg.__dict__}
+    summary = {"new_ae": floors_new, "config": cfg.__dict__}
     if cfg.baseline_ae_checkpoint and Path(cfg.baseline_ae_checkpoint).exists() and cfg.n_control_points == 32:
         base = build_ae(cfg, device)
         base.load_state_dict(_load_state(cfg.baseline_ae_checkpoint, device), strict=False)
         base.eval()
-        _, recon_base, summ_base = shape_floor_by_waviness(base, te, wav_te, device)
-        summary["baseline_ae"] = summ_base
-        _print_compare(summ_base, summ_new)
+        floors_base, recon_base, _, _ = floors_by_waviness(base, te, wav_te, device)
+        summary["baseline_ae"] = floors_base
+        _print_compare(floors_base, floors_new)
         plot_waviest_reconstructions(te, wav_te, recon_base, recon_new, out / "wavy_ae_compare_waviest.png")
     else:
-        _print_one(summ_new)
+        _print_one(floors_new)
         plot_waviest_reconstructions(te, wav_te, None, recon_new, out / "wavy_ae_compare_waviest.png")
 
     save_json(summary, out / "wavy_ae_metrics.json")
@@ -159,9 +163,9 @@ def _fmt(s, k):
     return f"{v:.3e}"
 
 
-def _print_compare(base, new):
-    print("\n" + "=" * 74)
-    print("WAVY-AE shape_mse (renorm test contours)  —  baseline (model_a) vs new")
+def _print_metric_compare(metric, base, new):
+    print("=" * 74)
+    print(f"WAVY-AE {metric} (renorm test contours)  —  baseline (model_a) vs new")
     print("=" * 74)
     print(f"{'group':<16}{'baseline':>14}{'new':>14}{'improvement':>16}")
     for k in ["all", "smooth_third", "middle_third", "wavy_third", "waviest_10pct"]:
@@ -172,10 +176,20 @@ def _print_compare(base, new):
     print("=" * 74 + "\n")
 
 
+def _print_compare(base, new):
+    # xy_mse is the chosen comparison criterion; shape_mse printed as reference
+    print()
+    _print_metric_compare("xy_mse  (CRITERION)", base["xy_mse"], new["xy_mse"])
+    _print_metric_compare("shape_mse (reference)", base["shape_mse"], new["shape_mse"])
+
+
 def _print_one(new):
-    print("\nWAVY-AE shape_mse (renorm test contours):")
-    for k in ["all", "smooth_third", "middle_third", "wavy_third", "waviest_10pct"]:
-        print(f"  {k:<16}{new.get(k, float('nan')):.3e}")
+    print("\nWAVY-AE floors (renorm test contours):")
+    for metric in ["xy_mse", "shape_mse"]:
+        tag = "  (CRITERION)" if metric == "xy_mse" else ""
+        print(f"  [{metric}{tag}]")
+        for k in ["all", "smooth_third", "middle_third", "wavy_third", "waviest_10pct"]:
+            print(f"    {k:<16}{new[metric].get(k, float('nan')):.3e}")
 
 
 def _parse_layers(s):

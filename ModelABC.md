@@ -5278,3 +5278,105 @@ Wir haben den Kontrollpunkt-Sweep weiter nach oben getrieben (96-CP, `cp_layers=
 **Warum wir 128-CP nicht mehr brauchen:** wavy ist bereits zwischen 64 und 96 (gleiche Gewichtung) flach → 128 würde mit hoher Wahrscheinlichkeit nur dasselbe wavy (~5.7e-4) liefern, smooth weiter senken und damit den Gap **noch größer** machen. Kein Nutzen fürs Ziel, nur größerer Latent (`[3,126]`) und schwerere DDPM-Lernbarkeit → **gespart**.
 
 **Der eigentliche Hebel für einen niedrigeren wavy-Boden** ist damit nicht mehr Kapazität, sondern die **Repräsentation**: ein Decoder mit **lokaler Stützung (B-Spline)** könnte den wavy-Floor gezielt senken (lokale Wellen brauchen nur Nachbar-Kontrollpunkte statt globaler Bernstein-Auslöschung). Festgehalten als nächster möglicher Schritt, falls der kleine Gap *auf niedrigem Niveau* zwingend gebraucht wird; für jetzt bleibt 64-CP.
+
+### AE-Experiment — Entscheidung: 128-CP, Vergleichskriterium = xy_mse (in xy)
+
+**Update der Entscheidung.** Anders als oben „für jetzt bleibt 64-CP" haben wir 128-CP doch laufen lassen und visuell geprüft (`compare_96_vs_128_waviest.png`): 128-CP (lila) liegt sehr sauber auf dem Target und ist **per Kontur** auch auf den welligsten Konturen besser als 96-CP. Pro-Kontur-Beispiele aus dem Bild (96→128): `4.46e-4→2.68e-4`, `8.96e-4→6.98e-4`, `1.13e-3→9.08e-4` (eine Tip-Ausreißer-Kontur war mit `1.21e-2→1.41e-2` schlechter). **Wir wählen 128-CP** und akzeptieren den größeren Latent/Gap, weil das Kriterium die **xy-Rekonstruktion** ist.
+
+**Vergleichskriterium = `xy_mse_reconstruction` (in xy).** Nicht `shape_mse` (Upper/Lower-Surface), sondern der **per-Punkt-xy-MSE** auf renormierten Konturen: `mean((renorm(recon) − renorm(target))²)`. Werkzeuge geben das jetzt aus:
+- `wavy_ae/compare_aes.py` → druckt `xy_mse_reconstruction` (all + waviest) und zeigt `xy_mse` pro Kontur im Plot-Titel.
+- `wavy_ae` (`floors_by_waviness`) → `wavy_ae_metrics.json` enthält jetzt **`xy_mse`** (Kriterium) **und** `shape_mse`, jeweils nach Welligkeit stratifiziert; Best-Checkpoint wird auf `xy_mse` (wavy_third) selektiert.
+
+**Bilder / Pfade:**
+- 96 vs 128, welligste Konturen (Titel nun mit `xy_mse`): `my_code/intermediate_model/wavy_ae/outputs/compare_96_vs_128_waviest.png`
+- 32 vs 64: `my_code/intermediate_model/wavy_ae/outputs/compare_32cp_vs_64cp_waviest.png`
+- pro Lauf: `wavy_ae/outputs/wavy_ae_cp{N}/wavy_ae_compare_waviest.png`, Zahlen in `.../wavy_ae_metrics.json` (`new_ae.xy_mse`).
+
+**`shape_mse` (Referenz, historischer Kapazitäts-Sweep):**
+
+| Gruppe | 32-CP | 48-CP | 64-CP | 96-CP |
+|---|---:|---:|---:|---:|
+| smooth_third | 4.25e-4 | 3.45e-4 | 3.66e-4 | 2.19e-4 |
+| wavy_third | 1.045e-3 | 7.82e-4 | 5.96e-4 | 5.75e-4 |
+| waviest_10 % | 1.003e-3 | 8.15e-4 | 6.35e-4 | 5.72e-4 |
+| all | 7.37e-4 | 5.80e-4 | 4.96e-4 | 4.05e-4 |
+
+**`xy_mse_reconstruction` (das Kriterium) — Tabelle aus den Läufen befüllen:** die alten `wavy_ae_metrics.json` (vor dieser Änderung) enthielten nur `shape_mse`. Authoritative xy_mse-Zahlen pro CP kommen aus `compare_aes.py` (druckt `xy_mse_reconstruction all`) bzw. einem Re-Eval mit dem neuen `floors_by_waviness`. → Pro CP `xy_mse all / wavy_third / waviest_10%` hier eintragen.
+
+| Gruppe | 32-CP | 64-CP | 96-CP | **128-CP (gewählt)** |
+|---|---:|---:|---:|---:|
+| all | _(eintragen)_ | _(eintragen)_ | _(eintragen)_ | _(eintragen)_ |
+| wavy_third | | | | |
+| waviest_10 % | | | | |
+
+**Integration.** `gradient_diffusion_model` nutzt jetzt den **128-CP-AE** (`config.py`: `n_control_points=128`, `cp_layers=(384,384,256)`, `w_layers=(384,256)`; `run_train.py` → `wavy_ae/outputs/wavy_ae_cp128/wavy_ae_best.pt`). `load_ae` liest die Architektur aus dem Checkpoint. **Latent `[3,126]` = 378 Dims** (32-CP war 90, 64-CP 186). Offener Test: bleibt der größere Latent fürs DDPM lernbar (Generation-`shape_mse`/`xy_mse` vs. 32-CP `1.45e-3`/`8.06e-5` und 64-CP `1.17e-3`/`7.18e-5`)?
+
+## gradient_diffusion_model: Single-Step-Diagnose auf dem 128-CP-AE (2026-06-11)
+
+Das `gradient_diffusion_model` (delta-z DDPM, epsilon-Prediction, konditioniert auf
+proxy-Gradient, `z_current`, `c=[mach,reynolds,cl_target,min_area]`, `alpha`) wurde mit
+`diag_analyse.py` auf dem **neuen wavy 128-CP-AE** einzelschritt-diagnostiziert
+(`outputs/gradient_ddpm_cp128_frac100/best.pt`). Plots A–G in `outputs/.../diag/`.
+
+### C — Conditioning-Sensitivitaet: KEIN Conditioning-Collapse ✅
+
+**Befund (das Neue funktioniert):** Anders als ein kollabiertes Modell (das die Bedingungen
+ignoriert und immer denselben mittleren Schritt vorhersagt) nutzt dieses Modell **alle**
+Eingaenge stark. Relative Output-Aenderung `||Δ||/||base||` beim Stoeren je einer Quelle:
+
+| gestoerte Quelle | rel. Output-Aenderung | Lesart |
+|---|---:|---|
+| `shuffle_z_current` | **1.85** | meistgenutzt (kodiert Zustand + Position implizit) |
+| `shuffle_c` | 1.67 | Betriebspunkt stark genutzt |
+| `shuffle_grad` | 1.59 | proxy-Gradient genutzt |
+| `zero_grad` | 1.49 | auch ohne Gradient grosse Aenderung |
+
+Alle Werte ≫ 0 → **keine** Bedingung wird ignoriert. Ein Collapse-Modell laege bei
+`shuffle_c ≈ shuffle_grad ≈ 0`. Dass `z_current` dominiert, ist erwuenscht: es traegt den
+aktuellen Zustand UND (implizit) die Trajektorien-Position.
+
+**Wie C berechnet wird** (`diag_analyse.py::diag_conditioning`):
+1. 128 gleichmaessig ueber den Test-Split gezogene Paare (`np.linspace(0, N-1, 128)`).
+2. `base = ddpm.sample(net, shape, grad, z_current, c, alpha)` — voller DDPM-Sample mit den
+   echten Bedingungen.
+3. Pro Quelle eine Variante neu sampeln, bei der GENAU EINE Bedingung zerstoert wird:
+   - `shuffle_*`: ueber den Batch permutiert (`c[perm]`, `grad[perm]`, `z_current[perm]`),
+   - `zero_grad`: Gradient auf Null gesetzt.
+   Alle anderen Inputs + der Init-Noise-Seed bleiben gleich.
+4. Metrik je Quelle: `mean( ||variant - base|| / ||base|| )` ueber die 128 Samples.
+   `~0` ⇒ Input wird ignoriert; gross ⇒ Input wird stark genutzt.
+
+Damit ist der haeufigste Versagensmodus konditionaler Diffusion (Conditioning-Collapse /
+Regression auf den globalen Mittelschritt) fuer das gradient-Modell **ausgeschlossen** —
+ein wichtiger Pluspunkt gegenueber frueheren Versionen.
+
+### E2 — Magnitude vs. Trajektorie (gross-frueh / klein-spaet)
+
+Neuer Plot `E2_magnitude_vs_trajectory.png`: Balken = wahres `|Δz|` (Latent) je %-Position
+im Case, Linie = vorhergesagtes `|Δz|` (DDIM-5). Die Linie **folgt** dem fallenden Trend
+(d.h. `z_current` kodiert die Position gut genug, um die Schrittgroesse zu modulieren),
+**aber** der erste Bin (0–5 %) wird ~halbiert (true ≈ 0.68 vs. pred ≈ 0.35). Die groessten,
+fruehesten Schritte werden am staerksten unterschaetzt — klassische Regression-to-Mean auf
+den seltenen grossen Schritten. Aggregat: `magnitude_ratio_median ≈ 0.93` (B), also global ok;
+nur der grosse Frueh-Schwanz fehlt.
+
+### B — Richtung ist der Engpass (cos_raw-Median ≈ 0.58)
+
+Direction-cosine im **denormierten** (Roh-)Latent: Median 0.58, bimodal (grosser Berg bei
+cos≈1, Schwanz bis −0.75). G3 (KNN-Kohaerenz der wahren Deltas unter Nachbar-Conditions ≈ 0)
++ D (Sample-Streuung oft > Schrittgroesse) zeigen: die Zielrichtung ist teils unterbestimmt /
+multimodal. E (decoded `xy_mse` klein ueber alle Schrittgroessen) zeigt aber: der Richtungs-
+fehler schlaegt geometrisch kaum durch.
+
+**WICHTIGE QUERVERBINDUNG zu Model B Task #6 (P0a/pnorm8):** Model B hatte exakt dieselbe
+Signatur (`cos_raw ≈ 0.44–0.56`) und hat dort bewiesen, dass `DIRECTION_LOSS_WEIGHT=1.0`
+(= `1 - cos(pred_x0, true)` im Rohraum) zwar zum dominanten Loss-Term (94 %) wurde, aber
+`cos_raw` auf einem Plateau festhing; progress-konditionierte Normalisierung (pnorm8) machte
+den Rollout sogar +8 % schlechter. Root-Cause dort: **heterogene AE-Latent-Dimensionsskalen
+amplifizieren kleine normierte Richtungsfehler ~45× im Rohraum** (`cos_norm ≈ 0.98` vs.
+`cos_raw ≈ 0.46`). Konsequenz fuer das gradient-Modell: **bevor** wir hier einen Direction-Loss
+oder Progress-Conditioning bauen, muss `diag_analyse` erst `cos_norm` (normierter Raum) neben
+`cos_raw` messen. Liegt `cos_norm ≈ 0.98` ⇒ gleiche AE-Skalen-Wand, Loss-Engineering bringt
+nichts (nur AE-/Format-Aenderung). Liegt `cos_norm ≈ 0.6` ⇒ echte lernbare Luecke ⇒ Direction-
+Loss + Progress lohnen sich. Dieser eine Test entscheidet, ob wir Model Bs negatives Task #6
+wiederholen oder nicht.

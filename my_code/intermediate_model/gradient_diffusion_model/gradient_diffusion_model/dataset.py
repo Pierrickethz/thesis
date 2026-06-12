@@ -53,18 +53,20 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         g = group.reset_index(drop=True)
         if len(g) <= step:
             continue
+        denom = max(1, len(g) - 1)  # normalize current-slice position to [0,1] within the case
         for j in range(0, len(g) - step):
             cur = g.iloc[j]
             nxt = g.iloc[j + step]
             prev = g.iloc[j - step] if j - step >= 0 else cur
+            progress = float(j) / denom  # trajectory position of the *current* slice (0=start, ~1=end)
             rows.append((case_num, int(cur["_row_idx"]), int(nxt["_row_idx"]), int(prev["_row_idx"]),
-                         int(cur["slice_num"]), int(nxt["slice_num"])))
+                         int(cur["slice_num"]), int(nxt["slice_num"]), progress))
 
     if not rows:
         raise RuntimeError(f"No trajectory pairs found. Check step={step} and dataframe columns.")
 
     pair_rows = pd.DataFrame(rows, columns=["case_num", "idx_current", "idx_next", "idx_prev",
-                                            "slice_curr", "slice_next"])
+                                            "slice_curr", "slice_next", "progress"])
     idx_current = pair_rows["idx_current"].to_numpy(np.int64)
     idx_next = pair_rows["idx_next"].to_numpy(np.int64)
     idx_prev = pair_rows["idx_prev"].to_numpy(np.int64)
@@ -103,6 +105,7 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "idx_next_np": idx_next,
         "slice_curr_np": pair_rows["slice_curr"].to_numpy(np.int64),
         "slice_next_np": pair_rows["slice_next"].to_numpy(np.int64),
+        "progress_np": pair_rows["progress"].to_numpy(np.float32),
     }
 
 
@@ -119,12 +122,23 @@ def encode_airfoils(ae, airfoils_np: np.ndarray, device, batch_size: int, z_ae_m
 
 
 class GradientTrajectoryDataset(Dataset):
-    def __init__(self, pairs: dict, stats: dict | None = None):
+    def __init__(self, pairs: dict, stats: dict | None = None, use_progress_condition: bool = False):
         self.z_current = pairs["z_current"].astype(np.float32)
         self.z_next = pairs["z_next"].astype(np.float32)
         self.delta = (self.z_next - self.z_current).astype(np.float32)
         self.grad = pairs["grad_z"].astype(np.float32)
+        n_pairs = len(self.delta)
+        # trajectory position of each pair (used for ISW weighting and, optionally,
+        # appended to the condition vector for progress-conditioning).
+        if "progress_np" in pairs:
+            self.progress = np.asarray(pairs["progress_np"], dtype=np.float32).reshape(n_pairs, 1)
+        else:
+            self.progress = np.zeros((n_pairs, 1), dtype=np.float32)
+        self.use_progress_condition = bool(use_progress_condition)
         c = pairs["conditions_np"].astype(np.float32)
+        if self.use_progress_condition:
+            # cond_dim 4 -> 5: progress becomes the model can disambiguate trajectory stage.
+            c = np.hstack([c, self.progress]).astype(np.float32)
         a = pairs["alpha_np"].astype(np.float32)
 
         if stats is None:
@@ -155,4 +169,5 @@ class GradientTrajectoryDataset(Dataset):
             "c": torch.from_numpy(self.c[idx]),
             "alpha": torch.from_numpy(self.alpha[idx]),
             "z_current": torch.from_numpy(self.z_current[idx]),
+            "progress": torch.from_numpy(self.progress[idx]),
         }

@@ -105,31 +105,47 @@ def ae_roundtrip(ae, airfoils_np, device, batch_size=256):
     return np.concatenate(out, axis=0)
 
 
-def shape_floor_by_waviness(ae, airfoils_renorm, waviness, device, batch_size=256):
-    """Reconstruct airfoils_renorm with `ae`, return per-airfoil shape_mse and a
-    waviness-stratified summary (smooth/middle/wavy thirds + waviest 10%)."""
+def floors_by_waviness(ae, airfoils_renorm, waviness, device, batch_size=256):
+    """Reconstruct airfoils_renorm with `ae`; return per-airfoil arrays plus a
+    waviness-stratified summary for BOTH metrics:
+      - xy_mse : per-point xy reconstruction MSE (the chosen comparison criterion)
+      - shape_mse : upper/lower surface distance (parameterization-invariant)
+    Returns (summary_dict, recon, shape_mse_arr, xy_mse_arr)."""
     recon = ae_roundtrip(ae, airfoils_renorm, device, batch_size=batch_size)
-    shape_mse = np.full(len(airfoils_renorm), np.nan, dtype=np.float32)
-    for i in range(len(airfoils_renorm)):
+    n = len(airfoils_renorm)
+    shape_mse = np.full(n, np.nan, dtype=np.float32)
+    xy_mse = np.full(n, np.nan, dtype=np.float32)
+    for i in range(n):
         sd = shape_distance(airfoils_renorm[i], recon[i])
         if sd is not None:
             shape_mse[i] = sd["mse"]
+        r = renorm_airfoil(recon[i])
+        t = airfoils_renorm[i]
+        if r is not None and r.shape == t.shape and np.all(np.isfinite(r)):
+            xy_mse[i] = float(np.mean((r - t) ** 2))
     wav = np.asarray(waviness, dtype=np.float32)
-    valid = np.isfinite(shape_mse)
-
-    def _mean(mask):
-        m = mask & valid
-        return float(np.mean(shape_mse[m])) if np.any(m) else float("nan")
-
     q33, q66, q90 = np.quantile(wav, [0.33, 0.66, 0.90])
-    summary = {
-        "all": _mean(np.ones_like(valid)),
-        "smooth_third": _mean(wav <= q33),
-        "middle_third": _mean((wav > q33) & (wav <= q66)),
-        "wavy_third": _mean(wav > q66),
-        "waviest_10pct": _mean(wav >= q90),
+    groups = {
+        "all": np.ones(n, dtype=bool),
+        "smooth_third": wav <= q33,
+        "middle_third": (wav > q33) & (wav <= q66),
+        "wavy_third": wav > q66,
+        "waviest_10pct": wav >= q90,
     }
-    return shape_mse, recon, summary
+
+    def _strat(arr):
+        valid = np.isfinite(arr)
+        return {k: (float(np.mean(arr[m & valid])) if np.any(m & valid) else float("nan"))
+                for k, m in groups.items()}
+
+    summary = {"xy_mse": _strat(xy_mse), "shape_mse": _strat(shape_mse)}
+    return summary, recon, shape_mse, xy_mse
+
+
+# backward-compat alias (shape-only summary), some callers used this name
+def shape_floor_by_waviness(ae, airfoils_renorm, waviness, device, batch_size=256):
+    summary, recon, shape_mse, _ = floors_by_waviness(ae, airfoils_renorm, waviness, device, batch_size)
+    return shape_mse, recon, summary["shape_mse"]
 
 
 def save_json(obj, path):

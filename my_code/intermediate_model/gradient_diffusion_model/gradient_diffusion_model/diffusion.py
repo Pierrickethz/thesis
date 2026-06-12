@@ -4,12 +4,37 @@ import torch.nn.functional as F
 
 
 class DDPM:
-    def __init__(self, timesteps=1000, beta_start=1e-4, beta_end=2e-2, device="cpu"):
+    def __init__(self, timesteps=1000, beta_start=1e-4, beta_end=2e-2, device="cpu",
+                 phase_weights=None, prediction_type="epsilon",
+                 delta_mean=None, delta_std=None,
+                 direction_loss_weight=0.0, log_mag_loss_weight=0.0):
         self.timesteps = int(timesteps)
         self.device = torch.device(device)
         self.betas = torch.linspace(beta_start, beta_end, self.timesteps, device=self.device)
         self.alphas = 1.0 - self.betas
         self.alpha_bars = torch.cumprod(self.alphas, dim=0)
+        self.prediction_type = str(prediction_type)
+        # ISW phase weighting: per-sample loss weight from trajectory position.
+        # None / all-ones => plain (unweighted) MSE.
+        if phase_weights is None or all(abs(w - 1.0) < 1e-9 for w in phase_weights):
+            self.phase_weights = None
+        else:
+            self.phase_weights = torch.tensor(list(phase_weights), dtype=torch.float32,
+                                              device=self.device)
+        # Raw-latent denormalization stats (needed only for the raw-space aux losses).
+        self.delta_mean = (torch.as_tensor(delta_mean, dtype=torch.float32, device=self.device)
+                           if delta_mean is not None else None)
+        self.delta_std = (torch.as_tensor(delta_std, dtype=torch.float32, device=self.device)
+                          if delta_std is not None else None)
+        self.direction_loss_weight = float(direction_loss_weight)
+        self.log_mag_loss_weight = float(log_mag_loss_weight)
+
+    def _phase_weight(self, progress: torch.Tensor) -> torch.Tensor:
+        """Map trajectory position in [0,1) to its phase-bin weight."""
+        p = progress.reshape(-1).clamp(0.0, 1.0 - 1e-6)
+        n = self.phase_weights.shape[0]
+        idx = (p * n).long().clamp(0, n - 1)
+        return self.phase_weights[idx]
 
     def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None):
         if noise is None:
@@ -17,23 +42,66 @@ class DDPM:
         a_bar = self.alpha_bars[t].view(-1, 1, 1)
         return torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise, noise
 
+    def _x0_from_out(self, out, x_t, a_bar):
+        """Recover the clean delta (x0) from the model output, given alpha_bar
+        (broadcastable). x0-mode: the output *is* x0. epsilon-mode: closed form."""
+        if self.prediction_type == "x0":
+            return out
+        return (x_t - torch.sqrt(1.0 - a_bar) * out) / torch.sqrt(torch.clamp(a_bar, min=1e-8))
+
+    def _eps_from_out(self, out, x_t, a_bar):
+        """Recover the noise (epsilon) from the model output, given alpha_bar."""
+        if self.prediction_type == "x0":
+            return (x_t - torch.sqrt(a_bar) * out) / torch.sqrt(torch.clamp(1.0 - a_bar, min=1e-8))
+        return out
+
     def loss(self, model, batch):
         x0 = batch["delta"]
         b = x0.shape[0]
         t = torch.randint(0, self.timesteps, (b,), device=x0.device).long()
         x_t, noise = self.q_sample(x0, t)
-        pred = model(x_t, batch["grad"], batch["z_current"], batch["c"], batch["alpha"], t)
-        return F.mse_loss(pred, noise)
+        out = model(x_t, batch["grad"], batch["z_current"], batch["c"], batch["alpha"], t)
+        target = x0 if self.prediction_type == "x0" else noise
+
+        # base per-sample loss (epsilon- or x0-MSE), optionally ISW-weighted
+        per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
+        if self.phase_weights is not None and "progress" in batch:
+            w = self._phase_weight(batch["progress"])
+        else:
+            w = None
+        total = self._reduce(per_sample, w)
+
+        # raw-space auxiliary losses (direction / log-magnitude) on the predicted x0
+        if (self.direction_loss_weight > 0.0 or self.log_mag_loss_weight > 0.0) \
+                and self.delta_mean is not None and self.delta_std is not None:
+            a_bar = self.alpha_bars[t].view(-1, 1, 1)
+            x0_pred = self._x0_from_out(out, x_t, a_bar)
+            pr = (x0_pred * self.delta_std + self.delta_mean).flatten(1)   # raw latent delta
+            tr = (x0 * self.delta_std + self.delta_mean).flatten(1)
+            if self.direction_loss_weight > 0.0:
+                d_per = 1.0 - F.cosine_similarity(pr, tr, dim=1, eps=1e-8)
+                total = total + self.direction_loss_weight * self._reduce(d_per, w)
+            if self.log_mag_loss_weight > 0.0:
+                lm = (torch.log((pr.norm(dim=1) + 1e-6) / (tr.norm(dim=1) + 1e-6)).clamp(-5.0, 5.0)) ** 2
+                total = total + self.log_mag_loss_weight * self._reduce(lm, w)
+        return total
+
+    @staticmethod
+    def _reduce(per_sample, w):
+        if w is None:
+            return per_sample.mean()
+        return (w * per_sample).sum() / torch.clamp(w.sum(), min=1e-8)
 
     @torch.no_grad()
     def sample(self, model, shape, grad, z_current, c, alpha):
         x = torch.randn(shape, device=self.device)
         for i in reversed(range(self.timesteps)):
             t = torch.full((shape[0],), i, device=self.device, dtype=torch.long)
-            eps = model(x, grad, z_current, c, alpha, t)
+            out = model(x, grad, z_current, c, alpha, t)
             beta = self.betas[i]
             alpha_i = self.alphas[i]
             alpha_bar = self.alpha_bars[i]
+            eps = self._eps_from_out(out, x, alpha_bar)
             x = (1.0 / torch.sqrt(alpha_i)) * (x - (beta / torch.sqrt(1.0 - alpha_bar)) * eps)
             if i > 0:
                 x = x + torch.sqrt(beta) * torch.randn_like(x)
@@ -50,10 +118,11 @@ class DDPM:
             t = int(seq[i].item())
             t_prev = int(seq[i + 1].item())
             tt = torch.full((shape[0],), t, device=self.device, dtype=torch.long)
-            eps = model(x, grad, z_current, c, alpha, tt)
+            out = model(x, grad, z_current, c, alpha, tt)
             a_bar = self.alpha_bars[t]
             a_bar_prev = self.alpha_bars[t_prev]
-            x0 = (x - torch.sqrt(1.0 - a_bar) * eps) / torch.sqrt(a_bar)
+            x0 = self._x0_from_out(out, x, a_bar)
+            eps = self._eps_from_out(out, x, a_bar)
             if eta > 0.0 and t_prev > 0:
                 sigma = eta * torch.sqrt((1.0 - a_bar_prev) / (1.0 - a_bar) * (1.0 - a_bar / a_bar_prev))
                 x = (torch.sqrt(a_bar_prev) * x0

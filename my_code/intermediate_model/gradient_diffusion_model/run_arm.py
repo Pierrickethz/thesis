@@ -1,0 +1,98 @@
+"""Launch ONE experiment arm for the gradient delta-z DDPM.
+
+Each arm changes exactly ONE lever versus the baseline (epsilon prediction,
+neutral loss, 4-dim condition), so several arms run in parallel and isolate the
+effect of each tool. All arms share the canonical setup: wavy 128-CP AE, step=1,
+beta_end=0.02, 4500 epochs + early stop, DDIM-5 x8 eval. Output dirs are distinct.
+
+Usage (one process per arm, run them in parallel on the cluster):
+    python run_arm.py baseline      # reference (epsilon, neutral) -- already trained as ..._frac100
+    python run_arm.py isw2          # +ISW phase weighting (2,1,1,1)      [E2 magnitude]
+    python run_arm.py x0            # +x0 prediction                       [E2 magnitude]
+    python run_arm.py isw2_x0       # +ISW +x0 (interaction / stacking)
+    python run_arm.py logmag        # +log-magnitude loss                  [E2 magnitude]
+    python run_arm.py dirloss       # +direction loss (1-cos, raw latent)  [B direction]
+    python run_arm.py progress      # +progress conditioning (cond_dim 5)  [B direction]
+"""
+import argparse
+import hashlib
+from pathlib import Path
+
+from gradient_diffusion_model.config import Config
+from gradient_diffusion_model.train import train
+
+repo_root = Path(__file__).resolve().parents[0]
+local_root = Path(__file__).resolve().parent
+
+
+def resolve_existing_dir(*candidates):
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.exists():
+            return path
+    return Path(candidates[0])
+
+
+data_dir = resolve_existing_dir(
+    "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
+    repo_root.parents[2] / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
+    repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
+)
+
+WAVY_AE_CHECKPOINT = resolve_existing_dir(
+    "/cluster/home/pdeboer/thesis/my_code/intermediate_model/wavy_ae/outputs/wavy_ae_cp128/wavy_ae_best.pt",
+    repo_root.parent / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt",
+)
+
+# Each arm = baseline + exactly one lever (isw2_x0 is the intentional 2-lever interaction arm).
+ARMS = {
+    "baseline": dict(),
+    "isw2":     dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0)),
+    "x0":       dict(prediction_type="x0"),
+    "isw2_x0":  dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0), prediction_type="x0"),
+    "logmag":   dict(log_mag_loss_weight=0.005),
+    "dirloss":  dict(direction_loss_weight=1.0),
+    "progress": dict(use_progress_condition=True),
+}
+
+
+def _file_md5(path: Path) -> str:
+    p = Path(path)
+    if not p.exists():
+        return "<missing>"
+    return hashlib.md5(p.read_bytes()).hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("arm", choices=list(ARMS), help="which experiment arm to train")
+    ap.add_argument("--epochs", type=int, default=4500)
+    ap.add_argument("--device", type=str, default="cuda")
+    args = ap.parse_args()
+
+    overrides = ARMS[args.arm]
+    cfg = Config(
+        data_dir=str(data_dir),
+        output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_frac100"),
+        ae_checkpoint=str(WAVY_AE_CHECKPOINT),  # wavy 128-CP-wide AE (arch auto-read from ckpt)
+        batch_size=32,
+        epochs=args.epochs,
+        step=1,
+        beta_end=0.02,
+        eval_ddim_steps=5,
+        eval_n_avg=8,
+        device=args.device,
+        **overrides,
+    )
+    print("=" * 70)
+    print(f"[arm] '{args.arm}'  lever overrides = {overrides or '(none = baseline)'}")
+    print(f"  output_dir : {cfg.output_dir}")
+    print(f"  ae_ckpt    : {WAVY_AE_CHECKPOINT}  exists={Path(WAVY_AE_CHECKPOINT).exists()}  md5={_file_md5(WAVY_AE_CHECKPOINT)}")
+    if not Path(WAVY_AE_CHECKPOINT).exists():
+        print("  WARNING: wavy 128-CP AE checkpoint not found -> run wavy_ae cp128 first.")
+    print("=" * 70)
+    train(cfg)
+
+
+if __name__ == "__main__":
+    main()

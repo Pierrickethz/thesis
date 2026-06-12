@@ -54,10 +54,17 @@ def main():
               "(or set ae_checkpoint to your trained AE).")
     print("=" * 70)
 
+    # ISW phase weighting (E2 magnitude lever): weight the first 25% of every trajectory
+    # 2x so the large early steps stop being under-shot (E2 showed the first bin ~halved).
+    # Set to None for the pre-ISW baseline; (2.0,1,1,1) is the active experiment. Keep a
+    # distinct output_dir so baseline vs ISW stays a clean one-variable comparison.
+    isw_phase_weights = (2.0, 1.0, 1.0, 1.0)
+    run_tag = "isw2" if isw_phase_weights else "baseline"
+
     for fraction in fractions:
         cfg = Config(
             data_dir=str(data_dir),
-            output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_frac{fraction}"),
+            output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{run_tag}_frac{fraction}"),
             ae_checkpoint=str(ae_checkpoint),  # wavy_ae 128-CP-wide AE (architecture auto-read from ckpt)
             batch_size=32,
             epochs=4500,
@@ -65,6 +72,7 @@ def main():
             beta_end=0.02,      # baseline schedule; the beta_end=0.002 hypothesis is a separate CLI experiment.
             eval_ddim_steps=5,  # fast generation eval: DDIM-5 x8 ~= DDPM-1000 quality at ~200x fewer model calls.
             eval_n_avg=8,
+            isw_phase_weights=isw_phase_weights,
             device="cuda",
         )
         train(cfg)

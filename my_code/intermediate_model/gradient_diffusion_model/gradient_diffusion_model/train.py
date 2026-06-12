@@ -105,17 +105,46 @@ def train(cfg: Config):
     val_pairs = prepare_split(df_val, af_val, ae, cfg, device)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
 
-    train_ds = GradientTrajectoryDataset(train_pairs)
-    val_ds = GradientTrajectoryDataset(val_pairs, stats=train_ds.stats)
-    test_ds = GradientTrajectoryDataset(test_pairs, stats=train_ds.stats)
+    train_ds = GradientTrajectoryDataset(train_pairs, use_progress_condition=cfg.use_progress_condition)
+    val_ds = GradientTrajectoryDataset(val_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition)
+    test_ds = GradientTrajectoryDataset(test_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition)
     train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, drop_last=True)
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
     test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
 
+    # cond_dim follows the actual condition width (4, or 5 with progress-conditioning).
+    cfg.cond_dim = int(train_ds.c.shape[1])
     z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2]
     net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim, cfg.base_channels, cfg.time_dim).to(device)
-    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device)
+    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
+                phase_weights=cfg.isw_phase_weights,
+                prediction_type=cfg.prediction_type,
+                delta_mean=train_ds.stats["d_mean"], delta_std=train_ds.stats["d_std"],
+                direction_loss_weight=cfg.direction_loss_weight,
+                log_mag_loss_weight=cfg.log_mag_loss_weight)
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
+
+    # ---- experiment-arm summary (which levers are active vs. baseline) ----
+    print("=" * 70)
+    print(f"[arm] prediction_type = {cfg.prediction_type}"
+          f"{'  (baseline)' if cfg.prediction_type == 'epsilon' else '  (x0 lever)'}")
+    if ddpm.phase_weights is not None:
+        n_bins = len(cfg.isw_phase_weights)
+        pr = train_ds.progress.reshape(-1)
+        binned = np.clip((pr * n_bins).astype(int), 0, n_bins - 1)
+        share = [float((binned == k).mean()) for k in range(n_bins)]
+        print(f"[arm] ISW phase weighting ON: weights={tuple(cfg.isw_phase_weights)} over {n_bins} bins "
+              f"| pair share/bin={['%.2f' % s for s in share]} "
+              f"(bin 0 = first {100.0 / n_bins:.0f}% weighted {cfg.isw_phase_weights[0]:.1f}x)")
+    else:
+        print("[arm] ISW phase weighting OFF (neutral loss)")
+    print(f"[arm] direction_loss_weight = {cfg.direction_loss_weight}"
+          f"{'  (1-cos in raw latent)' if cfg.direction_loss_weight > 0 else ''}")
+    print(f"[arm] log_mag_loss_weight  = {cfg.log_mag_loss_weight}"
+          f"{'  (log-magnitude in raw latent)' if cfg.log_mag_loss_weight > 0 else ''}")
+    print(f"[arm] progress conditioning = {cfg.use_progress_condition}  -> cond_dim={cfg.cond_dim}"
+          f"{'  (progress appended to c)' if cfg.use_progress_condition else ''}")
+    print("=" * 70)
 
     # Schedule sanity check: sampling starts the reverse from N(0,1), so the forward
     # process must END (t=T-1) at ~N(0,1) too — same mean (0) and std (1) — else the
@@ -237,6 +266,14 @@ def train(cfg: Config):
     metrics_summary = {
         "DDM": {
             "task": "stepwise delta_z prediction on trajectory pairs",
+            "levers": {
+                "prediction_type": cfg.prediction_type,
+                "isw_phase_weights": list(cfg.isw_phase_weights) if cfg.isw_phase_weights else None,
+                "direction_loss_weight": cfg.direction_loss_weight,
+                "log_mag_loss_weight": cfg.log_mag_loss_weight,
+                "use_progress_condition": cfg.use_progress_condition,
+                "cond_dim": cfg.cond_dim,
+            },
             "pairing": {"stepcompression": int(cfg.step), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
             "gradient_condition": "proxy previous latent step: z_i - z_{i-k}; replace with real SLSQP gradient when saved",
             "test_noise_metrics": test_metrics,

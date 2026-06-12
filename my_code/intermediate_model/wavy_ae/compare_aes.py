@@ -28,7 +28,7 @@ except Exception:
 
 from wavy_ae.bezier_autoencoder import BezierAutoencoder
 from wavy_ae.data import load_raw_splits, renorm_batch, waviness_scores
-from wavy_ae.metrics import ae_roundtrip, shape_distance
+from wavy_ae.metrics import ae_roundtrip, renorm_airfoil
 
 
 def load_ae(ckpt_path, device, n_control_points=None):
@@ -65,12 +65,15 @@ def load_ae(ckpt_path, device, n_control_points=None):
     return ae, int(ncp)
 
 
-def per_shape_mse(target, recon):
-    out = np.full(len(target), np.nan, np.float32)
-    for i in range(len(target)):
-        sd = shape_distance(target[i], recon[i])
-        if sd is not None:
-            out[i] = sd["mse"]
+def per_xy_mse(target_renorm, recon):
+    """Per-contour xy reconstruction MSE (per-point, renormalized frame) — the
+    chosen comparison criterion (xy, not the upper/lower shape_mse)."""
+    out = np.full(len(target_renorm), np.nan, np.float32)
+    for i in range(len(target_renorm)):
+        r = renorm_airfoil(recon[i])
+        t = target_renorm[i]
+        if r is not None and r.shape == t.shape and np.all(np.isfinite(r)):
+            out[i] = float(np.mean((r - t) ** 2))
     return out
 
 
@@ -97,13 +100,16 @@ def main():
     ae_b, ncp_b = load_ae(args.ckpt_b, device, args.ncp_b)
     ra = ae_roundtrip(ae_a, te, device)
     rb = ae_roundtrip(ae_b, te, device)
-    mse_a = per_shape_mse(te, ra)
-    mse_b = per_shape_mse(te, rb)
+    mse_a = per_xy_mse(te, ra)
+    mse_b = per_xy_mse(te, rb)
 
     order = np.argsort(-wav)[:args.n]
-    print(f"shape_mse mean over waviest {args.n}: "
-          f"{args.label_a}({ncp_a}CP)={np.nanmean(mse_a[order]):.3e}  "
-          f"{args.label_b}({ncp_b}CP)={np.nanmean(mse_b[order]):.3e}")
+    print(f"xy_mse_reconstruction mean (all test): "
+          f"{args.label_a}({ncp_a}CP)={np.nanmean(mse_a):.3e}  "
+          f"{args.label_b}({ncp_b}CP)={np.nanmean(mse_b):.3e}")
+    print(f"xy_mse_reconstruction mean (waviest {args.n}): "
+          f"{args.label_a}={np.nanmean(mse_a[order]):.3e}  "
+          f"{args.label_b}={np.nanmean(mse_b[order]):.3e}")
 
     rows = len(order)
     fig, ax = plt.subplots(rows, 2, figsize=(11, 2.4 * rows))
@@ -126,7 +132,7 @@ def main():
                     pad = 0.02
                     a.set_ylim(float(ym.min()) - pad, float(ym.max()) + pad)
                 a.set_xticks([]); a.set_yticks([]); a.grid(alpha=0.25)
-                a.set_title(f"mid-chord  |  shape_mse {mse_a[idx]:.2e} → {mse_b[idx]:.2e}", fontsize=8)
+                a.set_title(f"mid-chord  |  xy_mse {mse_a[idx]:.2e} → {mse_b[idx]:.2e}", fontsize=8)
             else:
                 a.set_aspect("equal"); a.axis("off")
                 a.set_title(f"idx {idx}  (waviness {wav[idx]:.3f})", fontsize=9)

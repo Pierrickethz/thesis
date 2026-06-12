@@ -47,6 +47,43 @@ class Config:
     eval_ddim_steps: int | None = None
     eval_n_avg: int = 1
 
+    # ===================================================================== #
+    # Experiment levers. Each is an INDEPENDENT one-variable arm vs. the
+    # baseline (epsilon prediction, neutral loss, 4-dim condition). They all
+    # compose, so combined arms (e.g. ISW+x0) are possible too. Defaults below
+    # reproduce the baseline exactly.
+    # ===================================================================== #
+
+    # ISW phase weighting (E2 magnitude lever, mirrors model_b's ISW_PHASE_WEIGHTS).
+    # The loss is reweighted per sample by trajectory position: progress in [0,1) is
+    # split into len(isw_phase_weights) equal phase bins and the bin's weight scales
+    # that sample's loss. (2.0,1,1,1) => the first 25% of every trajectory (the large
+    # early steps) counts 2x, fighting the early-magnitude under-shoot. None/(1,1,1,1)
+    # => neutral (plain MSE; keeps the pre-ISW baseline reproducible).
+    isw_phase_weights: tuple | None = None
+
+    # Prediction parameterization. "epsilon" (predict the injected noise, the baseline)
+    # or "x0" (predict the clean delta directly). x0 tends to preserve step magnitude
+    # better than epsilon (which regresses magnitude to the mean) -> E2 lever.
+    prediction_type: str = "epsilon"   # "epsilon" | "x0"
+
+    # Direction loss (B / cos_raw lever, mirrors model_b's DIRECTION_LOSS_WEIGHT).
+    # >0 adds w * mean(1 - cos(pred_x0, true)) computed in the RAW (denormalized)
+    # latent — the space cos_raw lives in. pred_x0 is reconstructed from the model
+    # output (direct in x0-mode, via the closed form in epsilon-mode). 0 = off.
+    direction_loss_weight: float = 0.0
+
+    # Log-magnitude loss (E2 magnitude lever, mirrors model_b's LOG_MAG_LOSS_WEIGHT).
+    # >0 adds w * mean( clamp(log(||pred_x0||/||true||), -5, 5)^2 ) in raw latent,
+    # penalizing magnitude under-/over-shoot directly. 0 = off.
+    log_mag_loss_weight: float = 0.0
+
+    # Progress conditioning (B / direction lever, mirrors model_b's "progress" preset).
+    # Appends the trajectory position scalar to the condition vector c (cond_dim 4->5),
+    # so the model can disambiguate "same z_current, different trajectory stage ->
+    # different direction". False = baseline 4-dim condition.
+    use_progress_condition: bool = False
+
     # simple model
     base_channels: int = 64
     time_dim: int = 64

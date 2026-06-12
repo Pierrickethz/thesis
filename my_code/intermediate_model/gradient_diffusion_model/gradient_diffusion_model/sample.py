@@ -24,7 +24,7 @@ def main():
     args = p.parse_args()
 
     device = pick_device(args.device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
+    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     cfg_dict = ckpt.get("config", {})
     cfg = Config(**{**Config().__dict__, **cfg_dict})
     cfg.data_dir = args.data_dir
@@ -50,14 +50,15 @@ def main():
     pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
 
     stats = ckpt["stats"]
-    ds = GradientTrajectoryDataset(pairs, stats=stats)
+    ds = GradientTrajectoryDataset(pairs, stats=stats, use_progress_condition=cfg.use_progress_condition)
     batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device) for k in ["grad", "c", "alpha", "z_current"]}
 
     z_channels, n_points = ckpt["z_shape"]
     net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim, cfg.base_channels, cfg.time_dim).to(device)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
-    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device)
+    ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
+                prediction_type=cfg.prediction_type)
 
     delta_norm = ddpm.sample(net, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
     d_mean = torch.tensor(stats["d_mean"], device=device)
