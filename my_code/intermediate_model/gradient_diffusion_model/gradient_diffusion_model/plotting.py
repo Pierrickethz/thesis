@@ -123,10 +123,13 @@ def _reverse_chain_with_snapshots(ddpm, unet, shape, grad, z_current, c, alpha, 
         if i in requested:
             snapshots[i] = x.clone()
         t = torch.full((shape[0],), i, device=device, dtype=torch.long)
-        eps = unet(x, grad, z_current, c, alpha, t)
+        out = unet(x, grad, z_current, c, alpha, t)
         beta = ddpm.betas[i]
         alpha_i = ddpm.alphas[i]
         alpha_bar = ddpm.alpha_bars[i]
+        # prediction_type-aware: x0 models output the clean delta, epsilon models output the noise.
+        # Treating an x0 output as epsilon here is what produced the garbled reverse/generated chain.
+        eps = ddpm._eps_from_out(out, x, alpha_bar) if hasattr(ddpm, "_eps_from_out") else out
         x = (1.0 / torch.sqrt(alpha_i)) * (x - (beta / torch.sqrt(1.0 - alpha_bar)) * eps)
         if i > 0:
             x = x + torch.sqrt(beta) * torch.randn_like(x)
