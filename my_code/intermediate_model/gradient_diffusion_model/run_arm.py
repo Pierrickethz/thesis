@@ -58,6 +58,8 @@ ARMS = {
     # second wave: stabilized direction loss + stacking the two clean winners
     "dirloss_x0":  dict(prediction_type="x0", direction_loss_weight=1.0),
     "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
+    # third wave: does the magnitude-tail lever add on top of the champion (x0_progress)?
+    "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
 }
 
 
@@ -72,13 +74,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("arm", choices=list(ARMS), help="which experiment arm to train")
     ap.add_argument("--epochs", type=int, default=4500)
+    ap.add_argument("--seed", type=int, default=42, help="seed (tags output dir as _s<seed> when !=42)")
     ap.add_argument("--device", type=str, default="cuda")
     args = ap.parse_args()
 
     overrides = ARMS[args.arm]
+    seed_tag = "" if args.seed == 42 else f"_s{args.seed}"  # keep the original seed-42 runs un-clobbered
     cfg = Config(
         data_dir=str(data_dir),
-        output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_frac100"),
+        output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_frac100{seed_tag}"),
         ae_checkpoint=str(WAVY_AE_CHECKPOINT),  # wavy 128-CP-wide AE (arch auto-read from ckpt)
         batch_size=32,
         epochs=args.epochs,
@@ -86,6 +90,7 @@ def main():
         beta_end=0.02,
         eval_ddim_steps=5,
         eval_n_avg=8,
+        seed=args.seed,
         device=args.device,
         **overrides,
     )

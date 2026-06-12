@@ -5419,3 +5419,153 @@ magnitude_ratio (median)  = 0.911
 Baseline. Launcher: `run_arm.py <arm>`; jeder Arm = Baseline + genau ein Lever (Flags in
 `config.py`: `prediction_type`, `isw_phase_weights`, `direction_loss_weight`,
 `log_mag_loss_weight`, `use_progress_condition`).
+
+### Parallel-Arm-Experiment: ERGEBNISSE (2026-06-12)
+
+**Aufbau.** Sechs Arme parallel auf je einer GPU trainiert, alle identisch ausser dem einen
+Lever: 128-CP wavy AE, `step=1`, `beta_end=0.02`, bis 4500 Epochen + generous early stop,
+Eval mit DDIM-5 ×8. Baseline = `outputs/gradient_ddpm_cp128_frac100` (epsilon, neutral). Jeder
+Arm liegt in `outputs/gradient_ddpm_cp128_<arm>_frac100/`. Ausgewertet mit `diag_analyse.py`
+(Plots A–G + `diag_analyse.json`) und dem per-sample-CSV `csv/gradient_ddpm_airfoil_statistics_per_sample.csv`.
+
+**Welcher Plot was sagt** (je Arm unter `<dir>/diag/`):
+- `B_magnitude_direction.png` — 4 Panels: (B-links-oben) Magnitude-Ratio `||pred||/||true||`
+  Histogramm + Median; (B-rechts-oben) Richtungs-Cosinus **cos_raw** (roh) vs **cos_norm**
+  (normiert) + Amplifikation `(1-cos_raw)/(1-cos_norm)` im Titel; (E-links-unten) decoded
+  `xy_mse` vs. wahre Schrittgroesse — zeigt, ob grosse Schritte schwerer sind; (F-rechts-unten)
+  Per-Dim-Dispersion `std(pred)/std(true)` — <1 = unter-dispers / mean-reverting.
+- `E2_magnitude_vs_trajectory.png` — wahres `|Δz|` (Balken) vs. vorhergesagtes (Linie) ueber
+  %-Position; zeigt gross-frueh/klein-spaet + den Erst-Balken-Undershoot.
+- `C_conditioning_sensitivity.png` — relative Output-Aenderung beim Stoeren je einer Bedingung
+  (Collapse-Check; Baseline: alle ≫ 0, kein Collapse).
+- `D_diversity.png` — Streuung der 8 Draws / Schrittgroesse (Mode-Collapse / Determinismus).
+- `G_data_level.png` — wahre `||Δz||`-Verteilung; Delta-SNR vs. Rausch-Floor (**81 % < 1**);
+  KNN-Kohaerenz der Nachbar-Deltas (**≈ 0.005**, Richtung von Conditioning kaum determiniert);
+  `linear_R2(delta|cond)=0.000`. (Datenfakt, fuer alle Arme gleich.)
+- `A_per_timestep_loss.png` — Prediction-Loss je Timestep + min-SNR-gewichtet.
+
+**Tabelle 1 — Latent-Metriken (diag B, Mediane) + Generation-`xy_mse` (Mittel):**
+
+| Arm | cos_raw | cos_norm | mag_ratio | gen xy_mse (mean) | Δ vs base |
+|---|---|---|---|---|---|
+| baseline | 0.546 | 0.443 | 0.911 | 7.086e-05 | — |
+| **x0** | 0.536 | **0.490** | 0.942 | **5.557e-05** | **−21.6 %** |
+| **progress** | 0.585 | 0.493 | 0.883 | 5.939e-05 | −16.2 % |
+| **logmag** | 0.487 | 0.416 | 0.880 | 6.212e-05 | −12.3 % |
+| **isw2** | 0.499 | 0.426 | 0.947 | 6.538e-05 | −7.7 % |
+| **dirloss** | **0.677** | **0.586** | **1.001** | **7.736e-04** | **+991.7 %** 💥 |
+
+**Tabelle 2 — per-sample `xy_mse`-Verteilung (n=3224 Test-Paare):** robust, entscheidend.
+
+| Arm | median | mean | p90 | max | Δ median |
+|---|---|---|---|---|---|
+| **x0** | **3.799e-05** | 5.557e-05 | 1.101e-04 | 6.194e-04 | **−23.1 %** 🏆 |
+| **progress** | 4.068e-05 | 5.939e-05 | 1.191e-04 | 7.575e-04 | −17.7 % |
+| **logmag** | 4.175e-05 | 6.212e-05 | 1.293e-04 | 6.114e-04 | −15.5 % |
+| **isw2** | 4.616e-05 | 6.538e-05 | 1.355e-04 | 9.253e-04 | −6.6 % |
+| baseline | 4.940e-05 | 7.086e-05 | 1.511e-04 | 6.582e-04 | — |
+| **dirloss** | 5.789e-04 | 7.736e-04 | 1.531e-03 | 1.493e-02 | **+1072 %** 💥 |
+
+**Tabelle 3 — Training (best val-loss / Epochen bis early stop):** ⚠️ val-loss NICHT
+vergleichbar zwischen Armen, weil jeder Arm eine andere Loss-Funktion hat (epsilon-MSE vs.
+x0-MSE vs. epsilon-MSE+direction). Nur `epochs_run` ist halbwegs vergleichbar.
+
+| Arm | best_val (eigene Loss) | epochs_run |
+|---|---|---|
+| baseline | 0.0246 (eps-MSE) | 2471 |
+| x0 | 0.1404 (x0-MSE) | 1058 |
+| dirloss | 0.3559 (eps-MSE + 1.0·(1−cos)) | 1076 |
+
+**Befunde je Arm:**
+
+- 🏆 **x0 (klarer Sieger):** Median-`xy_mse` **−23.1 %**, besser ueber die ganze Verteilung
+  (median/mean/p90/max alle unter Baseline), *und* Richtung (cos_norm +0.047) *und* Magnitude
+  (0.911→0.942) verbessert. Konvergiert zudem schneller (1058 vs. 2471 Epochen). epsilon-
+  Prediction unterschaetzt Magnitude (Regression-to-Mean); x0 sagt den sauberen Schritt direkt
+  vorher → bessere Magnitude UND Geometrie. **Fundament fuer den finalen Lauf.**
+- ✅ **progress (stark):** Median **−17.7 %**, cos_norm +0.051 (beste *saubere* Richtungs-
+  verbesserung). Bestaetigt, dass die Trajektorien-Position direktes Richtungssignal liefert
+  (model_bs „progress"-Idee greift hier). Magnitude leicht schlechter (0.883).
+- ✅ **logmag:** Median **−15.5 %** (besser als der Mittelwert −12.3 % suggeriert). Senkt die
+  decoded `xy_mse` deutlich, obwohl der Magnitude-Median im Latent leicht faellt (0.880) — d.h.
+  der log-Magnitude-Term hilft der Geometrie ueber die Tail-Magnituden, nicht ueber den Median.
+- ✅ **isw2 (bescheiden):** Median **−6.6 %**, Magnitude wie designt Richtung 1.0 (0.947), aber
+  Richtung minimal schlechter. Reiner Magnitude-/Frueh-Phasen-Hebel, kleinster Einzeleffekt.
+- 💥 **dirloss (NEGATIVES Ergebnis, sehr lehrreich):** beste Latent-Metriken von allen
+  (cos_raw 0.677, cos_norm 0.586 = **+0.143**, mag 1.001) — und trotzdem die **mit Abstand
+  schlechteste Geometrie** (Median-`xy_mse` ×11.7, +1072 %).
+
+**dirloss-Deep-Dive — warum „beste Richtung, schlechteste Geometrie":**
+1. **Kein Outlier-Effekt.** Median, p90 und max sind alle ~12× nach oben verschoben, das
+   Verhaeltnis max/median (26×) ist nicht wesentlich groesser als bei Baseline (13×). Die
+   *gesamte* Verteilung ist verschoben → jeder Schnitt decodiert schlechter, nicht nur ein paar.
+2. **Mechanismus = direction-loss dominiert + ε→x0-Instabilitaet.** Bei `direction_loss_weight=1.0`
+   im **epsilon-Modus** rekonstruiert die Loss `x0` aus `ε` via `1/√(ᾱ_t)` (bei hohem t
+   explosiv) und der `(1−cos)`-Term (~0.3) dominiert die eps-MSE (~0.02) — best_val 0.356 ist
+   fast komplett der Richtungsterm. Der Optimierer minimiert also den Roh-Latent-Winkel auf
+   Kosten der praezisen ε-Vorhersage, die das Sampling braucht → generierte Latents liegen
+   off-manifold → Decoder amplifiziert das uniform.
+3. **Kern-Lehre:** **Roh-Latent-Cosinus ist KEIN treuer Proxy fuer die Airfoil-Geometrie.**
+   Der raw-space cos gewichtet die High-`delta_scale`-Dimensionen; genau die sind aber nicht
+   die, auf die der Decoder am empfindlichsten ist. Latent-Winkel ↑ kann Geometrie ↓ bedeuten.
+   **xy_mse (decoded) ist das einzige verlaessliche Kriterium**, nicht cos/mag im Latent.
+
+**Gesamt-Ranking (Median-`xy_mse`, das robuste Hauptkriterium):**
+`x0 (−23 %) > progress (−18 %) > logmag (−16 %) > isw2 (−7 %) > baseline ≫ dirloss (+1072 %)`.
+Median- und Mean-Ranking stimmen ueberein → robust. Vier Lever wirken, `x0` ist das Fundament.
+
+**Wichtige Validierung des cos_norm-Gates:** dirloss hob cos_norm um **+0.143**, progress um
+**+0.051** — die Richtung ist hier wirklich lernbar (wie das Gate vorhersagte, KEINE AE-Wand).
+Der dirloss-Fehlschlag liegt NICHT an fehlender Richtungs-Lernbarkeit, sondern daran, dass der
+*raw-latent-cosine als Trainingsziel* die Geometrie verfehlt.
+
+**Naechste Arme (gestartet / laufend):**
+- `dirloss_x0` (= `prediction_type="x0"` + `direction_loss_weight=1.0`): direction-loss auf den
+  DIREKTEN x0-Output, keine explosive ε→x0-Rekonstruktion, und Richtungs- und Primaerziel sind
+  beide ueber `x0` ausgerichtet (kein Konflikt mit dem ε-Ziel). **Entscheidet, ob der
+  +0.143-cos_norm-Gewinn geometrie-sicher bergbar ist.**
+- `x0_progress` (= `x0` + progress): Stapelung der zwei sauberen Sieger.
+- `isw2_x0` (laeuft): isw × x0-Stapelung.
+
+**Vorlaeufige Empfehlung fuer den finalen Lauf:** `x0` als Basis, plus `progress` und/oder
+`logmag`; `dirloss` nur in der x0-stabilisierten Variante, falls `dirloss_x0` die Geometrie
+haelt. `isw2` optional fuer die fruehe Magnitude.
+
+### Kombi-Arme + FINALER BEFUND (2026-06-12)
+
+Zwei Kombi-Arme abgeschlossen (`isw2_x0` laeuft noch):
+
+| Arm | cos_raw | cos_norm | mag | median xy_mse | Δ median |
+|---|---|---|---|---|---|
+| **dirloss_x0** | 0.684 | 0.584 | 1.101 | 4.207e-05 | −14.8 % |
+| **x0_progress** | 0.571 | 0.553 | 1.007 | **3.689e-05** | **−25.3 %** 🏆 |
+
+1. **`dirloss_x0` bestaetigt die dirloss-Diagnose vollstaendig.** x0-Modus behebt die
+   Geometrie-Katastrophe: gleiche Spitzen-Richtung wie das kaputte dirloss (cos_raw 0.684,
+   cos_norm 0.584 = +0.141 ggue. Baseline) ABER Geometrie jetzt **−14.8 % statt +1072 %**.
+   → der epsilon-dirloss-Crash war REIN die `1/√(ᾱ_t)`-ε→x0-Instabilitaet bei hohem t; in
+   x0-Modus sagt das Modell `x0` direkt vorher und der direction-loss verstaerkt das Primaerziel
+   statt mit dem ε-Ziel zu konkurrieren → stabil. **ABER:** `dirloss_x0` (−14.8 %) ist *schlechter*
+   als reines `x0` (−23.1 %) und `x0_progress` (−25.3 %). Der direction-loss hebt `cos_norm` am
+   staerksten (0.584, hoeher als x0_progress 0.553), kostet aber xy_mse. **RE-bestaetigt die
+   Kern-Lehre: Latent-Cosinus ↑ ≠ Airfoil-Geometrie ↑, selbst stabilisiert.**
+2. **`x0_progress` = neuer Champion (−25.3 %).** Die zwei sauberen Sieger stapeln leicht
+   super-additiv (x0 −23.1 % + progress −17.7 % → −25.3 %). `cos_norm` 0.553 (beste *saubere*
+   Richtung), `mag` 1.007 (quasi perfekt). **Progress addiert Richtung UND Geometrie auf der
+   x0-Basis, ohne Geometrie-Kosten** — anders als der direction-loss.
+
+**Updated Ranking (median xy_mse):**
+`x0_progress −25.3 % > x0 −23.1 % > progress −17.7 % > logmag −15.5 % > dirloss_x0 −14.8 %
+> isw2 −6.6 % > baseline ≫ dirloss +1072 %`.
+
+**FINALER BEFUND:** **`x0` + `progress` ist die Gewinn-Kombination** fuer den finalen Lauf.
+- `prediction_type="x0"` loest die Magnitude-Regression-to-Mean (Basis-Gewinn −23 %).
+- `use_progress_condition=True` liefert das fehlende Richtungssignal (cos_norm +0.06, geometrie-positiv).
+- **direction-loss faellt raus** (epsilon kaputt; x0-stabilisiert nur −14.8 %, schlechter als x0_progress).
+- `logmag` (−15.5 %) und `isw2` (−6.6 %) sind schwaechere Magnitude-Hebel — optional als
+  `x0_progress_logmag` testbar, sonst weglassen (Over-Engineering vermeiden).
+
+**Caveats:** Single-Seed pro Arm; die nahe beieinander liegenden Top-Kandidaten (`x0` −23.1 %
+vs. `x0_progress` −25.3 %) fuer den finalen Lauf mit 1–2 Seeds bestaetigen. Der grosse Trend
+(x0 + progress helfen, stapeln sauber; direction-loss schadet/limitiert) ist ueber median/mean
+und die Richtungsmetriken konsistent. Offen: `isw2_x0` (erwartet marginal, isw allein nur −6.6 %).
