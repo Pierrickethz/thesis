@@ -16,7 +16,7 @@ from .diffusion import DDPM
 from .metrics import (
     save_json, save_loss_csv, train_test_loss_plot, train_loss_plot,
     smooth_train_test_loss_plot, plateau_summary, test_evaluation_delta,
-    evaluate_generation_delta,
+    evaluate_generation_delta, ae_reconstruction_floor, readabilify,
 )
 from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated, plot_chain_comparison,
@@ -263,7 +263,15 @@ def train(cfg: Config):
     if "xy_mse" in airfoil_stats_df.columns:
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(csv_dir / "gradient_ddpm_xy_mse_outliers.csv", index=False)
 
+    # AE reconstruction floor on the test target/init airfoils (fair lower bound for the DDM).
+    ae_floor = {
+        "description": "AE encode->decode recon error on test airfoils; the DDM's decoded xy_mse cannot beat this.",
+        "target": ae_reconstruction_floor(ae, test_pairs["next_airfoils_np"], cfg, device),
+        "init": ae_reconstruction_floor(ae, test_pairs["current_airfoils_np"], cfg, device),
+    }
+
     metrics_summary = {
+        "AE_floor": ae_floor,
         "DDM": {
             "task": "stepwise delta_z prediction on trajectory pairs",
             "levers": {
@@ -289,12 +297,14 @@ def train(cfg: Config):
         }
     }
     save_json(metrics_summary, metrics_dir / "metrics_summary.json")
+    # model_a-style readable copy: small floats -> exp-notation strings
+    save_json(readabilify(metrics_summary), metrics_dir / "metrics_summary_readable.json")
     save_json({
         "data_root": str(cfg.data_dir),
         "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
         "target": "delta_z = z_{i+k} - z_i",
         "stepcompression": int(cfg.step),
-        "prediction_mode": "epsilon noise prediction for delta_z diffusion",
+        "prediction_mode": f"{cfg.prediction_type} prediction for delta_z diffusion",
         "note": "No alpha prediction head is used; alpha is only a conditioning scalar.",
     }, out / "run_summary.json")
 

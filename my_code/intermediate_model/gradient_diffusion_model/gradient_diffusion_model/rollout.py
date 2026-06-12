@@ -1,0 +1,185 @@
+"""Autoregressive rollout for the gradient delta-z DDPM + rollout sequence plot.
+
+Starting from a case's INITIAL airfoil, the model walks the WHOLE optimization
+trajectory using only that initial shape + the case conditions: it predicts the next
+step delta (DDIM-5), adds it, and repeats — z_0 -> z_1 = z_0+Δ(z_0) -> z_2 = z_1+Δ(z_1)
+-> ... -> z_K (predicted final). This is the true rollout (errors accumulate), unlike
+the chainplot which takes single steps from the ground-truth current state.
+
+The conditioning per step is taken from the dataset (so the standardized c — incl. the
+`progress` channel for progress-conditioned models — is correct), while z_current and the
+proxy gradient are computed from the ROLLED-OUT latents (z and z-z_prev), standardized
+with the training stats.
+
+Run:
+    python -m gradient_diffusion_model.rollout \
+        --checkpoint outputs/gradient_ddpm_cp128_x0_progress_frac100/best.pt \
+        --out outputs/gradient_ddpm_cp128_x0_progress_frac100/plots --n_cases 4 --ddim_steps 5
+"""
+from __future__ import annotations
+import argparse
+from pathlib import Path
+import numpy as np
+import torch
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+try:
+    import scienceplots  # noqa: F401
+    plt.style.use("science")
+except Exception:
+    pass
+
+# Allow running as a plain script as well as `python -m ...`.
+if __package__ in (None, ""):
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "gradient_diffusion_model"
+
+from .utils import pick_device
+from .diag_analyse import load_from_checkpoint
+from .plotting import _decode_z, _plot_airfoil
+from .metrics import renorm_airfoil, save_json
+
+
+def _case_order(pairs):
+    """case_num -> pair indices ordered along the trajectory (by slice_curr)."""
+    case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
+    order = {}
+    for cn in np.unique(case):
+        idx = np.where(case == cn)[0]
+        order[int(cn)] = idx[np.argsort(slc[idx])]
+    return order
+
+
+@torch.no_grad()
+def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5):
+    """Roll one case out. Returns (list of latent snapshots [init..final_pred],
+    true_final_airfoil_np)."""
+    g_mean = torch.as_tensor(stats["g_mean"], dtype=torch.float32, device=device)
+    g_std = torch.as_tensor(stats["g_std"], dtype=torch.float32, device=device)
+    d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
+    d_std = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=device)
+
+    first = int(idx_seq[0])
+    z = torch.as_tensor(pairs["z_current"][first], dtype=torch.float32, device=device).unsqueeze(0)
+    # reconstruct the pre-initial latent from the recorded raw grad so step-0 grad == proxy
+    grad0_raw = torch.as_tensor(pairs["grad_z"][first], dtype=torch.float32, device=device).unsqueeze(0)
+    z_prev = z - grad0_raw
+
+    zc, npnts = z.shape[1], z.shape[2]
+    latents = [z.clone()]
+    for step in idx_seq:
+        item = ds[int(step)]
+        c = item["c"].to(device).unsqueeze(0)
+        alpha = item["alpha"].to(device).unsqueeze(0)
+        grad_norm = ((z - z_prev) - g_mean) / g_std                      # rolled proxy gradient, standardized
+        dn = ddpm.ddim_sample(net, (1, zc, npnts), grad_norm, z, c, alpha, num_steps=int(ddim_steps))
+        delta = dn * d_std + d_mean                                       # raw latent step
+        z_prev = z
+        z = z + delta
+        latents.append(z.clone())
+    true_final = np.asarray(pairs["next_airfoils_np"][int(idx_seq[-1])], dtype=np.float32)
+    return latents, true_final
+
+
+def _final_xy_mse(ae, latent_final, true_final_np, cfg):
+    gen = renorm_airfoil(_decode_z(ae, latent_final, cfg)[0])
+    tru = renorm_airfoil(true_final_np)
+    if gen is None or tru is None or gen.shape != tru.shape:
+        return float("nan")
+    return float(np.mean((gen - tru) ** 2))
+
+
+@torch.no_grad()
+def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
+                 n_cases=4, n_snapshots=6, n_select=48, ddim_steps=5, seed=42):
+    """Roll out a sample of cases, pick `n_cases` spanning the final-mse spread, and
+    render each as a row: init -> intermediate rollout snapshots -> final_pred, with the
+    true final airfoil overlaid (gray) for reference."""
+    order = _case_order(pairs)
+    cases = list(order)
+    rng = np.random.default_rng(seed)
+    sel = cases if len(cases) <= n_select else list(rng.choice(cases, size=n_select, replace=False))
+
+    rolled = {}
+    for cn in sel:
+        lat, tf = rollout_case(ae, net, ddpm, order[cn], pairs, ds, stats, cfg, device, ddim_steps)
+        rolled[cn] = (lat, tf, _final_xy_mse(ae, lat[-1], tf, cfg))
+
+    # pick n_cases spanning the final-mse distribution (best, ..., worst)
+    valid = [cn for cn in sel if np.isfinite(rolled[cn][2])]
+    valid.sort(key=lambda cn: rolled[cn][2])
+    if len(valid) >= n_cases:
+        picks = [valid[int(round(q * (len(valid) - 1)))] for q in np.linspace(0, 1, n_cases)]
+    else:
+        picks = valid or sel[:n_cases]
+    picks = list(dict.fromkeys(picks))  # dedupe, keep order
+
+    cmap = plt.get_cmap("viridis")
+    fig, axes = plt.subplots(len(picks), n_snapshots, figsize=(2.1 * n_snapshots, 2.1 * len(picks)),
+                             squeeze=False)
+    for r, cn in enumerate(picks):
+        lat, tf, mse = rolled[cn]
+        K = len(lat)
+        cols = np.unique(np.linspace(0, K - 1, n_snapshots).round().astype(int))
+        # pad to n_snapshots if a short trajectory collapsed the unique indices
+        while len(cols) < n_snapshots:
+            cols = np.append(cols, K - 1)
+        for cidx, k in enumerate(cols[:n_snapshots]):
+            ax = axes[r, cidx]
+            _plot_airfoil(ax, renorm_airfoil(tf), color="lightgray", linewidth=2.2)   # true final reference
+            frac = k / max(K - 1, 1)
+            col = "gray" if k == 0 else cmap(frac)
+            _plot_airfoil(ax, _decode_z(ae, lat[k], cfg)[0], color=col, linewidth=1.4)
+            if r == 0:
+                ax.set_title("init" if k == 0 else ("final" if k == K - 1 else f"{frac:.0%}"), fontsize=9)
+        # case label to the left of the row (ax.axis('off') hides set_ylabel, so use text)
+        axes[r, 0].text(-0.18, 0.5, f"case {cn}\nxy_mse={mse:.2e}", transform=axes[r, 0].transAxes,
+                        fontsize=8, ha="right", va="center")
+    fig.suptitle(f"Rollout (DDIM-{ddim_steps}): initial → +Δ → ... → final  "
+                 f"(gray = true final)  ·  {len(picks)} cases", fontsize=11)
+    fig.tight_layout(rect=(0.04, 0, 1, 0.97))
+    Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=180); plt.close(fig)
+
+    summary = {
+        "n_cases_rolled": int(len(sel)),
+        "rollout_final_xy_mse_mean": float(np.nanmean([rolled[cn][2] for cn in sel])),
+        "rollout_final_xy_rmse": float(np.sqrt(np.nanmean([rolled[cn][2] for cn in sel]))),
+        "rollout_final_xy_mse_median": float(np.nanmedian([rolled[cn][2] for cn in sel])),
+        "selected_cases": [int(c) for c in picks],
+        "ddim_steps": int(ddim_steps),
+    }
+    return summary
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--out", type=str, default=None, help="output dir (default <ckpt>/../plots)")
+    p.add_argument("--data_dir", type=str, default=None)
+    p.add_argument("--n_cases", type=int, default=4)
+    p.add_argument("--n_snapshots", type=int, default=6)
+    p.add_argument("--ddim_steps", type=int, default=5)
+    p.add_argument("--device", type=str, default=None)
+    args = p.parse_args()
+
+    device = pick_device(args.device) if args.device else pick_device("cuda")
+    cfg, ae, net, ddpm, stats, test_ds, test_pairs = load_from_checkpoint(args.checkpoint, device, args.data_dir)
+    out_dir = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "plots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / "rollout_inference.png"
+    print(f"[rollout] checkpoint={args.checkpoint}  device={device}  out={out_png}  test_pairs={len(test_ds)}")
+    summary = plot_rollout(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device, out_png,
+                           n_cases=args.n_cases, n_snapshots=args.n_snapshots, ddim_steps=args.ddim_steps)
+    save_json(summary, out_dir / "rollout_summary.json")
+    print(f"[rollout] saved {out_png}")
+    print(f"[rollout] final xy_mse mean={summary['rollout_final_xy_mse_mean']:.3e} "
+          f"median={summary['rollout_final_xy_mse_median']:.3e} rmse={summary['rollout_final_xy_rmse']:.3e}")
+
+
+if __name__ == "__main__":
+    main()

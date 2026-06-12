@@ -268,15 +268,93 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
         rows.append(row)
     stat_keys=["max_thickness","mean_thickness","x_max_thickness","max_camber_abs","mean_camber","x_max_camber_abs"]
     stat_summary={k:{"generated_mean": mean_stat(gen_stats,k), "true_mean": mean_stat(true_stats,k)} for k in stat_keys}
+    # model_a-style flat airfoil stats (max_thickness_generated / max_thickness_true / ...)
+    flat_stats={}
+    for k in stat_keys:
+        flat_stats[f"{k}_generated"]=mean_stat(gen_stats,k); flat_stats[f"{k}_true"]=mean_stat(true_stats,k)
+    df=pd.DataFrame(rows)
+    # per-sample xy_mse distribution + worst case (mirrors model_a generation_metrics)
+    xy=np.asarray(xy_mses, dtype=float)
+    worst={}
+    if "xy_mse" in df.columns and df["xy_mse"].notna().any():
+        wi=int(df["xy_mse"].idxmax())
+        worst={"xy_worst_sample_index": int(df.loc[wi,"sample_idx"]), "xy_worst_case_num": int(df.loc[wi,"case_num"])}
+    _nan=float("nan")
     metrics={
+        "metric_definition": "gradient delta-z DDPM (one-step generation; decode z_current + predicted delta)",
+        "generated_samples": int(n),
+        "dropped_invalid_samples": int(n - success),
         "latent_delta_mse": latent_delta_mse,
-        "xy_mse": float(np.mean(xy_mses)) if xy_mses else float("nan"),
-        "xy_mae": float(np.mean(xy_maes)) if xy_maes else float("nan"),
-        "xy_rmse": float(np.sqrt(np.mean(xy_mses))) if xy_mses else float("nan"),
-        "shape_mse": float(np.mean(shape_mses)) if shape_mses else float("nan"),
-        "shape_mae": float(np.mean(shape_maes)) if shape_maes else float("nan"),
+        "xy_mse": float(np.mean(xy)) if xy.size else _nan,
+        "xy_mae": float(np.mean(xy_maes)) if xy_maes else _nan,
+        "xy_rmse": float(np.sqrt(np.mean(xy))) if xy.size else _nan,
+        "xy_mse_sample_mean": float(np.mean(xy)) if xy.size else _nan,
+        "xy_mse_sample_median": float(np.median(xy)) if xy.size else _nan,
+        "xy_mse_sample_p90": float(np.percentile(xy,90)) if xy.size else _nan,
+        "xy_mse_sample_p95": float(np.percentile(xy,95)) if xy.size else _nan,
+        "xy_mse_sample_max": float(np.max(xy)) if xy.size else _nan,
+        "xy_mae_sample_mean": float(np.mean(xy_maes)) if xy_maes else _nan,
+        "xy_mae_sample_median": float(np.median(xy_maes)) if xy_maes else _nan,
+        **worst,
+        "shape_mse": float(np.mean(shape_mses)) if shape_mses else _nan,
+        "shape_mae": float(np.mean(shape_maes)) if shape_maes else _nan,
+        "latent_mse": latent_delta_mse,
+        # model_a keys we cannot compute for the gradient model -> NaN (same schema)
+        "tip_error_l2": _nan, "tip_upper_1_error_l2": _nan, "tip_lower_1_error_l2": _nan,
+        "aoa_mae": _nan, "aoa_rmse": _nan, "aoa_bias": _nan, "aoa_corr": _nan,
+        "aoa_true_mean": _nan, "aoa_true_std": _nan, "aoa_pred_mean": _nan, "aoa_pred_std": _nan,
+        "aoa_note": "no AoA head in the gradient model (alpha is conditioning only) -> AoA metrics are NaN",
         "contour_extraction_success_rate": float(success/max(n,1)),
-        "airfoil_statistics_generated_vs_true": stat_summary,
+        "airfoil_statistics_generated_vs_true": flat_stats,
         "n_generation": int(n),
     }
-    return metrics, pd.DataFrame(rows)
+    return metrics, df
+
+
+@torch.no_grad()
+def ae_reconstruction_floor(ae, airfoils_np, cfg, device, batch_size=64, max_samples=512):
+    """AE recon floor: encode then decode the given airfoils and measure the xy recon error.
+    This is the fair LOWER BOUND for the DDM's decoded xy_mse (the DDM cannot beat the AE).
+    Mirrors model_a's AE_floor section."""
+    from .dataset import encode_airfoils
+    a = np.asarray(airfoils_np, dtype=np.float32)
+    if max_samples and len(a) > max_samples:
+        a = a[np.linspace(0, len(a) - 1, max_samples).astype(int)]
+    z = encode_airfoils(ae, a, device, batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    zt = torch.as_tensor(z, dtype=torch.float32, device=device)
+    try: ae.change_auto_batch(True)
+    except Exception: pass
+    decoded = ae.decode_z(zt, z_ae_mode=cfg.z_ae_mode, normalized_data=cfg.normalize_z,
+                          denormalize_output=True)[0].detach().cpu().numpy()
+    try: ae.change_auto_batch(False)
+    except Exception: pass
+    mses = []; maes = []
+    for i in range(len(a)):
+        g = renorm_airfoil(decoded[i]); t = renorm_airfoil(a[i])
+        if g is not None and t is not None and g.shape == t.shape:
+            d = g - t; mses.append(float(np.mean(d ** 2))); maes.append(float(np.mean(np.abs(d))))
+    _nan = float("nan")
+    return {
+        "description": "AE encode->decode on test target airfoils; fair lower bound for DDM decoded xy_mse.",
+        "ae_floor_n": int(len(mses)),
+        "ae_floor_xy_recon_mse": float(np.mean(mses)) if mses else _nan,
+        "ae_floor_xy_recon_rmse": float(np.sqrt(np.mean(mses))) if mses else _nan,
+        "ae_floor_xy_recon_mae": float(np.mean(maes)) if maes else _nan,
+    }
+
+
+def readabilify(obj, thresh=1e-3):
+    """Recursively format small floats as exp-notation strings (model_a's
+    metrics_summary_readable style: e.g. 6.26e-06 -> "6.260304e-06")."""
+    if isinstance(obj, dict):
+        return {k: readabilify(v, thresh) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [readabilify(v, thresh) for v in obj]
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        if v != v or v == 0.0:           # NaN or exact zero -> leave as-is
+            return v
+        return f"{v:.6e}" if abs(v) < thresh else v
+    if isinstance(obj, np.integer):
+        return int(obj)
+    return obj
