@@ -37,11 +37,15 @@ def main():
     p.add_argument("--data_dir", default=None, help="override data dir (default: from checkpoint config)")
     p.add_argument("--out", default=None, help="output dir (default: <checkpoint_dir>/eval)")
     p.add_argument("--max_samples", type=int, default=None, help="cap generation-metric samples")
+    p.add_argument("--avg_mode", choices=["mean", "magpreserve"], default=None,
+                   help="how to combine eval_n_avg samples (magpreserve restores wavy amplitude)")
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
 
     device = pick_device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
     cfg, ae, net, ddpm, stats, test_ds, test_pairs = load_from_checkpoint(args.checkpoint, device, args.data_dir)
+    if args.avg_mode is not None:
+        cfg.eval_avg_mode = args.avg_mode
     out = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "eval"
     out.mkdir(parents=True, exist_ok=True)
     print(f"[eval] checkpoint={args.checkpoint}  device={device}  out={out}  test_pairs={len(test_ds)}")

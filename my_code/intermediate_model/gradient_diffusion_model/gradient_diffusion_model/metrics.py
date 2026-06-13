@@ -236,10 +236,15 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
                                        batch["c"], batch["alpha"], num_steps=int(ddim_steps))
         return sampler.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
 
-    delta_norm = _one()
-    for _ in range(n_avg - 1):
-        delta_norm = delta_norm + _one()
-    delta_norm = delta_norm / n_avg
+    avg_mode = getattr(cfg, "eval_avg_mode", "mean")
+    samples = torch.stack([_one() for _ in range(n_avg)], 0)
+    delta_norm = samples.mean(0)
+    if avg_mode == "magpreserve" and n_avg > 1:
+        # keep the averaged direction but rescale to the mean individual magnitude
+        # (restores wavy amplitude that plain averaging cancels out)
+        per_mag = samples.flatten(2).norm(dim=2).mean(0)
+        mean_mag = delta_norm.flatten(1).norm(dim=1).clamp_min(1e-8)
+        delta_norm = delta_norm * (per_mag / mean_mag).view(-1, *([1] * (delta_norm.ndim - 1)))
     d_mean = torch.as_tensor(stats["d_mean"], dtype=delta_norm.dtype, device=device)
     d_std = torch.as_tensor(stats["d_std"], dtype=delta_norm.dtype, device=device)
     delta = delta_norm * d_std + d_mean
