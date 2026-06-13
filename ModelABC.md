@@ -5599,3 +5599,36 @@ eigene Output-Ordner `..._s<N>`), Median-`xy_mse` aus dem per-sample-CSV je Seed
 Median 3.689e-05 ≈ 3-Seed-Mittel. `evaluate.py` darauf erzeugt die finalen Outputs:
 `metrics_summary_readable.json` (model_a-Schema, AE_floor + DDM; AoA/tip = NaN, kein AoA-Kopf) +
 `plots/bezier_test/{chainplot_inference,true_vs_generated_*}.png` + `plots/rollout_inference.png`.
+
+### Waviness-Diagnose: smooth→wavy ist ein MAGNITUDE-Undershoot, kein AE-Limit (2026-06-12)
+
+`diag_waviness.py` stratifiziert die 3224 Test-Paare nach **Δ-Welligkeit** (next−current,
+mit `wavy_ae waviness_scores` = std der Mid-Chord-Krümmung, renorm-x ∈ [0.2,0.8]) in Terzile,
+und rechnet je Bucket: decoded `xy_mse`, **AE-Floor** (encode→decode des wahren Ziels) und
+**model_residual = xy_mse − AE-Floor**, plus cos_raw/cos_norm/magnitude.
+
+| Bucket | n | xy_mse med | AE-Floor med | **model_residual** | cos_raw | cos_norm | **mag_ratio** |
+|---|---|---|---|---|---|---|---|
+| wavy→smooth | 1064 | 2.48e-5 | 2.08e-5 | 2.64e-6 | 0.996 | 0.996 | 0.966 |
+| flat | 1096 | 3.09e-5 | 2.16e-5 | 5.42e-6 | 0.484 | 0.464 | 0.970 |
+| **smooth→wavy** | 1064 | **6.67e-5** | 2.18e-5 | **4.21e-5** | 0.551 | 0.553 | **0.520** |
+
+**Befunde:**
+1. **Hypothese bestaetigt:** smooth→wavy xy_mse = **2.68×** wavy→smooth.
+2. **MODELL-Limit, NICHT AE:** der AE-Floor ist ueber alle Buckets **flach (~2.1e-5)** — auch bei
+   welligem Ziel (`by_target_waviness.wavy_target` AE-Floor 2.26e-5). Der **128-CP-AE kann die
+   Wellen rekonstruieren.** Das **model_residual** explodiert aber: **4.21e-5 vs 2.64e-6 = 16×**.
+   → Reweighting/separates Training koennen helfen (waere bei AE-Limit sinnlos gewesen).
+3. **Mechanismus = MAGNITUDE-Undershoot, nicht Richtung:** bei smooth→wavy ist `cos_raw/cos_norm`
+   (0.55) *gleich* wie im flat-Bucket (kein spezifisches Richtungsproblem), aber `magnitude_ratio`
+   ist **0.52** (vs ~0.97 sonst). Das Modell geht in ~richtige Richtung, aber nur **~halbe Schritt-
+   groesse** → Wellen-Amplitude halbiert → wirkt glatt. Konsistent mit dem Chainplot (generated
+   glatter als target) = Regression-to-Mean auf den grossen, seltenen wave-adding-Schritten.
+4. **Confound-Check** (`by_target_waviness`): identisch (wavy_target mag 0.55, residual 4.39e-5) —
+   das welligkeits-erzeugende Ziel braucht einen grossen Schritt, den das Modell unterschaetzt.
+
+**Step-3-Empfehlung:** magnitude-/welligkeits-gezielter Hebel (Richtung & AE sind hier NICHT das
+Problem): (1) **Sample-Reweighting ∝ Welligkeit** (wie `wavy_ae sample_weights ∝ (waviness/median)^power`)
+upweighted die smooth→wavy/wavy-target-Paare — direktester Hebel gegen den Undershoot; (2) decoded
+**curvature-loss** (wie wavy_ae) oder **log-mag-loss gezielt auf wavy-Steps**; (3) teurer: separates
+Fine-Tuning nur auf smooth→wavy. Werkzeug: `diag_waviness.py` (W1/W2-Plots + `waviness_diagnosis.json`).
