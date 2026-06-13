@@ -153,8 +153,8 @@ DDM_PRED_MODE = "epsilon"
 
 #UNET hyperparameters
 # Aligned to gradient_diffusion_model's SimpleGradientUNet1D: same CAPACITY/DEPTH
-# (base 64, max 128 channels, one pooling level) and NO FiLM (gradient concatenates the
-# conditioning instead of embedding it). Was [64,128,256]/mid 256 + embed_c=True (FiLM).
+# (base 64, max 128 channels, one pooling level). Both UNets condition c by CONCAT and use NO
+# FiLM. Was [64,128,256]/mid 256 (and embed_c=True, which double-fed c into the time vector).
 UNET_CFG = {
     "N_dim": AE_LATENT_N_DIM,
     "latent_channels": AE_LATENT_CHANNELS,
@@ -173,12 +173,17 @@ UNET_CFG = {
     "time_net_last_activation": "GELU",
     "block_activation": "GELU",
     "padding_mode": "circular",
-    "block_norms": [True, True],         # was [True,True,True] (now 2 down blocks)
-    # NOTE: embed_c stays True. In THIS UNET, c enters ONLY via FiLM/cross-attn (cond_emb);
-    # embed_c=False sets cond_emb=None -> c (mach/re/cl/area) is dropped entirely (broken model).
-    # The gradient feeds c by CONCAT, a path this UNET does not have. Removing FiLM "like the
-    # gradient" therefore needs a concat-c path added to ddm/unets.py (model_a's own copy) -- TODO.
-    "embed_c": True,
+    "block_norms": [True, True, True],   # [down, mid, up] flags; indexed [0]/[1]/[2] -> needs 3
+    # CONDITIONING IS ALREADY APPLES-TO-APPLES WITH THE GRADIENT. This UNET uses NO FiLM
+    # (film_conditioning defaults False -> self.input_film is None, the FiLM branch never runs),
+    # and c is fed by CONCAT at the input: cond_emb/cond_map are built UNCONDITIONALLY in forward
+    # (Z.453/459-460) and broadcast over the points -- exactly like SimpleGradientUNet1D's c_map.
+    # embed_c only gates an EXTRA merge of c into the time vector; embed_c=False does NOT drop c.
+    # -> embed_c=False so c is injected ONCE (input concat), matching the gradient (which does not
+    #    also fold c into time). Remaining INTENTIONAL model_a design diffs vs gradient (not capacity
+    #    confounds): cond_net embeds c 4->16 before concat (gradient concats raw c), GroupNorm on
+    #    (gradient has none), upsampling_factor=2 (gradient none).
+    "embed_c": False,
 }
 
 #Sampler hyperparameters
