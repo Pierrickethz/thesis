@@ -159,10 +159,15 @@ def main():
     p.add_argument("--out", default=None)
     p.add_argument("--data_dir", default=None)
     p.add_argument("--device", default=None)
+    p.add_argument("--n_avg", type=int, default=None,
+                   help="override eval_n_avg (sample averaging). Use 1 to test the averaging hypothesis.")
     args = p.parse_args()
 
     device = pick_device(args.device) if args.device else pick_device("cuda")
     cfg, ae, net, ddpm, stats, ds, pairs = load_from_checkpoint(args.checkpoint, device, args.data_dir)
+    if args.n_avg is not None:
+        cfg.eval_n_avg = int(args.n_avg)
+        print(f"[wavi] eval_n_avg overridden -> {cfg.eval_n_avg}")
     out = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "diag_waviness"
     out.mkdir(parents=True, exist_ok=True)
 
