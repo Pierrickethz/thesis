@@ -152,12 +152,15 @@ DDM_LATENT_STD_EPS = 1e-2  # floor for near-zero-variance dims (avoids division 
 DDM_PRED_MODE = "epsilon"
 
 #UNET hyperparameters
+# Aligned to gradient_diffusion_model's SimpleGradientUNet1D: same CAPACITY/DEPTH
+# (base 64, max 128 channels, one pooling level) and NO FiLM (gradient concatenates the
+# conditioning instead of embedding it). Was [64,128,256]/mid 256 + embed_c=True (FiLM).
 UNET_CFG = {
     "N_dim": AE_LATENT_N_DIM,
     "latent_channels": AE_LATENT_CHANNELS,
-    "down_channels": [64, 128, 256],
-    "middle_channel": 256,
-    "up_channels": [256, 128, 64],
+    "down_channels": [64, 128],          # was [64,128,256] -> match gradient (base 64, one pool)
+    "middle_channel": 128,               # was 256 -> match gradient mid 128
+    "up_channels": [128, 64],            # was [256,128,64]
     "time_emb_dim": 64,
     "upsampling_factor": 2,
     "kernel_size": 3,
@@ -170,7 +173,11 @@ UNET_CFG = {
     "time_net_last_activation": "GELU",
     "block_activation": "GELU",
     "padding_mode": "circular",
-    "block_norms": [True, True, True],
+    "block_norms": [True, True],         # was [True,True,True] (now 2 down blocks)
+    # NOTE: embed_c stays True. In THIS UNET, c enters ONLY via FiLM/cross-attn (cond_emb);
+    # embed_c=False sets cond_emb=None -> c (mach/re/cl/area) is dropped entirely (broken model).
+    # The gradient feeds c by CONCAT, a path this UNET does not have. Removing FiLM "like the
+    # gradient" therefore needs a concat-c path added to ddm/unets.py (model_a's own copy) -- TODO.
     "embed_c": True,
 }
 
