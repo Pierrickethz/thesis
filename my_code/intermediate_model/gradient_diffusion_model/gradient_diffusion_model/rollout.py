@@ -56,9 +56,10 @@ def _case_order(pairs):
 
 
 @torch.no_grad()
-def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5):
+def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
     """Roll one case out. Returns (list of latent snapshots [init..final_pred],
-    true_final_airfoil_np)."""
+    true_final_airfoil_np). delta_clip>0 caps each step's raw-latent L2 (model_b-style,
+    prevents rollout error accumulation / late-step explosions)."""
     g_mean = torch.as_tensor(stats["g_mean"], dtype=torch.float32, device=device)
     g_std = torch.as_tensor(stats["g_std"], dtype=torch.float32, device=device)
     d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
@@ -79,6 +80,10 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
         grad_norm = ((z - z_prev) - g_mean) / g_std                      # rolled proxy gradient, standardized
         dn = ddpm.ddim_sample(net, (1, zc, npnts), grad_norm, z, c, alpha, num_steps=int(ddim_steps))
         delta = dn * d_std + d_mean                                       # raw latent step
+        if delta_clip and delta_clip > 0.0:                              # model_b-style step-magnitude cap
+            step_l2 = delta.flatten(1).norm(dim=1)
+            scale = torch.clamp(delta_clip / (step_l2 + 1e-9), max=1.0).view(-1, *([1] * (delta.ndim - 1)))
+            delta = delta * scale
         z_prev = z
         z = z + delta
         latents.append(z.clone())
@@ -95,8 +100,30 @@ def _final_xy_mse(ae, latent_final, true_final_np, cfg):
 
 
 @torch.no_grad()
+def rollout_eval(ae, net, ddpm, ds, pairs, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
+    """Full-set autoregressive rollout: roll EVERY case from its initial airfoil to its
+    final, decode, and measure the final xy_mse vs the true final. This is the
+    model_b-comparable rollout number (model_b best ~5.4e-5)."""
+    order = _case_order(pairs)
+    xy = []
+    for cn in order:
+        lat, tf = rollout_case(ae, net, ddpm, order[cn], pairs, ds, stats, cfg, device, ddim_steps, delta_clip)
+        xy.append(_final_xy_mse(ae, lat[-1], tf, cfg))
+    xy = np.asarray(xy, dtype=float); v = xy[np.isfinite(xy)]
+    f = (lambda g: float(g)) if v.size else (lambda g: float("nan"))
+    return {
+        "n_cases": int(len(order)), "delta_clip": float(delta_clip), "ddim_steps": int(ddim_steps),
+        "rollout_final_xy_mse_mean": f(np.mean(v)) if v.size else float("nan"),
+        "rollout_final_xy_mse_median": f(np.median(v)) if v.size else float("nan"),
+        "rollout_final_xy_rmse": f(np.sqrt(np.mean(v))) if v.size else float("nan"),
+        "rollout_final_xy_mse_p90": f(np.percentile(v, 90)) if v.size else float("nan"),
+        "rollout_final_xy_mse_max": f(np.max(v)) if v.size else float("nan"),
+    }
+
+
+@torch.no_grad()
 def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
-                 n_cases=4, n_snapshots=5, n_select=48, ddim_steps=5, seed=42):
+                 n_cases=4, n_snapshots=5, n_select=48, ddim_steps=5, seed=42, delta_clip=0.0):
     """Roll out a sample of cases, pick `n_cases` spanning the final-mse spread, and
     render each as a chainplot-style row: initial (black) | n_snapshots rollout steps
     (purple, last = generated final) | true final (black) as its own column."""
@@ -107,7 +134,7 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
 
     rolled = {}
     for cn in sel:
-        lat, tf = rollout_case(ae, net, ddpm, order[cn], pairs, ds, stats, cfg, device, ddim_steps)
+        lat, tf = rollout_case(ae, net, ddpm, order[cn], pairs, ds, stats, cfg, device, ddim_steps, delta_clip)
         rolled[cn] = (lat, tf, _final_xy_mse(ae, lat[-1], tf, cfg))
 
     # pick n_cases spanning the final-mse distribution (best, ..., worst)
@@ -181,6 +208,10 @@ def main():
     p.add_argument("--n_cases", type=int, default=4)
     p.add_argument("--n_snapshots", type=int, default=6)
     p.add_argument("--ddim_steps", type=int, default=5)
+    p.add_argument("--delta_clip", type=float, default=0.0,
+                   help="cap each rollout step's raw-latent L2 (model_b uses 0.075; 0 = off)")
+    p.add_argument("--rollout_eval", action="store_true",
+                   help="also run the full-set rollout xy_mse over ALL cases (model_b-comparable)")
     p.add_argument("--device", type=str, default=None)
     args = p.parse_args()
 
@@ -189,13 +220,21 @@ def main():
     out_dir = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "plots"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_png = out_dir / "rollout_inference.png"
-    print(f"[rollout] checkpoint={args.checkpoint}  device={device}  out={out_png}  test_pairs={len(test_ds)}")
+    print(f"[rollout] checkpoint={args.checkpoint}  device={device}  out={out_png}  test_pairs={len(test_ds)}  delta_clip={args.delta_clip}")
     summary = plot_rollout(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device, out_png,
-                           n_cases=args.n_cases, n_snapshots=args.n_snapshots, ddim_steps=args.ddim_steps)
+                           n_cases=args.n_cases, n_snapshots=args.n_snapshots,
+                           ddim_steps=args.ddim_steps, delta_clip=args.delta_clip)
     save_json(summary, out_dir / "rollout_summary.json")
     print(f"[rollout] saved {out_png}")
-    print(f"[rollout] final xy_mse mean={summary['rollout_final_xy_mse_mean']:.3e} "
-          f"median={summary['rollout_final_xy_mse_median']:.3e} rmse={summary['rollout_final_xy_rmse']:.3e}")
+    print(f"[rollout] (4-case sample) final xy_mse mean={summary['rollout_final_xy_mse_mean']:.3e} "
+          f"median={summary['rollout_final_xy_mse_median']:.3e}")
+    if args.rollout_eval:
+        ev = rollout_eval(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device, args.ddim_steps, args.delta_clip)
+        save_json(ev, out_dir / f"rollout_eval_clip{args.delta_clip}.json")
+        print(f"[rollout-eval] ALL {ev['n_cases']} cases | delta_clip={args.delta_clip} | "
+              f"final xy_mse mean={ev['rollout_final_xy_mse_mean']:.3e} "
+              f"median={ev['rollout_final_xy_mse_median']:.3e} rmse={ev['rollout_final_xy_rmse']:.3e} "
+              f"(model_b best ~5.42e-5)")
 
 
 if __name__ == "__main__":
