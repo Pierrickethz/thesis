@@ -13,7 +13,8 @@ else:
     import pipeline
 
 
-fractions = [100]
+# data-ablation fractions. Override via env, e.g. MODEL_A_FRACTIONS="100,75,50,25" (test: "30").
+fractions = [int(x) for x in os.environ.get("MODEL_A_FRACTIONS", "100").replace(" ", "").split(",") if x]
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -26,6 +27,12 @@ def _env_flag(name: str, default: bool) -> bool:
 def main():
     prepared_a = pipeline.prepare_data_a()
     local_output_root = Path(__file__).resolve().parent / "outputs"
+    # smoke-test escape hatch: shrink DDM training (AE is loaded, not retrained) for a fast A->B check
+    _ddm_ep = os.environ.get("MODEL_A_DDM_EPOCHS")
+    if _ddm_ep:
+        model.DDM_TRAIN_EPOCHS = int(_ddm_ep)
+        print(f"[test] MODEL_A_DDM_EPOCHS override -> DDM_TRAIN_EPOCHS={model.DDM_TRAIN_EPOCHS}")
+    print(f"[run_pipeline] fractions = {fractions}")
     for fraction in fractions:
         print(f"\nRunning model_a_newAE_kopie_new fraction {fraction}%")
         model.DATA_DIR = str(pipeline.data_dir_a)

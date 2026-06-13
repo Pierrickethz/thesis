@@ -7,6 +7,11 @@ class Config:
     output_dir: str = "outputs/gradient_ddpm"
     ae_checkpoint: str | None = None
 
+    # data-ablation: train on the first `data_fraction`% of TRAINING cases (by case_num).
+    # Mirrors model_a's subset_fraction (one sample per case, arr[:n_keep] after sort by case_num)
+    # so both models see the same case subset. Val/test always stay full. 100 = use all data.
+    data_fraction: float = 100.0
+
     seed: int = 42
     batch_size: int = 32
     epochs: int = 4500

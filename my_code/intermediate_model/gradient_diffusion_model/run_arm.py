@@ -77,15 +77,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("arm", choices=list(ARMS), help="which experiment arm to train")
     ap.add_argument("--epochs", type=int, default=4500)
+    ap.add_argument("--frac", type=float, default=100.0,
+                    help="data-ablation: train on the first frac%% of training cases (by case_num); 100=all")
     ap.add_argument("--seed", type=int, default=42, help="seed (tags output dir as _s<seed> when !=42)")
     ap.add_argument("--device", type=str, default="cuda")
     args = ap.parse_args()
 
     overrides = ARMS[args.arm]
     seed_tag = "" if args.seed == 42 else f"_s{args.seed}"  # keep the original seed-42 runs un-clobbered
+    frac_tag = int(round(args.frac))                        # frac100 / frac75 / ... (matches model_a naming)
     cfg = Config(
         data_dir=str(data_dir),
-        output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_frac100{seed_tag}"),
+        output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_frac{frac_tag}{seed_tag}"),
         ae_checkpoint=str(WAVY_AE_CHECKPOINT),  # wavy 128-CP-wide AE (arch auto-read from ckpt)
         batch_size=32,
         epochs=args.epochs,
@@ -94,6 +97,7 @@ def main():
         eval_ddim_steps=5,
         eval_n_avg=8,
         seed=args.seed,
+        data_fraction=args.frac,
         device=args.device,
         **overrides,
     )
