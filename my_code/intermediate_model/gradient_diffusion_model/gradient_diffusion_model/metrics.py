@@ -348,13 +348,46 @@ def ae_reconstruction_floor(ae, z_latents_np, airfoils_np, cfg, device, max_samp
     }
 
 
+def _case_endpoint_indices(pairs):
+    """Per case: index of the FIRST pair (its current = trajectory init) and the LAST pair
+    (its next = trajectory final). Returns (init_idx, final_idx) of length = n_test_cases."""
+    case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
+    init_idx, final_idx = [], []
+    for cn in np.unique(case):
+        idx = np.where(case == cn)[0]
+        idx = idx[np.argsort(slc[idx])]
+        init_idx.append(int(idx[0])); final_idx.append(int(idx[-1]))
+    return np.asarray(init_idx), np.asarray(final_idx)
+
+
 def safe_ae_floor(ae, test_pairs, cfg, device):
-    """Compute the AE_floor section but never let it break the evaluation."""
+    """AE_floor on the TEST-SPLIT CASE ENDPOINTS (n finals + n inits) -- the SAME basis as
+    model_a (so it is directly comparable; same AE on the same endpoints gives the same floor).
+    model_a-style FLAT keys. Also reports the (higher) per-step trajectory floor for context.
+    Never fatal."""
     try:
+        init_i, final_i = _case_endpoint_indices(test_pairs)
+        tgt = ae_reconstruction_floor(ae, test_pairs["z_next"][final_i],
+                                      test_pairs["next_airfoils_np"][final_i], cfg, device, max_samples=None)
+        ini = ae_reconstruction_floor(ae, test_pairs["z_current"][init_i],
+                                      test_pairs["current_airfoils_np"][init_i], cfg, device, max_samples=None)
+        traj = ae_reconstruction_floor(ae, test_pairs["z_next"], test_pairs["next_airfoils_np"], cfg, device)
         return {
-            "description": "AE encode->decode recon error on test airfoils; the DDM's decoded xy_mse cannot beat this.",
-            "target": ae_reconstruction_floor(ae, test_pairs["z_next"], test_pairs["next_airfoils_np"], cfg, device),
-            "init": ae_reconstruction_floor(ae, test_pairs["z_current"], test_pairs["current_airfoils_np"], cfg, device),
+            "description": ("AE encode->decode recon on the TEST-SPLIT case endpoints "
+                            f"(n_target={tgt['ae_floor_n']} finals, n_init={ini['ae_floor_n']} inits) -- SAME "
+                            "basis as model_a. Use ae_floor_target_xy_recon_rmse as the fair DDM lower bound."),
+            "ae_floor_target_n": tgt["ae_floor_n"],
+            "ae_floor_target_xy_recon_mse": tgt["ae_floor_xy_recon_mse"],
+            "ae_floor_target_xy_recon_rmse": tgt["ae_floor_xy_recon_rmse"],
+            "ae_floor_target_xy_recon_mae": tgt["ae_floor_xy_recon_mae"],
+            "ae_floor_init_n": ini["ae_floor_n"],
+            "ae_floor_init_xy_recon_mse": ini["ae_floor_xy_recon_mse"],
+            "ae_floor_init_xy_recon_rmse": ini["ae_floor_xy_recon_rmse"],
+            "note": ("Endpoint floor = model_a-comparable. The per-step trajectory targets (intermediate, "
+                     "wavier shapes) have a HIGHER floor: ae_floor_trajectory_xy_recon_mse="
+                     f"{traj['ae_floor_xy_recon_mse']:.3e} (n={traj['ae_floor_n']})."),
+            "ae_floor_trajectory_xy_recon_mse": traj["ae_floor_xy_recon_mse"],
+            "ae_floor_trajectory_xy_recon_rmse": traj["ae_floor_xy_recon_rmse"],
         }
     except Exception as e:  # never fatal — the rest of the eval must still run
         return {"description": "AE_floor skipped", "error": f"{type(e).__name__}: {e}"}
