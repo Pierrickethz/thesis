@@ -208,8 +208,9 @@ def main():
     p.add_argument("--n_cases", type=int, default=4)
     p.add_argument("--n_snapshots", type=int, default=6)
     p.add_argument("--ddim_steps", type=int, default=5)
-    p.add_argument("--delta_clip", type=float, default=0.0,
-                   help="cap each rollout step's raw-latent L2 (model_b uses 0.075; 0 = off)")
+    p.add_argument("--delta_clip", type=float, default=0.075,
+                   help="cap each rollout step's raw-latent L2 (model_b uses 0.075; 0 = off). "
+                        "0.075 matches/beats model_b's rollout; set 0.0 to disable.")
     p.add_argument("--rollout_eval", action="store_true",
                    help="also run the full-set rollout xy_mse over ALL cases (model_b-comparable)")
     p.add_argument("--device", type=str, default=None)

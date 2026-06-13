@@ -91,7 +91,8 @@ def main():
     try:
         from .rollout import plot_rollout
         roll_summary = plot_rollout(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
-                                    out / "plots" / "rollout_inference.png", n_cases=4, ddim_steps=5)
+                                    out / "plots" / "rollout_inference.png", n_cases=4, ddim_steps=5,
+                                    delta_clip=0.075)  # model_b-style step cap (matches/beats model_b rollout)
         save_json(roll_summary, out / "plots" / "rollout_summary.json")
         print(f"[eval] plots -> {plot_dir}  | rollout final xy_mse mean={roll_summary['rollout_final_xy_mse_mean']:.3e}")
     except Exception as e:

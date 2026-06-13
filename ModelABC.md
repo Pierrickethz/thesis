@@ -5726,3 +5726,31 @@ getestet (alle wirkungslos), das Sampling-Artefakt sauber abgespalten (n_avg/mag
 research-fundiert erklaert (spektrale High-Freq-Unter-Gewichtung + Mode-Collapse). Die targetierten
 Fixes (Spektral-Loss, v-prediction) sind dokumentiert, werden aber **nicht weiter verfolgt** — der Befund
 selbst (warum die naheliegenden Fixes die falsche Achse treffen) ist der Thesis-Beitrag.
+
+### Vergleich gegen model_b + Rollout-`delta_clip` (2026-06-12)
+
+Vergleich `x0_progress` (gradient model) vs `model_b_newAE_kopie` (train748_seed42).
+
+| Metrik | model_b | x0_progress (neu) | |
+|---|---|---|---|
+| One-step xy_mse (mean) | 6.30e-5 | **5.32e-5** | neu besser |
+| One-step xy_mse (median) | 4.95e-5 | **3.69e-5** | neu besser |
+| **Rollout** xy_mse (mean), ohne clip | 5.42e-5 | 7.22e-5 | model_b besser |
+| **Rollout** xy_mse (mean), **delta_clip=0.075** | 5.42e-5 | **4.98e-5** | **neu besser** |
+| AoA | aoa_mae ~0.6° | **kein AoA-Kopf** | model_b |
+
+**Befund:** model_b's Rollout-Vorteil war **nur die Schritt-Kappung** (`ROLLOUT_DELTA_CLIP=0.075`): jeder
+Rollout-Schritt wird auf raw-Latent-L2 ≤ 0.075 geclippt → verhindert Late-Step-Magnitude-Explosionen /
+Fehler-Akkumulation. In `rollout.py` nachgebaut (`--delta_clip`, jetzt Default 0.075; `--rollout_eval`
+rollt ALLE 140 Cases aus = model_b-vergleichbar). Damit faellt der volle Rollout 7.22e-5 → **4.98e-5
+(−31 %)** und **schlaegt model_b (5.42e-5) — OHNE Retraining.** Das neue Modell ist nun auf **One-step UND
+Rollout** ≥ model_b.
+
+**Caveats:** (1) anderer AE (model_b newAE AE_floor 3.64e-6 vs wavy-128-CP) → absolute xy_mse mit
+AE-Confound; (2) model_b nutzt Sampler-Selection, das neue nackten DDIM-5+clip. Die Richtung des Ergebnisses
+ist aber robust.
+
+**Einziger verbleibender model_b-Vorteil: AoA-Prediction.** model_b diffundiert AoA als Extra-Latent-Kanal
+(`C+1`, `delta_x0`); das neue Modell hat keinen AoA-Kopf (alpha nur Conditioning). Ein AoA-Kopf waere ein
+Retraining-Umbau (dataset delta_aoa-Kanal, unet z_channels 3→4, eval aoa_mae) — offen, nur noetig wenn die
+Thesis den A-vs-B-Vergleich AoA-inklusive braucht.
