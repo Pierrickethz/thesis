@@ -65,6 +65,36 @@ def _raw_features(pairs):
     return X, y
 
 
+def _aoa_metrics_from_pred(pred, y):
+    err = pred - y
+    return {
+        "aoa_mae": float(np.mean(np.abs(err))),
+        "aoa_rmse": float(np.sqrt(np.mean(err ** 2))),
+        "aoa_bias": float(np.mean(err)),
+        "aoa_true_mean": float(np.mean(y)), "aoa_true_std": float(np.std(y)),
+        "aoa_pred_mean": float(np.mean(pred)), "aoa_pred_std": float(np.std(pred)),
+        "aoa_corr": float(np.corrcoef(pred, y)[0, 1]) if len(y) > 1 else float("nan"),
+        "n_test_pairs": int(len(y)),
+    }
+
+
+def load_aoa_head(path, device):
+    """Load a trained decoupled AoA head (returns net, stats)."""
+    ck = torch.load(path, map_location=device, weights_only=False)
+    net = AoAHead(int(ck["in_dim"]), int(ck["hidden"])).to(device)
+    net.load_state_dict(ck["state_dict"]); net.eval()
+    return net, ck["stats"]
+
+
+@torch.no_grad()
+def aoa_metrics_for_pairs(net, st, pairs, device):
+    """Predict delta-AoA for the given (prepared) pairs and return AoA metrics."""
+    X, y = _raw_features(pairs)
+    Xn = (X - st["x_mean"]) / st["x_std"]
+    pred = net(torch.tensor(Xn, dtype=torch.float32, device=device)).cpu().numpy() * st["y_std"] + st["y_mean"]
+    return _aoa_metrics_from_pred(pred, y)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ae_checkpoint", required=True)
@@ -130,18 +160,9 @@ def main():
     with torch.no_grad():
         pred_norm = net(Xte_t).cpu().numpy()
     pred = pred_norm * st["y_std"] + st["y_mean"]           # raw delta AoA (deg)
-    err = pred - yte
-    aoa_metrics = {
-        "aoa_mae": float(np.mean(np.abs(err))),
-        "aoa_rmse": float(np.sqrt(np.mean(err ** 2))),
-        "aoa_bias": float(np.mean(err)),
-        "aoa_true_mean": float(np.mean(yte)), "aoa_true_std": float(np.std(yte)),
-        "aoa_pred_mean": float(np.mean(pred)), "aoa_pred_std": float(np.std(pred)),
-        "aoa_corr": float(np.corrcoef(pred, yte)[0, 1]),
-        "n_test_pairs": int(len(yte)),
-        "target": "per-step delta AoA = alpha_next - alpha_current (deployable increment)",
-        "note": "decoupled head; geometry model (x0_progress) is unchanged.",
-    }
+    aoa_metrics = _aoa_metrics_from_pred(pred, yte)
+    aoa_metrics["target"] = "per-step delta AoA = alpha_next - alpha_current (deployable increment)"
+    aoa_metrics["note"] = "decoupled head; geometry model (x0_progress) is unchanged."
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.save({"state_dict": net.state_dict(), "stats": st, "in_dim": int(Xtr.shape[1]),
                 "hidden": int(args.hidden)}, out / "aoa_head.pt")

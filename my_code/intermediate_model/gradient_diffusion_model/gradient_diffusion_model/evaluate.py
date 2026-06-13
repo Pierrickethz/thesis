@@ -39,6 +39,8 @@ def main():
     p.add_argument("--max_samples", type=int, default=None, help="cap generation-metric samples")
     p.add_argument("--avg_mode", choices=["mean", "magpreserve"], default=None,
                    help="how to combine eval_n_avg samples (magpreserve restores wavy amplitude)")
+    p.add_argument("--aoa_head", default=None,
+                   help="path to a trained decoupled AoA head (aoa_head.pt) -> fills the AoA metrics")
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
 
@@ -58,6 +60,21 @@ def main():
         unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=stats, cfg=cfg,
         device=device, max_samples=max_gen, seed=cfg.seed,
     )
+    # decoupled AoA head (geometry unchanged): fill the AoA metrics (else they stay NaN)
+    if args.aoa_head:
+        try:
+            from .aoa import load_aoa_head, aoa_metrics_for_pairs
+            anet, ast = load_aoa_head(args.aoa_head, device)
+            am = aoa_metrics_for_pairs(anet, ast, test_pairs, device)
+            for k in ("aoa_mae", "aoa_rmse", "aoa_bias", "aoa_true_mean", "aoa_true_std",
+                      "aoa_pred_mean", "aoa_pred_std", "aoa_corr"):
+                gen_metrics[k] = am[k]
+            gen_metrics["aoa_note"] = "decoupled AoA head (separate MLP; x0_progress geometry unchanged)"
+            print(f"[eval] AoA head: mae={am['aoa_mae']:.3f} rmse={am['aoa_rmse']:.3f} "
+                  f"bias={am['aoa_bias']:+.3f} corr={am['aoa_corr']:.3f}")
+        except Exception as e:
+            print(f"[eval] AoA head skipped ({type(e).__name__}: {e})")
+
     ae_floor = safe_ae_floor(ae, test_pairs, cfg, device)
     metrics_summary = {"AE_floor": ae_floor,
                        "DDM": {"test_noise_metrics": test_metrics, "generation_metrics": gen_metrics}}
