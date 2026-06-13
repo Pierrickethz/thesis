@@ -46,6 +46,10 @@ class Config:
     # DDPM) and average eval_n_avg samples (reduces single-shot variance).
     eval_ddim_steps: int | None = None
     eval_n_avg: int = 1
+    # how to combine the eval_n_avg samples: "mean" (variance reduction, best xy_mse but
+    # shrinks wavy amplitude) or "magpreserve" (averaged direction rescaled to the mean
+    # individual magnitude -> keeps direction, restores amplitude).
+    eval_avg_mode: str = "mean"
 
     # ===================================================================== #
     # Experiment levers. Each is an INDEPENDENT one-variable arm vs. the

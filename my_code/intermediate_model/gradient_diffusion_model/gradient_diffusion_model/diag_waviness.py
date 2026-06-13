@@ -83,6 +83,8 @@ def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
     """Generate the predicted delta (normalized) for EVERY test pair, batched."""
     n = len(ds); zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
     steps = getattr(cfg, "eval_ddim_steps", None)
+    avg_mode = getattr(cfg, "eval_avg_mode", "mean")
+    na = max(1, int(n_avg))
     outs = []
     for i in range(0, n, bs):
         idx = list(range(i, min(i + bs, n)))
@@ -93,10 +95,15 @@ def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
                 return ddpm.ddim_sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"],
                                         b["c"], b["alpha"], num_steps=int(steps))
             return ddpm.sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"])
-        acc = one()
-        for _ in range(max(1, int(n_avg)) - 1):
-            acc = acc + one()
-        outs.append((acc / max(1, int(n_avg))).cpu())
+        samples = torch.stack([one() for _ in range(na)], 0)     # [na, B, C, N]
+        mean_delta = samples.mean(0)                              # averaged direction (low variance)
+        if avg_mode == "magpreserve" and na > 1:
+            # rescale the averaged delta back to the mean INDIVIDUAL magnitude (restore amplitude)
+            per_mag = samples.flatten(2).norm(dim=2).mean(0)                       # [B]
+            mean_mag = mean_delta.flatten(1).norm(dim=1).clamp_min(1e-8)           # [B]
+            scale = (per_mag / mean_mag).view(-1, *([1] * (mean_delta.ndim - 1)))
+            mean_delta = mean_delta * scale
+        outs.append(mean_delta.cpu())
     return torch.cat(outs, 0)
 
 
@@ -161,6 +168,9 @@ def main():
     p.add_argument("--device", default=None)
     p.add_argument("--n_avg", type=int, default=None,
                    help="override eval_n_avg (sample averaging). Use 1 to test the averaging hypothesis.")
+    p.add_argument("--avg_mode", choices=["mean", "magpreserve"], default=None,
+                   help="how to combine the n_avg samples: 'mean' (default) or 'magpreserve' "
+                        "(averaged direction rescaled to the mean individual magnitude).")
     args = p.parse_args()
 
     device = pick_device(args.device) if args.device else pick_device("cuda")
@@ -168,6 +178,9 @@ def main():
     if args.n_avg is not None:
         cfg.eval_n_avg = int(args.n_avg)
         print(f"[wavi] eval_n_avg overridden -> {cfg.eval_n_avg}")
+    if args.avg_mode is not None:
+        cfg.eval_avg_mode = args.avg_mode
+        print(f"[wavi] eval_avg_mode -> {cfg.eval_avg_mode}")
     out = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "diag_waviness"
     out.mkdir(parents=True, exist_ok=True)
 
