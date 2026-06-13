@@ -1774,6 +1774,8 @@ def main(prepared):
                 filename="bezier_latent_chain_a_new.png",
                 idx=min(108, len(init_airfoils_test_np) - 1),
                 latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
+                alpha_true=float(alpha_test_true_np.reshape(-1)[min(108, len(init_airfoils_test_np) - 1)]),
+                alpha_stats=AOAS_MEAN_STD,
             )
     finally:
         sys.stdout = old_stdout

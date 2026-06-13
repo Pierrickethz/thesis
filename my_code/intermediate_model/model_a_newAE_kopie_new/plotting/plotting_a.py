@@ -208,16 +208,24 @@ def smooth_train_test_loss_plot(
 
 
 
-def _sample_reverse_chain(unet, sampler, c_scaled, init_latent, steps, device):
+def _sample_reverse_chain(unet, sampler, c_scaled, init_latent, steps, device, alpha_fixed=None):
     x = torch.randn_like(init_latent)
-    alpha = torch.randn(init_latent.shape[0], 1, device=device)
+    alpha = alpha_fixed.detach().clone().to(device) if alpha_fixed is not None else torch.randn(init_latent.shape[0], 1, device=device)
     snapshots = {}
     requested = {int(s) for s in steps}
     for i in range(sampler.T - 1, -1, -1):
         if i in requested:
             snapshots[i] = {"x": x.clone(), "alpha": alpha.clone()}
         t = torch.full((init_latent.shape[0],), i, device=device, dtype=torch.long)
-        x, alpha = sampler.sample_timestep(unet, x, alpha, c_scaled, init_latent, t)
+        if alpha_fixed is not None and hasattr(sampler, "sample_airfoil_fixed_alpha"):
+            x_pred, _ = unet.infer(x, alpha, c_scaled, init_latent, t)
+            if sampler.pred_mode == "x0":
+                x = sampler._ddim_step_x0(x, x_pred, t, sampler.schedule_x)
+            else:
+                x, _ = sampler.sample_timestep(unet, x, alpha, c_scaled, init_latent, t)
+                alpha = alpha_fixed.detach().clone().to(device)
+        else:
+            x, alpha = sampler.sample_timestep(unet, x, alpha, c_scaled, init_latent, t)
     snapshots[0] = {"x": x.clone(), "alpha": alpha.clone()}
     return x, alpha, snapshots
 
@@ -462,14 +470,26 @@ def plot_true_vs_generated_airfoils_a_new(
             else:
                 init_latent_model = init_latent
             noise_x = torch.randn_like(init_latent_model)
-            noise_alpha = torch.randn(1, 1, device=device)
-            gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent_model, T=sampler.T)
+            alpha_mean, alpha_std = alpha_stats
+            alpha_condition = torch.tensor(
+                [[(float(alpha_true_test[idx]) - alpha_mean) / alpha_std]],
+                dtype=init_latent_model.dtype,
+                device=device,
+            )
+            if hasattr(sampler, "sample_airfoil_fixed_alpha"):
+                gen_latent_model, alpha_scaled = sampler.sample_airfoil_fixed_alpha(
+                    unet, noise_x, alpha_condition, c_scaled, init_latent_model, T=sampler.T
+                )
+            else:
+                noise_alpha = torch.randn(1, 1, device=device)
+                gen_latent_model, alpha_scaled = sampler.sample_airfoil(
+                    unet, noise_x, noise_alpha, c_scaled, init_latent_model, T=sampler.T
+                )
             if latent_mean_std is not None:
                 gen_latent = gen_latent_model * std_t + mean_t
             else:
                 gen_latent = gen_latent_model
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False)
-            alpha_mean, alpha_std = alpha_stats
             alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
 
             _plot_airfoil(ax[row, 0], np.asarray(init_airfoils_xy[idx], dtype=np.float32), color="black")
@@ -541,15 +561,27 @@ def plot_tip_diagnostic_airfoils_a_new(
             else:
                 init_latent_model = init_latent
             noise_x = torch.randn_like(init_latent_model)
-            noise_alpha = torch.randn(1, 1, device=device)
-            gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent_model, T=sampler.T)
+            alpha_mean, alpha_std = alpha_stats
+            alpha_condition = torch.tensor(
+                [[(float(alpha_true_test[idx]) - alpha_mean) / alpha_std]],
+                dtype=init_latent_model.dtype,
+                device=device,
+            )
+            if hasattr(sampler, "sample_airfoil_fixed_alpha"):
+                gen_latent_model, alpha_scaled = sampler.sample_airfoil_fixed_alpha(
+                    unet, noise_x, alpha_condition, c_scaled, init_latent_model, T=sampler.T
+                )
+            else:
+                noise_alpha = torch.randn(1, 1, device=device)
+                gen_latent_model, alpha_scaled = sampler.sample_airfoil(
+                    unet, noise_x, noise_alpha, c_scaled, init_latent_model, T=sampler.T
+                )
             if latent_mean_std is not None:
                 gen_latent = gen_latent_model * std_t + mean_t
             else:
                 gen_latent = gen_latent_model
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False)
 
-            alpha_mean, alpha_std = alpha_stats
             alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
 
             target_np = renorm_airfoil(np.asarray(target_airfoils_xy[idx], dtype=np.float32))
@@ -608,7 +640,10 @@ def plot_tip_diagnostic_airfoils_a_new(
             zoom_ax.grid(True, alpha=0.2)
             zoom_ax.set_aspect("equal")
 
-            valid_curves = [curve for curve in (target_np, ae_np, gen_np) if curve is not None]
+            valid_curves = [
+                curve for curve in (target_np, ae_np, gen_np)
+                if curve is not None and np.all(np.isfinite(curve))
+            ]
             if valid_curves:
                 x_all = np.concatenate([curve[0] for curve in valid_curves], axis=0)
                 y_all = np.concatenate([curve[1] for curve in valid_curves], axis=0)
@@ -642,6 +677,8 @@ def plot_bezier_chain_comparison_a_new(
     forward_steps=(0, 5, 350, 999),
     backward_steps=(999, 350, 5, 0),
     latent_mean_std=None,
+    alpha_true=None,
+    alpha_stats=None,
 ):
     idx = max(0, min(idx, len(init_airfoils_xy) - 1))
     init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
@@ -698,6 +735,15 @@ def plot_bezier_chain_comparison_a_new(
             )
         )
 
+    alpha_fixed = None
+    if alpha_true is not None and alpha_stats is not None:
+        alpha_mean, alpha_std = alpha_stats
+        alpha_fixed = torch.tensor(
+            [[(float(alpha_true) - alpha_mean) / alpha_std]],
+            dtype=init_latent_model.dtype,
+            device=device,
+        )
+
     with torch.no_grad():
         final_latent, _, reverse_snapshots = _sample_reverse_chain(
             unet=unet,
@@ -706,6 +752,7 @@ def plot_bezier_chain_comparison_a_new(
             init_latent=init_latent_model,
             steps=backward_steps,
             device=device,
+            alpha_fixed=alpha_fixed,
         )
 
     backward_items = []
