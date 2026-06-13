@@ -95,6 +95,14 @@ class Config:
     waviness_weight_power: float = 0.0
     waviness_weight_clip: tuple = (1.0, 6.0)
 
+    # Decoupled AoA head: every geometry training run ALSO trains + evaluates a separate
+    # AoA-increment predictor (model_b-style diffusion, but a separate network so the
+    # geometry is unchanged). On => fills the AoA metrics + saves aoa_head.pt. This makes
+    # the data-ablation runs automatically include AoA. mode: "diffusion" (model_b-like)
+    # or "mlp" (cheap deterministic fallback).
+    train_aoa_head: bool = True
+    aoa_head_mode: str = "diffusion"
+
     # simple model
     base_channels: int = 64
     time_dim: int = 64

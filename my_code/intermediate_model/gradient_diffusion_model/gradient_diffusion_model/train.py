@@ -270,6 +270,26 @@ def train(cfg: Config):
     if "xy_mse" in airfoil_stats_df.columns:
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(csv_dir / "gradient_ddpm_xy_mse_outliers.csv", index=False)
 
+    # Decoupled AoA head: train a separate AoA-increment predictor alongside the geometry
+    # model (geometry stays unchanged) and fill the AoA metrics. Runs on every training,
+    # so the data-ablation automatically includes AoA. Never fatal.
+    if getattr(cfg, "train_aoa_head", False):
+        try:
+            from .aoa import train_aoa_head as _train_aoa
+            aoa_ckpt, aoa_m = _train_aoa(train_pairs, val_pairs, test_pairs, device,
+                                         mode=getattr(cfg, "aoa_head_mode", "diffusion"), verbose=False)
+            torch.save(aoa_ckpt, out / "aoa_head.pt")
+            for k in ("aoa_mae", "aoa_rmse", "aoa_bias", "aoa_true_mean", "aoa_true_std",
+                      "aoa_pred_mean", "aoa_pred_std", "aoa_corr"):
+                gen_metrics[k] = aoa_m[k]
+            gen_metrics["aoa_mode"] = aoa_m["mode"]
+            gen_metrics["aoa_note"] = aoa_m["note"]
+            print(f"[aoa] decoupled {aoa_m['mode']} head trained: mae={aoa_m['aoa_mae']:.3f} "
+                  f"rmse={aoa_m['aoa_rmse']:.3f} bias={aoa_m['aoa_bias']:+.3f} corr={aoa_m['aoa_corr']:.3f} "
+                  f"-> aoa_head.pt + AoA metrics filled")
+        except Exception as e:
+            print(f"[aoa] head skipped ({type(e).__name__}: {e})")
+
     # AE reconstruction floor on the test target/init airfoils (fair lower bound for the DDM).
     ae_floor = safe_ae_floor(ae, test_pairs, cfg, device)
 
