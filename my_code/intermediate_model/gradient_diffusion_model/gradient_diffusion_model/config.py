@@ -7,9 +7,12 @@ class Config:
     output_dir: str = "outputs/gradient_ddpm"
     ae_checkpoint: str | None = None
 
-    # data-ablation: train on the first `data_fraction`% of TRAINING cases (by case_num).
-    # Mirrors model_a's subset_fraction (one sample per case, arr[:n_keep] after sort by case_num)
-    # so both models see the same case subset. Val/test always stay full. 100 = use all data.
+    # data-ablation (thesis O3): train on the first `n_train_cases` TRAINING cases = optimization
+    # RUNS (by case_num). This is the expensive unit of data generation; the stepwise model just
+    # amplifies the same runs into more trajectory pairs. n_train_cases (absolute) takes precedence
+    # over data_fraction (%). Mirrors model_a's subset_fraction (one sample/case, arr[:n_keep] after
+    # sort by case_num) so both models see the SAME cases. Val/test always stay full. None = all.
+    n_train_cases: int | None = None
     data_fraction: float = 100.0
 
     seed: int = 42

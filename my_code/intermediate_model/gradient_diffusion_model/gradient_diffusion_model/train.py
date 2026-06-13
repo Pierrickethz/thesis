@@ -93,21 +93,26 @@ def prepare_split(df, airfoils, ae, cfg, device):
     return pairs
 
 
-def subset_train_by_fraction(df_train, airfoils_train, data_fraction: float):
-    """Data-ablation: keep only the first ``data_fraction``% of TRAINING cases, ordered by
-    case_num. This MATCHES model_a's subset_fraction (model_a has one sample per case and keeps
-    arr[:n_keep] after sorting by case_num), so both models train on the SAME case subset.
-    Val/test always stay full. Applied to the raw split BEFORE trajectory pairs are built."""
-    if data_fraction is None or float(data_fraction) >= 100.0:
-        return df_train, airfoils_train
+def subset_train_cases(df_train, airfoils_train, n_train_cases=None, data_fraction=100.0):
+    """Data-ablation (thesis O3): keep only the first N TRAINING cases = optimization RUNS, ordered
+    by case_num. n_train_cases (absolute) takes precedence over data_fraction (%). This MATCHES
+    model_a's subset_fraction (one sample per case, arr[:n_keep] after sorting by case_num), so both
+    models train on the SAME runs; the stepwise model just amplifies them into more trajectory
+    pairs. Val/test always stay full. Applied to the raw split BEFORE pairs are built."""
     cases = np.sort(df_train["case_num"].unique())
-    n_keep = max(1, int(round(len(cases) * (float(data_fraction) / 100.0))))
-    keep = set(cases[:n_keep].tolist())               # first n_keep cases by case_num (= model_a)
+    n_total = len(cases)
+    if n_train_cases is not None:
+        n_keep = max(1, min(int(n_train_cases), n_total))
+    elif data_fraction is not None and float(data_fraction) < 100.0:
+        n_keep = max(1, int(round(n_total * (float(data_fraction) / 100.0))))
+    else:
+        return df_train, airfoils_train
+    keep = set(cases[:n_keep].tolist())               # first n_keep runs by case_num (= model_a)
     mask = df_train["case_num"].isin(keep).to_numpy()
     df_sub = df_train[mask].reset_index(drop=True)
     af_sub = np.asarray(airfoils_train)[mask]
-    print(f"[data_fraction] {float(data_fraction):.0f}% -> keep {n_keep}/{len(cases)} train cases "
-          f"({int(mask.sum())}/{len(df_train)} rows)")
+    print(f"[data_ablation] {n_keep}/{n_total} training cases (runs) -> {int(mask.sum())} pairs "
+          f"(amplification {mask.sum() / max(1, n_keep):.1f} pairs/run)")
     return df_sub, af_sub
 
 
@@ -119,7 +124,7 @@ def train(cfg: Config):
 
     ae = load_ae(cfg, device)
     (df_train, af_train), (df_val, af_val), (df_test, af_test) = load_raw_splits(cfg.data_dir)
-    df_train, af_train = subset_train_by_fraction(df_train, af_train, cfg.data_fraction)  # data-ablation
+    df_train, af_train = subset_train_cases(df_train, af_train, cfg.n_train_cases, cfg.data_fraction)  # data-ablation
     train_pairs = prepare_split(df_train, af_train, ae, cfg, device)
     val_pairs = prepare_split(df_val, af_val, ae, cfg, device)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
@@ -325,7 +330,7 @@ def train(cfg: Config):
                 "waviness_weight_power": cfg.waviness_weight_power,
                 "cond_dim": cfg.cond_dim,
             },
-            "pairing": {"stepcompression": int(cfg.step), "data_fraction": float(cfg.data_fraction), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
+            "pairing": {"stepcompression": int(cfg.step), "n_train_cases": (int(cfg.n_train_cases) if cfg.n_train_cases is not None else None), "data_fraction": float(cfg.data_fraction), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
             "gradient_condition": "proxy previous latent step: z_i - z_{i-k}; replace with real SLSQP gradient when saved",
             "test_noise_metrics": test_metrics,
             "generation_metrics": gen_metrics,

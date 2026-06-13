@@ -13,7 +13,10 @@ else:
     import pipeline
 
 
-# data-ablation fractions. Override via env, e.g. MODEL_A_FRACTIONS="100,75,50,25" (test: "30").
+# data-ablation regimes (thesis O3) = absolute number of training optimization RUNS (cases).
+# Override via env, e.g. MODEL_A_NCASES="50,100,200,300,500,700,748" (full=748; test: "50").
+n_cases_list = [int(x) for x in os.environ.get("MODEL_A_NCASES", "").replace(" ", "").split(",") if x]
+# legacy %-fractions fallback (used only when MODEL_A_NCASES is empty).
 fractions = [int(x) for x in os.environ.get("MODEL_A_FRACTIONS", "100").replace(" ", "").split(",") if x]
 
 
@@ -32,16 +35,29 @@ def main():
     if _ddm_ep:
         model.DDM_TRAIN_EPOCHS = int(_ddm_ep)
         print(f"[test] MODEL_A_DDM_EPOCHS override -> DDM_TRAIN_EPOCHS={model.DDM_TRAIN_EPOCHS}")
-    print(f"[run_pipeline] fractions = {fractions}")
-    for fraction in fractions:
-        print(f"\nRunning model_a_newAE_kopie_new fraction {fraction}%")
+    _seed = int(os.environ.get("MODEL_A_SEED", str(pipeline.seed)))
+    seed_tag = "" if _seed == pipeline.seed else f"_s{_seed}"   # tag non-default seeds (n>=3 runs)
+
+    # prefer absolute case-count regimes (thesis O3 = # optimization runs); else legacy %-fractions
+    regimes = [("n", n) for n in n_cases_list] if n_cases_list else [("frac", f) for f in fractions]
+    print(f"[run_pipeline] regimes = {regimes}  seed = {_seed}")
+    for kind, val in regimes:
+        if kind == "n":
+            model.TRAIN_N_CASES = val
+            model.TRAIN_FRACTION = 100.0
+            tag = f"n{val}"
+            print(f"\nRunning model_a_newAE_kopie_new with {val} training cases (runs), seed {_seed}")
+        else:
+            model.TRAIN_N_CASES = None
+            model.TRAIN_FRACTION = val
+            tag = f"frac{val}"
+            print(f"\nRunning model_a_newAE_kopie_new fraction {val}%, seed {_seed}")
         model.DATA_DIR = str(pipeline.data_dir_a)
         model.DEVICE = "auto"
-        model.TRAIN_FRACTION = fraction
-        model.OUTPUT_DIR = str(local_output_root / f"model_a_newAE_kopie_new_frac{fraction}")
+        model.OUTPUT_DIR = str(local_output_root / f"model_a_newAE_kopie_new_{tag}{seed_tag}")
         model.LOADING_AE = _env_flag("MODEL_A_LOAD_AE", True)
         model.LOADING_DDM = _env_flag("MODEL_A_LOAD_DDM", False)
-        model.SEED = pipeline.seed
+        model.SEED = _seed
         model.BATCH_SIZE = pipeline.batch_size
         model.main(prepared_a)
         output_dir = Path(model.OUTPUT_DIR)

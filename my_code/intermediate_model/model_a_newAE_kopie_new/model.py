@@ -72,6 +72,9 @@ LOADING_DDM = False
 USE_SHARED_MODEL_B_AE = False
 
 TRAIN_FRACTION = 100.0
+# data-ablation (thesis O3): absolute number of training optimization RUNS (cases). When set,
+# it takes precedence over TRAIN_FRACTION. None = use all data (or fall back to TRAIN_FRACTION).
+TRAIN_N_CASES = None
 SEED = 123
 GENERATION_METRIC_SEED = 42
 BATCH_SIZE = 32
@@ -801,12 +804,18 @@ def build_repro_metadata(device: str) -> dict:
         meta["cuda_version"] = torch.version.cuda
     return meta
 
-#returns only the fraction of the training data
+#returns only a subset of the training data. Arrays are 1 row per case (init->final), ordered by
+#case_num, so [:n_keep] keeps the first n_keep optimization RUNS -- the identical rule the gradient
+#model uses, so both train on the SAME cases. TRAIN_N_CASES (absolute) wins over TRAIN_FRACTION (%).
 def subset_fraction(*arrays):
-    if TRAIN_FRACTION >= 100.0:
-        return arrays
     n_total = len(arrays[0])
-    n_keep = max(1, int(round(n_total * (TRAIN_FRACTION / 100.0))))
+    if TRAIN_N_CASES is not None:
+        n_keep = max(1, min(int(TRAIN_N_CASES), n_total))
+    elif TRAIN_FRACTION >= 100.0:
+        return arrays
+    else:
+        n_keep = max(1, int(round(n_total * (TRAIN_FRACTION / 100.0))))
+    print(f"[data_ablation] model_a: keep {n_keep}/{n_total} training cases (runs)")
     return tuple(arr[:n_keep] for arr in arrays)
 
 
