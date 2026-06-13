@@ -5680,3 +5680,41 @@ wird: n_avg kleiner waehlen (schlechtere xy_mse). Prinzipieller Modell-Hebel wae
 (bessere Magnitude-Kalibrierung) statt Loss-Gewichtung — offen. Default bleibt `x0_progress` mit
 n_avg=8 (beste xy_mse); die Wellen-Amplitude ist eine dokumentierte Limitation mit bekanntem
 Knopf (n_avg).
+
+### Recherche (Agent): warum der Undershoot + publizierte Loesungsmethoden (2026-06-12)
+
+Web-Recherche zur fundamentalen Magnitude-Schrumpfung (smooth→wavy, ~0.67 selbst single-sample).
+
+**Theorie — warum es passiert:**
+1. **MSE ist mittelwert-suchend + multi-modaler Posterior:** eine wave-adding-Welle kann in vielen
+   Phasen sitzen; der bedingte Mittelwert out-of-phase Wellen hat KLEINERE Amplitude. Deterministisches
+   DDIM (eta=0) folgt der Probability-Flow-ODE = der Posterior-MITTEL-Trajektorie → kollabiert genau dorthin.
+2. **Spektrale SNR-Asymmetrie (Hauptmechanismus, Falck et al. 2025 arXiv:2505.11278):** weisses Rauschen
+   begraebt HOHE Frequenzen schon bei NIEDRIGEM Noise-Level (high-freq = wenig Signal-Power) → das Netz
+   sieht/lernt high-freq-Amplitude nur in einem duennen Low-Noise-Band → systematisch zu kleine Amplitude.
+3. **x0-Prediction (unsere Wahl) ist die schlechteste Parametrisierung dafuer:** ihre implizite
+   Loss-Gewichtung unter-betont genau das Low-Noise/High-Freq-Band (ε ueberbetont es, v/EDM balancieren).
+4. **Few-step deterministisches DDIM** verstaerkt Detailverlust (keine Stochastik-Re-Injektion).
+5. **Seltenheit/Heavy-Tail:** wave-adding-Schritte sind selten+gross → MSE schrumpft den Tail.
+
+**KILLER-INSIGHT:** unsere zwei gescheiterten Fixes (waviness-Reweighting, log-mag) wirkten beide
+RAEUMLICH + per-ganzem-Sample = nur auf Achse 5 (Seltenheit). Ihr Scheitern ist BEWEIS, dass die
+Hauptursache die spektrale High-Freq-Unter-Gewichtung (2) + Posterior-Mode-Collapse beim Sampling (1,4)
+ist — Achsen, die wir noch nicht getestet haben.
+
+**Ranked Methoden (auf unsere Constraints getunt):**
+1. **Restart/Stochastic-Sampling** (KEIN Retraining; Xu et al. NeurIPS'23 arXiv:2306.14878; Karras EDM
+   arXiv:2206.00364). Aber unser DDPM-1000-single ist schon stochastisch bei 0.67 → wohl nur Bestaetigung,
+   dass die Decke trainings-seitig ist. Schnell-Test, kein Fix.
+2. **Spektral-/Focal-Frequency-Loss** (ein Loss-Term, Retraining; Jiang et al. ICCV'21 arXiv:2012.12821;
+   Falck 2025). 1D-rFFT-Loss auf den predicted delta, gewichtet aufs Mid-Chord-High-Freq-Band. **Greift
+   genau den strukturellen Mechanismus (2) an, den unsere Spatial-Losses NICHT erreichen.** = der targetierte Fix.
+3. **v-prediction (+ Welligkeits-Conditioning & CFG-Over-Guidance)** (Retraining; Salimans&Ho ICLR'22
+   arXiv:2202.00512; Ho&Salimans arXiv:2207.12598; Saharia Imagen arXiv:2205.11487; zero-terminal-SNR
+   Lin WACV'24 arXiv:2305.08891 — unser beta_end=0.02 erreicht KEIN zero-terminal-SNR → guenstig zu schliessen).
+4. min-SNR-γ (Hang ICCV'23 arXiv:2303.09556), 5. self-conditioning (Chen ICLR'23 arXiv:2208.04202),
+   + heavy-tailed diffusion (Pandey 2024 arXiv:2410.14171) fuer den Tail.
+
+**Empfehlung:** der targetierte Fix ist **#2 (Spektral/Focal-Frequency-Loss)** auf der `x0_progress`-Basis,
+optional zusammen mit **v-prediction** (gleicher Retrain). #1 (Restart) als 5-Min-Bestaetigung, dass die
+Decke trainings-seitig ist. Die Spatial-Loss-Achse (Reweighting/log-mag) ist erschoepft.
