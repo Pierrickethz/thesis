@@ -5643,3 +5643,40 @@ Problem): (1) **Sample-Reweighting ∝ Welligkeit** (wie `wavy_ae sample_weights
 upweighted die smooth→wavy/wavy-target-Paare — direktester Hebel gegen den Undershoot; (2) decoded
 **curvature-loss** (wie wavy_ae) oder **log-mag-loss gezielt auf wavy-Steps**; (3) teurer: separates
 Fine-Tuning nur auf smooth→wavy. Werkzeug: `diag_waviness.py` (W1/W2-Plots + `waviness_diagnosis.json`).
+
+### Step-3 ERGEBNIS: Loss-Tools wirkungslos — Undershoot = Sampling-Tradeoff + fundamentale Diffusion (2026-06-12)
+
+Zwei Tools separat/parallel auf der `x0_progress`-Basis getestet (Arme `x0_progress_wavw` =
+Waviness-Reweighting power 1.5; `x0_progress_logmag` = log-mag 0.005). **Beide haben den
+smooth→wavy-Undershoot NICHT gehoben** (smooth→wavy `magnitude_ratio` Median):
+
+| Arm | sw mag | sw xy_mse | sw residual |
+|---|---|---|---|
+| x0_progress (Baseline) | 0.520 | 6.67e-5 | 4.21e-5 |
+| x0_progress_wavw | 0.506 | 7.16e-5 | 4.66e-5 |
+| x0_progress_logmag | 0.503 | 7.32e-5 | 4.86e-5 |
+
+Beide minimal **schlechter** → der Undershoot ist **kein Trainings-Loss-Problem**.
+
+**n_avg-Test (entscheidend, `diag_waviness --n_avg`):** der Undershoot ist ZWEIGETEILT:
+
+| eval | sw mag | sw xy_mse | sw cos |
+|---|---|---|---|
+| n_avg=8 (Default) | 0.520 | 6.67e-5 | 0.55 |
+| n_avg=1 (keine Mittelung) | **0.673** | 7.99e-5 | 0.43 |
+
+1. **~30 % = Sampling-Mittelung:** ohne ×8-Mittelung steigt `sw mag` 0.52→0.67 (out-of-phase
+   Wellen loeschen sich beim Mitteln teilweise aus). Aber **Trade-off**: n_avg=1 verschlechtert
+   `xy_mse` (8.0e-5 vs 6.67e-5) UND Richtung (cos 0.43 vs 0.55). Fuer die **Hauptmetrik xy_mse
+   bleibt n_avg=8 richtig** — die Mittelung kauft xy_mse+Richtung auf Kosten der Wellen-Amplitude.
+2. **~33 % = fundamentaler Modell-Undershoot:** selbst bei n_avg=1 ist `sw mag` nur **0.673** →
+   Diffusion-Regression-to-Mean auf den seltenen grossen wave-adding-Schritt, **unabhaengig** von
+   der Mittelung und von der Loss-Gewichtung.
+
+**Fazit:** Loss-Reweighting / log-mag waren der **falsche Hebel** — empirisch bestaetigt. Der
+smooth→wavy-Undershoot ist (a) ein **Sampling-Tradeoff** (n_avg; nicht im Training adressierbar)
+und (b) **fundamentale Diffusion-Magnitude-Schrumpfung**. Wenn Wellen-Treue ueber xy_mse gestellt
+wird: n_avg kleiner waehlen (schlechtere xy_mse). Prinzipieller Modell-Hebel waere **v-prediction**
+(bessere Magnitude-Kalibrierung) statt Loss-Gewichtung — offen. Default bleibt `x0_progress` mit
+n_avg=8 (beste xy_mse); die Wellen-Amplitude ist eine dokumentierte Limitation mit bekanntem
+Knopf (n_avg).
