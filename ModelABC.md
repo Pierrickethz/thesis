@@ -5627,6 +5627,17 @@ und rechnet je Bucket: decoded `xy_mse`, **AE-Floor** (encode→decode des wahre
 4. **Confound-Check** (`by_target_waviness`): identisch (wavy_target mag 0.55, residual 4.39e-5) —
    das welligkeits-erzeugende Ziel braucht einen grossen Schritt, den das Modell unterschaetzt.
 
+**Plots** (in `outputs/gradient_ddpm_cp128_x0_progress_frac100/diag_waviness/`):
+
+- Magnitude-Undershoot (Kernbild): `magnitude ratio` bei smooth→wavy = **0.52** vs ~0.97 sonst,
+  waehrend `cos_raw/cos_norm` ≈ flat → es ist die Magnitude, nicht die Richtung.
+  ![Magnitude/Richtung je Welligkeits-Richtung](my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_frac100/diag_waviness/W2_diagnosis_by_direction.png)
+- Fehler + Modell-vs-AE: `xy_mse` vs AE-Floor vs `model_residual` je Richtung, plus Scatter
+  Δ-Welligkeit vs xy_mse / vs model-residual.
+  ![xy_mse + AE-Floor + Scatter](my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_frac100/diag_waviness/W1_direction_and_scatter.png)
+
+*(Die PNGs liegen unter `outputs/` (gitignored) — Pfade relativ zum Repo-Root fuer lokale Ansicht / Thesis-Einbindung.)*
+
 **Step-3-Empfehlung:** magnitude-/welligkeits-gezielter Hebel (Richtung & AE sind hier NICHT das
 Problem): (1) **Sample-Reweighting ∝ Welligkeit** (wie `wavy_ae sample_weights ∝ (waviness/median)^power`)
 upweighted die smooth→wavy/wavy-target-Paare — direktester Hebel gegen den Undershoot; (2) decoded
