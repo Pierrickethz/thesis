@@ -284,9 +284,9 @@ def train(cfg: Config):
                 gen_metrics[k] = aoa_m[k]
             gen_metrics["aoa_mode"] = aoa_m["mode"]
             gen_metrics["aoa_note"] = aoa_m["note"]
-            print(f"[aoa] decoupled {aoa_m['mode']} head trained: mae={aoa_m['aoa_mae']:.3f} "
-                  f"rmse={aoa_m['aoa_rmse']:.3f} bias={aoa_m['aoa_bias']:+.3f} corr={aoa_m['aoa_corr']:.3f} "
-                  f"-> aoa_head.pt + AoA metrics filled")
+            print(f"[aoa] decoupled {aoa_m['mode']} head: FINAL AoA over {aoa_m['aoa_n_cases']} cases "
+                  f"mae={aoa_m['aoa_mae']:.3f} corr={aoa_m['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680) "
+                  f"| one-step mae={aoa_m['aoa_one_step_mae']:.3f} -> aoa_head.pt + AoA metrics filled")
         except Exception as e:
             print(f"[aoa] head skipped ({type(e).__name__}: {e})")
 

@@ -67,11 +67,15 @@ def main():
             anet, ast = load_aoa_head(args.aoa_head, device)
             am = aoa_metrics_for_pairs(anet, ast, test_pairs, device)
             for k in ("aoa_mae", "aoa_rmse", "aoa_bias", "aoa_true_mean", "aoa_true_std",
-                      "aoa_pred_mean", "aoa_pred_std", "aoa_corr"):
-                gen_metrics[k] = am[k]
-            gen_metrics["aoa_note"] = "decoupled AoA head (separate MLP; x0_progress geometry unchanged)"
-            print(f"[eval] AoA head: mae={am['aoa_mae']:.3f} rmse={am['aoa_rmse']:.3f} "
-                  f"bias={am['aoa_bias']:+.3f} corr={am['aoa_corr']:.3f}")
+                      "aoa_pred_mean", "aoa_pred_std", "aoa_corr", "aoa_n_cases",
+                      "aoa_one_step_mae", "aoa_one_step_rmse", "aoa_one_step_bias",
+                      "aoa_one_step_corr", "aoa_n_pairs", "aoa_basis"):
+                if k in am:
+                    gen_metrics[k] = am[k]
+            gen_metrics["aoa_note"] = "decoupled AoA head (separate net; x0_progress geometry unchanged)"
+            print(f"[eval] AoA head: FINAL AoA over {am.get('aoa_n_cases')} cases mae={am['aoa_mae']:.3f} "
+                  f"corr={am['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680) | "
+                  f"one-step mae={am.get('aoa_one_step_mae'):.3f}")
         except Exception as e:
             print(f"[eval] AoA head skipped ({type(e).__name__}: {e})")
 

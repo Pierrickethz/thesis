@@ -61,6 +61,35 @@ def _aoa_metrics_from_pred(pred, y):
     }
 
 
+def _eval_aoa(pred_delta, pairs):
+    """Fair-to-model_a/model_b AoA metrics. PRIMARY aoa_* = FINAL AoA over the test CASES
+    (initial AoA + accumulated predicted per-step increments) -> same 140-case basis as
+    model_a (final AoA) and model_b (rollout AoA). aoa_one_step_* = per-transition increment
+    (comparable to model_b one-step, but note a different pair count)."""
+    _, y_step = _raw_features(pairs)
+    one = _aoa_metrics_from_pred(pred_delta, y_step)        # per-step increment
+    case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
+    a_cur = np.asarray(pairs["alpha_current_np"], dtype=np.float64).reshape(-1)
+    a_next = np.asarray(pairs["alpha_np"], dtype=np.float64).reshape(-1)
+    fp, ft = [], []
+    for cn in np.unique(case):
+        idx = np.where(case == cn)[0]
+        idx = idx[np.argsort(slc[idx])]
+        fp.append(float(a_cur[idx[0]] + np.sum(pred_delta[idx])))   # init + accumulated predicted increments
+        ft.append(float(a_next[idx[-1]]))                            # true final AoA
+    fin = _aoa_metrics_from_pred(np.asarray(fp), np.asarray(ft))
+    out = dict(fin)
+    out["aoa_n_cases"] = int(out.pop("n_test_pairs"))
+    out["aoa_one_step_mae"] = one["aoa_mae"]; out["aoa_one_step_rmse"] = one["aoa_rmse"]
+    out["aoa_one_step_bias"] = one["aoa_bias"]; out["aoa_one_step_corr"] = one["aoa_corr"]
+    out["aoa_n_pairs"] = int(one["n_test_pairs"])
+    out["aoa_basis"] = ("PRIMARY aoa_* = FINAL AoA over test cases (init + accumulated predicted "
+                        "increments) -> same 140-case basis as model_a (0.31) and model_b rollout "
+                        "(0.680). aoa_one_step_* = per-transition increment (model_b one-step ~0.57; "
+                        "different pair count).")
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # heads
 # --------------------------------------------------------------------------- #
@@ -183,7 +212,7 @@ def train_aoa_head(train_pairs, val_pairs, test_pairs, device, mode="diffusion",
                 acc = s if acc is None else acc + s
             pn = acc / max(1, int(n_avg))
     pred = pn * st["y_std"] + st["y_mean"]
-    metrics = _aoa_metrics_from_pred(pred, yte)
+    metrics = _eval_aoa(pred, test_pairs)
     metrics["mode"] = mode
     metrics["target"] = "per-step delta AoA = alpha_next - alpha_current (deployable increment)"
     metrics["note"] = "decoupled AoA head (separate network); geometry model (x0_progress) unchanged."
@@ -217,7 +246,7 @@ def aoa_metrics_for_pairs(head, st, pairs, device):
             acc = s if acc is None else acc + s
         pn = acc / max(1, int(ck.get("n_avg", 8)))
     pred = pn * st["y_std"] + st["y_mean"]
-    return _aoa_metrics_from_pred(pred, y)
+    return _eval_aoa(pred, pairs)
 
 
 # --------------------------------------------------------------------------- #
@@ -254,8 +283,11 @@ def main():
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, out / "aoa_head.pt")
     save_json(metrics, out / "aoa_metrics.json")
-    print(f"[aoa] {args.mode} one-step AoA: mae={metrics['aoa_mae']:.3f} rmse={metrics['aoa_rmse']:.3f} "
-          f"bias={metrics['aoa_bias']:+.3f} corr={metrics['aoa_corr']:.3f}  (model_b one-step mae ~0.57)")
+    print(f"[aoa] {args.mode} FINAL AoA over {metrics['aoa_n_cases']} test cases: "
+          f"mae={metrics['aoa_mae']:.3f} rmse={metrics['aoa_rmse']:.3f} bias={metrics['aoa_bias']:+.3f} "
+          f"corr={metrics['aoa_corr']:.3f}  (vs model_a 0.31 / model_b rollout 0.680)")
+    print(f"[aoa] per-step increment ({metrics['aoa_n_pairs']} pairs): mae={metrics['aoa_one_step_mae']:.3f} "
+          f"(model_b one-step ~0.57)")
     print(f"[aoa] saved -> {out}")
 
 
