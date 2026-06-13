@@ -364,8 +364,18 @@ def evaluate_generation(
             else target_latent
         )
         noise_x = torch.randn_like(target_latent_model)
-        noise_alpha = torch.randn_like(alpha_t)
-        gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent_model, T=sampler.T)
+        alpha_scaled_condition = normalize_with_stats(
+            np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1),
+            AOAS_MEAN_STD,
+        )
+        alpha_condition_t = torch.from_numpy(alpha_scaled_condition.astype(np.float32)).to(device)
+        if DDM_WEIGHTS[1] == 0.0 and hasattr(sampler, "sample_airfoil_fixed_alpha"):
+            gen_latent_model, alpha_scaled = sampler.sample_airfoil_fixed_alpha(
+                unet, noise_x, alpha_condition_t, c_t, init_latent_model, T=sampler.T
+            )
+        else:
+            noise_alpha = torch.randn_like(alpha_t)
+            gen_latent_model, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_t, init_latent_model, T=sampler.T)
         gen_latent = denormalize_latents_tensor(gen_latent_model, latent_mean_std)
         gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False)
         bae_model.change_auto_batch(old_auto_batch)

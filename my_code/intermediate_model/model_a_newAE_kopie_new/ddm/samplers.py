@@ -219,6 +219,44 @@ class BaselineSampler_AoA:
 
         return gen_airfoil_latent, gen_alpha
 
+    def sample_airfoil_fixed_alpha(self, model, noise_x: torch.Tensor, alpha_fixed: torch.Tensor, c: torch.Tensor, x0: torch.Tensor, T=None):
+        """Sample geometry only while keeping AoA as a stable conditioning scalar.
+
+        This is used when AoA is learned by a separate head and the shared UNet's
+        AoA loss weight is zero. In that setting alpha_pred is intentionally
+        untrained, so running the AoA reverse process can inject NaN/Inf into the
+        geometry path. The geometry branch still receives alpha as input, but
+        alpha is not reverse-diffused.
+        """
+        if T is None:
+            T = self.T
+        device = noise_x.device
+        x_t = noise_x.detach().clone().to(device)
+        alpha_t = alpha_fixed.detach().clone().to(device)
+        batch_size = x_t.shape[0]
+
+        with torch.no_grad():
+            for i in range(0, T)[::-1]:
+                t = torch.full((batch_size,), i, device=device, dtype=torch.long)
+                x_pred, _ = model.infer(x_t, alpha_t, c, x0, t)
+                if self.pred_mode == "x0":
+                    x_t = self._ddim_step_x0(x_t, x_pred, t, self.schedule_x)
+                else:
+                    betas_x_t = get_index_from_list(self.schedule_x.betas, t, x_t.shape)
+                    sqrt_one_minus_alphas_cumprod_x_t = get_index_from_list(
+                        self.schedule_x.sqrt_one_minus_alphas_cumprod, t, x_t.shape
+                    )
+                    sqrt_recip_alphas_x_t = get_index_from_list(self.schedule_x.sqrt_recip_alphas, t, x_t.shape)
+                    posterior_variance_x_t = get_index_from_list(self.schedule_x.posterior_variance, t, x_t.shape)
+                    model_mean_x = sqrt_recip_alphas_x_t * (x_t - betas_x_t * x_pred / sqrt_one_minus_alphas_cumprod_x_t)
+                    t_mask_x = ((t != 0).float().view(-1, *([1] * (len(x_t.shape) - 1)))).to(device)
+                    x_t = model_mean_x + torch.sqrt(posterior_variance_x_t) * (self.noise_std_x * torch.randn_like(x_t)) * t_mask_x
+                if x_t.ndim == 3 and x_t.shape[-1] >= 2 and x0.shape == x_t.shape:
+                    x_t[..., 0] = x0[..., 0]
+                    x_t[..., -1] = x0[..., -1]
+
+        return x_t, alpha_t
+
     def _ddim_step_x0(self, x_t: torch.Tensor, x0_pred: torch.Tensor, t: torch.Tensor, schedule) -> torch.Tensor:
         """Deterministic DDIM step from x_t to x_{t-1} given x0 prediction (eta=0)."""
         alpha_t    = get_index_from_list(schedule.alphas_cumprod,      t, x_t.shape)
