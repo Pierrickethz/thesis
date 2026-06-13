@@ -7,7 +7,8 @@ class DDPM:
     def __init__(self, timesteps=1000, beta_start=1e-4, beta_end=2e-2, device="cpu",
                  phase_weights=None, prediction_type="epsilon",
                  delta_mean=None, delta_std=None,
-                 direction_loss_weight=0.0, log_mag_loss_weight=0.0):
+                 direction_loss_weight=0.0, log_mag_loss_weight=0.0,
+                 waviness_weight_power=0.0, waviness_median=None, waviness_clip=(1.0, 6.0)):
         self.timesteps = int(timesteps)
         self.device = torch.device(device)
         self.betas = torch.linspace(beta_start, beta_end, self.timesteps, device=self.device)
@@ -28,6 +29,9 @@ class DDPM:
                           if delta_std is not None else None)
         self.direction_loss_weight = float(direction_loss_weight)
         self.log_mag_loss_weight = float(log_mag_loss_weight)
+        self.waviness_weight_power = float(waviness_weight_power)
+        self.waviness_median = float(waviness_median) if waviness_median else None
+        self.waviness_clip = tuple(waviness_clip)
 
     def _phase_weight(self, progress: torch.Tensor) -> torch.Tensor:
         """Map trajectory position in [0,1) to its phase-bin weight."""
@@ -35,6 +39,19 @@ class DDPM:
         n = self.phase_weights.shape[0]
         idx = (p * n).long().clamp(0, n - 1)
         return self.phase_weights[idx]
+
+    def _sample_weight(self, batch):
+        """Combined per-sample loss weight: ISW phase weight x waviness reweight.
+        Returns None if neither is active (=> plain mean)."""
+        w = None
+        if self.phase_weights is not None and "progress" in batch:
+            w = self._phase_weight(batch["progress"])
+        if self.waviness_weight_power > 0.0 and self.waviness_median and "waviness" in batch:
+            wav = batch["waviness"].reshape(-1)
+            ww = torch.clamp((wav / self.waviness_median) ** self.waviness_weight_power,
+                             self.waviness_clip[0], self.waviness_clip[1])
+            w = ww if w is None else w * ww
+        return w
 
     def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None):
         if noise is None:
@@ -63,12 +80,9 @@ class DDPM:
         out = model(x_t, batch["grad"], batch["z_current"], batch["c"], batch["alpha"], t)
         target = x0 if self.prediction_type == "x0" else noise
 
-        # base per-sample loss (epsilon- or x0-MSE), optionally ISW-weighted
+        # base per-sample loss (epsilon- or x0-MSE), optionally reweighted (ISW x waviness)
         per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
-        if self.phase_weights is not None and "progress" in batch:
-            w = self._phase_weight(batch["progress"])
-        else:
-            w = None
+        w = self._sample_weight(batch)
         total = self._reduce(per_sample, w)
 
         # raw-space auxiliary losses (direction / log-magnitude) on the predicted x0

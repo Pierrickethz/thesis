@@ -60,6 +60,9 @@ ARMS = {
     "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
     # third wave: does the magnitude-tail lever add on top of the champion (x0_progress)?
     "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
+    # waviness step-3 arms (smooth->wavy magnitude undershoot): two tools, tried SEPARATELY.
+    # A) reweight wavy-target pairs;  B) log-mag loss (the x0_progress_logmag arm above).
+    "x0_progress_wavw": dict(prediction_type="x0", use_progress_condition=True, waviness_weight_power=1.5),
 }
 
 

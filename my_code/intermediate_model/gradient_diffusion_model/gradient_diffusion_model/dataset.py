@@ -35,6 +35,30 @@ def load_raw_splits(data_dir: str | Path):
     return (df_train, np.asarray(airfoils_train, dtype=np.float32)), (df_val, np.asarray(airfoils_val, dtype=np.float32)), (df_test, np.asarray(airfoils_test, dtype=np.float32))
 
 
+def waviness_scores(airfoils, lo=0.2, hi=0.8):
+    """Per-contour mid-chord waviness (== wavy_ae): std of the local 2nd difference
+    (curvature proxy) over points whose renormalized x lies in [lo, hi].
+    Accepts (N,2,M) or (N,M,2)."""
+    af = np.asarray(airfoils, dtype=np.float32)
+    if af.ndim == 2:
+        af = af[None]
+    if af.shape[1] != 2 and af.shape[-1] == 2:   # (N, M, 2) -> (N, 2, M)
+        af = np.transpose(af, (0, 2, 1))
+    x = af[:, 0, :]
+    xmin = x.min(axis=1, keepdims=True)
+    chord = np.maximum(x.max(axis=1, keepdims=True) - xmin, 1e-8)
+    xn = (x - xmin) / chord
+    d2 = af[:, :, 2:] - 2.0 * af[:, :, 1:-1] + af[:, :, :-2]
+    curv = np.linalg.norm(d2, axis=1)
+    xmid = xn[:, 1:-1]
+    mask = (xmid >= lo) & (xmid <= hi)
+    out = np.zeros(len(af), dtype=np.float32)
+    for i in range(len(af)):
+        c = curv[i][mask[i]]
+        out[i] = float(np.std(c)) if c.size else 0.0
+    return out
+
+
 def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, step: int = 1):
     """Build consecutive optimization pairs from the stored trajectory rows.
 
@@ -134,6 +158,11 @@ class GradientTrajectoryDataset(Dataset):
             self.progress = np.asarray(pairs["progress_np"], dtype=np.float32).reshape(n_pairs, 1)
         else:
             self.progress = np.zeros((n_pairs, 1), dtype=np.float32)
+        # per-pair mid-chord waviness of the TARGET airfoil (for waviness reweighting)
+        if "next_airfoils_np" in pairs:
+            self.target_waviness = waviness_scores(pairs["next_airfoils_np"]).reshape(n_pairs, 1).astype(np.float32)
+        else:
+            self.target_waviness = np.zeros((n_pairs, 1), dtype=np.float32)
         self.use_progress_condition = bool(use_progress_condition)
         c = pairs["conditions_np"].astype(np.float32)
         if self.use_progress_condition:
@@ -170,4 +199,5 @@ class GradientTrajectoryDataset(Dataset):
             "alpha": torch.from_numpy(self.alpha[idx]),
             "z_current": torch.from_numpy(self.z_current[idx]),
             "progress": torch.from_numpy(self.progress[idx]),
+            "waviness": torch.from_numpy(self.target_waviness[idx]),
         }

@@ -121,7 +121,11 @@ def train(cfg: Config):
                 prediction_type=cfg.prediction_type,
                 delta_mean=train_ds.stats["d_mean"], delta_std=train_ds.stats["d_std"],
                 direction_loss_weight=cfg.direction_loss_weight,
-                log_mag_loss_weight=cfg.log_mag_loss_weight)
+                log_mag_loss_weight=cfg.log_mag_loss_weight,
+                waviness_weight_power=cfg.waviness_weight_power,
+                waviness_median=(float(np.median(train_ds.target_waviness))
+                                 if cfg.waviness_weight_power > 0 else None),
+                waviness_clip=cfg.waviness_weight_clip)
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
     # ---- experiment-arm summary (which levers are active vs. baseline) ----
@@ -144,6 +148,9 @@ def train(cfg: Config):
           f"{'  (log-magnitude in raw latent)' if cfg.log_mag_loss_weight > 0 else ''}")
     print(f"[arm] progress conditioning = {cfg.use_progress_condition}  -> cond_dim={cfg.cond_dim}"
           f"{'  (progress appended to c)' if cfg.use_progress_condition else ''}")
+    print(f"[arm] waviness reweighting power = {cfg.waviness_weight_power}"
+          + (f"  (median={ddpm.waviness_median:.4f}, clip={tuple(cfg.waviness_weight_clip)}, "
+             f"upweights wavy targets)" if cfg.waviness_weight_power > 0 else ""))
     print("=" * 70)
 
     # Schedule sanity check: sampling starts the reverse from N(0,1), so the forward
@@ -276,6 +283,7 @@ def train(cfg: Config):
                 "direction_loss_weight": cfg.direction_loss_weight,
                 "log_mag_loss_weight": cfg.log_mag_loss_weight,
                 "use_progress_condition": cfg.use_progress_condition,
+                "waviness_weight_power": cfg.waviness_weight_power,
                 "cond_dim": cfg.cond_dim,
             },
             "pairing": {"stepcompression": int(cfg.step), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},

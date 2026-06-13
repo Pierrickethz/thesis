@@ -84,6 +84,13 @@ class Config:
     # different direction". False = baseline 4-dim condition.
     use_progress_condition: bool = False
 
+    # Waviness reweighting (smooth->wavy magnitude-undershoot lever, mirrors wavy_ae's
+    # sample_weights). >0 reweights each sample's loss by clip((target_waviness /
+    # median_waviness) ** power, clip), upweighting the wave-adding / wavy-target pairs
+    # that the model under-shoots. 0 = off. Composes with the other per-sample weights.
+    waviness_weight_power: float = 0.0
+    waviness_weight_clip: tuple = (1.0, 6.0)
+
     # simple model
     base_channels: int = 64
     time_dim: int = 64
