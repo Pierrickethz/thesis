@@ -5718,3 +5718,11 @@ ist — Achsen, die wir noch nicht getestet haben.
 **Empfehlung:** der targetierte Fix ist **#2 (Spektral/Focal-Frequency-Loss)** auf der `x0_progress`-Basis,
 optional zusammen mit **v-prediction** (gleicher Retrain). #1 (Restart) als 5-Min-Bestaetigung, dass die
 Decke trainings-seitig ist. Die Spatial-Loss-Achse (Reweighting/log-mag) ist erschoepft.
+
+**ENTSCHEIDUNG (2026-06-12): Untersuchung abgeschlossen.** Finales Modell bleibt **`x0_progress`**
+(x0-prediction + progress-conditioning, seed-bestaetigt −26 % vs Baseline). Die smooth→wavy-Magnitude-
+Limitation ist gruendlich diagnostiziert (Magnitude-Undershoot, kein AE-/Richtungs-Problem), 3 Tools
+getestet (alle wirkungslos), das Sampling-Artefakt sauber abgespalten (n_avg/magpreserve) und
+research-fundiert erklaert (spektrale High-Freq-Unter-Gewichtung + Mode-Collapse). Die targetierten
+Fixes (Spektral-Loss, v-prediction) sind dokumentiert, werden aber **nicht weiter verfolgt** — der Befund
+selbst (warum die naheliegenden Fixes die falsche Achse treffen) ist der Thesis-Beitrag.
