@@ -29,7 +29,11 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def main():
     prepared_a = pipeline.prepare_data_a()
-    local_output_root = Path(__file__).resolve().parent / "outputs"
+    # data-efficiency outputs go to the shared sibling folder intermediate_model/dataefficiency/
+    # outputs/ (where the model_a runs were moved). Override with MODEL_A_OUTPUT_ROOT if needed.
+    _default_out_root = Path(__file__).resolve().parent.parent / "dataefficiency" / "outputs"
+    local_output_root = Path(os.environ.get("MODEL_A_OUTPUT_ROOT", str(_default_out_root)))
+    local_output_root.mkdir(parents=True, exist_ok=True)
     # smoke-test escape hatch: shrink DDM training (AE is loaded, not retrained) for a fast A->B check
     _ddm_ep = os.environ.get("MODEL_A_DDM_EPOCHS")
     if _ddm_ep:
