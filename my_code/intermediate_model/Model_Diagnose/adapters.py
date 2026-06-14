@@ -130,7 +130,8 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
                                       num_steps=ddim_steps)
                 pr = pn * d_std_t + d_mean_t                                  # raw predicted step
                 mag_pred[i0:i0 + len(idx)] = pr.flatten(1).norm(dim=1).cpu().numpy()
-        true_raw = test_ds.delta_norm.to(dev) * d_std_t + d_mean_t            # raw true step (=z_next-z_current)
+        true_norm = torch.as_tensor(test_ds.delta_norm, dtype=torch.float32, device=dev)  # delta_norm is numpy
+        true_raw = true_norm * d_std_t + d_mean_t                            # raw true step (=z_next-z_current)
         mag_true = true_raw.flatten(1).norm(dim=1).cpu().numpy()
         progress = np.asarray(test_pairs["progress_np"], np.float64)[:nN]
         stepdelta = {"progress": progress.tolist(), "mag_true": mag_true.tolist(), "mag_pred": mag_pred.tolist()}
