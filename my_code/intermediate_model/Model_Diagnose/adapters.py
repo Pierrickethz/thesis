@@ -76,7 +76,7 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
     records = []
     for cn in order:
         seq = order[cn]
-        latents, true_final = rollout_case(ae, net, ddpm, seq, test_pairs, test_ds, stats, dev,
+        latents, true_final = rollout_case(ae, net, ddpm, seq, test_pairs, test_ds, stats, cfg, dev,
                                            ddim_steps=ddim_steps, delta_clip=delta_clip)
         step_xy = [decode(l) for l in latents]
         step_true_xy = [_np(cur[int(i)]) for i in seq] + [_np(nxt[int(seq[-1])])]
@@ -84,7 +84,7 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
         samples = []
         for s in range(int(k_samples)):
             torch.manual_seed(1000 + s)
-            lat_s, _ = rollout_case(ae, net, ddpm, seq, test_pairs, test_ds, stats, dev,
+            lat_s, _ = rollout_case(ae, net, ddpm, seq, test_pairs, test_ds, stats, cfg, dev,
                                     ddim_steps=ddim_steps, delta_clip=delta_clip)
             samples.append(decode(lat_s[-1]))
         ap, at = aoa_by_case.get(int(cn), (float("nan"), float("nan")))
@@ -100,26 +100,30 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
     return records, {"ae": ae, "cfg": cfg, "encode_raw": encode_raw, "recon": recon, "device": dev}
 
 
-def _gradient_aoa_percase(anet, ast, pairs, device):
-    """Per-case FINAL AoA (init alpha + accumulated predicted increments) from the decoupled head."""
+def _gradient_aoa_percase(head, st, pairs, device):
+    """Per-case FINAL AoA (init alpha + accumulated predicted per-step increments) from the
+    decoupled head. Mirrors aoa.aoa_metrics_for_pairs' prediction exactly (head is a dict:
+    {"net","ddpm","mode","ck"}; st = {x_mean,x_std,y_mean,y_std})."""
     from gradient_diffusion_model.aoa import _raw_features
-    import numpy as _np2
-    case = _np2.asarray(pairs["case_nums_np"]); slc = _np2.asarray(pairs["slice_curr_np"])
-    alpha_cur = _np2.asarray(pairs["alpha_current_np"]).reshape(-1)
-    alpha_nxt = _np2.asarray(pairs["alpha_np"]).reshape(-1)
-    X = _raw_features(pairs)
+    X, _y = _raw_features(pairs)                                    # returns a (X, y) tuple
+    Xn = torch.tensor((X - st["x_mean"]) / st["x_std"], dtype=torch.float32, device=device)
     with torch.no_grad():
-        Xt = torch.as_tensor(X, dtype=torch.float32, device=device)
-        d_pred = anet.sample(Xt, ast).detach().cpu().numpy().reshape(-1) if hasattr(anet, "sample") \
-            else anet(Xt).detach().cpu().numpy().reshape(-1)
+        if head["mode"] == "mlp":
+            pn = head["net"](Xn).cpu().numpy().reshape(-1)
+        else:
+            ck = head["ck"]; acc = None
+            for _ in range(max(1, int(ck.get("n_avg", 8)))):
+                s = head["ddpm"].sample(head["net"], Xn, num_steps=int(ck.get("ddim_steps", 20))).cpu().numpy().reshape(-1)
+                acc = s if acc is None else acc + s
+            pn = acc / max(1, int(ck.get("n_avg", 8)))
+    pred = pn * st["y_std"] + st["y_mean"]                          # per-pair predicted ΔAoA (deg)
+    case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
+    a_cur = np.asarray(pairs["alpha_current_np"], np.float64).reshape(-1)
+    a_next = np.asarray(pairs["alpha_np"], np.float64).reshape(-1)
     out = {}
-    for cn in _np2.unique(case):
-        idx = _np2.where(case == cn)[0]
-        idx = idx[_np2.argsort(slc[idx])]
-        a0 = float(alpha_cur[idx[0]])
-        pred_final = a0 + float(_np2.sum(d_pred[idx]))
-        true_final = float(alpha_nxt[idx[-1]])
-        out[int(cn)] = (pred_final, true_final)
+    for cn in np.unique(case):
+        idx = np.where(case == cn)[0]; idx = idx[np.argsort(slc[idx])]
+        out[int(cn)] = (float(a_cur[idx[0]] + np.sum(pred[idx])), float(a_next[idx[-1]]))
     return out
 
 
