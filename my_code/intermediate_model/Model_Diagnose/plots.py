@@ -94,23 +94,50 @@ def plot_magnitude_scatter(t1_a, t1_b, path):
 
 
 # --------------------------------------------------------------- 4. descriptor-space coverage
-def plot_coverage(theme6, path, ix=0, iy=2):
+def plot_coverage(theme6, path):
+    """Per-descriptor distribution grid: real vs model_a vs gradient as side-by-side violins,
+    one panel per shape descriptor. A model's violin being NARROWER or SHIFTED vs the gray 'real'
+    violin = distribution mismatch / mode collapse. Title shows the 1-D Wasserstein (↓ better)."""
     keys = theme6.get("_descriptor_keys", [])
-    real = np.asarray(theme6.get("_real_descriptors", []))
-    fig, ax, _ = _ax(path)
-    if real.size:
-        ax.scatter(real[:, ix], real[:, iy], s=24, color=CT, alpha=0.5, label="real (true finals)")
-    for name, c, lab in (("model_a", CA, LA), ("gradient", CB, LB)):
-        d = theme6.get(name, {})
-        if d.get("available") and d.get("_fake_descriptors"):
-            f = np.asarray(d["_fake_descriptors"])
-            cov = d.get("density_coverage", {}).get("coverage", float("nan"))
-            ax.scatter(f[:, ix], f[:, iy], s=18, color=c, alpha=0.6, label=f"{lab} (cov={cov:.2f})")
-    xl = keys[ix] if ix < len(keys) else f"d{ix}"; yl = keys[iy] if iy < len(keys) else f"d{iy}"
-    ax.set_xlabel(xl); ax.set_ylabel(yl)
-    ax.set_title("Theme 6 — descriptor-space coverage (collapse = points pull to the cloud center)")
-    ax.legend(fontsize=8)
-    _save(fig, path)
+    real = np.asarray(theme6.get("_real_descriptors", []), dtype=float)
+    if real.size == 0 or not keys:
+        return
+    a = theme6.get("model_a", {}); b = theme6.get("gradient", {})
+    fa = np.asarray(a["_fake_descriptors"], float) if a.get("available") and a.get("_fake_descriptors") else None
+    fb = np.asarray(b["_fake_descriptors"], float) if b.get("available") and b.get("_fake_descriptors") else None
+    w1a = a.get("per_descriptor_w1", {}); w1b = b.get("per_descriptor_w1", {})
+    cov_a = a.get("density_coverage", {}).get("coverage", float("nan"))
+    cov_b = b.get("density_coverage", {}).get("coverage", float("nan"))
+
+    n = len(keys); ncol = 4; nrow = int(np.ceil(n / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(3.3 * ncol, 3.0 * nrow))
+    axes = np.atleast_1d(axes).ravel()
+    for i, k in enumerate(keys):
+        ax = axes[i]
+        series, colors, ticks = [], [], []
+        for arr, c, lab in ((real, CT, "real"), (fa, CA, "A"), (fb, CB, "B")):
+            if arr is None:
+                continue
+            v = arr[:, i]; v = v[np.isfinite(v)]
+            if v.size:
+                series.append(v); colors.append(c); ticks.append(lab)
+        if not series:
+            ax.axis("off"); continue
+        parts = ax.violinplot(series, positions=range(len(series)), showmeans=True, showextrema=False)
+        for pc, c in zip(parts["bodies"], colors):
+            pc.set_facecolor(c); pc.set_alpha(0.55); pc.set_edgecolor("0.3")
+        ax.set_xticks(range(len(ticks))); ax.set_xticklabels(ticks, fontsize=8)
+        sub = f"W1 A={w1a.get(k, float('nan')):.3f}  B={w1b.get(k, float('nan')):.3f}"
+        ax.set_title(f"{k}\n{sub}", fontsize=8)
+        ax.tick_params(axis="y", labelsize=7)
+    for j in range(n, len(axes)):
+        axes[j].axis("off")
+    fig.suptitle(f"Theme 6 — per-descriptor distribution: real vs model_a (A, cov={cov_a:.2f}) vs "
+                 f"gradient (B, cov={cov_b:.2f})\nnarrower/shifted violin vs 'real' = mismatch/collapse · "
+                 f"W1 = 1-D Wasserstein (↓ better)", fontsize=10)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=170); plt.close(fig)
 
 
 # --------------------------------------------------------------- 5. AoA scatter + Bland-Altman
