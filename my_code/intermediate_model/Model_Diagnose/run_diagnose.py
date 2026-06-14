@@ -164,6 +164,12 @@ def main():
     res_a, _ = _themes(rec_a, ctx, whiten_std=wstd) if rec_a else ({}, None)
     theme6 = CMP.theme6_distribution(rec_a, rec_b)
 
+    # honest per-step magnitude ratio (native delta space, no re-encode artifact)
+    sd = ctx.get("stepdelta")
+    if sd and isinstance(res_b.get("theme1"), dict):
+        mt = float(np.mean(sd["mag_true"])); mp = float(np.mean(sd["mag_pred"]))
+        res_b["theme1"]["stepdelta_ratio_mean"] = (mp / mt) if mt > 0 else float("nan")
+
     gsum = _load_summary(args.gradient_summary, str(Path(args.gradient_ckpt).resolve().parent))
     asum = _load_summary(args.model_a_summary, args.model_a_dir)
 
@@ -177,7 +183,7 @@ def main():
     }
     (out / "comparison_summary.json").write_text(json.dumps(_strip(summary), indent=2))
     _report(_strip(summary), floor, out / "report.md")
-    plot_dir = P.make_all(res_a, res_b, theme6, floor, out)
+    plot_dir = P.make_all(res_a, res_b, theme6, floor, out, stepdelta=ctx.get("stepdelta"))
     print(f"[run] DONE -> {out/'comparison_summary.json'}  |  {out/'report.md'}  |  plots: {plot_dir}")
 
 

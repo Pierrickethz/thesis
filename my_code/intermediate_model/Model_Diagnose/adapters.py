@@ -110,12 +110,42 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
         })
     print(f"[adapters] gradient: {len(records)} cases rolled out (delta_clip={delta_clip}, "
           f"ddim={ddim_steps}, k_samples={k_samples})")
+    # ---- per-step Δ magnitude vs progress (teacher-forced one-step, NATIVE delta space) ----
+    # The honest magnitude diagnostic: for every test pair predict ONE step Δz given the TRUE
+    # current state, and compare ‖Δz_pred‖ vs ‖Δz_true‖ binned by trajectory progress. This avoids
+    # the re-encode scale artifact of the total-displacement scatter. (model_a has no per-step Δ.)
+    stepdelta = None
+    try:
+        d_mean_t = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=dev)
+        d_std_t = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=dev)
+        nN = len(test_ds)
+        zc2, np2 = test_ds.delta_norm.shape[1], test_ds.delta_norm.shape[2]
+        mag_pred = np.empty(nN, np.float64)
+        bs = 256
+        with torch.no_grad():
+            for i0 in range(0, nN, bs):
+                idx = list(range(i0, min(i0 + bs, nN)))
+                b = {k: torch.stack([test_ds[j][k] for j in idx]).to(dev) for k in ["grad", "z_current", "c", "alpha"]}
+                pn = ddpm.ddim_sample(net, (len(idx), zc2, np2), b["grad"], b["z_current"], b["c"], b["alpha"],
+                                      num_steps=ddim_steps)
+                pr = pn * d_std_t + d_mean_t                                  # raw predicted step
+                mag_pred[i0:i0 + len(idx)] = pr.flatten(1).norm(dim=1).cpu().numpy()
+        true_raw = test_ds.delta_norm.to(dev) * d_std_t + d_mean_t            # raw true step (=z_next-z_current)
+        mag_true = true_raw.flatten(1).norm(dim=1).cpu().numpy()
+        progress = np.asarray(test_pairs["progress_np"], np.float64)[:nN]
+        stepdelta = {"progress": progress.tolist(), "mag_true": mag_true.tolist(), "mag_pred": mag_pred.tolist()}
+        r = float(np.mean(mag_pred) / max(np.mean(mag_true), 1e-12))
+        print(f"[adapters] gradient per-step Δ: mean‖pred‖/mean‖true‖ = {r:.3f} over {nN} pairs")
+    except Exception as e:
+        print(f"[adapters] step-delta diagnostic skipped ({type(e).__name__}: {e})")
+
     # the AE's cp_loop_point buffer is sized for a FIXED batch (32) -> partial batches (e.g. 140%32)
     # crash encode/decode. auto_batch rebuilds it per actual batch (model_a does the same). Enable it
     # AFTER the rollout (which already ran fine) so only encode_raw/recon use it.
     if hasattr(ae, "change_auto_batch"):
         ae.change_auto_batch(True)
-    return records, {"ae": ae, "cfg": cfg, "encode_raw": encode_raw, "recon": recon, "device": dev}
+    return records, {"ae": ae, "cfg": cfg, "encode_raw": encode_raw, "recon": recon,
+                     "stepdelta": stepdelta, "device": dev}
 
 
 def _gradient_aoa_percase(head, st, pairs, device):

@@ -151,12 +151,41 @@ def plot_cosine_hist(t2_a, t2_b, path):
     _save(fig, path)
 
 
-def make_all(res_a, res_b, theme6, floor, out_dir):
+# --------------------------------------------------------------- 3. per-step Δ vs progress
+def plot_stepdelta(stepdelta, path, n_bins=10):
+    """Bars = TRUE mean per-step Δz magnitude over the 140 test cases, binned by trajectory
+    progress. Blue line = the gradient model's predicted mean per-step Δz (teacher-forced,
+    native delta space -> no re-encode artifact). model_a is omitted: it is one-shot and has
+    no per-step Δ to predict. The honest view of whether the stepwise model under-shoots."""
+    if not stepdelta:
+        return
+    prog = np.asarray(stepdelta["progress"]); mt = np.asarray(stepdelta["mag_true"]); mp = np.asarray(stepdelta["mag_pred"])
+    ok = np.isfinite(prog) & np.isfinite(mt) & np.isfinite(mp)
+    prog, mt, mp = prog[ok], mt[ok], mp[ok]
+    edges = np.linspace(0.0, 1.0, n_bins + 1); centers = 0.5 * (edges[:-1] + edges[1:])
+    bt = np.full(n_bins, np.nan); bp = np.full(n_bins, np.nan); cnt = np.zeros(n_bins, int)
+    for b in range(n_bins):
+        hi = prog <= edges[b + 1] if b == n_bins - 1 else prog < edges[b + 1]
+        m = (prog >= edges[b]) & hi
+        if m.sum():
+            bt[b] = float(np.mean(mt[m])); bp[b] = float(np.mean(mp[m])); cnt[b] = int(m.sum())
+    ratio = float(np.nansum(bp * cnt) / max(np.nansum(bt * cnt), 1e-12))
+    fig, ax = plt.subplots(figsize=(8.5, 5))
+    ax.bar(centers * 100, bt, width=9.0, color="0.72", label="TRUE mean step Δ (140 test cases)")
+    ax.plot(centers * 100, bp, color=CB, marker="o", lw=2.2, label="gradient predicted mean step Δ")
+    ax.set_xlabel("trajectory progress [%]"); ax.set_ylabel("mean ‖Δz‖ per step (native latent)")
+    ax.set_title(f"Theme 1 — per-step Δ magnitude vs progress  ·  gradient predicts ~{ratio:.0%} of true\n"
+                 f"(model_a omitted: one-shot, no per-step Δ)")
+    ax.legend()
+    _save(fig, path)
+
+
+def make_all(res_a, res_b, theme6, floor, out_dir, stepdelta=None):
     p = Path(out_dir) / "plots"
     g = lambda d, k: (d or {}).get(k)
     plot_geometry_vs_floor(g(res_a, "theme5"), g(res_b, "theme5"), floor, p / "1_geometry_vs_floor.png")
     plot_accumulation(g(res_a, "theme3"), g(res_b, "theme3"), p / "2_accumulation_vs_progress.png")
-    plot_magnitude_scatter(g(res_a, "theme1"), g(res_b, "theme1"), p / "3_magnitude_scatter.png")
+    plot_stepdelta(stepdelta, p / "3_stepdelta_vs_progress.png")     # replaces the misleading scatter
     plot_coverage(theme6, p / "4_descriptor_coverage.png")
     plot_aoa(g(res_a, "theme4"), g(res_b, "theme4"), p / "5_aoa_scatter.png")
     plot_cosine_hist(g(res_a, "theme2"), g(res_b, "theme2"), p / "6_cosine_histograms.png")
