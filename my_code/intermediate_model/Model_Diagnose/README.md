@@ -47,14 +47,25 @@ Model_Diagnose/
   run_model_diagnose.sh
 ```
 
-## Run (on the cluster, after the n748 runs finish)
+## Run (on the cluster, after the n748 runs finish) — NO retraining
+Both models are loaded from their **saved checkpoints**:
+- gradient: per-run `best.pt` (e.g. `gradient_ddpm_cp128_x0_progress_n748/best.pt`)
+- model_a: the fixed `model_a_newAE_kopie_new/checkpoint_ddm/` (the most recent full-data run)
+
 ```bash
+# 0) model_a: load checkpoint_ddm + infer (NO training) -> diag_predictions_a.npz
+cd ../model_a_newAE_kopie_new
+python -u model_a_diag.py --out ../dataefficiency/outputs/model_a_newAE_kopie_new_n748 --device auto
+
+# 1) the unified comparison
+cd ../Model_Diagnose
 python -u run_diagnose.py \
   --gradient_ckpt ../gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_n748/best.pt \
   --model_a_dir   ../dataefficiency/outputs/model_a_newAE_kopie_new_n748 \
-  --out outputs --device cuda --k_samples 10
+  --out outputs --device cuda --k_samples 8
 ```
-Outputs land in `Model_Diagnose/outputs/` (metrics JSON + `report.md` + `plots/`).
+Or just `bash run_model_diagnose.sh`. Outputs land in `Model_Diagnose/outputs/` (metrics JSON +
+`report.md` + `plots/`). `model_a_diag.py` reloads the trained weights only — it never trains.
 
 ## References (methodology review)
 Naeem et al. 2020 (Density & Coverage); Sajjadi 2018 / Kynkäänniemi 2019 (precision/recall);

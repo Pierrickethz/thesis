@@ -5,12 +5,11 @@ set -euo pipefail
 REPO=/cluster/home/pdeboer/thesis/my_code/intermediate_model
 cd "$REPO/.." && git pull --ff-only
 
-# 1) model_a n748 -> writes diag_predictions_a.npz into its output dir (needed by the diagnostic).
-#    This re-run trains the model_a DDM at n748, seed 42 (~min, AE is loaded not trained).
-#    FAST alternative (NO retrain) if checkpoint_ddm still holds a full-data model_a:
-#       MODEL_A_LOAD_DDM=1 MODEL_A_NCASES=748 MODEL_A_SEED=42 python -u run_pipeline.py
+# 1) model_a: LOAD the saved DDM checkpoint (checkpoint_ddm/ = the most recent full-data run)
+#    and run inference only -> writes diag_predictions_a.npz. NO training, NO run_pipeline.
 cd "$REPO/model_a_newAE_kopie_new"
-MODEL_A_NCASES=748 MODEL_A_SEED=42 python -u run_pipeline.py
+python -u model_a_diag.py \
+  --out "$REPO/dataefficiency/outputs/model_a_newAE_kopie_new_n748" --device auto
 
 # 2) the unified comparison (same cases, same metric code, same frozen AE for both models)
 cd "$REPO/Model_Diagnose"

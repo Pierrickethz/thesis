@@ -135,8 +135,9 @@ def model_a_records(model_a_dir):
         if cand:
             npz = cand[0]
     if not npz.exists():
-        print(f"[adapters] model_a npz NOT found under {d} -> re-run model_a n748 with the export "
-              f"(it is written to OUTPUT_DIR by evaluate_generation).")
+        print(f"[adapters] model_a npz NOT found under {d} -> run (NO training):\n"
+              f"    cd ../model_a_newAE_kopie_new && python -u model_a_diag.py --out {d}\n"
+              f"  (loads checkpoint_ddm/ + shared AE, writes diag_predictions_a.npz).")
         return [], None
     z = np.load(npz)
     case_nums = z["case_nums"]
