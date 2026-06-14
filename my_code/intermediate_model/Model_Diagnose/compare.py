@@ -182,6 +182,23 @@ def theme6_distribution(records_a, records_b, k=5):
             "per_condition_diversity": div,
             "_fake_descriptors": fake.tolist(),
         }
+    # per-descriptor stats table (the numbers behind the violin plot -> for the comparison table)
+    def _cs(M, i):
+        v = np.asarray(M)[:, i]; v = v[np.isfinite(v)]
+        if not v.size:
+            return {}
+        return {"mean": float(np.mean(v)), "std": float(np.std(v)), "median": float(np.median(v)),
+                "p10": float(np.percentile(v, 10)), "p90": float(np.percentile(v, 90)), "n": int(v.size)}
+    pds = {}
+    for i, kk in enumerate(C.DESCRIPTOR_KEYS):
+        row = {"real": _cs(real, i)}
+        for name in ("model_a", "gradient"):
+            fd = out.get(name, {}).get("_fake_descriptors")
+            if fd is not None:
+                row[name] = _cs(fd, i)
+        pds[kk] = row
+    out["per_descriptor_stats"] = pds
+
     out["_real_descriptors"] = real.tolist()
     out["_descriptor_keys"] = list(C.DESCRIPTOR_KEYS)
     return out

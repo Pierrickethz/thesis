@@ -14,7 +14,7 @@ python -u model_a_diag.py \
 # 2) the unified comparison (same cases, same metric code, same frozen AE for both models)
 cd "$REPO/Model_Diagnose"
 python -u run_diagnose.py \
-  --gradient_ckpt "$REPO/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_n748/best.pt" \
+  --gradient_ckpt "$REPO/dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_n748/best.pt" \
   --model_a_dir   "$REPO/dataefficiency/outputs/model_a_newAE_kopie_new_n748" \
   --out outputs --device cuda --k_samples 8
 
