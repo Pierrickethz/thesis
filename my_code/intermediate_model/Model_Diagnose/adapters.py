@@ -45,15 +45,28 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
     def decode(lat):
         return _np(_decode_z(ae, lat, cfg)[0])
 
+    # The AE's cp_loop_point_batch buffer is sized for a FIXED batch (= ae.batch_size, 32) and the
+    # auto_batch path is unreliable here, so encode in chunks of EXACTLY that size and PAD the last
+    # partial chunk up to it (then trim). Robust regardless of auto_batch.
+    abs_ = int(getattr(ae, "batch_size", cfg.batch_size) or cfg.batch_size)
+
+    def _encode_chunked(arr, normalize):
+        out = []
+        for i in range(0, len(arr), abs_):
+            chunk = np.asarray(arr[i:i + abs_], dtype=np.float32); m = len(chunk)
+            if m < abs_:
+                chunk = np.concatenate([chunk, np.repeat(chunk[-1:], abs_ - m, axis=0)], axis=0)
+            z = np.asarray(encode_airfoils(ae, chunk, dev, abs_, cfg.z_ae_mode, normalize))
+            out.append(z[:m])
+        return np.concatenate(out, axis=0)
+
     def encode_raw(xy_list):
-        arr = np.stack([_np(x) for x in xy_list], axis=0)
-        return encode_airfoils(ae, arr, dev, cfg.batch_size, cfg.z_ae_mode, False)  # raw AE latents
+        return _encode_chunked(np.stack([_np(x) for x in xy_list], axis=0), False)  # raw AE latents
 
     def recon(xy_list):
         """AE encode->decode round-trip (the reconstruction FLOOR), via the shared AE in the
         normalized space _decode_z expects. Returns the reconstructed airfoils."""
-        arr = np.stack([_np(x) for x in xy_list], axis=0)
-        z = encode_airfoils(ae, arr, dev, cfg.batch_size, cfg.z_ae_mode, True)  # normalized
+        z = _encode_chunked(np.stack([_np(x) for x in xy_list], axis=0), True)  # normalized
         out = []
         for i in range(len(z)):
             lat = torch.as_tensor(z[i:i + 1], dtype=torch.float32, device=dev)
