@@ -1,0 +1,163 @@
+"""The 6 priority comparison plots (methodology review). All save to out_dir/plots/.
+
+Colors: model_a = orange (one-shot), gradient = blue (stepwise), true/real = gray.
+Every plot tolerates a missing/empty model (e.g. model_a npz absent) and just draws what it has.
+"""
+from __future__ import annotations
+from pathlib import Path
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+CA, CB, CT = "tab:orange", "tab:blue", "0.5"   # model_a, gradient, true
+LA, LB = "model_a (one-shot)", "gradient (stepwise)"
+
+
+def _ax(path):
+    fig, ax = plt.subplots(figsize=(7, 5))
+    return fig, ax, path
+
+
+def _save(fig, path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(); fig.savefig(path, dpi=170); plt.close(fig)
+
+
+# --------------------------------------------------------------- 1. geometry vs AE floor
+def plot_geometry_vs_floor(t5_a, t5_b, floor, path):
+    keys = ["coord_mse_mean", "chamfer_mean"] + [f"desc:{k}" for k in floor.get("descriptor_mae", {})]
+    labels = ["coord MSE", "Chamfer"] + list(floor.get("descriptor_mae", {}).keys())
+
+    def ratio(t5, key):
+        if t5 is None:
+            return np.nan
+        if key.startswith("desc:"):
+            k = key[5:]
+            num = t5["descriptor_mae"].get(k, np.nan); den = floor["descriptor_mae"].get(k, np.nan)
+        else:
+            num = t5.get(key, np.nan); den = floor.get(key, np.nan)
+        return num / den if den and np.isfinite(den) and den > 0 else np.nan
+
+    ra = [ratio(t5_a, k) for k in keys]; rb = [ratio(t5_b, k) for k in keys]
+    x = np.arange(len(keys)); w = 0.38
+    fig, ax = plt.subplots(figsize=(max(7, 1.1 * len(keys)), 5))
+    ax.bar(x - w / 2, ra, w, label=LA, color=CA)
+    ax.bar(x + w / 2, rb, w, label=LB, color=CB)
+    ax.axhline(1.0, color="k", lw=1, ls="--", label="AE floor (=1)")
+    ax.set_xticks(x); ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
+    ax.set_ylabel("error / AE-floor  (1 = AE-limited, lower better)")
+    ax.set_title("Geometry accuracy relative to the shared AE floor")
+    ax.legend(fontsize=8)
+    _save(fig, path)
+
+
+# --------------------------------------------------------------- 2. error vs progress
+def plot_accumulation(t3_a, t3_b, path):
+    fig, ax, _ = _ax(path)
+    if t3_b and t3_b.get("_curve_mean") is not None:
+        g = np.asarray(t3_b["_grid"]); m = np.asarray(t3_b["_curve_mean"]); s = np.asarray(t3_b["_curve_std"])
+        ax.plot(g, m, color=CB, lw=2, label=f"{LB} rollout (mean)")
+        ax.fill_between(g, m - s, m + s, color=CB, alpha=0.2, label="±1σ over cases")
+    if t3_b:
+        ax.axhline(t3_b["do_nothing_error_mean"], color=CT, ls=":", lw=1.5, label="do-nothing (z_init)")
+    if t3_a:
+        ax.scatter([1.0], [t3_a["final_error_mean"]], color=CA, s=80, zorder=5,
+                   label=f"{LA} one-shot final")
+    if t3_b:
+        ax.scatter([1.0], [t3_b["final_error_mean"]], color=CB, marker="D", s=70, zorder=5,
+                   label=f"{LB} rollout final")
+    ax.set_xlabel("normalized optimization progress"); ax.set_ylabel("decoded-shape coord MSE")
+    ax.set_title("Theme 3 — accumulation: rollout error vs progress (fair endpoints)")
+    ax.legend(fontsize=8)
+    _save(fig, path)
+
+
+# --------------------------------------------------------------- 3. magnitude scatter
+def plot_magnitude_scatter(t1_a, t1_b, path):
+    fig, ax, _ = _ax(path)
+    lim = 0.0
+    for t1, c, lab in ((t1_a, CA, LA), (t1_b, CB, LB)):
+        if not t1:
+            continue
+        mt = np.asarray(t1["_mag_true"]); mp = np.asarray(t1["_mag_pred"])
+        ax.scatter(mt, mp, s=14, alpha=0.55, color=c,
+                   label=f"{lab}  (r̃={t1['magnitude_ratio_median']:.2f})")
+        lim = max(lim, np.nanpercentile(np.concatenate([mt, mp]), 99))
+    if lim > 0:
+        ax.plot([0, lim], [0, lim], "k--", lw=1, label="y=x (perfect)")
+        ax.set_xlim(0, lim); ax.set_ylim(0, lim)
+    ax.set_xlabel("‖Δz_true‖ (latent)"); ax.set_ylabel("‖Δz_pred‖ (latent)")
+    ax.set_title("Theme 1 — displacement magnitude (below y=x = under-shoot / mode averaging)")
+    ax.legend(fontsize=8)
+    _save(fig, path)
+
+
+# --------------------------------------------------------------- 4. descriptor-space coverage
+def plot_coverage(theme6, path, ix=0, iy=2):
+    keys = theme6.get("_descriptor_keys", [])
+    real = np.asarray(theme6.get("_real_descriptors", []))
+    fig, ax, _ = _ax(path)
+    if real.size:
+        ax.scatter(real[:, ix], real[:, iy], s=24, color=CT, alpha=0.5, label="real (true finals)")
+    for name, c, lab in (("model_a", CA, LA), ("gradient", CB, LB)):
+        d = theme6.get(name, {})
+        if d.get("available") and d.get("_fake_descriptors"):
+            f = np.asarray(d["_fake_descriptors"])
+            cov = d.get("density_coverage", {}).get("coverage", float("nan"))
+            ax.scatter(f[:, ix], f[:, iy], s=18, color=c, alpha=0.6, label=f"{lab} (cov={cov:.2f})")
+    xl = keys[ix] if ix < len(keys) else f"d{ix}"; yl = keys[iy] if iy < len(keys) else f"d{iy}"
+    ax.set_xlabel(xl); ax.set_ylabel(yl)
+    ax.set_title("Theme 6 — descriptor-space coverage (collapse = points pull to the cloud center)")
+    ax.legend(fontsize=8)
+    _save(fig, path)
+
+
+# --------------------------------------------------------------- 5. AoA scatter + Bland-Altman
+def plot_aoa(t4_a, t4_b, path):
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(11, 4.6))
+    lo, hi = 1e9, -1e9
+    for t4, c, lab in ((t4_a, CA, LA), (t4_b, CB, LB)):
+        if not t4 or not t4.get("available"):
+            continue
+        ap = np.asarray(t4["_aoa_pred"]); at = np.asarray(t4["_aoa_true"])
+        ax.scatter(at, ap, s=16, alpha=0.6, color=c,
+                   label=f"{lab} (MAE={t4['aoa_mae']:.2f}, bias={t4['aoa_bias']:+.2f}, R²={t4['aoa_r2_to_identity']:.2f})")
+        ax2.scatter(at, ap - at, s=16, alpha=0.6, color=c)
+        lo = min(lo, at.min(), ap.min()); hi = max(hi, at.max(), ap.max())
+    if hi > lo:
+        ax.plot([lo, hi], [lo, hi], "k--", lw=1, label="y=x")
+    ax.set_xlabel("true final AoA [deg]"); ax.set_ylabel("predicted AoA [deg]")
+    ax.set_title("Theme 4 — AoA (coupled A vs decoupled B)"); ax.legend(fontsize=7)
+    ax2.axhline(0, color="k", lw=1); ax2.set_xlabel("true AoA [deg]")
+    ax2.set_ylabel("residual (pred − true)"); ax2.set_title("Bland–Altman")
+    _save(fig, path)
+
+
+# --------------------------------------------------------------- 6. cosine histograms
+def plot_cosine_hist(t2_a, t2_b, path):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.6))
+    for ax, field, title in ((axes[0], "_cos_raw", "raw latent"), (axes[1], "_cos_whitened", "whitened latent")):
+        for t2, c, lab in ((t2_a, CA, LA), (t2_b, CB, LB)):
+            if not t2:
+                continue
+            v = np.asarray(t2[field]); v = v[np.isfinite(v)]
+            if v.size:
+                ax.hist(v, bins=24, range=(-1, 1), alpha=0.5, color=c,
+                        label=f"{lab} (med={np.median(v):.2f})")
+        ax.axvline(0, color="k", lw=1, ls=":", label="chance")
+        ax.set_xlabel("cosine(Δz_pred, Δz_true)"); ax.set_title(f"Theme 2 — direction ({title})")
+        ax.legend(fontsize=7)
+    _save(fig, path)
+
+
+def make_all(res_a, res_b, theme6, floor, out_dir):
+    p = Path(out_dir) / "plots"
+    g = lambda d, k: (d or {}).get(k)
+    plot_geometry_vs_floor(g(res_a, "theme5"), g(res_b, "theme5"), floor, p / "1_geometry_vs_floor.png")
+    plot_accumulation(g(res_a, "theme3"), g(res_b, "theme3"), p / "2_accumulation_vs_progress.png")
+    plot_magnitude_scatter(g(res_a, "theme1"), g(res_b, "theme1"), p / "3_magnitude_scatter.png")
+    plot_coverage(theme6, p / "4_descriptor_coverage.png")
+    plot_aoa(g(res_a, "theme4"), g(res_b, "theme4"), p / "5_aoa_scatter.png")
+    plot_cosine_hist(g(res_a, "theme2"), g(res_b, "theme2"), p / "6_cosine_histograms.png")
+    return str(p)

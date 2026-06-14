@@ -402,6 +402,26 @@ def evaluate_generation(
     alpha_pred_np = alpha_pred.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
     alpha_true_arr = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
 
+    # --- Model_Diagnose export: per-case RAW-AE latents (shared space, normalize_output=False)
+    # + decoded airfoils + AoA, so the unified diagnostic can compare model_a one-shot vs the
+    # gradient stepwise model. Always written (train OR load mode) so no retrain is needed.
+    try:
+        if OUTPUT_DIR is not None:
+            init_latent_np = init_latent.detach().cpu().numpy().astype(np.float32)
+            _diag_dir = ensure_dir(Path(OUTPUT_DIR))
+            np.savez_compressed(
+                _diag_dir / "diag_predictions_a.npz",
+                case_nums=(np.asarray(case_nums_np).astype(np.int64)
+                           if case_nums_np is not None else np.arange(len(gen_xy_np), dtype=np.int64)),
+                z_init=init_latent_np, z_pred_final=gen_latent_np, z_true_final=target_latent_np,
+                xy_init=np.asarray(init_xy_np, dtype=np.float32),
+                xy_pred_final=gen_xy_np, xy_true_final=np.asarray(target_xy_np, dtype=np.float32),
+                aoa_pred=alpha_pred_np.reshape(-1), aoa_true=alpha_true_arr.reshape(-1),
+            )
+            print(f"[Model_Diagnose] saved per-case predictions -> {_diag_dir / 'diag_predictions_a.npz'}")
+    except Exception as _e:
+        print(f"[Model_Diagnose] export skipped ({type(_e).__name__}: {_e})")
+
     gen_xy_r_list = []
     target_xy_r_list = []
     kept_indices = []
