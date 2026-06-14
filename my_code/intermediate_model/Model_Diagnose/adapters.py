@@ -97,6 +97,11 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
         })
     print(f"[adapters] gradient: {len(records)} cases rolled out (delta_clip={delta_clip}, "
           f"ddim={ddim_steps}, k_samples={k_samples})")
+    # the AE's cp_loop_point buffer is sized for a FIXED batch (32) -> partial batches (e.g. 140%32)
+    # crash encode/decode. auto_batch rebuilds it per actual batch (model_a does the same). Enable it
+    # AFTER the rollout (which already ran fine) so only encode_raw/recon use it.
+    if hasattr(ae, "change_auto_batch"):
+        ae.change_auto_batch(True)
     return records, {"ae": ae, "cfg": cfg, "encode_raw": encode_raw, "recon": recon, "device": dev}
 
 
