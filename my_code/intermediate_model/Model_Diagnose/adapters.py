@@ -101,9 +101,15 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
                                     ddim_steps=ddim_steps, delta_clip=delta_clip)
             samples.append(decode(lat_s[-1]))
         ap, at = aoa_by_case.get(int(cn), (float("nan"), float("nan")))
+        # AE floor = recon of the true final via its PRE-ENCODED latent (decode z_next), exactly
+        # the gradient's safe_ae_floor method -- a faithful single round-trip (re-encoding the
+        # decoded airfoil was lossy ~20x and inflated the floor).
+        zf = torch.as_tensor(test_pairs["z_next"][int(seq[-1])], dtype=torch.float32, device=dev).unsqueeze(0)
+        xy_floor = decode(zf)
         records.append({
             "case_num": int(cn),
             "xy_init": step_xy[0], "xy_pred_final": step_xy[-1], "xy_true_final": _np(true_final),
+            "xy_floor_final": xy_floor,
             "aoa_pred": ap, "aoa_true": at,
             "step_xy": step_xy, "step_true_xy": step_true_xy, "progress": progress,
             "xy_samples": samples or None,

@@ -59,8 +59,6 @@ def plot_accumulation(t3_a, t3_b, path):
         g = np.asarray(t3_b["_grid"]); m = np.asarray(t3_b["_curve_mean"]); s = np.asarray(t3_b["_curve_std"])
         ax.plot(g, m, color=CB, lw=2, label=f"{LB} rollout (mean)")
         ax.fill_between(g, m - s, m + s, color=CB, alpha=0.2, label="±1σ over cases")
-    if t3_b:
-        ax.axhline(t3_b["do_nothing_error_mean"], color=CT, ls=":", lw=1.5, label="do-nothing (z_init)")
     if t3_a:
         ax.scatter([1.0], [t3_a["final_error_mean"]], color=CA, s=80, zorder=5,
                    label=f"{LA} one-shot final")

@@ -59,23 +59,40 @@ def _align(rec_a, rec_b):
     return [ma[c] for c in common], [mb[c] for c in common]
 
 
+def _floor_metrics(floor_xy, true_xy):
+    coord = [C.coord_mse(f, t) for f, t in zip(floor_xy, true_xy)]
+    cham = [C.chamfer(f, t) for f, t in zip(floor_xy, true_xy)]
+    desc = {k: [] for k in C.DESCRIPTOR_KEYS}
+    for f, t in zip(floor_xy, true_xy):
+        e = C.descriptor_errors(f, t)
+        for k in C.DESCRIPTOR_KEYS:
+            desc[k].append(e[k])
+    return {"coord_mse_mean": float(np.nanmean(coord)), "chamfer_mean": float(np.nanmean(cham)),
+            "descriptor_mae": {k: float(np.nanmean(desc[k])) for k in C.DESCRIPTOR_KEYS}}
+
+
 def _ae_floor(records, recon):
-    """AE reconstruction floor on EVERY geometry metric: encode->decode the true finals via the
-    shared AE, then measure recon-vs-true (the achievable lower bound both models share)."""
+    """AE reconstruction floor on the true finals. PRIMARY = the PRE-ENCODED decode
+    (records' xy_floor_final = decode(z_next)), the gradient's proven safe_ae_floor method and a
+    faithful single round-trip. A re-encode round-trip is added only as a cross-check, because it
+    was ~20x too high and wrongly made the models look AE-limited."""
+    true_xy = [r["xy_true_final"] for r in records]
+    pre = [r.get("xy_floor_final") for r in records]
     try:
-        true_xy = [r["xy_true_final"] for r in records]
-        floor_xy = recon(true_xy)
-        coord = [C.coord_mse(f, t) for f, t in zip(floor_xy, true_xy)]
-        cham = [C.chamfer(f, t) for f, t in zip(floor_xy, true_xy)]
-        desc = {k: [] for k in C.DESCRIPTOR_KEYS}
-        for f, t in zip(floor_xy, true_xy):
-            e = C.descriptor_errors(f, t)
-            for k in C.DESCRIPTOR_KEYS:
-                desc[k].append(e[k])
-        return {"coord_mse_mean": float(np.nanmean(coord)), "chamfer_mean": float(np.nanmean(cham)),
-                "descriptor_mae": {k: float(np.nanmean(desc[k])) for k in C.DESCRIPTOR_KEYS}}
+        if all(f is not None for f in pre):
+            out = _floor_metrics(pre, true_xy); out["method"] = "pre_encoded_decode(z_next)"
+            try:
+                rc = _floor_metrics(recon(true_xy), true_xy)
+                out["coord_mse_reencode_xcheck"] = rc["coord_mse_mean"]
+            except Exception:
+                pass
+        else:
+            out = _floor_metrics(recon(true_xy), true_xy); out["method"] = "re_encode_roundtrip(lossy!)"
+        print(f"[run] AE floor coord_mse={out['coord_mse_mean']:.3e} (method={out['method']}"
+              f"{'; re-encode xcheck=%.3e' % out['coord_mse_reencode_xcheck'] if 'coord_mse_reencode_xcheck' in out else ''})")
+        return out
     except Exception as e:
-        print(f"[run] AE floor recompute failed ({type(e).__name__}: {e}); ratios will be NaN.")
+        print(f"[run] AE floor failed ({type(e).__name__}: {e}); ratios will be NaN.")
         return {"coord_mse_mean": float("nan"), "chamfer_mean": float("nan"),
                 "descriptor_mae": {k: float("nan") for k in C.DESCRIPTOR_KEYS}}
 
@@ -159,6 +176,21 @@ def main():
     if not rec_b:
         raise SystemExit("[run] no gradient records — check the checkpoint path.")
 
+    # DATA-CONSISTENCY check: are model_a's and gradient's per-case true-final / init airfoils the
+    # SAME design? (If not, model_a's error vs the gradient-based floor is not 1:1 comparable.)
+    consistency = None
+    if rec_a and rec_b:
+        tf = [C.coord_mse(a["xy_true_final"], b["xy_true_final"]) for a, b in zip(rec_a, rec_b)]
+        ii = [C.coord_mse(a["xy_init"], b["xy_init"]) for a, b in zip(rec_a, rec_b)]
+        consistency = {"true_final_coord_mse_mean": float(np.nanmean(tf)),
+                       "true_final_coord_mse_max": float(np.nanmax(tf)),
+                       "init_coord_mse_mean": float(np.nanmean(ii)),
+                       "init_coord_mse_max": float(np.nanmax(ii)),
+                       "note": "~0 => model_a & gradient use the SAME per-case airfoils (fair); "
+                               "large => different targets/inits (floor + cross-model errors not 1:1)."}
+        print(f"[run] consistency A-vs-B: true_final coord_mse mean={consistency['true_final_coord_mse_mean']:.2e} "
+              f"max={consistency['true_final_coord_mse_max']:.2e} | init mean={consistency['init_coord_mse_mean']:.2e}")
+
     floor = _ae_floor(rec_b, ctx["recon"])
     res_b, wstd = _themes(rec_b, ctx)                       # gradient sets the whitening std
     res_a, _ = _themes(rec_a, ctx, whiten_std=wstd) if rec_a else ({}, None)
@@ -177,6 +209,7 @@ def main():
         "config": {"gradient_ckpt": args.gradient_ckpt, "model_a_dir": args.model_a_dir,
                    "n_cases": len(rec_b), "k_samples": args.k_samples, "delta_clip": args.delta_clip},
         "ae_floor": floor,
+        "consistency_A_vs_B": consistency,
         "model_a": res_a, "gradient": res_b, "theme6": theme6,
         "saved_summaries": {"gradient_xy_mse": (gsum.get("DDM", {}).get("generation_metrics", {}) or {}).get("xy_mse"),
                             "model_a_present": bool(asum)},
