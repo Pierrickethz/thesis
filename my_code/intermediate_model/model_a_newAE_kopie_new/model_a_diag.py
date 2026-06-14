@@ -72,6 +72,38 @@ def main():
         case_nums_np=prepared.get("case_nums_test_np"), latent_mean_std=lms,
     )
     npz = out / "diag_predictions_a.npz"
+
+    # FAIR AoA: the geometry sampler runs fixed-alpha (DDM_WEIGHTS=(1,0)) and just ECHOES the input
+    # AoA -> that is NOT a prediction. model_a has a SEPARATE decoupled AoA head (aoa_head.pt) with
+    # the SAME architecture as the gradient model's head. Replace the npz's aoa_pred with this head's
+    # final-AoA prediction (init AoA + predicted delta) so plot 5 compares head-vs-head fairly.
+    try:
+        from aoa_head import AoADiffusionHead, ScalarDDPM, build_features, predict_delta
+        ai = prepared.get("alpha_init_test_np")
+        if model.AOA_HEAD_PATH.exists() and ai is not None:
+            ck = torch.load(model.AOA_HEAD_PATH, map_location=device, weights_only=False)
+            z_init = model.encode_airfoils(bae, prepared["init_airfoils_test_np"], device=device)
+            X = build_features(z_init, prepared["c_test_np"], ai)
+            anet = AoADiffusionHead(int(ck["in_dim"]), hidden=int(ck["hidden"])).to(device)
+            anet.load_state_dict(ck["state_dict"]); anet.eval()
+            addpm = ScalarDDPM(T=int(ck.get("T", 100)), device=device)
+            dpred = predict_delta(anet, addpm, ck["stats"], X, device,
+                                  n_avg=int(ck.get("n_avg", 8)), ddim_steps=int(ck.get("ddim_steps", 20)))
+            head_pred = (np.asarray(ai, np.float32).reshape(-1) + np.asarray(dpred, np.float32).reshape(-1))
+            d = dict(np.load(npz))
+            if len(head_pred) == len(d["aoa_pred"]):
+                d["aoa_pred"] = head_pred.astype(np.float32)
+                np.savez_compressed(npz, **d)
+                mae = float(np.mean(np.abs(head_pred - d["aoa_true"].reshape(-1))))
+                print(f"[model_a_diag] AoA -> DECOUPLED HEAD prediction (MAE={mae:.3f} deg over "
+                      f"{len(head_pred)} cases); fair vs gradient head (was fixed-alpha echo)")
+            else:
+                print(f"[model_a_diag] AoA head length {len(head_pred)} != npz {len(d['aoa_pred'])}; kept fixed-alpha")
+        else:
+            print(f"[model_a_diag] aoa_head.pt missing or no alpha_init -> AoA stays fixed-alpha (NOT a prediction)")
+    except Exception as e:
+        print(f"[model_a_diag] AoA head export skipped ({type(e).__name__}: {e})")
+
     print(f"[model_a_diag] DONE -> {npz}  exists={npz.exists()}")
 
 

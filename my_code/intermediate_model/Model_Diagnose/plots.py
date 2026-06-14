@@ -155,7 +155,8 @@ def plot_aoa(t4_a, t4_b, path):
     if hi > lo:
         ax.plot([lo, hi], [lo, hi], "k--", lw=1, label="y=x")
     ax.set_xlabel("true final AoA [deg]"); ax.set_ylabel("predicted AoA [deg]")
-    ax.set_title("Theme 4 — AoA (coupled A vs decoupled B)"); ax.legend(fontsize=7)
+    ax.set_title("Theme 4 — AoA: decoupled head, BOTH models\n(model_a one-shot feats vs gradient per-step feats)")
+    ax.legend(fontsize=7)
     ax2.axhline(0, color="k", lw=1); ax2.set_xlabel("true AoA [deg]")
     ax2.set_ylabel("residual (pred − true)"); ax2.set_title("Bland–Altman")
     _save(fig, path)

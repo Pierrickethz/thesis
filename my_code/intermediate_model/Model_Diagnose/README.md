@@ -10,7 +10,7 @@ distributional/coverage theme, following a literature review of generative-model
 | | model_a (`model_a_newAE_kopie_new`) | gradient (`gradient_diffusion_model`, `x0_progress`) |
 |---|---|---|
 | paradigm | **one-shot**: z_init → z_final in one diffusion sample | **stepwise**: predicts Δz per step, **autoregressive rollout** |
-| AoA | coupled head (jointly with geometry) | decoupled diffusion head (`aoa_head.pt`) |
+| AoA | geometry sampler runs **fixed-alpha** (DDM_WEIGHTS=(1,0) → echoes the input AoA, not a prediction); AoA is predicted by a **separate decoupled head** `aoa_head.pt` | decoupled diffusion head `aoa_head.pt` (same architecture). **Fair AoA = head-vs-head** (both predict final AoA over the 140 cases) |
 | both share | the same wavy 128-CP Bézier AE, the same test cases (140), the same conditions | |
 
 ## Fairness principles (from the methodology review)
