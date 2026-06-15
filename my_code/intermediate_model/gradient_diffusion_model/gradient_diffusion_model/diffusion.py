@@ -8,7 +8,9 @@ class DDPM:
                  delta_mean=None, delta_std=None,
                  direction_loss_weight=0.0, log_mag_loss_weight=0.0,
                  direction_loss_progress_max=None, direction_loss_delta_waviness_positive_only=False,
-                 waviness_weight_power=0.0, waviness_median=None, waviness_clip=(1.0, 6.0)):
+                 waviness_weight_power=0.0, waviness_median=None, waviness_clip=(1.0, 6.0),
+                 delta_l2_weight_power=0.0, delta_l2_median=None,
+                 delta_l2_weight_progress_max=None, delta_l2_weight_clip=(1.0, 6.0)):
         self.timesteps = int(timesteps)
         self.device = torch.device(device)
         self.betas = torch.linspace(beta_start, beta_end, self.timesteps, device=self.device)
@@ -34,6 +36,11 @@ class DDPM:
         self.waviness_weight_power = float(waviness_weight_power)
         self.waviness_median = float(waviness_median) if waviness_median else None
         self.waviness_clip = tuple(waviness_clip)
+        self.delta_l2_weight_power = float(delta_l2_weight_power)
+        self.delta_l2_median = float(delta_l2_median) if delta_l2_median else None
+        self.delta_l2_weight_progress_max = (float(delta_l2_weight_progress_max)
+                                             if delta_l2_weight_progress_max is not None else None)
+        self.delta_l2_weight_clip = tuple(delta_l2_weight_clip)
 
     def _phase_weight(self, progress: torch.Tensor) -> torch.Tensor:
         """Map trajectory position in [0,1) to its phase-bin weight."""
@@ -53,6 +60,17 @@ class DDPM:
             ww = torch.clamp((wav / self.waviness_median) ** self.waviness_weight_power,
                              self.waviness_clip[0], self.waviness_clip[1])
             w = ww if w is None else w * ww
+        if self.delta_l2_weight_power > 0.0 and self.delta_l2_median:
+            delta = batch["delta"]
+            if self.delta_mean is not None and self.delta_std is not None:
+                delta = delta * self.delta_std + self.delta_mean
+            dl2 = delta.flatten(1).norm(dim=1)
+            dw = torch.clamp((dl2 / self.delta_l2_median) ** self.delta_l2_weight_power,
+                             self.delta_l2_weight_clip[0], self.delta_l2_weight_clip[1])
+            if self.delta_l2_weight_progress_max is not None and "progress" in batch:
+                early = (batch["progress"].reshape(-1) <= self.delta_l2_weight_progress_max)
+                dw = torch.where(early, dw, torch.ones_like(dw))
+            w = dw if w is None else w * dw
         return w
 
     def _direction_weight(self, batch, base_w):

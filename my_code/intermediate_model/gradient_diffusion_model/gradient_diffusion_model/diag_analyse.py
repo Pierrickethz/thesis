@@ -73,7 +73,10 @@ def load_from_checkpoint(checkpoint, device, data_dir=None):
                 direction_loss_weight=getattr(cfg, "direction_loss_weight", 0.0),
                 direction_loss_progress_max=getattr(cfg, "direction_loss_progress_max", None),
                 direction_loss_delta_waviness_positive_only=getattr(cfg, "direction_loss_delta_waviness_positive_only", False),
-                log_mag_loss_weight=getattr(cfg, "log_mag_loss_weight", 0.0))
+                log_mag_loss_weight=getattr(cfg, "log_mag_loss_weight", 0.0),
+                delta_l2_weight_power=getattr(cfg, "delta_l2_weight_power", 0.0),
+                delta_l2_weight_progress_max=getattr(cfg, "delta_l2_weight_progress_max", None),
+                delta_l2_weight_clip=getattr(cfg, "delta_l2_weight_clip", (1.0, 6.0)))
     (_, _), (_, _), (df_test, af_test) = load_raw_splits(cfg.data_dir)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
     test_ds = GradientTrajectoryDataset(test_pairs, stats=stats,

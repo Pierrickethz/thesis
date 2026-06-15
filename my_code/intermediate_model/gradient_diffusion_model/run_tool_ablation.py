@@ -16,9 +16,17 @@ TRAIN_ARMS = (
     "x0_progress_early_wavy_dir",
 )
 
+NEXT_ARMS = (
+    "x0_progress_isw4",
+    "x0_progress_bigstepw",
+    "x0_progress_early_bigstepw",
+    "x0_progress_wavy_bigstepw",
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare or run isolated gradient-model tool ablations.")
+    parser.add_argument("--suite", choices=["current", "next", "all"], default="current")
     parser.add_argument("--epochs", type=int, default=4500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_cases", type=int, default=None)
@@ -61,20 +69,21 @@ def diag_command_for_arm(arm: str, args: argparse.Namespace) -> list[str]:
 
 def main() -> None:
     args = parse_args()
-    commands = [command_for_arm(arm, args) for arm in TRAIN_ARMS]
-    diag_commands = [diag_command_for_arm(arm, args) for arm in TRAIN_ARMS]
+    arms = TRAIN_ARMS if args.suite == "current" else NEXT_ARMS if args.suite == "next" else TRAIN_ARMS + NEXT_ARMS
+    commands = [command_for_arm(arm, args) for arm in arms]
+    diag_commands = [diag_command_for_arm(arm, args) for arm in arms]
     print("Isolated train arms:")
-    for arm, cmd in zip(TRAIN_ARMS, commands):
+    for arm, cmd in zip(arms, commands):
         print(f"{arm}:")
         print("  " + " ".join(cmd))
     print("\nPost-training diagnostics:")
-    for arm, cmd in zip(TRAIN_ARMS, diag_commands):
+    for arm, cmd in zip(arms, diag_commands):
         print(f"{arm}:")
         print("  " + " ".join(cmd))
     if args.dry_run or not args.run:
         print("\nLaunch these in separate GPU jobs to test each tool alone.")
         return
-    for arm, cmd in zip(TRAIN_ARMS, commands):
+    for arm, cmd in zip(arms, commands):
         log_dir = LOCAL / "outputs" / "tool_ablation_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{arm}_seed{args.seed}.log"

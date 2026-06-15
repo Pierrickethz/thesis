@@ -7,13 +7,35 @@ MAX_SAMPLES="${MAX_SAMPLES:-512}"
 WAIT="${WAIT:-0}"
 SLEEP_SECONDS="${SLEEP_SECONDS:-300}"
 
-ARMS=(
-  x0_progress_logmag
-  x0_progress_wavw
-  x0_progress_early_dir
-  x0_progress_wavy_dir
-  x0_progress_early_wavy_dir
-)
+SUITE="${SUITE:-current}"
+if [[ "${SUITE}" == "next" ]]; then
+  ARMS=(
+    x0_progress_isw4
+    x0_progress_bigstepw
+    x0_progress_early_bigstepw
+    x0_progress_wavy_bigstepw
+  )
+elif [[ "${SUITE}" == "all" ]]; then
+  ARMS=(
+    x0_progress_logmag
+    x0_progress_wavw
+    x0_progress_early_dir
+    x0_progress_wavy_dir
+    x0_progress_early_wavy_dir
+    x0_progress_isw4
+    x0_progress_bigstepw
+    x0_progress_early_bigstepw
+    x0_progress_wavy_bigstepw
+  )
+else
+  ARMS=(
+    x0_progress_logmag
+    x0_progress_wavw
+    x0_progress_early_dir
+    x0_progress_wavy_dir
+    x0_progress_early_wavy_dir
+  )
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${ROOT}/outputs/tool_ablation_eval"
@@ -25,7 +47,7 @@ SUMMARY_JSONL="${OUT_DIR}/tool_ablation_summaries.jsonl"
 cd "${ROOT}"
 
 echo "[eval-tool-ablation] root=${ROOT}"
-echo "[eval-tool-ablation] python=${PYTHON_BIN} device=${DEVICE} max_samples=${MAX_SAMPLES} wait=${WAIT}"
+echo "[eval-tool-ablation] python=${PYTHON_BIN} device=${DEVICE} max_samples=${MAX_SAMPLES} wait=${WAIT} suite=${SUITE}"
 echo "[eval-tool-ablation] output=${OUT_DIR}"
 
 for arm in "${ARMS[@]}"; do

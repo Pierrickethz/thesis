@@ -144,7 +144,13 @@ def train(cfg: Config):
                 waviness_weight_power=cfg.waviness_weight_power,
                 waviness_median=(float(np.median(train_ds.target_waviness))
                                  if cfg.waviness_weight_power > 0 else None),
-                waviness_clip=cfg.waviness_weight_clip)
+                waviness_clip=cfg.waviness_weight_clip,
+                delta_l2_weight_power=cfg.delta_l2_weight_power,
+                delta_l2_median=(float(np.median(np.linalg.norm(
+                    train_ds.delta.reshape(len(train_ds), -1), axis=1)))
+                    if cfg.delta_l2_weight_power > 0 else None),
+                delta_l2_weight_progress_max=cfg.delta_l2_weight_progress_max,
+                delta_l2_weight_clip=cfg.delta_l2_weight_clip)
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
     print("=" * 70)
@@ -169,6 +175,10 @@ def train(cfg: Config):
     print(f"[arm] waviness reweighting power = {cfg.waviness_weight_power}"
           + (f"  (median={ddpm.waviness_median:.4f}, clip={tuple(cfg.waviness_weight_clip)}, "
              f"upweights wavy targets)" if cfg.waviness_weight_power > 0 else ""))
+    print(f"[arm] delta L2 reweighting power = {cfg.delta_l2_weight_power}"
+          + (f"  (median={ddpm.delta_l2_median:.4f}, clip={tuple(cfg.delta_l2_weight_clip)}, "
+             f"progress_max={cfg.delta_l2_weight_progress_max})"
+             if cfg.delta_l2_weight_power > 0 else ""))
     print("=" * 70)
 
     with torch.no_grad():
@@ -313,6 +323,8 @@ def train(cfg: Config):
                 "log_mag_loss_weight": cfg.log_mag_loss_weight,
                 "use_progress_condition": cfg.use_progress_condition,
                 "waviness_weight_power": cfg.waviness_weight_power,
+                "delta_l2_weight_power": cfg.delta_l2_weight_power,
+                "delta_l2_weight_progress_max": cfg.delta_l2_weight_progress_max,
                 "cond_dim": cfg.cond_dim,
             },
             "pairing": {"stepcompression": int(cfg.step), "n_train_cases": (int(cfg.n_train_cases) if cfg.n_train_cases is not None else None), "data_fraction": float(cfg.data_fraction), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},

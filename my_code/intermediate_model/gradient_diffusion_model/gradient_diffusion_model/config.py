@@ -56,6 +56,10 @@ class Config:
     waviness_weight_power: float = 0.0
     waviness_weight_clip: tuple = (1.0, 6.0)
 
+    delta_l2_weight_power: float = 0.0
+    delta_l2_weight_progress_max: float | None = None
+    delta_l2_weight_clip: tuple = (1.0, 6.0)
+
     train_aoa_head: bool = True
     aoa_head_mode: str = "diffusion"
 

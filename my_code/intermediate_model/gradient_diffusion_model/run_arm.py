@@ -76,6 +76,31 @@ ARMS = {
         direction_loss_progress_max=0.25,
         direction_loss_delta_waviness_positive_only=True,
     ),
+    "x0_progress_isw4": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        isw_phase_weights=(4.0, 1.0, 1.0, 1.0),
+    ),
+    "x0_progress_bigstepw": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        delta_l2_weight_power=1.0,
+        delta_l2_weight_clip=(1.0, 4.0),
+    ),
+    "x0_progress_early_bigstepw": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        delta_l2_weight_power=1.0,
+        delta_l2_weight_progress_max=0.25,
+        delta_l2_weight_clip=(1.0, 4.0),
+    ),
+    "x0_progress_wavy_bigstepw": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        waviness_weight_power=1.5,
+        delta_l2_weight_power=1.0,
+        delta_l2_weight_clip=(1.0, 4.0),
+    ),
 }
 
 def _file_md5(path: Path) -> str:
