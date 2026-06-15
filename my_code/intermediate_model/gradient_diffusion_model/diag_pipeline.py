@@ -219,27 +219,69 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
         })
 
     oracle_sw = dig(oracle, "summary", "smooth_to_wavy") or {}
+    oracle_bottleneck = None
     if oracle_sw:
+        oracle_actual = as_float(oracle_sw.get("actual_xy_mse_median"))
+        oracle_true_mag = as_float(oracle_sw.get("model_direction_true_magnitude_xy_mse_median"))
+        oracle_true_dir = as_float(oracle_sw.get("true_direction_model_magnitude_xy_mse_median"))
+        if oracle_true_dir is not None and oracle_true_mag is not None:
+            oracle_bottleneck = "direction" if oracle_true_dir < oracle_true_mag else "magnitude"
         findings.append({
             "priority": "P0",
             "name": "Oracle split for smooth-to-wavy is available",
             "evidence": oracle_sw,
-            "interpretation": "Use this to decide whether the next fix should target magnitude or direction.",
+            "interpretation": (
+                "Oracle swap points to direction as the larger smooth-to-wavy bottleneck."
+                if oracle_bottleneck == "direction"
+                else "Oracle swap points to magnitude as the larger smooth-to-wavy bottleneck."
+                if oracle_bottleneck == "magnitude"
+                else "Use this to decide whether the next fix should target magnitude or direction."
+            ),
         })
 
     first25_local = first25.get("local_first25") if isinstance(first25, dict) else None
     first25_later = first25.get("local_after25") if isinstance(first25, dict) else None
     rollout_variants = first25.get("rollout_variants") if isinstance(first25, dict) else None
+    first25_baseline = None
+    first25_teacher = None
+    first25_best_scale = None
+    if isinstance(rollout_variants, list):
+        scale_rows = []
+        for row in rollout_variants:
+            if not isinstance(row, dict):
+                continue
+            if row.get("variant") == "baseline":
+                first25_baseline = row
+            elif row.get("variant") == "teacher_force_first25":
+                first25_teacher = row
+            elif row.get("variant") == "early_scale":
+                scale_rows.append(row)
+        if scale_rows:
+            first25_best_scale = min(
+                scale_rows,
+                key=lambda r: as_float(r.get("final_xy_mse_mean")) or float("inf"),
+            )
     if first25_local:
+        base_xy = as_float((first25_baseline or {}).get("final_xy_mse_mean"))
+        teacher_xy = as_float((first25_teacher or {}).get("final_xy_mse_mean"))
+        teacher_gain = ((base_xy - teacher_xy) / base_xy) if base_xy and teacher_xy else None
         findings.append({
             "priority": "P0",
             "name": "First 25 percent progress diagnosis is available",
             "evidence": {
                 "local_first25": first25_local,
                 "local_after25": first25_later,
+                "baseline_rollout": first25_baseline,
+                "best_early_scale_rollout": first25_best_scale,
+                "teacher_force_first25_rollout": first25_teacher,
+                "teacher_force_relative_gain": teacher_gain,
                 "rollout_variants": rollout_variants,
             },
-            "interpretation": "This separates local early-step quality from accumulated rollout damage and tests early-step scale as a rollout-only lever.",
+            "interpretation": (
+                "Teacher-forcing the first 25 percent strongly improves rollout, while simple early scaling barely moves it; early direction/state error is causal."
+                if teacher_gain is not None and teacher_gain > 0.10
+                else "This separates local early-step quality from accumulated rollout damage and tests early-step scale as a rollout-only lever."
+            ),
         })
 
     r2 = as_float(g.get("linear_R2_delta_from_conditions"))
@@ -259,7 +301,7 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "priority": "P1",
             "name": "Rollout needs step clipping to become competitive",
             "evidence": {"rollout_clip_0_075_xy_mse": clip_xy, "rollout_unclipped_xy_mse": raw_xy},
-            "interpretation": "The model is sensitive to accumulated step magnitude errors; clipping helps, so magnitude calibration is the lever to attack first.",
+            "interpretation": "The model is sensitive to accumulated step errors; clipping helps, but the first25/oracle diagnostics decide whether the next lever is direction, magnitude, or state reset.",
         })
 
     tried = {
@@ -267,16 +309,17 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
         "stepcompression_5": "did not solve it; magnitude and direction degraded in stored diagnosis.",
         "x0_progress": "best stored geometry arm; local xy_mse around 5.3e-5 and clipped rollout around 5.0e-5.",
         "isw_phase_weighting": "was tried earlier but should stay off for x0_progress unless re-tested cleanly.",
-        "direction_loss": "available as an arm; existing diagnosis says current gap is smooth-to-wavy magnitude more than global conditioning usage.",
-        "log_magnitude_loss": "available as an arm; likely more relevant than direction loss, but should be made waviness/progress-targeted.",
+        "direction_loss": "available as an arm; oracle split now suggests smooth-to-wavy direction is the larger bottleneck than pure magnitude.",
+        "log_magnitude_loss": "available as an arm; useful only if paired with direction/state diagnostics, because pure magnitude oracle did not fix smooth-to-wavy.",
         "waviness_reweighting": "available as x0_progress_wavw; targeted fix candidate for smooth-to-wavy under-shoot.",
         "joint_aoa": "tested and rejected; separate AoA head is the fair path.",
     }
 
     recommendations = [
         "Evaluate the O3 curve with rollout_final_xy_mse_mean for Gradient Diffusion, not only one-step xy_mse, if the claim is data amplification over optimization runs.",
-        "Try a targeted smooth-to-wavy magnitude fix first: x0_progress plus waviness weighting or a Huber/log-magnitude auxiliary loss only where delta_waviness > 0.",
-        "Add an oracle magnitude diagnostic: model direction with true magnitude vs true direction with model magnitude, split by waviness direction.",
+        "Do not use a simple early-step scale fix as the main solution; first25 scaling only gives a tiny rollout improvement.",
+        "Prioritize a targeted smooth-to-wavy direction/state fix: direction loss or direction head gated to positive delta_waviness and early progress.",
+        "Use teacher_force_first25 as the upper-bound rollout target; it shows how much can be won if the early state is corrected.",
         "For small-data regimes, generate the same waviness diagnosis for n50/n100/n200; the blue curve at n100 likely hides the same smooth-to-wavy under-shoot.",
         "Keep AoA separate; the geometry bottleneck shown here is not AoA.",
     ]
@@ -284,7 +327,7 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
     return {
         "checkpoint": str(checkpoint),
         "diagnostics": diagnostics,
-        "headline": "Current bottleneck is not contour validity or AoA; it is local smooth-to-wavy magnitude under-shoot plus rollout accumulation.",
+        "headline": "Current bottleneck is not contour validity or AoA; it is early smooth-to-wavy direction/state error plus rollout accumulation.",
         "key_metrics": {
             "one_step_xy_mse": xy,
             "ae_floor_xy_mse": ae_floor,
@@ -296,7 +339,11 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "smooth_to_wavy_model_residual_median": sw_resid,
             "frac_delta_below_noise_floor": frac_noise,
             "oracle_smooth_to_wavy": oracle_sw or None,
+            "oracle_smooth_to_wavy_bottleneck": oracle_bottleneck,
             "first25_local": first25_local,
+            "first25_baseline_rollout": first25_baseline,
+            "first25_best_early_scale_rollout": first25_best_scale,
+            "first25_teacher_force_rollout": first25_teacher,
         },
         "findings": findings,
         "already_tried_or_available": tried,

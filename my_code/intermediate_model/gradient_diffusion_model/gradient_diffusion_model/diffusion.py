@@ -7,6 +7,7 @@ class DDPM:
                  phase_weights=None, prediction_type="epsilon",
                  delta_mean=None, delta_std=None,
                  direction_loss_weight=0.0, log_mag_loss_weight=0.0,
+                 direction_loss_progress_max=None, direction_loss_delta_waviness_positive_only=False,
                  waviness_weight_power=0.0, waviness_median=None, waviness_clip=(1.0, 6.0)):
         self.timesteps = int(timesteps)
         self.device = torch.device(device)
@@ -26,6 +27,9 @@ class DDPM:
         self.delta_std = (torch.as_tensor(delta_std, dtype=torch.float32, device=self.device)
                           if delta_std is not None else None)
         self.direction_loss_weight = float(direction_loss_weight)
+        self.direction_loss_progress_max = (float(direction_loss_progress_max)
+                                            if direction_loss_progress_max is not None else None)
+        self.direction_loss_delta_waviness_positive_only = bool(direction_loss_delta_waviness_positive_only)
         self.log_mag_loss_weight = float(log_mag_loss_weight)
         self.waviness_weight_power = float(waviness_weight_power)
         self.waviness_median = float(waviness_median) if waviness_median else None
@@ -49,6 +53,16 @@ class DDPM:
             ww = torch.clamp((wav / self.waviness_median) ** self.waviness_weight_power,
                              self.waviness_clip[0], self.waviness_clip[1])
             w = ww if w is None else w * ww
+        return w
+
+    def _direction_weight(self, batch, base_w):
+        w = base_w
+        if self.direction_loss_progress_max is not None and "progress" in batch:
+            mask = (batch["progress"].reshape(-1) <= self.direction_loss_progress_max).float()
+            w = mask if w is None else w * mask
+        if self.direction_loss_delta_waviness_positive_only and "delta_waviness" in batch:
+            mask = (batch["delta_waviness"].reshape(-1) > 0.0).float()
+            w = mask if w is None else w * mask
         return w
 
     def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None):
@@ -90,7 +104,7 @@ class DDPM:
             tr = (x0 * self.delta_std + self.delta_mean).flatten(1)
             if self.direction_loss_weight > 0.0:
                 d_per = 1.0 - F.cosine_similarity(pr, tr, dim=1, eps=1e-8)
-                total = total + self.direction_loss_weight * self._reduce(d_per, w)
+                total = total + self.direction_loss_weight * self._reduce(d_per, self._direction_weight(batch, w))
             if self.log_mag_loss_weight > 0.0:
                 lm = (torch.log((pr.norm(dim=1) + 1e-6) / (tr.norm(dim=1) + 1e-6)).clamp(-5.0, 5.0)) ** 2
                 total = total + self.log_mag_loss_weight * self._reduce(lm, w)

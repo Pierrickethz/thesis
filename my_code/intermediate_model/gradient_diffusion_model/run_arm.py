@@ -57,6 +57,25 @@ ARMS = {
     "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
 
     "x0_progress_wavw": dict(prediction_type="x0", use_progress_condition=True, waviness_weight_power=1.5),
+    "x0_progress_early_dir": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        direction_loss_weight=0.5,
+        direction_loss_progress_max=0.25,
+    ),
+    "x0_progress_wavy_dir": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        direction_loss_weight=0.5,
+        direction_loss_delta_waviness_positive_only=True,
+    ),
+    "x0_progress_early_wavy_dir": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        direction_loss_weight=0.5,
+        direction_loss_progress_max=0.25,
+        direction_loss_delta_waviness_positive_only=True,
+    ),
 }
 
 def _file_md5(path: Path) -> str:

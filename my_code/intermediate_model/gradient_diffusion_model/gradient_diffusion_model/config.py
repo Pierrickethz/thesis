@@ -46,6 +46,8 @@ class Config:
     prediction_type: str = "epsilon"
 
     direction_loss_weight: float = 0.0
+    direction_loss_progress_max: float | None = None
+    direction_loss_delta_waviness_positive_only: bool = False
 
     log_mag_loss_weight: float = 0.0
 

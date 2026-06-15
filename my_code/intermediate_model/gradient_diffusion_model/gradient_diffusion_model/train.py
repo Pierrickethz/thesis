@@ -138,6 +138,8 @@ def train(cfg: Config):
                 prediction_type=cfg.prediction_type,
                 delta_mean=train_ds.stats["d_mean"], delta_std=train_ds.stats["d_std"],
                 direction_loss_weight=cfg.direction_loss_weight,
+                direction_loss_progress_max=cfg.direction_loss_progress_max,
+                direction_loss_delta_waviness_positive_only=cfg.direction_loss_delta_waviness_positive_only,
                 log_mag_loss_weight=cfg.log_mag_loss_weight,
                 waviness_weight_power=cfg.waviness_weight_power,
                 waviness_median=(float(np.median(train_ds.target_waviness))
@@ -306,6 +308,8 @@ def train(cfg: Config):
                 "prediction_type": cfg.prediction_type,
                 "isw_phase_weights": list(cfg.isw_phase_weights) if cfg.isw_phase_weights else None,
                 "direction_loss_weight": cfg.direction_loss_weight,
+                "direction_loss_progress_max": cfg.direction_loss_progress_max,
+                "direction_loss_delta_waviness_positive_only": cfg.direction_loss_delta_waviness_positive_only,
                 "log_mag_loss_weight": cfg.log_mag_loss_weight,
                 "use_progress_condition": cfg.use_progress_condition,
                 "waviness_weight_power": cfg.waviness_weight_power,

@@ -1,5 +1,41 @@
 # Model A/B/C Notes: Bezier AE Comparison
 
+## Gradient Diffusion: Teacher-Force-First25 und Tool-Ablation
+
+Nach der Data-Efficiency-Auswertung wurde das beste Gradient-Diffusion-Modell nicht veraendert, sondern mit einer separaten Diagnosepipeline isoliert:
+
+- Checkpoint: `gradient_ddpm_cp128_x0_progress_frac100/best.pt`
+- Diagnose: `teacher_force_first25`
+- Zweck: obere Grenze messen, wenn die ersten 25% der Optimierungstrajektorie mit dem wahren Zustand statt mit dem ausgerollten Modellzustand laufen
+
+Das Ergebnis war eindeutig: `teacher_force_first25` senkte den finalen Rollout-MSE von ungefaehr `5.20e-05` auf `4.22e-05`. Das zeigt, dass die ersten 25% kausal wichtig sind. Gleichzeitig half simples fruehes Skalieren kaum (`early_scale` blieb etwa bei `5.05e-05` bis `5.22e-05`). Die Ursache ist also nicht nur eine falsche fruehe Schrittlaenge, sondern frueher Direction-/State-Drift.
+
+Der Oracle-Split fuer `smooth_to_wavy` bestaetigt das: Modellrichtung plus wahre Magnitude wurde schlechter (`~9.46e-05`), wahre Richtung plus Modell-Magnitude wurde besser (`~4.15e-05`). Damit ist Richtung/State fuer `smooth_to_wavy` der wichtigere Engpass als reine Magnitude.
+
+Wichtig: Das beste Modell bleibt unveraendert. Teacher-Force-First25 wird nur als isolierte Evaluationspipeline gefuehrt:
+
+```bash
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model
+python run_teacher_force_first25.py --device cuda
+```
+
+Naechster Testplan: getrennte Tool-Ablation, damit jeder Hebel allein bewertet wird. Die parallelen GPU-Jobs werden ueber `run_tool_ablation.py` vorbereitet:
+
+```bash
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model
+python run_tool_ablation.py --dry-run
+```
+
+Die isolierten Trainingsarme sind:
+
+- `x0_progress_logmag`: nur Log-Magnitude-Loss auf dem bisherigen `x0_progress`-Setup
+- `x0_progress_wavw`: nur Waviness-Reweighting
+- `x0_progress_early_dir`: Direction-Loss nur fuer `progress <= 0.25`
+- `x0_progress_wavy_dir`: Direction-Loss nur fuer `delta_waviness > 0`
+- `x0_progress_early_wavy_dir`: Kombinationsarm erst als Follow-up, wenn die Einzelarme zeigen, dass Early und Wavy beide helfen
+
+Verglichen wird jeder Arm gegen den unveraenderten Champion `x0_progress`, nicht gegen Teacher-Force. Teacher-Force bleibt die Upper-Bound-Referenz.
+
 ## Kontext
 
 Wir haben Model A erneut angeschaut, weil eine alternative Bezier-AE-Basis deutlich einfacher aufgebaut ist als unsere bisherige Model-A-Variante. Unser bisheriger AE war stark auf Airfoil-Geometrie zugeschnitten: groesseres Netz, eigene Tip-/Tail-Struktur, zusaetzliche Regularisierung und spezielle Constraints fuer Leading Edge und lokale Formstabilitaet.

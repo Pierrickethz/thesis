@@ -152,8 +152,14 @@ class GradientTrajectoryDataset(Dataset):
 
         if "next_airfoils_np" in pairs:
             self.target_waviness = waviness_scores(pairs["next_airfoils_np"]).reshape(n_pairs, 1).astype(np.float32)
+            if "current_airfoils_np" in pairs:
+                current_waviness = waviness_scores(pairs["current_airfoils_np"]).reshape(n_pairs, 1).astype(np.float32)
+                self.delta_waviness = (self.target_waviness - current_waviness).astype(np.float32)
+            else:
+                self.delta_waviness = np.zeros((n_pairs, 1), dtype=np.float32)
         else:
             self.target_waviness = np.zeros((n_pairs, 1), dtype=np.float32)
+            self.delta_waviness = np.zeros((n_pairs, 1), dtype=np.float32)
         self.use_progress_condition = bool(use_progress_condition)
         c = pairs["conditions_np"].astype(np.float32)
         if self.use_progress_condition:
@@ -191,4 +197,5 @@ class GradientTrajectoryDataset(Dataset):
             "z_current": torch.from_numpy(self.z_current[idx]),
             "progress": torch.from_numpy(self.progress[idx]),
             "waviness": torch.from_numpy(self.target_waviness[idx]),
+            "delta_waviness": torch.from_numpy(self.delta_waviness[idx]),
         }

@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+
+LOCAL = Path(__file__).resolve().parent
+
+TRAIN_ARMS = (
+    "x0_progress_logmag",
+    "x0_progress_wavw",
+    "x0_progress_early_dir",
+    "x0_progress_wavy_dir",
+    "x0_progress_early_wavy_dir",
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Prepare or run isolated gradient-model tool ablations.")
+    parser.add_argument("--epochs", type=int, default=4500)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--n_cases", type=int, default=None)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    return parser.parse_args()
+
+
+def command_for_arm(arm: str, args: argparse.Namespace) -> list[str]:
+    cmd = [sys.executable, "run_arm.py", arm, "--epochs", str(args.epochs), "--seed", str(args.seed), "--device", args.device]
+    if args.n_cases is not None:
+        cmd.extend(["--n_cases", str(args.n_cases)])
+    return cmd
+
+
+def checkpoint_for_arm(arm: str, args: argparse.Namespace) -> Path:
+    seed_tag = "" if args.seed == 42 else f"_s{args.seed}"
+    if args.n_cases is not None:
+        abl_tag = f"n{args.n_cases}"
+    else:
+        abl_tag = "frac100"
+    return LOCAL / "outputs" / f"gradient_ddpm_cp128_{arm}_{abl_tag}{seed_tag}" / "best.pt"
+
+
+def diag_command_for_arm(arm: str, args: argparse.Namespace) -> list[str]:
+    return [
+        sys.executable,
+        "diag_pipeline.py",
+        "--checkpoint",
+        str(checkpoint_for_arm(arm, args)),
+        "--only",
+        "first25",
+        "oracle_magnitude",
+        "rollout",
+        "--device",
+        args.device,
+    ]
+
+
+def main() -> None:
+    args = parse_args()
+    commands = [command_for_arm(arm, args) for arm in TRAIN_ARMS]
+    diag_commands = [diag_command_for_arm(arm, args) for arm in TRAIN_ARMS]
+    print("Isolated train arms:")
+    for arm, cmd in zip(TRAIN_ARMS, commands):
+        print(f"{arm}:")
+        print("  " + " ".join(cmd))
+    print("\nPost-training diagnostics:")
+    for arm, cmd in zip(TRAIN_ARMS, diag_commands):
+        print(f"{arm}:")
+        print("  " + " ".join(cmd))
+    if args.dry_run or not args.run:
+        print("\nLaunch these in separate GPU jobs to test each tool alone.")
+        return
+    for arm, cmd in zip(TRAIN_ARMS, commands):
+        log_dir = LOCAL / "outputs" / "tool_ablation_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{arm}_seed{args.seed}.log"
+        with log_path.open("w", encoding="utf-8") as log:
+            subprocess.Popen(cmd, cwd=str(LOCAL), stdout=log, stderr=subprocess.STDOUT)
+        print(f"started {arm}, log={log_path}")
+
+
+if __name__ == "__main__":
+    main()
