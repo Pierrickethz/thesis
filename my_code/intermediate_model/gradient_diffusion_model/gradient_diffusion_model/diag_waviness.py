@@ -25,6 +25,7 @@ Run:
 """
 from __future__ import annotations
 import argparse
+import csv
 from pathlib import Path
 import numpy as np
 import torch
@@ -154,6 +155,195 @@ def _bucket_stats(mask, m, wav_next, delta_wav):
         "magnitude_ratio_median": float(np.median(m["mag_ratio"][idx])),
     }
 
+def _finite_mean(values):
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    return float(np.mean(arr)) if arr.size else float("nan")
+
+def _finite_median(values):
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    return float(np.median(arr)) if arr.size else float("nan")
+
+def _write_csv(rows, path):
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+def _direction_labels(delta_wav, lo, hi):
+    labels = np.full(len(delta_wav), "flat", dtype=object)
+    labels[delta_wav <= lo] = "wavy_to_smooth"
+    labels[delta_wav >= hi] = "smooth_to_wavy"
+    return labels
+
+def _case_and_progress_rows(pairs, m, wav_curr, wav_next, delta_wav, labels):
+    case_nums = np.asarray(pairs["case_nums_np"], dtype=np.int64)
+    slice_curr = np.asarray(pairs["slice_curr_np"], dtype=np.int64)
+    progress = np.asarray(pairs["progress_np"], dtype=np.float32)
+    if progress.ndim > 1:
+        progress = progress.reshape(-1)
+    residual = m["xy_mse"] - m["ae_floor"]
+    per_pair = []
+    for i in range(len(case_nums)):
+        per_pair.append({
+            "pair_index": int(i),
+            "case_num": int(case_nums[i]),
+            "slice_curr": int(slice_curr[i]),
+            "progress": float(progress[i]),
+            "direction": str(labels[i]),
+            "waviness_current": float(wav_curr[i]),
+            "waviness_next": float(wav_next[i]),
+            "delta_waviness": float(delta_wav[i]),
+            "xy_mse": float(m["xy_mse"][i]),
+            "ae_floor": float(m["ae_floor"][i]),
+            "model_residual": float(residual[i]),
+            "cos_raw": float(m["cos_raw"][i]),
+            "cos_norm": float(m["cos_norm"][i]),
+            "magnitude_ratio": float(m["mag_ratio"][i]),
+        })
+
+    case_rows = []
+    for cn in np.unique(case_nums):
+        case_mask = case_nums == cn
+        for direction in ("wavy_to_smooth", "flat", "smooth_to_wavy", "all"):
+            mask = case_mask if direction == "all" else case_mask & (labels == direction)
+            if not np.any(mask):
+                continue
+            case_rows.append({
+                "case_num": int(cn),
+                "direction": direction,
+                "n_pairs": int(np.sum(mask)),
+                "progress_mean": _finite_mean(progress[mask]),
+                "delta_waviness_mean": _finite_mean(delta_wav[mask]),
+                "delta_waviness_abs_mean": _finite_mean(np.abs(delta_wav[mask])),
+                "xy_mse_mean": _finite_mean(m["xy_mse"][mask]),
+                "xy_mse_median": _finite_median(m["xy_mse"][mask]),
+                "ae_floor_mean": _finite_mean(m["ae_floor"][mask]),
+                "model_residual_mean": _finite_mean(residual[mask]),
+                "model_residual_median": _finite_median(residual[mask]),
+                "cos_norm_median": _finite_median(m["cos_norm"][mask]),
+                "magnitude_ratio_median": _finite_median(m["mag_ratio"][mask]),
+            })
+
+    progress_edges = np.asarray([0.0, 0.125, 0.25, 0.5, 0.75, 1.000001], dtype=np.float32)
+    progress_rows = []
+    for lo_p, hi_p in zip(progress_edges[:-1], progress_edges[1:]):
+        p_mask = (progress >= lo_p) & (progress < hi_p)
+        for direction in ("wavy_to_smooth", "flat", "smooth_to_wavy", "all"):
+            mask = p_mask if direction == "all" else p_mask & (labels == direction)
+            if not np.any(mask):
+                continue
+            progress_rows.append({
+                "progress_lo": float(lo_p),
+                "progress_hi": float(min(hi_p, 1.0)),
+                "progress_mid": float(0.5 * (lo_p + min(hi_p, 1.0))),
+                "direction": direction,
+                "n_pairs": int(np.sum(mask)),
+                "delta_waviness_abs_mean": _finite_mean(np.abs(delta_wav[mask])),
+                "xy_mse_mean": _finite_mean(m["xy_mse"][mask]),
+                "xy_mse_median": _finite_median(m["xy_mse"][mask]),
+                "model_residual_mean": _finite_mean(residual[mask]),
+                "model_residual_median": _finite_median(residual[mask]),
+                "cos_norm_median": _finite_median(m["cos_norm"][mask]),
+                "magnitude_ratio_median": _finite_median(m["mag_ratio"][mask]),
+            })
+    return per_pair, case_rows, progress_rows
+
+def _plot_case_progress_difficulty(case_rows, progress_rows, out_png):
+    colors = {
+        "wavy_to_smooth": "#2ca02c",
+        "flat": "#7f7f7f",
+        "smooth_to_wavy": "#d62728",
+        "all": "#1f77b4",
+    }
+    direction_names = ["wavy_to_smooth", "flat", "smooth_to_wavy"]
+    sw_cases = [r for r in case_rows if r["direction"] == "smooth_to_wavy"]
+    sw_cases = sorted(sw_cases, key=lambda r: r["model_residual_mean"], reverse=True)
+    top_cases = [r["case_num"] for r in sw_cases[:30]]
+
+    fig, ax = plt.subplots(2, 2, figsize=(15, 9))
+    x = np.arange(len(top_cases))
+    width = 0.26
+    for j, direction in enumerate(direction_names):
+        vals = []
+        for cn in top_cases:
+            row = next((r for r in case_rows if r["case_num"] == cn and r["direction"] == direction), None)
+            vals.append(row["xy_mse_mean"] if row else np.nan)
+        ax[0, 0].bar(x + (j - 1) * width, vals, width, color=colors[direction], label=direction.replace("_", "→"))
+    ax[0, 0].set_xticks(x[:: max(1, len(x) // 10)])
+    ax[0, 0].set_xticklabels([str(c) for c in top_cases][:: max(1, len(x) // 10)], rotation=45, ha="right")
+    ax[0, 0].set_ylabel("mean decoded XY MSE")
+    ax[0, 0].set_title("Worst smooth→wavy cases: mean XY-MSE by direction")
+    ax[0, 0].legend(fontsize=8)
+    ax[0, 0].grid(axis="y", alpha=0.25)
+
+    for direction in direction_names:
+        rows = [r for r in progress_rows if r["direction"] == direction]
+        rows = sorted(rows, key=lambda r: r["progress_mid"])
+        ax[0, 1].plot(
+            [r["progress_mid"] for r in rows],
+            [r["xy_mse_mean"] for r in rows],
+            "o-",
+            color=colors[direction],
+            label=direction.replace("_", "→"),
+        )
+    ax[0, 1].set_xlabel("normalized optimization progress")
+    ax[0, 1].set_ylabel("mean decoded XY MSE")
+    ax[0, 1].set_title("XY-MSE by progress and waviness direction")
+    ax[0, 1].legend(fontsize=8)
+    ax[0, 1].grid(alpha=0.25)
+
+    for direction in direction_names:
+        rows = [r for r in progress_rows if r["direction"] == direction]
+        rows = sorted(rows, key=lambda r: r["progress_mid"])
+        ax[1, 0].plot(
+            [r["progress_mid"] for r in rows],
+            [r["model_residual_mean"] for r in rows],
+            "o-",
+            color=colors[direction],
+            label=direction.replace("_", "→"),
+        )
+    ax[1, 0].axhline(0.0, color="black", linestyle=":", linewidth=1.0)
+    ax[1, 0].set_xlabel("normalized optimization progress")
+    ax[1, 0].set_ylabel("mean model residual")
+    ax[1, 0].set_title("Model-only residual by progress")
+    ax[1, 0].legend(fontsize=8)
+    ax[1, 0].grid(alpha=0.25)
+
+    for direction in direction_names:
+        rows = [r for r in progress_rows if r["direction"] == direction]
+        rows = sorted(rows, key=lambda r: r["progress_mid"])
+        ax[1, 1].plot(
+            [r["progress_mid"] for r in rows],
+            [r["cos_norm_median"] for r in rows],
+            "o-",
+            color=colors[direction],
+            label=f"{direction.replace('_', '→')} cos",
+        )
+        ax[1, 1].plot(
+            [r["progress_mid"] for r in rows],
+            [r["magnitude_ratio_median"] for r in rows],
+            "s--",
+            color=colors[direction],
+            alpha=0.6,
+            label=f"{direction.replace('_', '→')} mag",
+        )
+    ax[1, 1].axhline(1.0, color="black", linestyle="--", linewidth=1.0)
+    ax[1, 1].set_xlabel("normalized optimization progress")
+    ax[1, 1].set_ylabel("median cosine / magnitude ratio")
+    ax[1, 1].set_title("Direction and magnitude by progress")
+    ax[1, 1].legend(fontsize=6, ncol=2)
+    ax[1, 1].grid(alpha=0.25)
+
+    fig.suptitle("Lengthscale bottleneck: smooth→wavy steps are harder by case and progress", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(out_png, dpi=220)
+    plt.close(fig)
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--checkpoint", required=True)
@@ -187,6 +377,14 @@ def main():
     m = _per_pair_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device)
 
     lo, hi = np.percentile(delta_wav, 33), np.percentile(delta_wav, 67)
+    labels = _direction_labels(delta_wav, lo, hi)
+    per_pair_rows, case_rows, progress_rows = _case_and_progress_rows(
+        pairs, m, wav_curr, wav_next, delta_wav, labels
+    )
+    _write_csv(per_pair_rows, out / "waviness_per_pair_metrics.csv")
+    _write_csv(case_rows, out / "waviness_case_direction_metrics.csv")
+    _write_csv(progress_rows, out / "waviness_progress_direction_metrics.csv")
+
     direction = {
         "wavy_to_smooth": _bucket_stats(delta_wav <= lo, m, wav_next, delta_wav),
         "flat":          _bucket_stats((delta_wav > lo) & (delta_wav < hi), m, wav_next, delta_wav),
@@ -205,6 +403,12 @@ def main():
         "n_pairs": int(len(ds)),
         "step1_2_by_waviness_direction": direction,
         "by_target_waviness": target_wav,
+        "case_progress_outputs": {
+            "per_pair_csv": "waviness_per_pair_metrics.csv",
+            "case_direction_csv": "waviness_case_direction_metrics.csv",
+            "progress_direction_csv": "waviness_progress_direction_metrics.csv",
+            "case_progress_plot": "W3_case_progress_lengthscale_bottleneck.png",
+        },
         "note": "model_residual = decoded xy_mse - AE floor (isolates the model from the AE limit).",
     }
     save_json(results, out / "waviness_diagnosis.json")
@@ -246,6 +450,8 @@ def main():
             axi.axhline(ref, color="k", ls="--", lw=0.8)
     fig.suptitle("Step 2: magnitude / direction diagnosis by waviness direction", fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.95)); fig.savefig(out / "W2_diagnosis_by_direction.png", dpi=180); plt.close(fig)
+
+    _plot_case_progress_difficulty(case_rows, progress_rows, out / "W3_case_progress_lengthscale_bottleneck.png")
 
     sw, ws = direction["smooth_to_wavy"], direction["wavy_to_smooth"]
     print("\n=== WAVINESS VERDICT ===")

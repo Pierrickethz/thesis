@@ -193,19 +193,33 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
     ws_mag = as_float(ws.get("magnitude_ratio_median"))
     sw_resid = as_float(sw.get("model_residual_median"))
     ws_resid = as_float(ws.get("model_residual_median"))
+    sw_xy = as_float(sw.get("xy_mse_median"))
+    ws_xy = as_float(ws.get("xy_mse_median"))
+    waviness_outputs = wav.get("case_progress_outputs") if isinstance(wav, dict) else None
+    waviness_plot_paths = {}
+    if isinstance(waviness_outputs, dict):
+        waviness_plot_paths = {
+            key: str(run_dir / "diag_waviness" / value)
+            for key, value in waviness_outputs.items()
+        }
     if sw_mag is not None:
         findings.append({
             "priority": "P0",
-            "name": "Smooth-to-wavy steps are the clearest bottleneck",
+            "name": "Smooth-to-wavy lengthscale steps are the clearest bottleneck",
             "evidence": {
+                "smooth_to_wavy_xy_mse_median": sw_xy,
+                "wavy_to_smooth_xy_mse_median": ws_xy,
+                "smooth_to_wavy_xy_mse_ratio": (sw_xy / ws_xy if sw_xy is not None and ws_xy else None),
                 "smooth_to_wavy_magnitude_ratio_median": sw_mag,
                 "wavy_to_smooth_magnitude_ratio_median": ws_mag,
                 "smooth_to_wavy_model_residual_median": sw_resid,
                 "wavy_to_smooth_model_residual_median": ws_resid,
+                "smooth_to_wavy_model_residual_ratio": (sw_resid / ws_resid if sw_resid is not None and ws_resid else None),
                 "smooth_to_wavy_cos_norm_median": sw.get("cos_norm_median"),
                 "wavy_to_smooth_cos_norm_median": ws.get("cos_norm_median"),
+                "case_progress_outputs": waviness_plot_paths,
             },
-            "interpretation": "The model predicts the right order of magnitude for wavy-to-smooth but under-shoots smooth-to-wavy by about half.",
+            "interpretation": "The model handles wavy-to-smooth almost at AE-floor scale, but fails to build new shorter-lengthscale waviness; use the case/progress plot as the bottleneck figure.",
         })
 
     frac_noise = as_float(g.get("frac_delta_below_noise_floor"))
@@ -337,6 +351,11 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "global_cos_norm_median": b.get("direction_cosine_norm_median"),
             "smooth_to_wavy_magnitude_ratio_median": sw_mag,
             "smooth_to_wavy_model_residual_median": sw_resid,
+            "smooth_to_wavy_xy_mse_median": sw_xy,
+            "wavy_to_smooth_xy_mse_median": ws_xy,
+            "smooth_to_wavy_xy_mse_ratio": (sw_xy / ws_xy if sw_xy is not None and ws_xy else None),
+            "smooth_to_wavy_model_residual_ratio": (sw_resid / ws_resid if sw_resid is not None and ws_resid else None),
+            "waviness_case_progress_outputs": waviness_plot_paths,
             "frac_delta_below_noise_floor": frac_noise,
             "oracle_smooth_to_wavy": oracle_sw or None,
             "oracle_smooth_to_wavy_bottleneck": oracle_bottleneck,
