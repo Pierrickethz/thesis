@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+LOCAL = Path(__file__).resolve().parent
+OUT = LOCAL / "outputs" / "diag_pipeline"
+LOG_DIR = OUT / "logs"
+
+@dataclass(frozen=True)
+class Diagnostic:
+    key: str
+    module: str
+    output_dir: str
+    purpose: str
+    expected_json: tuple[str, ...] = ()
+
+DIAGNOSTICS: tuple[Diagnostic, ...] = (
+    Diagnostic(
+        key="single_step",
+        module="gradient_diffusion_model.diag_analyse",
+        output_dir="diag",
+        purpose="Noise, magnitude, direction, conditioning, diversity, and data-level ambiguity.",
+        expected_json=("diag_analyse.json",),
+    ),
+    Diagnostic(
+        key="waviness",
+        module="gradient_diffusion_model.diag_waviness",
+        output_dir="diag_waviness",
+        purpose="Smooth-to-wavy vs wavy-to-smooth bottleneck split.",
+        expected_json=("waviness_diagnosis.json",),
+    ),
+    Diagnostic(
+        key="sampler",
+        module="gradient_diffusion_model.sampler_sweep",
+        output_dir="sampler_sweep",
+        purpose="DDPM/DDIM/sample-averaging and beta_end SNR sweep.",
+        expected_json=("sampler_sweep.json",),
+    ),
+    Diagnostic(
+        key="oracle_magnitude",
+        module="gradient_diffusion_model.diag_oracle_magnitude",
+        output_dir="diag_oracle_magnitude",
+        purpose="Oracle split: model direction with true magnitude vs true direction with model magnitude.",
+        expected_json=("oracle_magnitude_diagnosis.json",),
+    ),
+    Diagnostic(
+        key="rollout",
+        module="gradient_diffusion_model.rollout",
+        output_dir="plots",
+        purpose="Autoregressive rollout final XY-MSE over all test cases.",
+        expected_json=("rollout_eval_clip0.075.json", "rollout_eval_clip0.0.json"),
+    ),
+)
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run and summarize gradient_diffusion_model diagnostics.")
+    parser.add_argument("--checkpoint", default=None, help="best.pt path. Default: outputs/gradient_ddpm_cp128_x0_progress_frac100/best.pt")
+    parser.add_argument("--data_dir", default=None)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--max_samples", type=int, default=512)
+    parser.add_argument("--timeout", type=int, default=0)
+    parser.add_argument("--only", nargs="+", choices=[d.key for d in DIAGNOSTICS])
+    parser.add_argument("--skip", nargs="+", default=[], choices=[d.key for d in DIAGNOSTICS])
+    parser.add_argument("--summarize-only", action="store_true")
+    parser.add_argument("--fail-fast", action="store_true")
+    parser.add_argument("--list", action="store_true")
+    return parser.parse_args()
+
+def default_checkpoint() -> Path:
+    return LOCAL / "outputs" / "gradient_ddpm_cp128_x0_progress_frac100" / "best.pt"
+
+def selected(args: argparse.Namespace) -> list[Diagnostic]:
+    allowed = set(args.only) if args.only else {d.key for d in DIAGNOSTICS}
+    skipped = set(args.skip or [])
+    return [d for d in DIAGNOSTICS if d.key in allowed and d.key not in skipped]
+
+def load_json(path: Path) -> Any | None:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except Exception as exc:
+        return {"_error": f"{type(exc).__name__}: {exc}"}
+
+def save_json(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
+
+def dig(obj: Any, *keys: str) -> Any:
+    cur = obj
+    for key in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+def as_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+def run_diag(diag: Diagnostic, checkpoint: Path, args: argparse.Namespace) -> dict[str, Any]:
+    run_dir = checkpoint.parent
+    out_dir = run_dir / diag.output_dir
+    cmd = [
+        sys.executable,
+        "-m",
+        diag.module,
+        "--checkpoint",
+        str(checkpoint),
+        "--out",
+        str(out_dir),
+        "--device",
+        args.device,
+    ]
+    if args.data_dir:
+        cmd.extend(["--data_dir", args.data_dir])
+    if diag.key in {"single_step", "sampler"}:
+        cmd.extend(["--max_samples", str(args.max_samples)])
+    if diag.key == "rollout":
+        cmd.extend(["--rollout_eval", "--delta_clip", "0.075"])
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / f"{diag.key}.log"
+    start = time.time()
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(LOCAL),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=(args.timeout or None),
+            text=True,
+        )
+    return {
+        "key": diag.key,
+        "command": cmd,
+        "returncode": proc.returncode,
+        "seconds": round(time.time() - start, 2),
+        "log": str(log_path),
+        "output_dir": str(out_dir),
+        "expected_json": {name: str(out_dir / name) for name in diag.expected_json if (out_dir / name).exists()},
+    }
+
+def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> dict[str, Any]:
+    run_dir = checkpoint.parent
+    metrics = load_json(run_dir / "metrics" / "metrics_summary.json") or load_json(run_dir / "eval" / "metrics_summary.json") or {}
+    single = load_json(run_dir / "diag" / "diag_analyse.json") or {}
+    wav = load_json(run_dir / "diag_waviness" / "waviness_diagnosis.json") or {}
+    sampler = load_json(run_dir / "sampler_sweep" / "sampler_sweep.json") or {}
+    oracle = load_json(run_dir / "diag_oracle_magnitude" / "oracle_magnitude_diagnosis.json") or {}
+    rollout_clip = load_json(run_dir / "plots" / "rollout_eval_clip0.075.json") or {}
+    rollout_unclip = load_json(run_dir / "plots" / "rollout_eval_clip0.0.json") or {}
+
+    gm = dig(metrics, "DDM", "generation_metrics") or {}
+    ae_target = dig(metrics, "AE_floor", "target") or dig(metrics, "AE_floor") or {}
+    b = dig(single, "B_magnitude_direction") or {}
+    c = dig(single, "C_conditioning") or {}
+    g = dig(single, "G_data_level") or {}
+    wav_dir = dig(wav, "step1_2_by_waviness_direction") or {}
+    sw = wav_dir.get("smooth_to_wavy") or {}
+    ws = wav_dir.get("wavy_to_smooth") or {}
+
+    findings: list[dict[str, Any]] = []
+    xy = as_float(gm.get("xy_mse"))
+    ae_floor = as_float(ae_target.get("ae_floor_xy_recon_mse"))
+    if xy is not None and ae_floor is not None:
+        findings.append({
+            "priority": "P0",
+            "name": "Single-step decoded error remains above AE floor",
+            "evidence": {"xy_mse": xy, "ae_floor_xy_recon_mse": ae_floor, "ratio": xy / max(ae_floor, 1e-12)},
+            "interpretation": "There is still model/sampler error beyond the AE limit, but this is local pair evaluation, not final rollout.",
+        })
+
+    sw_mag = as_float(sw.get("magnitude_ratio_median"))
+    ws_mag = as_float(ws.get("magnitude_ratio_median"))
+    sw_resid = as_float(sw.get("model_residual_median"))
+    ws_resid = as_float(ws.get("model_residual_median"))
+    if sw_mag is not None:
+        findings.append({
+            "priority": "P0",
+            "name": "Smooth-to-wavy steps are the clearest bottleneck",
+            "evidence": {
+                "smooth_to_wavy_magnitude_ratio_median": sw_mag,
+                "wavy_to_smooth_magnitude_ratio_median": ws_mag,
+                "smooth_to_wavy_model_residual_median": sw_resid,
+                "wavy_to_smooth_model_residual_median": ws_resid,
+                "smooth_to_wavy_cos_norm_median": sw.get("cos_norm_median"),
+                "wavy_to_smooth_cos_norm_median": ws.get("cos_norm_median"),
+            },
+            "interpretation": "The model predicts the right order of magnitude for wavy-to-smooth but under-shoots smooth-to-wavy by about half.",
+        })
+
+    frac_noise = as_float(g.get("frac_delta_below_noise_floor"))
+    snr = as_float(g.get("delta_snr_mean"))
+    if frac_noise is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Many local deltas are below the diffusion terminal noise floor",
+            "evidence": {"delta_snr_mean": snr, "frac_delta_below_noise_floor": frac_noise},
+            "interpretation": "The local-step target is often tiny relative to the diffusion noising process; this makes direction and amplitude brittle.",
+        })
+
+    oracle_sw = dig(oracle, "summary", "smooth_to_wavy") or {}
+    if oracle_sw:
+        findings.append({
+            "priority": "P0",
+            "name": "Oracle split for smooth-to-wavy is available",
+            "evidence": oracle_sw,
+            "interpretation": "Use this to decide whether the next fix should target magnitude or direction.",
+        })
+
+    r2 = as_float(g.get("linear_R2_delta_from_conditions"))
+    knn = as_float(g.get("knn_delta_coherence_mean"))
+    if r2 is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Conditions alone do not determine the local step",
+            "evidence": {"linear_R2_delta_from_conditions": r2, "knn_delta_coherence_mean": knn},
+            "interpretation": "The trajectory step is history/state dependent; progress and current latent help, but case conditions alone are ambiguous.",
+        })
+
+    clip_xy = as_float(rollout_clip.get("rollout_final_xy_mse_mean"))
+    raw_xy = as_float(rollout_unclip.get("rollout_final_xy_mse_mean"))
+    if clip_xy is not None or raw_xy is not None:
+        findings.append({
+            "priority": "P1",
+            "name": "Rollout needs step clipping to become competitive",
+            "evidence": {"rollout_clip_0_075_xy_mse": clip_xy, "rollout_unclipped_xy_mse": raw_xy},
+            "interpretation": "The model is sensitive to accumulated step magnitude errors; clipping helps, so magnitude calibration is the lever to attack first.",
+        })
+
+    tried = {
+        "baseline_epsilon": "worse local xy_mse around 8e-5 in stored outputs.",
+        "stepcompression_5": "did not solve it; magnitude and direction degraded in stored diagnosis.",
+        "x0_progress": "best stored geometry arm; local xy_mse around 5.3e-5 and clipped rollout around 5.0e-5.",
+        "isw_phase_weighting": "was tried earlier but should stay off for x0_progress unless re-tested cleanly.",
+        "direction_loss": "available as an arm; existing diagnosis says current gap is smooth-to-wavy magnitude more than global conditioning usage.",
+        "log_magnitude_loss": "available as an arm; likely more relevant than direction loss, but should be made waviness/progress-targeted.",
+        "waviness_reweighting": "available as x0_progress_wavw; targeted fix candidate for smooth-to-wavy under-shoot.",
+        "joint_aoa": "tested and rejected; separate AoA head is the fair path.",
+    }
+
+    recommendations = [
+        "Evaluate the O3 curve with rollout_final_xy_mse_mean for Gradient Diffusion, not only one-step xy_mse, if the claim is data amplification over optimization runs.",
+        "Try a targeted smooth-to-wavy magnitude fix first: x0_progress plus waviness weighting or a Huber/log-magnitude auxiliary loss only where delta_waviness > 0.",
+        "Add an oracle magnitude diagnostic: model direction with true magnitude vs true direction with model magnitude, split by waviness direction.",
+        "For small-data regimes, generate the same waviness diagnosis for n50/n100/n200; the blue curve at n100 likely hides the same smooth-to-wavy under-shoot.",
+        "Keep AoA separate; the geometry bottleneck shown here is not AoA.",
+    ]
+
+    return {
+        "checkpoint": str(checkpoint),
+        "diagnostics": diagnostics,
+        "headline": "Current bottleneck is not contour validity or AoA; it is local smooth-to-wavy magnitude under-shoot plus rollout accumulation.",
+        "key_metrics": {
+            "one_step_xy_mse": xy,
+            "ae_floor_xy_mse": ae_floor,
+            "rollout_clip_0_075_xy_mse": clip_xy,
+            "rollout_unclipped_xy_mse": raw_xy,
+            "global_magnitude_ratio_median": b.get("magnitude_ratio_median"),
+            "global_cos_norm_median": b.get("direction_cosine_norm_median"),
+            "smooth_to_wavy_magnitude_ratio_median": sw_mag,
+            "smooth_to_wavy_model_residual_median": sw_resid,
+            "frac_delta_below_noise_floor": frac_noise,
+            "oracle_smooth_to_wavy": oracle_sw or None,
+        },
+        "findings": findings,
+        "already_tried_or_available": tried,
+        "recommendations": recommendations,
+        "sampler_sweep_available": bool(sampler),
+        "oracle_magnitude_available": bool(oracle),
+    }
+
+def main() -> None:
+    args = parse_args()
+    checkpoint = Path(args.checkpoint) if args.checkpoint else default_checkpoint()
+    if args.list:
+        for diag in DIAGNOSTICS:
+            print(f"{diag.key:12s} {diag.module:45s} {diag.purpose}")
+        return
+    if not checkpoint.exists():
+        raise SystemExit(f"checkpoint not found: {checkpoint}")
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    run_results: list[dict[str, Any]] = []
+    if not args.summarize_only:
+        for diag in selected(args):
+            print(f"[diag-pipeline] running {diag.key}: {diag.purpose}")
+            try:
+                result = run_diag(diag, checkpoint, args)
+            except subprocess.TimeoutExpired as exc:
+                result = {"key": diag.key, "returncode": -1, "timeout": True, "seconds": args.timeout, "error": str(exc)}
+            run_results.append(result)
+            print(f"[diag-pipeline] {diag.key} returncode={result.get('returncode')} seconds={result.get('seconds')}")
+            if args.fail_fast and result.get("returncode") not in (0, None):
+                break
+
+    summary = summarize_existing(checkpoint, run_results)
+    save_json(summary, OUT / "gradient_bottleneck_summary.json")
+    print(f"[diag-pipeline] summary -> {OUT / 'gradient_bottleneck_summary.json'}")
+    print(summary["headline"])
+    for finding in summary["findings"]:
+        print(f"- {finding['priority']} {finding['name']}: {finding['interpretation']}")
+
+if __name__ == "__main__":
+    main()

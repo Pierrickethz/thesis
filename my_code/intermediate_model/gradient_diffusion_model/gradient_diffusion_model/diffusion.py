@@ -2,7 +2,6 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-
 class DDPM:
     def __init__(self, timesteps=1000, beta_start=1e-4, beta_end=2e-2, device="cpu",
                  phase_weights=None, prediction_type="epsilon",
@@ -15,14 +14,13 @@ class DDPM:
         self.alphas = 1.0 - self.betas
         self.alpha_bars = torch.cumprod(self.alphas, dim=0)
         self.prediction_type = str(prediction_type)
-        # ISW phase weighting: per-sample loss weight from trajectory position.
-        # None / all-ones => plain (unweighted) MSE.
+
         if phase_weights is None or all(abs(w - 1.0) < 1e-9 for w in phase_weights):
             self.phase_weights = None
         else:
             self.phase_weights = torch.tensor(list(phase_weights), dtype=torch.float32,
                                               device=self.device)
-        # Raw-latent denormalization stats (needed only for the raw-space aux losses).
+
         self.delta_mean = (torch.as_tensor(delta_mean, dtype=torch.float32, device=self.device)
                            if delta_mean is not None else None)
         self.delta_std = (torch.as_tensor(delta_std, dtype=torch.float32, device=self.device)
@@ -80,17 +78,15 @@ class DDPM:
         out = model(x_t, batch["grad"], batch["z_current"], batch["c"], batch["alpha"], t)
         target = x0 if self.prediction_type == "x0" else noise
 
-        # base per-sample loss (epsilon- or x0-MSE), optionally reweighted (ISW x waviness)
         per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
         w = self._sample_weight(batch)
         total = self._reduce(per_sample, w)
 
-        # raw-space auxiliary losses (direction / log-magnitude) on the predicted x0
-        if (self.direction_loss_weight > 0.0 or self.log_mag_loss_weight > 0.0) \
+        if (self.direction_loss_weight > 0.0 or self.log_mag_loss_weight > 0.0)\
                 and self.delta_mean is not None and self.delta_std is not None:
             a_bar = self.alpha_bars[t].view(-1, 1, 1)
             x0_pred = self._x0_from_out(out, x_t, a_bar)
-            pr = (x0_pred * self.delta_std + self.delta_mean).flatten(1)   # raw latent delta
+            pr = (x0_pred * self.delta_std + self.delta_mean).flatten(1)
             tr = (x0 * self.delta_std + self.delta_mean).flatten(1)
             if self.direction_loss_weight > 0.0:
                 d_per = 1.0 - F.cosine_similarity(pr, tr, dim=1, eps=1e-8)

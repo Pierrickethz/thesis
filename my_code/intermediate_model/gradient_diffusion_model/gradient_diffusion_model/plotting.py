@@ -17,22 +17,20 @@ import numpy as np
 import torch
 
 try:
-    import scienceplots  # noqa: F401
+    import scienceplots
     plt.style.use("science")
 except Exception:
     pass
 
 from .metrics import renorm_airfoil, canonicalize_airfoil_loop
 
-
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
 COLOR_INITIAL = "black"
-COLOR_FORWARD = "#2ca02c"   # green forward diffusion (matches model_a)
-COLOR_REVERSE = "#9467bd"   # purple reverse / generated
+COLOR_FORWARD = "#2ca02c"
+COLOR_REVERSE = "#9467bd"
 COLOR_AE = "#1f77b4"
-
 
 def _normalize_xy(xy):
     pts = np.asarray(xy, dtype=np.float32)
@@ -43,7 +41,6 @@ def _normalize_xy(xy):
     if pts.shape[1] == 2:
         return pts.T
     return None
-
 
 def _plot_airfoil(ax, xy, color="black", linewidth=1.5, canonicalize=True):
     pts = _normalize_xy(xy)
@@ -60,7 +57,6 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.5, canonicalize=True):
     ax.set_aspect("equal")
     ax.axis("off")
 
-
 def _latent_to_2d(latent):
     arr = np.asarray(latent, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
@@ -73,24 +69,19 @@ def _latent_to_2d(latent):
         arr = arr.reshape(1, 1)
     return arr
 
-
 def _plot_latent_heatmap(ax, latent, title="latent map"):
     arr = _latent_to_2d(latent)
     vmax = float(np.max(np.abs(arr))) if arr.size > 0 else 1.0
     if vmax < 1e-8:
         vmax = 1.0
     ax.imshow(arr, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax)
-    ax.set_box_aspect(1)  # force a SQUARE box so every heatmap looks identical regardless of grid geometry
+    ax.set_box_aspect(1)
     ax.set_title(title)
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
         spine.set_visible(False)
 
-
-# --------------------------------------------------------------------------- #
-# Helpers tying the AE / DDPM / dataset together
-# --------------------------------------------------------------------------- #
 @torch.no_grad()
 def _decode_z(ae, z, cfg):
     try:
@@ -104,14 +95,11 @@ def _decode_z(ae, z, cfg):
         pass
     return xy.detach().cpu().numpy().astype(np.float32)
 
-
 def _stat_tensor(stats, key, like):
     return torch.as_tensor(stats[key], dtype=like.dtype, device=like.device)
 
-
 def _gather_batch(ds, indices, keys, device):
     return {k: torch.stack([ds[i][k] for i in indices]).to(device) for k in keys}
-
 
 @torch.no_grad()
 def _reverse_chain_with_snapshots(ddpm, unet, shape, grad, z_current, c, alpha, snapshot_steps, device):
@@ -128,8 +116,7 @@ def _reverse_chain_with_snapshots(ddpm, unet, shape, grad, z_current, c, alpha, 
         beta = ddpm.betas[i]
         alpha_i = ddpm.alphas[i]
         alpha_bar = ddpm.alpha_bars[i]
-        # prediction_type-aware: x0 models output the clean delta, epsilon models output the noise.
-        # Treating an x0 output as epsilon here is what produced the garbled reverse/generated chain.
+
         eps = ddpm._eps_from_out(out, x, alpha_bar) if hasattr(ddpm, "_eps_from_out") else out
         x = (1.0 / torch.sqrt(alpha_i)) * (x - (beta / torch.sqrt(1.0 - alpha_bar)) * eps)
         if i > 0:
@@ -137,10 +124,6 @@ def _reverse_chain_with_snapshots(ddpm, unet, shape, grad, z_current, c, alpha, 
     snapshots[0] = x.clone()
     return x, snapshots
 
-
-# --------------------------------------------------------------------------- #
-# AE reconstruction plot
-# --------------------------------------------------------------------------- #
 @torch.no_grad()
 def plot_ae_reconstructions(ae, airfoils_np, cfg, device, out_png, seed=42, n_samples=5):
     rng = np.random.default_rng(seed)
@@ -168,10 +151,6 @@ def plot_ae_reconstructions(ae, airfoils_np, cfg, device, out_png, seed=42, n_sa
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
 
-
-# --------------------------------------------------------------------------- #
-# true_vs_reconstruction (current | true next | generated next)
-# --------------------------------------------------------------------------- #
 @torch.no_grad()
 def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
                            selected_indices=None, seed=42, n_samples=5):
@@ -213,10 +192,6 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
 
-
-# --------------------------------------------------------------------------- #
-# chain plot (forward noising of true delta + reverse sampling chain)
-# --------------------------------------------------------------------------- #
 @torch.no_grad()
 def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
                           idx=0, forward_steps=(0, 5, 350, 999), backward_steps=(999, 350, 5, 0), seed=42):
@@ -244,7 +219,6 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
     current_xy = renorm_airfoil(np.asarray(pairs["current_airfoils_np"][idx], dtype=np.float32))
     next_xy = renorm_airfoil(np.asarray(pairs["next_airfoils_np"][idx], dtype=np.float32))
 
-    # Forward: noise the TRUE (standardized) delta at increasing t.
     forward_items = []
     for step in forward_steps:
         step_i = min(max(int(step), 0), ddpm.timesteps - 1)
@@ -252,7 +226,6 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
         noisy_delta, _ = ddpm.q_sample(delta0_norm, t)
         forward_items.append((f"forward t={int(step)}", _decode_step(noisy_delta), noisy_delta[0].detach().cpu().numpy()))
 
-    # Backward: reverse sampling chain on the delta latent.
     _, snapshots = _reverse_chain_with_snapshots(
         ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, backward_steps, device
     )
@@ -291,11 +264,6 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
 
-
-# --------------------------------------------------------------------------- #
-# chainplot_inference (model_b layout): several SINGLE steps along a trajectory,
-# each row = AE current | forward(true delta) | reverse(sampling) | generated | target
-# --------------------------------------------------------------------------- #
 @torch.no_grad()
 def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
                              case_num=None, n_steps=3, forward_steps=(0, 5, 350, 999),
@@ -308,13 +276,11 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
     slice_curr = np.asarray(pairs.get("slice_curr_np", np.full(n_total, -1, dtype=np.int64)))
     slice_next = np.asarray(pairs.get("slice_next_np", np.full(n_total, -1, dtype=np.int64)))
 
-    # Each row = a DIFFERENT case at a DIFFERENT trajectory depth (slice), so the
-    # single-step prediction is shown across diverse cases instead of one trajectory.
     rng = np.random.default_rng(int(seed))
-    if case_num is not None:  # explicit single-case override
+    if case_num is not None:
         pos = np.where(case_nums == int(case_num))[0]
-        pos = pos[np.argsort(slice_curr[pos])]  # trajectory (slice) order
-        if slice_range is not None:  # show the single-step rows whose CURRENT slice is in [lo, hi)
+        pos = pos[np.argsort(slice_curr[pos])]
+        if slice_range is not None:
             lo, hi = slice_range
             pos = pos[(slice_curr[pos] >= int(lo)) & (slice_curr[pos] < int(hi))]
             sel = [int(p) for p in (pos[: int(n_steps)] if n_steps else pos)]
@@ -326,14 +292,14 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
     else:
         uniq = np.unique(case_nums)
         rng.shuffle(uniq)
-        depths = np.linspace(0.15, 0.85, int(n_steps))  # early / mid / late, one per row
+        depths = np.linspace(0.15, 0.85, int(n_steps))
         sel = []
         for cse, frac in zip(uniq[: int(n_steps)], depths):
-            pos = np.where(case_nums == cse)[0]  # already in trajectory (slice) order
+            pos = np.where(case_nums == cse)[0]
             if pos.size:
                 sel.append(int(pos[int(round(frac * (len(pos) - 1)))]))
 
-    if not sel:  # nothing to draw (e.g. requested case/slice-range not in this split)
+    if not sel:
         print(f"[plot] chainplot skipped (no rows for case_num={case_num} slice_range={slice_range})")
         return
 
@@ -361,10 +327,6 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
         z_next = torch.as_tensor(ds.z_next[idx], dtype=torch.float32, device=device)[None]
         cse, sc, sn = int(case_nums[idx]), int(slice_curr[idx]), int(slice_next[idx])
 
-        # Airfoil row decodes the ABSOLUTE latent z = z_current + denorm(delta_state).
-        # The middle-column heatmaps show the DELTA being diffused (clean true delta at
-        # t=0 -> pure noise at t=999), so the diffusion is visible in the section between
-        # current and next. "AE current"/"target" show the absolute z_current/z_next.
         def _abs_z(dn):
             return z_current + dn * d_std + d_mean
 

@@ -14,7 +14,6 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-# Allow running as a plain script (python evaluate.py) as well as `python -m …`.
 if __package__ in (None, ""):
     import os
     import sys
@@ -29,7 +28,6 @@ from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated,
     plot_chain_comparison, plot_chainplot_inference,
 )
-
 
 def main():
     p = argparse.ArgumentParser()
@@ -52,7 +50,6 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     print(f"[eval] checkpoint={args.checkpoint}  device={device}  out={out}  test_pairs={len(test_ds)}")
 
-    # ---- metrics (no retraining) ----
     test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False)
     test_metrics = test_evaluation_delta(net, ddpm, test_loader, device=device)
     max_gen = args.max_samples if args.max_samples is not None else cfg.max_generation_metric_samples
@@ -60,7 +57,7 @@ def main():
         unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=stats, cfg=cfg,
         device=device, max_samples=max_gen, seed=cfg.seed,
     )
-    # decoupled AoA head (geometry unchanged): fill the AoA metrics (else they stay NaN)
+
     if args.aoa_head:
         try:
             from .aoa import load_aoa_head, aoa_metrics_for_pairs
@@ -89,7 +86,6 @@ def main():
     print(f"[eval] generation: xy_mse={gen_metrics['xy_mse']:.3e}  xy_mae={gen_metrics['xy_mae']:.3e}  "
           f"shape_mse={gen_metrics['shape_mse']:.3e}")
 
-    # ---- plots (re-rendered from the loaded model) ----
     plot_dir = out / "plots" / "bezier_test"; plot_dir.mkdir(parents=True, exist_ok=True)
     plot_ae_reconstructions(ae, test_pairs["next_airfoils_np"], cfg, device,
                             plot_dir / "bezier_ae_reconstructions_gradient_ddpm.png", seed=cfg.seed)
@@ -100,25 +96,23 @@ def main():
                           idx=min(108, len(test_ds) - 1), seed=cfg.seed)
     plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
                              plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed)
-    # wavy-case probe: case 1017 across its wavy slices (s5->s10), one single-step row each,
-    # to see whether the model captures the mid-section waves.
+
     try:
         plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
                                  plot_dir / "chainplot_inference_case1017_wavy.png",
                                  case_num=1017, slice_range=(5, 11), n_steps=6, seed=cfg.seed)
     except Exception as e:
         print(f"[eval] wavy chainplot skipped ({type(e).__name__}: {e})")
-    # autoregressive rollout (init -> +Δ -> ... -> final, DDIM-5) for a few cases — never fatal
+
     try:
         from .rollout import plot_rollout
         roll_summary = plot_rollout(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
                                     out / "plots" / "rollout_inference.png", n_cases=4, ddim_steps=5,
-                                    delta_clip=0.075)  # model_b-style step cap (matches/beats model_b rollout)
+                                    delta_clip=0.075)
         save_json(roll_summary, out / "plots" / "rollout_summary.json")
         print(f"[eval] plots -> {plot_dir}  | rollout final xy_mse mean={roll_summary['rollout_final_xy_mse_mean']:.3e}")
     except Exception as e:
         print(f"[eval] plots -> {plot_dir}  | rollout SKIPPED ({type(e).__name__}: {e})")
-
 
 if __name__ == "__main__":
     main()

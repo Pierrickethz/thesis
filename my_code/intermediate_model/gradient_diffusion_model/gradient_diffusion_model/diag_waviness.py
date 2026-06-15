@@ -33,7 +33,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 try:
-    import scienceplots  # noqa: F401
+    import scienceplots
     plt.style.use("science")
 except Exception:
     pass
@@ -49,14 +49,13 @@ from .diag_analyse import load_from_checkpoint, _batch
 from .plotting import _decode_z
 from .metrics import renorm_airfoil, save_json
 
-
 def waviness_scores(airfoils, lo=0.2, hi=0.8):
     """wavy_ae waviness: std of the local 2nd difference over mid-chord points
     (renormalized x in [lo, hi]). Accepts (N,2,M) or (N,M,2)."""
     af = np.asarray(airfoils, dtype=np.float32)
     if af.ndim == 2:
         af = af[None]
-    if af.shape[1] != 2 and af.shape[-1] == 2:   # (N, M, 2) -> (N, 2, M)
+    if af.shape[1] != 2 and af.shape[-1] == 2:
         af = np.transpose(af, (0, 2, 1))
     x = af[:, 0, :]
     xmin = x.min(axis=1, keepdims=True)
@@ -72,11 +71,9 @@ def waviness_scores(airfoils, lo=0.2, hi=0.8):
         out[i] = float(np.std(c)) if c.size else 0.0
     return out
 
-
 def _cos_rows(a, b, eps=1e-12):
     a = a.reshape(a.shape[0], -1); b = b.reshape(b.shape[0], -1)
     return ((a * b).sum(1) / torch.clamp(a.norm(dim=1) * b.norm(dim=1), min=eps)).cpu().numpy()
-
 
 @torch.no_grad()
 def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
@@ -95,17 +92,16 @@ def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
                 return ddpm.ddim_sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"],
                                         b["c"], b["alpha"], num_steps=int(steps))
             return ddpm.sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"])
-        samples = torch.stack([one() for _ in range(na)], 0)     # [na, B, C, N]
-        mean_delta = samples.mean(0)                              # averaged direction (low variance)
+        samples = torch.stack([one() for _ in range(na)], 0)
+        mean_delta = samples.mean(0)
         if avg_mode == "magpreserve" and na > 1:
-            # rescale the averaged delta back to the mean INDIVIDUAL magnitude (restore amplitude)
-            per_mag = samples.flatten(2).norm(dim=2).mean(0)                       # [B]
-            mean_mag = mean_delta.flatten(1).norm(dim=1).clamp_min(1e-8)           # [B]
+
+            per_mag = samples.flatten(2).norm(dim=2).mean(0)
+            mean_mag = mean_delta.flatten(1).norm(dim=1).clamp_min(1e-8)
             scale = (per_mag / mean_mag).view(-1, *([1] * (mean_delta.ndim - 1)))
             mean_delta = mean_delta * scale
         outs.append(mean_delta.cpu())
     return torch.cat(outs, 0)
-
 
 @torch.no_grad()
 def _per_pair_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device):
@@ -125,8 +121,8 @@ def _per_pair_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device):
 
     z_current = torch.from_numpy(ds.z_current).to(device)
     z_next = torch.as_tensor(pairs["z_next"], dtype=torch.float32, device=device)
-    gen_dec = _decode_z(ae, z_current + dp, cfg)        # generated next airfoils
-    ae_dec = _decode_z(ae, z_next, cfg)                 # AE roundtrip of the true target
+    gen_dec = _decode_z(ae, z_current + dp, cfg)
+    ae_dec = _decode_z(ae, z_next, cfg)
     target = pairs["next_airfoils_np"]
     xy_mse = np.full(n, np.nan, np.float32); ae_floor = np.full(n, np.nan, np.float32)
     for i in range(n):
@@ -138,7 +134,6 @@ def _per_pair_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device):
             ae_floor[i] = float(np.mean((a - t) ** 2))
     return dict(cos_raw=cos_raw, cos_norm=cos_norm, mag_ratio=mag_ratio,
                 xy_mse=xy_mse, ae_floor=ae_floor)
-
 
 def _bucket_stats(mask, m, wav_next, delta_wav):
     idx = np.where(mask)[0]
@@ -153,12 +148,11 @@ def _bucket_stats(mask, m, wav_next, delta_wav):
         "target_waviness_mean": float(np.mean(wav_next[idx])),
         "xy_mse_median": med(xy), "xy_mse_mean": float(np.nanmean(xy)),
         "ae_floor_median": med(fl),
-        "model_residual_median": med(resid),   # xy_mse - AE floor = model-only error
+        "model_residual_median": med(resid),
         "cos_raw_median": float(np.median(m["cos_raw"][idx])),
         "cos_norm_median": float(np.median(m["cos_norm"][idx])),
         "magnitude_ratio_median": float(np.median(m["mag_ratio"][idx])),
     }
-
 
 def main():
     p = argparse.ArgumentParser()
@@ -186,20 +180,19 @@ def main():
 
     wav_curr = waviness_scores(pairs["current_airfoils_np"])
     wav_next = waviness_scores(pairs["next_airfoils_np"])
-    delta_wav = wav_next - wav_curr                      # >0 = smooth->wavy, <0 = wavy->smooth
+    delta_wav = wav_next - wav_curr
     print(f"[wavi] pairs={len(ds)}  delta_waviness: p33={np.percentile(delta_wav,33):.4f} "
           f"p67={np.percentile(delta_wav,67):.4f}")
 
     m = _per_pair_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device)
 
-    # ---- Step 1 + 2: direction buckets by delta-waviness terciles ----
     lo, hi = np.percentile(delta_wav, 33), np.percentile(delta_wav, 67)
     direction = {
         "wavy_to_smooth": _bucket_stats(delta_wav <= lo, m, wav_next, delta_wav),
         "flat":          _bucket_stats((delta_wav > lo) & (delta_wav < hi), m, wav_next, delta_wav),
         "smooth_to_wavy": _bucket_stats(delta_wav >= hi, m, wav_next, delta_wav),
     }
-    # ---- secondary stratification by ABSOLUTE target waviness (confound check) ----
+
     tlo, thi = np.percentile(wav_next, 33), np.percentile(wav_next, 67)
     target_wav = {
         "smooth_target": _bucket_stats(wav_next <= tlo, m, wav_next, delta_wav),
@@ -216,7 +209,6 @@ def main():
     }
     save_json(results, out / "waviness_diagnosis.json")
 
-    # ===== Figure W1: direction buckets + continuous scatters =====
     order = ["wavy_to_smooth", "flat", "smooth_to_wavy"]
     fig, ax = plt.subplots(1, 3, figsize=(16, 4.2))
     xs = np.arange(3); w = 0.26
@@ -242,7 +234,6 @@ def main():
     ax[2].set_title("model-only error vs Δ-waviness"); ax[2].grid(alpha=0.3)
     fig.tight_layout(); fig.savefig(out / "W1_direction_and_scatter.png", dpi=180); plt.close(fig)
 
-    # ===== Figure W2: step-2 per-step diagnosis stratified by direction =====
     fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
     for axi, key, lbl, ref in [(ax[0], "cos_raw_median", "cos_raw (raw direction)", None),
                                (ax[1], "cos_norm_median", "cos_norm (normalized direction)", None),
@@ -256,7 +247,6 @@ def main():
     fig.suptitle("Step 2: magnitude / direction diagnosis by waviness direction", fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.95)); fig.savefig(out / "W2_diagnosis_by_direction.png", dpi=180); plt.close(fig)
 
-    # ---- short verdict ----
     sw, ws = direction["smooth_to_wavy"], direction["wavy_to_smooth"]
     print("\n=== WAVINESS VERDICT ===")
     print(f"  smooth->wavy : n={sw['n']} | xy_mse median={sw['xy_mse_median']:.3e} "
@@ -271,7 +261,6 @@ def main():
     print(f"  -> smooth->wavy is {ratio:.2f}x the wavy->smooth xy_mse "
           f"({rres:.2f}x on the model-only residual).")
     print(f"[wavi] saved -> {out}")
-
 
 if __name__ == "__main__":
     main()

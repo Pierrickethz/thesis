@@ -5,7 +5,6 @@ from torch import Tensor
 
 _eps = 1e-7
 
-
 class BezierLayer(nn.Module):
     r"""Produces data points on a Bezier curve."""
 
@@ -42,7 +41,6 @@ class BezierLayer(nn.Module):
 
     def extra_repr(self) -> str:
         return f"n_control_points={self.n_control_points}, n_data_points={self.n_data_points}"
-
 
 class BezierAutoencoder(nn.Module):
     r"""Bezier autoencoder with fixed first and last control points by default."""
@@ -287,17 +285,14 @@ class BezierAutoencoder(nn.Module):
         else:
             return cp, w
 
-
 def weights_init(m):
     if isinstance(m, nn.Linear):
         nn.init.xavier_uniform_(m.weight)
         nn.init.zeros_(m.bias)
 
-
 def loss_reg_fn(y, x, cp, w, reg_fac=0.001):
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
     return F.mse_loss(y, x) + reg_fac * mean_reg
-
 
 class GaussianFourierFeatureTransform(torch.nn.Module):
     def __init__(self, num_input_channels, mapping_size=8, scale=10):
@@ -320,7 +315,6 @@ class GaussianFourierFeatureTransform(torch.nn.Module):
         x = x.permute(0, 2, 1)
         x = 2 * torch.pi * x
         return torch.cat([torch.sin(x), torch.cos(x)], dim=1)
-
 
 def convert_str_to_activ(activ_str: str):
     activ_str = activ_str.upper()

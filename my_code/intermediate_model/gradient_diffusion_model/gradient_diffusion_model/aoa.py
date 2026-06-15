@@ -33,10 +33,6 @@ from .train import load_ae
 from .metrics import save_json
 from .unet import SinusoidalTimeEmbedding
 
-
-# --------------------------------------------------------------------------- #
-# features / metrics
-# --------------------------------------------------------------------------- #
 def _raw_features(pairs):
     n = len(pairs["z_current"])
     z = pairs["z_current"].reshape(n, -1)
@@ -44,9 +40,8 @@ def _raw_features(pairs):
     c = pairs["conditions_np"]
     a = pairs["alpha_current_np"]
     X = np.concatenate([z, g, c, a], axis=1).astype(np.float32)
-    y = (pairs["alpha_np"] - pairs["alpha_current_np"]).reshape(-1).astype(np.float32)  # raw delta AoA (deg)
+    y = (pairs["alpha_np"] - pairs["alpha_current_np"]).reshape(-1).astype(np.float32)
     return X, y
-
 
 def _aoa_metrics_from_pred(pred, y):
     err = pred - y
@@ -60,14 +55,13 @@ def _aoa_metrics_from_pred(pred, y):
         "n_test_pairs": int(len(y)),
     }
 
-
 def _eval_aoa(pred_delta, pairs):
     """Fair-to-model_a/model_b AoA metrics. PRIMARY aoa_* = FINAL AoA over the test CASES
     (initial AoA + accumulated predicted per-step increments) -> same 140-case basis as
     model_a (final AoA) and model_b (rollout AoA). aoa_one_step_* = per-transition increment
     (comparable to model_b one-step, but note a different pair count)."""
     _, y_step = _raw_features(pairs)
-    one = _aoa_metrics_from_pred(pred_delta, y_step)        # per-step increment
+    one = _aoa_metrics_from_pred(pred_delta, y_step)
     case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
     a_cur = np.asarray(pairs["alpha_current_np"], dtype=np.float64).reshape(-1)
     a_next = np.asarray(pairs["alpha_np"], dtype=np.float64).reshape(-1)
@@ -75,8 +69,8 @@ def _eval_aoa(pred_delta, pairs):
     for cn in np.unique(case):
         idx = np.where(case == cn)[0]
         idx = idx[np.argsort(slc[idx])]
-        fp.append(float(a_cur[idx[0]] + np.sum(pred_delta[idx])))   # init + accumulated predicted increments
-        ft.append(float(a_next[idx[-1]]))                            # true final AoA
+        fp.append(float(a_cur[idx[0]] + np.sum(pred_delta[idx])))
+        ft.append(float(a_next[idx[-1]]))
     fin = _aoa_metrics_from_pred(np.asarray(fp), np.asarray(ft))
     out = dict(fin)
     out["aoa_n_cases"] = int(out.pop("n_test_pairs"))
@@ -89,10 +83,6 @@ def _eval_aoa(pred_delta, pairs):
                         "different pair count).")
     return out
 
-
-# --------------------------------------------------------------------------- #
-# heads
-# --------------------------------------------------------------------------- #
 class AoAHead(nn.Module):
     """Deterministic MLP fallback (mode='mlp')."""
     def __init__(self, in_dim, hidden=256):
@@ -102,7 +92,6 @@ class AoAHead(nn.Module):
 
     def forward(self, x):
         return self.net(x).squeeze(-1)
-
 
 class AoADiffusionHead(nn.Module):
     """Conditional scalar eps-predictor (mode='diffusion', model_b-like)."""
@@ -115,7 +104,6 @@ class AoADiffusionHead(nn.Module):
     def forward(self, feat, x_t, t):
         te = self.time(t)
         return self.net(torch.cat([feat, x_t.view(-1, 1), te], dim=1)).squeeze(-1)
-
 
 class _ScalarDDPM:
     """Tiny DDPM on a scalar (delta_AoA), eps-prediction, DDIM sampling."""
@@ -146,10 +134,6 @@ class _ScalarDDPM:
             x = torch.sqrt(abp) * x0 + torch.sqrt(torch.clamp(1.0 - abp, min=0.0)) * eps
         return x
 
-
-# --------------------------------------------------------------------------- #
-# train / eval (reused by train.py AND the standalone CLI)
-# --------------------------------------------------------------------------- #
 def train_aoa_head(train_pairs, val_pairs, test_pairs, device, mode="diffusion",
                    epochs=3000, lr=1e-3, hidden=256, batch_size=512, patience=400,
                    T=100, n_avg=8, ddim_steps=20, seed=42, verbose=True):
@@ -220,7 +204,6 @@ def train_aoa_head(train_pairs, val_pairs, test_pairs, device, mode="diffusion",
             "hidden": int(hidden), "mode": mode, "T": int(T), "ddim_steps": int(ddim_steps), "n_avg": int(n_avg)}
     return ckpt, metrics
 
-
 def load_aoa_head(path, device):
     ck = torch.load(path, map_location=device, weights_only=False)
     mode = ck.get("mode", "diffusion")
@@ -231,7 +214,6 @@ def load_aoa_head(path, device):
     net = AoADiffusionHead(int(ck["in_dim"]), int(ck["hidden"]), 32).to(device)
     net.load_state_dict(ck["state_dict"]); net.eval()
     return {"net": net, "mode": mode, "ddpm": _ScalarDDPM(int(ck.get("T", 100)), device), "ck": ck}, ck["stats"]
-
 
 @torch.no_grad()
 def aoa_metrics_for_pairs(head, st, pairs, device):
@@ -248,10 +230,6 @@ def aoa_metrics_for_pairs(head, st, pairs, device):
     pred = pn * st["y_std"] + st["y_mean"]
     return _eval_aoa(pred, pairs)
 
-
-# --------------------------------------------------------------------------- #
-# standalone CLI
-# --------------------------------------------------------------------------- #
 def _prepare(df, airfoils, ae, cfg, device):
     pairs = build_trajectory_pairs(df, airfoils, step=cfg.step)
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device,
@@ -260,7 +238,6 @@ def _prepare(df, airfoils, ae, cfg, device):
     z_prev = encode_airfoils(ae, prev, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
     return pairs
-
 
 def main():
     p = argparse.ArgumentParser()
@@ -289,7 +266,6 @@ def main():
     print(f"[aoa] per-step increment ({metrics['aoa_n_pairs']} pairs): mae={metrics['aoa_one_step_mae']:.3f} "
           f"(model_b one-step ~0.57)")
     print(f"[aoa] saved -> {out}")
-
 
 if __name__ == "__main__":
     main()

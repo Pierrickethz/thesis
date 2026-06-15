@@ -24,14 +24,12 @@ from gradient_diffusion_model.train import train
 repo_root = Path(__file__).resolve().parents[0]
 local_root = Path(__file__).resolve().parent
 
-
 def resolve_existing_dir(*candidates):
     for candidate in candidates:
         path = Path(candidate)
         if path.exists():
             return path
     return Path(candidates[0])
-
 
 data_dir = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
@@ -44,9 +42,6 @@ WAVY_AE_CHECKPOINT = resolve_existing_dir(
     repo_root.parent / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt",
 )
 
-# Each arm = baseline + exactly one lever (the *_x0 / *_progress combos are intentional
-# multi-lever arms). dirloss_x0: direction loss is computed on the DIRECT x0 output (no
-# explosive eps->x0 reconstruction), fixing the dirloss-in-epsilon geometry blow-up.
 ARMS = {
     "baseline":    dict(),
     "isw2":        dict(isw_phase_weights=(2.0, 1.0, 1.0, 1.0)),
@@ -55,23 +50,20 @@ ARMS = {
     "logmag":      dict(log_mag_loss_weight=0.005),
     "dirloss":     dict(direction_loss_weight=1.0),
     "progress":    dict(use_progress_condition=True),
-    # second wave: stabilized direction loss + stacking the two clean winners
+
     "dirloss_x0":  dict(prediction_type="x0", direction_loss_weight=1.0),
     "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
-    # third wave: does the magnitude-tail lever add on top of the champion (x0_progress)?
+
     "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
-    # waviness step-3 arms (smooth->wavy magnitude undershoot): two tools, tried SEPARATELY.
-    # A) reweight wavy-target pairs;  B) log-mag loss (the x0_progress_logmag arm above).
+
     "x0_progress_wavw": dict(prediction_type="x0", use_progress_condition=True, waviness_weight_power=1.5),
 }
-
 
 def _file_md5(path: Path) -> str:
     p = Path(path)
     if not p.exists():
         return "<missing>"
     return hashlib.md5(p.read_bytes()).hexdigest()
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -87,17 +79,17 @@ def main():
     args = ap.parse_args()
 
     overrides = ARMS[args.arm]
-    seed_tag = "" if args.seed == 42 else f"_s{args.seed}"  # keep the original seed-42 runs un-clobbered
+    seed_tag = "" if args.seed == 42 else f"_s{args.seed}"
     if args.n_cases is not None:
-        abl_tag = f"n{args.n_cases}"                        # data-ablation regime (# optimization runs)
+        abl_tag = f"n{args.n_cases}"
     elif args.frac != 100.0:
-        abl_tag = f"frac{int(round(args.frac))}"            # legacy %-fraction
+        abl_tag = f"frac{int(round(args.frac))}"
     else:
-        abl_tag = "frac100"                                # full data (keeps the original run name)
+        abl_tag = "frac100"
     cfg = Config(
         data_dir=str(data_dir),
         output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_{abl_tag}{seed_tag}"),
-        ae_checkpoint=str(WAVY_AE_CHECKPOINT),  # wavy 128-CP-wide AE (arch auto-read from ckpt)
+        ae_checkpoint=str(WAVY_AE_CHECKPOINT),
         batch_size=32,
         epochs=args.epochs,
         step=1,
@@ -118,7 +110,6 @@ def main():
         print("  WARNING: wavy 128-CP AE checkpoint not found -> run wavy_ae cp128 first.")
     print("=" * 70)
     train(cfg)
-
 
 if __name__ == "__main__":
     main()

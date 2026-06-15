@@ -26,12 +26,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 try:
-    import scienceplots  # noqa: F401
+    import scienceplots
     plt.style.use("science")
 except Exception:
     pass
 
-# Allow running as a plain script as well as `python -m ...`.
 if __package__ in (None, ""):
     import os
     import sys
@@ -44,7 +43,6 @@ from .plotting import (_decode_z, _plot_airfoil, _plot_latent_heatmap,
                        COLOR_INITIAL, COLOR_REVERSE, AIRFOIL_XLIM, AIRFOIL_YLIM)
 from .metrics import renorm_airfoil, save_json
 
-
 def _case_order(pairs):
     """case_num -> pair indices ordered along the trajectory (by slice_curr)."""
     case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
@@ -53,7 +51,6 @@ def _case_order(pairs):
         idx = np.where(case == cn)[0]
         order[int(cn)] = idx[np.argsort(slc[idx])]
     return order
-
 
 @torch.no_grad()
 def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
@@ -67,7 +64,7 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
 
     first = int(idx_seq[0])
     z = torch.as_tensor(pairs["z_current"][first], dtype=torch.float32, device=device).unsqueeze(0)
-    # reconstruct the pre-initial latent from the recorded raw grad so step-0 grad == proxy
+
     grad0_raw = torch.as_tensor(pairs["grad_z"][first], dtype=torch.float32, device=device).unsqueeze(0)
     z_prev = z - grad0_raw
 
@@ -77,10 +74,10 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
         item = ds[int(step)]
         c = item["c"].to(device).unsqueeze(0)
         alpha = item["alpha"].to(device).unsqueeze(0)
-        grad_norm = ((z - z_prev) - g_mean) / g_std                      # rolled proxy gradient, standardized
+        grad_norm = ((z - z_prev) - g_mean) / g_std
         dn = ddpm.ddim_sample(net, (1, zc, npnts), grad_norm, z, c, alpha, num_steps=int(ddim_steps))
-        delta = dn * d_std + d_mean                                       # raw latent step
-        if delta_clip and delta_clip > 0.0:                              # model_b-style step-magnitude cap
+        delta = dn * d_std + d_mean
+        if delta_clip and delta_clip > 0.0:
             step_l2 = delta.flatten(1).norm(dim=1)
             scale = torch.clamp(delta_clip / (step_l2 + 1e-9), max=1.0).view(-1, *([1] * (delta.ndim - 1)))
             delta = delta * scale
@@ -90,14 +87,12 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
     true_final = np.asarray(pairs["next_airfoils_np"][int(idx_seq[-1])], dtype=np.float32)
     return latents, true_final
 
-
 def _final_xy_mse(ae, latent_final, true_final_np, cfg):
     gen = renorm_airfoil(_decode_z(ae, latent_final, cfg)[0])
     tru = renorm_airfoil(true_final_np)
     if gen is None or tru is None or gen.shape != tru.shape:
         return float("nan")
     return float(np.mean((gen - tru) ** 2))
-
 
 @torch.no_grad()
 def rollout_eval(ae, net, ddpm, ds, pairs, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
@@ -120,7 +115,6 @@ def rollout_eval(ae, net, ddpm, ds, pairs, stats, cfg, device, ddim_steps=5, del
         "rollout_final_xy_mse_max": f(np.max(v)) if v.size else float("nan"),
     }
 
-
 @torch.no_grad()
 def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
                  n_cases=4, n_snapshots=5, n_select=48, ddim_steps=5, seed=42, delta_clip=0.0):
@@ -137,17 +131,14 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
         lat, tf = rollout_case(ae, net, ddpm, order[cn], pairs, ds, stats, cfg, device, ddim_steps, delta_clip)
         rolled[cn] = (lat, tf, _final_xy_mse(ae, lat[-1], tf, cfg))
 
-    # pick n_cases spanning the final-mse distribution (best, ..., worst)
     valid = [cn for cn in sel if np.isfinite(rolled[cn][2])]
     valid.sort(key=lambda cn: rolled[cn][2])
     if len(valid) >= n_cases:
         picks = [valid[int(round(q * (len(valid) - 1)))] for q in np.linspace(0, 1, n_cases)]
     else:
         picks = valid or sel[:n_cases]
-    picks = list(dict.fromkeys(picks))  # dedupe, keep order
+    picks = list(dict.fromkeys(picks))
 
-    # bezier_latent_chain layout: per case an AIRFOIL row + a LATENT-MAP row below it.
-    # columns = initial | n_snapshots rollout steps (purple, last = generated) | true final.
     case_nums = np.asarray(pairs.get("case_nums_np", np.zeros(len(ds), dtype=np.int64)))
     slice_curr = np.asarray(pairs.get("slice_curr_np", np.full(len(ds), -1, dtype=np.int64)))
     ncols = 2 + int(n_snapshots)
@@ -160,12 +151,12 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
         first_pair, last_pair = int(order[cn][0]), int(order[cn][-1])
         tf_latent = np.asarray(pairs["z_next"][last_pair], dtype=np.float32)
         sc = int(slice_curr[first_pair])
-        K = len(lat) - 1                       # lat[0]=init, lat[K]=generated final
+        K = len(lat) - 1
         steps = np.unique(np.linspace(1, K, int(n_snapshots)).round().astype(int))
         while len(steps) < int(n_snapshots):
             steps = np.append(steps, K)
         steps = steps[: int(n_snapshots)]
-        # build columns: (title, airfoil_xy, color, latent_2d)
+
         cols = [(f"initial\ncase {cn} · s{sc}", renorm_airfoil(_decode_z(ae, lat[0], cfg)[0]),
                  COLOR_INITIAL, lat[0][0].detach().cpu().numpy())]
         for k in steps:
@@ -198,7 +189,6 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
         "ddim_steps": int(ddim_steps),
     }
     return summary
-
 
 def main():
     p = argparse.ArgumentParser()
@@ -236,7 +226,6 @@ def main():
               f"final xy_mse mean={ev['rollout_final_xy_mse_mean']:.3e} "
               f"median={ev['rollout_final_xy_mse_median']:.3e} rmse={ev['rollout_final_xy_rmse']:.3e} "
               f"(model_b best ~5.42e-5)")
-
 
 if __name__ == "__main__":
     main()

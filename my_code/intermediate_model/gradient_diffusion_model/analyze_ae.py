@@ -26,7 +26,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 try:
-    import scienceplots  # noqa: F401
+    import scienceplots
     plt.style.use("science")
 except Exception:
     pass
@@ -40,10 +40,8 @@ from gradient_diffusion_model.metrics import split_upper_lower, renorm_airfoil, 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parents[2]
 
-# Fixed chord grid for surface / curvature comparison.
 GRID = np.linspace(0.0, 1.0, 200, dtype=np.float32)
 MID = (GRID >= 0.2) & (GRID <= 0.8)
-
 
 def resolve_existing(*candidates):
     for c in candidates:
@@ -51,11 +49,9 @@ def resolve_existing(*candidates):
             return Path(c)
     return Path(candidates[0])
 
-
 def _md5(path: Path) -> str:
     p = Path(path)
     return hashlib.md5(p.read_bytes()).hexdigest() if p.exists() else "<missing>"
-
 
 def load_ae(cfg: Config, device):
     ae = BezierAutoencoder(
@@ -73,7 +69,6 @@ def load_ae(cfg: Config, device):
     ae.eval()
     return ae
 
-
 @torch.no_grad()
 def ae_roundtrip(ae, airfoils_np, cfg, device, batch_size=256):
     try:
@@ -89,7 +84,6 @@ def ae_roundtrip(ae, airfoils_np, cfg, device, batch_size=256):
         out.append(rec.detach().cpu().numpy().astype(np.float32))
     return np.concatenate(out, axis=0)
 
-
 def surfaces(xy):
     """Return (y_upper, y_lower) sampled on the fixed GRID, or None."""
     r = renorm_airfoil(xy)
@@ -101,13 +95,11 @@ def surfaces(xy):
     g, yu, yl = s
     return (np.interp(GRID, g, yu).astype(np.float32), np.interp(GRID, g, yl).astype(np.float32))
 
-
 def mid_curv_std(y):
     """Std of the 2nd difference (curvature proxy) over the mid-chord band."""
-    c = np.diff(y, n=2)               # aligned with GRID[1:-1]
+    c = np.diff(y, n=2)
     cm = c[MID[1:-1]]
     return float(np.std(cm)) if cm.size else float("nan")
-
 
 def main():
     cfg = Config()
@@ -127,17 +119,12 @@ def main():
 
     ae = load_ae(cfg, device)
 
-    # Use the test-split airfoils (the same shapes the model is scored against).
     (_, _), (_, _), (_, af_test) = load_raw_splits(cfg.data_dir)
     af_test = np.asarray(af_test, dtype=np.float32)
     print(f"[data] test airfoils: {af_test.shape}")
 
     recon = ae_roundtrip(ae, af_test, cfg, device)
 
-    # ----- per-airfoil metrics -----
-    # NOTE: compute the reconstruction error on *renormalized* contours (chord->[0,1],
-    # TE centered), exactly like the model's generation metric and the reported AE floor.
-    # A raw-coordinate MSE is dominated by global chord/offset differences and is misleading.
     rows = []
     for i in range(len(af_test)):
         t = af_test[i]
@@ -153,7 +140,7 @@ def main():
         st = surfaces(t)
         sr = surfaces(r)
         row = {"idx": i, "xy_mse": xy_mse, "xy_rmse": float(np.sqrt(xy_mse)), "xy_mse_raw": xy_mse_raw}
-        # parameterization-invariant shape floor (same metric as the model's shape_mse)
+
         sd = shape_distance(tr, rr) if (tr is not None and rr is not None) else None
         row["shape_mse"] = float(sd["mse"]) if sd is not None else float("nan")
         if st is not None and sr is not None:
@@ -170,12 +157,11 @@ def main():
     df = pd.DataFrame(rows)
     df.to_csv(out_dir / "ae_analysis_per_airfoil.csv", index=False)
 
-    # ----- aggregate verdict: AE floor stratified by target waviness -----
     floor_mse = float(df["xy_mse"].mean())
     floor_rmse = float(np.sqrt(floor_mse))
     valid = df.dropna(subset=["waviness_retained"]).copy()
 
-    MODEL_XY_RMSE = 0.00897  # current gradient-DDPM generation xy_rmse, for reference
+    MODEL_XY_RMSE = 0.00897
 
     def _summ(name, sub):
         n = len(sub)
@@ -209,7 +195,7 @@ def main():
     print("=" * 78)
     floor_mse_raw = float(df["xy_mse_raw"].mean())
     floor_shape = float(df["shape_mse"].mean())
-    MODEL_SHAPE_MSE = 0.00145  # current gradient-DDPM generation shape_mse, for reference
+    MODEL_SHAPE_MSE = 0.00145
     print(f"global floor (renorm): xy_mse={floor_mse:.3e}  xy_rmse={floor_rmse:.5f}  shape_mse={floor_shape:.3e}  (n={len(df)})")
     print(f"global floor (raw)   : xy_mse={floor_mse_raw:.3e}  xy_rmse={np.sqrt(floor_mse_raw):.5f}  (global offset/scale, ignore)")
     print(f"reference (model gen): xy_rmse={MODEL_XY_RMSE:.5f}   shape_mse={MODEL_SHAPE_MSE:.3e}\n")
@@ -218,7 +204,6 @@ def main():
         print(f"{s['group']:<14}{s['n']:>6}{s['xy_rmse']:>11.5f}{s['shape_mse']:>13.3e}"
               f"{s['mid_upper_rmse']:>13.5f}{s['waviness_retained_median']:>13.3f}")
 
-    # verdict from the wavy third
     wavy_row = next((s for s in strata if s["group"] == "wavy third"), None)
     smooth_row = next((s for s in strata if s["group"] == "smooth third"), None)
     if wavy_row and smooth_row and np.isfinite(wavy_row["xy_mse"]) and smooth_row["xy_mse"] > 0:
@@ -237,7 +222,6 @@ def main():
         print(f"VERDICT: {verdict}")
     print("=" * 78 + "\n")
 
-    # ----- plot the WORST 20 reconstructions (highest xy_mse) -----
     worst = df.sort_values("xy_mse", ascending=False)["idx"].head(20).tolist()
 
     def _plot_grid(out_png, zoom_mid: bool):
@@ -280,7 +264,6 @@ def main():
     _plot_grid(out_dir / "ae_worst20_midchord.png", zoom_mid=True)
     print(f"[csv]  {out_dir / 'ae_analysis_per_airfoil.csv'}")
     print(f"[csv]  {out_dir / 'ae_floor_by_waviness.csv'}")
-
 
 if __name__ == "__main__":
     main()

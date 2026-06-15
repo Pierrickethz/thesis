@@ -7,12 +7,7 @@ from torch.utils.data import Dataset
 
 from .utils import standardize_np
 
-# Floor for near-zero-variance latent dimensions, mirroring model_a_newAE_kopie's
-# DDM_LATENT_STD_EPS. Several latent dims (fixed Bezier endpoints) are constant in
-# training; with a 1e-8 floor their normalized delta explodes on slightly different
-# test pairs, which wrecks the noise-prediction metric. 1e-2 keeps it well-behaved.
 LATENT_STD_EPS = 1e-2
-
 
 def resolve_existing_dir(*candidates):
     for candidate in candidates:
@@ -21,19 +16,16 @@ def resolve_existing_dir(*candidates):
             return p
     return Path(candidates[0])
 
-
 def calc_polygon_area(points_xy: np.ndarray) -> float:
     pts = np.asarray(points_xy, dtype=np.float32)
     x, y = pts[0], pts[1]
     return float(0.5 * abs(np.sum(x[:-1] * y[1:]) + x[-1] * y[0] - np.sum(y[:-1] * x[1:]) - y[-1] * x[0]))
-
 
 def load_raw_splits(data_dir: str | Path):
     data_dir = Path(data_dir)
     df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_dir / "train_test_val_airfoils.pkl")
     return (df_train, np.asarray(airfoils_train, dtype=np.float32)), (df_val, np.asarray(airfoils_val, dtype=np.float32)), (df_test, np.asarray(airfoils_test, dtype=np.float32))
-
 
 def waviness_scores(airfoils, lo=0.2, hi=0.8):
     """Per-contour mid-chord waviness (== wavy_ae): std of the local 2nd difference
@@ -42,7 +34,7 @@ def waviness_scores(airfoils, lo=0.2, hi=0.8):
     af = np.asarray(airfoils, dtype=np.float32)
     if af.ndim == 2:
         af = af[None]
-    if af.shape[1] != 2 and af.shape[-1] == 2:   # (N, M, 2) -> (N, 2, M)
+    if af.shape[1] != 2 and af.shape[-1] == 2:
         af = np.transpose(af, (0, 2, 1))
     x = af[:, 0, :]
     xmin = x.min(axis=1, keepdims=True)
@@ -57,7 +49,6 @@ def waviness_scores(airfoils, lo=0.2, hi=0.8):
         c = curv[i][mask[i]]
         out[i] = float(np.std(c)) if c.size else 0.0
     return out
-
 
 def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, step: int = 1):
     """Build consecutive optimization pairs from the stored trajectory rows.
@@ -77,12 +68,12 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         g = group.reset_index(drop=True)
         if len(g) <= step:
             continue
-        denom = max(1, len(g) - 1)  # normalize current-slice position to [0,1] within the case
+        denom = max(1, len(g) - 1)
         for j in range(0, len(g) - step):
             cur = g.iloc[j]
             nxt = g.iloc[j + step]
             prev = g.iloc[j - step] if j - step >= 0 else cur
-            progress = float(j) / denom  # trajectory position of the *current* slice (0=start, ~1=end)
+            progress = float(j) / denom
             rows.append((case_num, int(cur["_row_idx"]), int(nxt["_row_idx"]), int(prev["_row_idx"]),
                          int(cur["slice_num"]), int(nxt["slice_num"]), progress))
 
@@ -114,8 +105,8 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         min_area,
     ]).astype(np.float32)
     if "alpha" in final_like.columns:
-        alpha = final_like[["alpha"]].to_numpy(np.float32)               # next-slice AoA (conditioning)
-        alpha_current = df.iloc[idx_current][["alpha"]].to_numpy(np.float32)  # current-slice AoA (for the AoA head)
+        alpha = final_like[["alpha"]].to_numpy(np.float32)
+        alpha_current = df.iloc[idx_current][["alpha"]].to_numpy(np.float32)
     else:
         alpha = np.zeros((len(pair_rows), 1), dtype=np.float32)
         alpha_current = np.zeros((len(pair_rows), 1), dtype=np.float32)
@@ -135,7 +126,6 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "progress_np": pair_rows["progress"].to_numpy(np.float32),
     }
 
-
 @torch.no_grad()
 def encode_airfoils(ae, airfoils_np: np.ndarray, device, batch_size: int, z_ae_mode=True, normalize_output=True):
     ae.eval()
@@ -147,7 +137,6 @@ def encode_airfoils(ae, airfoils_np: np.ndarray, device, batch_size: int, z_ae_m
         zs.append(z.detach().cpu())
     return torch.cat(zs, dim=0).numpy().astype(np.float32)
 
-
 class GradientTrajectoryDataset(Dataset):
     def __init__(self, pairs: dict, stats: dict | None = None, use_progress_condition: bool = False):
         self.z_current = pairs["z_current"].astype(np.float32)
@@ -155,13 +144,12 @@ class GradientTrajectoryDataset(Dataset):
         self.delta = (self.z_next - self.z_current).astype(np.float32)
         self.grad = pairs["grad_z"].astype(np.float32)
         n_pairs = len(self.delta)
-        # trajectory position of each pair (used for ISW weighting and, optionally,
-        # appended to the condition vector for progress-conditioning).
+
         if "progress_np" in pairs:
             self.progress = np.asarray(pairs["progress_np"], dtype=np.float32).reshape(n_pairs, 1)
         else:
             self.progress = np.zeros((n_pairs, 1), dtype=np.float32)
-        # per-pair mid-chord waviness of the TARGET airfoil (for waviness reweighting)
+
         if "next_airfoils_np" in pairs:
             self.target_waviness = waviness_scores(pairs["next_airfoils_np"]).reshape(n_pairs, 1).astype(np.float32)
         else:
@@ -169,7 +157,7 @@ class GradientTrajectoryDataset(Dataset):
         self.use_progress_condition = bool(use_progress_condition)
         c = pairs["conditions_np"].astype(np.float32)
         if self.use_progress_condition:
-            # cond_dim 4 -> 5: progress becomes the model can disambiguate trajectory stage.
+
             c = np.hstack([c, self.progress]).astype(np.float32)
         a = pairs["alpha_np"].astype(np.float32)
 

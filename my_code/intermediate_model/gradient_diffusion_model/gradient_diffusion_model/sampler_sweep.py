@@ -28,7 +28,6 @@ from .utils import pick_device
 from .diag_analyse import load_from_checkpoint, _batch, _cos, _decode
 from .metrics import renorm_airfoil, shape_distance, save_json
 
-
 @torch.no_grad()
 def _gen_delta(ddpm, net, b, shape, sampler, num_steps, n_avg):
     acc = None
@@ -39,7 +38,6 @@ def _gen_delta(ddpm, net, b, shape, sampler, num_steps, n_avg):
             d = ddpm.sample(net, shape, b["grad"], b["z_current"], b["c"], b["alpha"])
         acc = d if acc is None else acc + d
     return acc / float(n_avg)
-
 
 @torch.no_grad()
 def sampler_table(net, ddpm, ae, ds, pairs, stats, cfg, device, max_samples, n_avg, ddim_steps):
@@ -83,7 +81,6 @@ def sampler_table(net, ddpm, ae, ds, pairs, stats, cfg, device, max_samples, n_a
         })
     return rows
 
-
 def beta_end_snr_sweep(ds, beta_start, beta_end_list, T):
     dn = ds.delta_norm.reshape(len(ds), -1).astype(np.float32)
     dim = dn.shape[1]
@@ -97,7 +94,6 @@ def beta_end_snr_sweep(ds, beta_start, beta_end_list, T):
         out.append({"beta_end": be, "sigma_T": sigma_T,
                     "snr_mean": float(np.mean(snr)), "frac_below_noise_floor": float(np.mean(snr < 1.0))})
     return out
-
 
 def main():
     p = argparse.ArgumentParser()
@@ -134,7 +130,6 @@ def main():
                "current_config": {"beta_start": cfg.beta_start, "beta_end": cfg.beta_end, "timesteps": cfg.timesteps}},
               out / "sampler_sweep.json")
     print(f"\n[sweep] saved -> {out / 'sampler_sweep.json'}")
-
 
 if __name__ == "__main__":
     main()

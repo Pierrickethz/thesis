@@ -11,7 +11,6 @@ from .dataset import load_raw_splits, build_trajectory_pairs, encode_airfoils, G
 from .unet import SimpleGradientUNet1D
 from .diffusion import DDPM
 
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--checkpoint", required=True)
@@ -46,7 +45,7 @@ def main():
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
     z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-    pairs["z_next"] = pairs["z_current"].copy()  # dummy for dataset stats shape
+    pairs["z_next"] = pairs["z_current"].copy()
     pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
 
     stats = ckpt["stats"]

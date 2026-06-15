@@ -4,7 +4,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-
 class SinusoidalTimeEmbedding(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
@@ -19,7 +18,6 @@ class SinusoidalTimeEmbedding(nn.Module):
             emb = F.pad(emb, (0, 1))
         return emb
 
-
 class ConvBlock(nn.Module):
     def __init__(self, in_ch: int, out_ch: int):
         super().__init__()
@@ -32,7 +30,6 @@ class ConvBlock(nn.Module):
 
     def forward(self, x):
         return self.net(x)
-
 
 class SimpleGradientUNet1D(nn.Module):
     """Small 1D U-Net.
@@ -56,7 +53,7 @@ class SimpleGradientUNet1D(nn.Module):
         self.down1 = ConvBlock(in_ch, base)
         self.down2 = ConvBlock(base, base * 2)
         self.mid = ConvBlock(base * 2, base * 2)
-        # up1 sees the skip concat of mid output (base*2) and s1 (base) -> base*3 channels.
+
         self.up1 = ConvBlock(base * 3, base)
         self.out = nn.Conv1d(base, z_channels, 1)
         self.pool = nn.AvgPool1d(2)

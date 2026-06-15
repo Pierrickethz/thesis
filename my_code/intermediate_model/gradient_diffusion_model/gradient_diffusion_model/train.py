@@ -23,12 +23,9 @@ from .plotting import (
     plot_chainplot_inference,
 )
 
-
 def load_ae(cfg: Config, device):
     import hashlib
 
-    # Resolve the AE architecture: prefer the architecture stored in the checkpoint
-    # (so a wide-encoder / different-CP AE loads correctly), fall back to cfg.
     n_cp = cfg.n_control_points
     cp_layers = list(cfg.cp_layers)
     w_layers = list(cfg.w_layers)
@@ -81,17 +78,15 @@ def load_ae(cfg: Config, device):
         print("[AE] WARNING: cfg.ae_checkpoint is not set -> using a RANDOMLY INITIALIZED AE.")
     return ae
 
-
 def prepare_split(df, airfoils, ae, cfg, device):
     pairs = build_trajectory_pairs(df, airfoils, step=cfg.step)
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_next"] = encode_airfoils(ae, pairs["next_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-    # proxy gradient in z-space: previous step direction. Not the true SLSQP adjoint gradient.
+
     prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
     z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
     return pairs
-
 
 def subset_train_cases(df_train, airfoils_train, n_train_cases=None, data_fraction=100.0):
     """Data-ablation (thesis O3): keep only the first N TRAINING cases = optimization RUNS, ordered
@@ -107,14 +102,13 @@ def subset_train_cases(df_train, airfoils_train, n_train_cases=None, data_fracti
         n_keep = max(1, int(round(n_total * (float(data_fraction) / 100.0))))
     else:
         return df_train, airfoils_train
-    keep = set(cases[:n_keep].tolist())               # first n_keep runs by case_num (= model_a)
+    keep = set(cases[:n_keep].tolist())
     mask = df_train["case_num"].isin(keep).to_numpy()
     df_sub = df_train[mask].reset_index(drop=True)
     af_sub = np.asarray(airfoils_train)[mask]
     print(f"[data_ablation] {n_keep}/{n_total} training cases (runs) -> {int(mask.sum())} pairs "
           f"(amplification {mask.sum() / max(1, n_keep):.1f} pairs/run)")
     return df_sub, af_sub
-
 
 def train(cfg: Config):
     set_seed(cfg.seed)
@@ -124,7 +118,7 @@ def train(cfg: Config):
 
     ae = load_ae(cfg, device)
     (df_train, af_train), (df_val, af_val), (df_test, af_test) = load_raw_splits(cfg.data_dir)
-    df_train, af_train = subset_train_cases(df_train, af_train, cfg.n_train_cases, cfg.data_fraction)  # data-ablation
+    df_train, af_train = subset_train_cases(df_train, af_train, cfg.n_train_cases, cfg.data_fraction)
     train_pairs = prepare_split(df_train, af_train, ae, cfg, device)
     val_pairs = prepare_split(df_val, af_val, ae, cfg, device)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
@@ -136,7 +130,6 @@ def train(cfg: Config):
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
     test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
 
-    # cond_dim follows the actual condition width (4, or 5 with progress-conditioning).
     cfg.cond_dim = int(train_ds.c.shape[1])
     z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2]
     net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim, cfg.base_channels, cfg.time_dim).to(device)
@@ -152,7 +145,6 @@ def train(cfg: Config):
                 waviness_clip=cfg.waviness_weight_clip)
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
-    # ---- experiment-arm summary (which levers are active vs. baseline) ----
     print("=" * 70)
     print(f"[arm] prediction_type = {cfg.prediction_type}"
           f"{'  (baseline)' if cfg.prediction_type == 'epsilon' else '  (x0 lever)'}")
@@ -177,10 +169,6 @@ def train(cfg: Config):
              f"upweights wavy targets)" if cfg.waviness_weight_power > 0 else ""))
     print("=" * 70)
 
-    # Schedule sanity check: sampling starts the reverse from N(0,1), so the forward
-    # process must END (t=T-1) at ~N(0,1) too — same mean (0) and std (1) — else the
-    # model is trained on x_T that never occurs at sampling (train/sample mismatch).
-    # The full criterion is zero terminal SNR: sqrt(alpha_bar_{T-1}) -> 0.
     with torch.no_grad():
         signal_share = float(ddpm.alpha_bars[-1] ** 0.5)
         d0 = torch.from_numpy(train_ds.delta_norm[: min(512, len(train_ds))]).to(device)
@@ -239,7 +227,6 @@ def train(cfg: Config):
         else:
             epochs_since_improve += 1
 
-        # Generous early stopping: only fire after a long plateau with no real improvement.
         if patience > 0 and epochs_since_improve >= patience:
             stopped_early = True
             print(
@@ -252,8 +239,6 @@ def train(cfg: Config):
     if not stopped_early:
         print(f"[early-stop] not triggered; ran full {cfg.epochs} epochs. best_val={best_val:.6e} @ epoch {best_epoch}.")
 
-    # Restore the best checkpoint so the evaluation / plots use the best model, not the
-    # (possibly degraded) final-epoch weights.
     if cfg.restore_best_weights and (out / "best.pt").exists():
         best_ckpt = torch.load(out / "best.pt", map_location=device, weights_only=False)
         net.load_state_dict(best_ckpt["model_state_dict"])
@@ -294,9 +279,6 @@ def train(cfg: Config):
     if "xy_mse" in airfoil_stats_df.columns:
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(csv_dir / "gradient_ddpm_xy_mse_outliers.csv", index=False)
 
-    # Decoupled AoA head: train a separate AoA-increment predictor alongside the geometry
-    # model (geometry stays unchanged) and fill the AoA metrics. Runs on every training,
-    # so the data-ablation automatically includes AoA. Never fatal.
     if getattr(cfg, "train_aoa_head", False):
         try:
             from .aoa import train_aoa_head as _train_aoa
@@ -314,7 +296,6 @@ def train(cfg: Config):
         except Exception as e:
             print(f"[aoa] head skipped ({type(e).__name__}: {e})")
 
-    # AE reconstruction floor on the test target/init airfoils (fair lower bound for the DDM).
     ae_floor = safe_ae_floor(ae, test_pairs, cfg, device)
 
     metrics_summary = {
@@ -345,7 +326,7 @@ def train(cfg: Config):
         }
     }
     save_json(metrics_summary, metrics_dir / "metrics_summary.json")
-    # model_a-style readable copy: small floats -> exp-notation strings
+
     save_json(readabilify(metrics_summary), metrics_dir / "metrics_summary_readable.json")
     save_json({
         "data_root": str(cfg.data_dir),
@@ -356,7 +337,6 @@ def train(cfg: Config):
         "note": "No alpha prediction head is used; alpha is only a conditioning scalar.",
     }, out / "run_summary.json")
 
-    # Evaluation plots mirroring model_a_newAE_kopie (chain plot + true_vs_reconstruction).
     bezier_plot_dir = out / "plots" / "bezier_test"
     bezier_plot_dir.mkdir(parents=True, exist_ok=True)
     print("[plots] rendering evaluation plots (AE recon, true_vs_reconstruction, chain) ...")
@@ -380,7 +360,6 @@ def train(cfg: Config):
     print(f"[plots] saved to {bezier_plot_dir}")
     print(f"saved to {out}")
 
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data_dir", type=str, default=Config.data_dir)
@@ -396,7 +375,6 @@ def main():
     args = p.parse_args()
     cfg = Config(**vars(args))
     train(cfg)
-
 
 if __name__ == "__main__":
     main()
