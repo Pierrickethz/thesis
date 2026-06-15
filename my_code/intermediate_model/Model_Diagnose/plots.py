@@ -24,10 +24,12 @@ def _save(fig, path):
     fig.tight_layout(); fig.savefig(path, dpi=170); plt.close(fig)
 
 
-# --------------------------------------------------------------- 1. geometry errors (absolute)
+# --------------------------------------------------------------- 1. geometry errors (absolute, ×10⁻⁵)
+_SKIP_DESCRIPTORS = {"te_angle"}   # excluded: different unit (degrees), breaks shared scale
+
 def plot_geometry_vs_floor(t5_a, t5_b, floor, path):
-    """Absolute geometry errors for both models + AE floor as dashed reference.
-    coord MSE and Chamfer on left panel (×10⁻⁵); per-descriptor MAE on right panel."""
+    """All geometry errors in a single panel, unified ×10⁻⁵ scale (log y-axis).
+    te_angle excluded (degrees — incompatible unit). AE floor = dashed line."""
     def _v(t5, key):
         if t5 is None:
             return np.nan
@@ -40,53 +42,36 @@ def plot_geometry_vs_floor(t5_a, t5_b, floor, path):
             return floor.get("descriptor_mae", {}).get(key[5:], np.nan)
         return floor.get(key, np.nan)
 
-    main_keys   = ["coord_mse_mean", "chamfer_mean"]
-    main_labels = ["coord MSE", "Chamfer"]
-    desc_keys   = [f"desc:{k}" for k in (floor.get("descriptor_mae") or {})]
-    desc_labels = list((floor.get("descriptor_mae") or {}).keys())
+    all_keys   = ["coord_mse_mean", "chamfer_mean"] + [
+        f"desc:{k}" for k in (floor.get("descriptor_mae") or {})
+        if k not in _SKIP_DESCRIPTORS
+    ]
+    all_labels = ["coord MSE", "Chamfer"] + [
+        k for k in (floor.get("descriptor_mae") or {})
+        if k not in _SKIP_DESCRIPTORS
+    ]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    scale = 1e5   # everything → ×10⁻⁵ units
+    va = [_v(t5_a, k) for k in all_keys]
+    vb = [_v(t5_b, k) for k in all_keys]
+    fl = [_f(k)       for k in all_keys]
 
-    # ── left: coord MSE + Chamfer (scale ×10⁻⁵) ──
-    scale = 1e5
-    x1 = np.arange(len(main_keys)); w = 0.32
-    va = [_v(t5_a, k) for k in main_keys]
-    vb = [_v(t5_b, k) for k in main_keys]
-    fl = [_f(k)       for k in main_keys]
-    ax1.bar(x1 - w / 2, [v * scale if np.isfinite(v) else np.nan for v in va], w, color=CA, label=LA)
-    ax1.bar(x1 + w / 2, [v * scale if np.isfinite(v) else np.nan for v in vb], w, color=CB, label=LB)
-    for xi, fv in zip(x1, fl):
-        if np.isfinite(fv):
-            ax1.plot([xi - w, xi + w], [fv * scale, fv * scale], color="k", lw=1.5, ls="--")
-    ax1.set_xticks(x1); ax1.set_xticklabels(main_labels, fontsize=10)
-    ax1.set_ylabel("error  (×10⁻⁵)"); ax1.set_title("coord MSE & Chamfer")
-    ax1.legend(fontsize=8); ax1.grid(axis="y", alpha=0.3)
-    # value labels on bars
-    for bars in (ax1.patches[:len(main_keys)], ax1.patches[len(main_keys):2*len(main_keys)]):
-        for bar in bars:
-            h = bar.get_height()
-            if np.isfinite(h) and h > 0:
-                ax1.text(bar.get_x() + bar.get_width() / 2, h + 0.3,
-                         f"{h:.2f}", ha="center", va="bottom", fontsize=8)
+    x = np.arange(len(all_keys)); w = 0.32
+    fig, ax = plt.subplots(figsize=(max(9, 1.2 * len(all_keys)), 5.5))
+    ax.bar(x - w / 2, [v * scale if np.isfinite(v) else np.nan for v in va], w, color=CA, label=LA)
+    ax.bar(x + w / 2, [v * scale if np.isfinite(v) else np.nan for v in vb], w, color=CB, label=LB)
 
-    # ── right: per-descriptor MAE ──
-    if desc_keys:
-        x2 = np.arange(len(desc_keys))
-        da = [_v(t5_a, k) for k in desc_keys]
-        db = [_v(t5_b, k) for k in desc_keys]
-        df = [_f(k)       for k in desc_keys]
-        ax2.bar(x2 - w / 2, da, w, color=CA, label=LA)
-        ax2.bar(x2 + w / 2, db, w, color=CB, label=LB)
-        for xi, fv in zip(x2, df):
-            if np.isfinite(fv):
-                ax2.plot([xi - w, xi + w], [fv, fv], color="k", lw=1.5, ls="--")
-        ax2.set_xticks(x2); ax2.set_xticklabels(desc_labels, rotation=30, ha="right", fontsize=8)
-        ax2.set_ylabel("descriptor MAE (absolute)"); ax2.set_title("Per-descriptor errors")
-        ax2.legend(fontsize=8); ax2.grid(axis="y", alpha=0.3)
-    else:
-        ax2.axis("off")
+    # AE floor: one dashed line per metric
+    for xi, fv in zip(x, fl):
+        if np.isfinite(fv) and fv > 0:
+            ax.plot([xi - w - 0.05, xi + w + 0.05], [fv * scale, fv * scale],
+                    color="k", lw=1.5, ls="--")
 
-    fig.suptitle("Plot 1 — Geometry errors  (dashed = shared AE floor)", fontsize=11)
+    ax.set_yscale("log")
+    ax.set_xticks(x); ax.set_xticklabels(all_labels, rotation=30, ha="right", fontsize=9)
+    ax.set_ylabel("error  (×10⁻⁵,  log scale)")
+    ax.set_title("Plot 1 — Geometry errors  (dashed = shared AE floor,  te_angle excluded)")
+    ax.legend(fontsize=9); ax.grid(axis="y", alpha=0.3, which="both")
     _save(fig, path)
 
 
