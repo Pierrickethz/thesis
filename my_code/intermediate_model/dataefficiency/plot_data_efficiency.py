@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,15 +14,17 @@ DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "outputs"
 RUNS_DIR = DEFAULT_OUTPUT_DIR / "runs"
 
 # ── Model display configuration ────────────────────────────────────────────────
-# Model A = direct inverse design  →  analogous to "Vanilla Diffusion" in Gabe's paper
-# Model B = trajectory step design →  analogous to "Gradient Diffusion"
+# Model A = direct inverse design.
+# Gradient Diffusion = trajectory step design / data amplification model.
 MODEL_LABELS = {
     "model_a": "Model A (Direct)",
     "model_b": "Model B (Trajectory)",
+    "gradient_diffusion_model": "Gradient Diffusion",
 }
 MODEL_STYLES = {
     "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle
     "model_b": {"color": "#1f77b4", "marker": "s"},   # blue   / square
+    "gradient_diffusion_model": {"color": "#1f77b4", "marker": "s"},
 }
 
 
@@ -54,6 +57,8 @@ def extract_xy_mse(summary: dict) -> tuple[float | None, str | None]:
     We try rollout first so model_b gets the correct end-to-end number.
     """
     candidates = [
+        ("rollout_eval.rollout_final_xy_mse_mean",       ("rollout_eval", "rollout_final_xy_mse_mean")),
+        ("plots.rollout_summary.rollout_final_xy_mse_mean", ("plots", "rollout_summary", "rollout_final_xy_mse_mean")),
         ("DDM.generation_metrics.xy_mse_rollout", ("DDM", "generation_metrics", "xy_mse_rollout")),
         ("DDM.generation_metrics.xy_mse",          ("DDM", "generation_metrics", "xy_mse")),
         ("DDM.generation_metrics.rollout_xy_mse",  ("DDM", "generation_metrics", "rollout_xy_mse")),
@@ -111,19 +116,118 @@ def _regime_sort_key(path: Path) -> tuple[int, int]:
 
 
 def _read_training_time(output_dir: Path, regime: str, seed: int, model_key: str) -> float | None:
-    """Read training_time.json saved by pipeline.py for a specific run."""
-    timing_path = output_dir / "runs" / f"train{regime}_seed{seed}" / model_key / "training_time.json"
-    if not timing_path.exists():
-        return None
-    try:
-        with timing_path.open("r", encoding="utf-8") as f:
-            d = json.load(f)
-        return _as_float(d.get("training_time_seconds"))
-    except Exception:
-        return None
+    """Read training_time.json saved by pipeline.py for a specific run.
+
+    Supports both the old nested layout
+    outputs/runs/train<regime>_seed<seed>/<model>/training_time.json and the
+    current flat layout outputs/<run_dir>/training_time.json.
+    """
+    candidates = [
+        output_dir / "runs" / f"train{regime}_seed{seed}" / model_key / "training_time.json",
+        output_dir / f"{model_key}_n{regime}_s{seed}" / "training_time.json",
+        output_dir / f"{model_key}_n{regime}" / "training_time.json",
+    ]
+    if model_key == "gradient_diffusion_model":
+        candidates.extend(
+            [
+                output_dir / f"gradient_ddpm_cp128_x0_progress_n{regime}_s{seed}" / "training_time.json",
+                output_dir / f"gradient_ddpm_cp128_x0_progress_n{regime}" / "training_time.json",
+            ]
+        )
+    if model_key == "model_a":
+        candidates.extend(
+            [
+                output_dir / f"model_a_newAE_kopie_new_n{regime}_s{seed}" / "training_time.json",
+                output_dir / f"model_a_newAE_kopie_new_n{regime}" / "training_time.json",
+            ]
+        )
+    for timing_path in candidates:
+        if not timing_path.exists():
+            continue
+        try:
+            with timing_path.open("r", encoding="utf-8") as f:
+                d = json.load(f)
+            return _as_float(d.get("training_time_seconds"))
+        except Exception:
+            return None
+    return None
+
+
+def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
+    """Parse current run folders:
+
+    - model_a_newAE_kopie_new_n50_s43
+    - gradient_ddpm_cp128_x0_progress_n50_s43
+    - ..._n748 (seed omitted -> canonical seed 42)
+    """
+    name = run_dir.name
+    patterns = [
+        (r"^model_a_newAE_kopie_new_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$", "model_a"),
+        (r"^gradient_ddpm_cp128_x0_progress_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$", "gradient_diffusion_model"),
+    ]
+    for pattern, model_key in patterns:
+        m = re.match(pattern, name)
+        if not m:
+            continue
+        n_train = int(m.group("n"))
+        seed = int(m.group("seed") or 42)
+        regime = "full" if n_train == 748 else str(n_train)
+        summary_path = run_dir / "metrics" / "metrics_summary.json"
+        if not summary_path.exists():
+            return None
+        return {
+            "regime": regime,
+            "n_train_case_nums": n_train,
+            "seed": seed,
+            "model": model_key,
+            "summary_path": summary_path,
+            "run_dir": run_dir,
+        }
+    return None
+
+
+def _collect_flat_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for run_dir in sorted(p for p in output_dir.iterdir() if p.is_dir()):
+        parsed = _parse_flat_run_dir(run_dir)
+        if parsed is None:
+            continue
+        with parsed["summary_path"].open("r", encoding="utf-8") as f:
+            model_summary = json.load(f)
+        model_key = str(parsed["model"])
+        xy_mse, xy_path = extract_xy_mse(model_summary)
+        aoa_mae, aoa_path = extract_aoa_mae(model_summary)
+        contour_rate, cr_path = extract_contour_rate(model_summary)
+        train_time = _read_training_time(
+            output_dir,
+            str(parsed["n_train_case_nums"]),
+            int(parsed["seed"]),
+            model_key,
+        )
+        rows.append(
+            {
+                "regime": parsed["regime"],
+                "n_train_case_nums": int(parsed["n_train_case_nums"]),
+                "seed": int(parsed["seed"]),
+                "model": model_key,
+                "model_label": MODEL_LABELS.get(model_key, model_key),
+                "xy_mse": "" if xy_mse is None else xy_mse,
+                "aoa_mae": "" if aoa_mae is None else aoa_mae,
+                "contour_rate": "" if contour_rate is None else contour_rate,
+                "training_time_s": "" if train_time is None else train_time,
+                "xy_mse_path": "" if xy_path is None else xy_path,
+                "aoa_mae_path": "" if aoa_path is None else aoa_path,
+                "summary_path": str(parsed["summary_path"]),
+            }
+        )
+    return rows
 
 
 def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
+    flat_rows = _collect_flat_seed_rows(output_dir)
+    if flat_rows:
+        return flat_rows
+
     rows: list[dict[str, Any]] = []
     for summary_path in sorted(output_dir.glob("metric_summary_*.json"), key=_regime_sort_key):
         if summary_path.name == "metric_summary_index.json":
@@ -352,7 +456,7 @@ def plot_all(aggregate: list[dict[str, Any]], output_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Plot Model A/B data-efficiency curves from metric_summary_*.json."
+        description="Plot data-efficiency curves from per-run metrics_summary.json files."
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
@@ -360,9 +464,12 @@ def main() -> None:
     seed_rows = collect_seed_rows(args.output_dir)
     if not seed_rows:
         raise RuntimeError(
-            f"No metric_summary_*.json files found in {args.output_dir}. "
+            f"No run metrics found in {args.output_dir}. Expected folders like "
+            "model_a_newAE_kopie_new_n50_s43/metrics/metrics_summary.json or "
+            "gradient_ddpm_cp128_x0_progress_n50_s43/metrics/metrics_summary.json. "
             "Run pipeline.py first."
         )
+    print(f"[collect] read {len(seed_rows)} seed/model/regime rows from {args.output_dir}")
 
     aggregate = aggregate_rows(seed_rows)
 
