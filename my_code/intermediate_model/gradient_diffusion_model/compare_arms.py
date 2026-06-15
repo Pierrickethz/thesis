@@ -50,10 +50,23 @@ LOGMAG_STATE_N50_ARMS = (
     "x0_progress_logmag_lr5e5_stateaug025_dir002",
 )
 
+LOGMAG_NEXTGEN_N50_ARMS = (
+    "x0_progress_logmag_selfcond",
+    "x0_progress_logmag_selfcond_lr5e5",
+    "x0_progress_logmag_selfcond_stateaug025",
+    "x0_progress_logmag_selfcond_lr5e5_stateaug025",
+    "x0_progress_logmag_dirvec005",
+    "x0_progress_logmag_early_dirvec005",
+    "x0_progress_logmag_lr5e5_early_dirvec005",
+    "x0_progress_logmag_early_specialist",
+    "x0_progress_logmag_lr5e5_early_specialist",
+)
+
 SUITE_ARMS = {
     "logmag_n50_sweep": LOGMAG_N50_SWEEP_ARMS,
     "logmag_refine_n50": LOGMAG_REFINE_N50_ARMS,
     "logmag_state_n50": LOGMAG_STATE_N50_ARMS,
+    "logmag_nextgen_n50": LOGMAG_NEXTGEN_N50_ARMS,
 }
 
 

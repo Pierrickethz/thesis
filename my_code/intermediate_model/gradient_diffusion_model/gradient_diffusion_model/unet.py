@@ -38,16 +38,19 @@ class SimpleGradientUNet1D(nn.Module):
     noisy_delta, grad_condition, z_current, plus scalar condition maps.
     Output is predicted noise with same shape as noisy_delta.
     """
-    def __init__(self, z_channels: int, n_points: int, cond_dim: int = 4, alpha_dim: int = 1, base: int = 64, time_dim: int = 64):
+    def __init__(self, z_channels: int, n_points: int, cond_dim: int = 4, alpha_dim: int = 1,
+                 base: int = 64, time_dim: int = 64, self_condition: bool = False):
         super().__init__()
         self.z_channels = z_channels
         self.n_points = n_points
         self.cond_dim = cond_dim
         self.alpha_dim = alpha_dim
         self.time_dim = time_dim
+        self.self_condition = bool(self_condition)
 
         scalar_channels = cond_dim + alpha_dim + time_dim
-        in_ch = 3 * z_channels + scalar_channels
+        latent_channels = 4 * z_channels if self.self_condition else 3 * z_channels
+        in_ch = latent_channels + scalar_channels
 
         self.time = SinusoidalTimeEmbedding(time_dim)
         self.down1 = ConvBlock(in_ch, base)
@@ -66,12 +69,17 @@ class SimpleGradientUNet1D(nn.Module):
             return x[..., :target_len]
         return F.pad(x, (0, target_len - x.shape[-1]))
 
-    def forward(self, delta_t, grad, z_current, c, alpha, t):
+    def forward(self, delta_t, grad, z_current, c, alpha, t, self_cond=None):
         b, _, n = delta_t.shape
         t_emb = self.time(t).unsqueeze(-1).repeat(1, 1, n)
         c_map = c.unsqueeze(-1).repeat(1, 1, n)
         a_map = alpha.unsqueeze(-1).repeat(1, 1, n)
-        x = torch.cat([delta_t, grad, z_current, c_map, a_map, t_emb], dim=1)
+        parts = [delta_t, grad, z_current]
+        if self.self_condition:
+            if self_cond is None:
+                self_cond = torch.zeros_like(delta_t)
+            parts.append(self_cond)
+        x = torch.cat([*parts, c_map, a_map, t_emb], dim=1)
 
         s1 = self.down1(x)
         x = self.pool(s1)

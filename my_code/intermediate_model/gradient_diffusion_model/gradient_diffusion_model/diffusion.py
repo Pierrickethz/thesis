@@ -9,6 +9,8 @@ class DDPM:
                  grad_mean=None, grad_std=None,
                  direction_loss_weight=0.0, log_mag_loss_weight=0.0,
                  direction_loss_progress_max=None, direction_loss_delta_waviness_positive_only=False,
+                 direction_vector_loss_weight=0.0, direction_vector_loss_progress_max=None,
+                 self_condition=False, self_condition_prob=0.5,
                  waviness_weight_power=0.0, waviness_median=None, waviness_clip=(1.0, 6.0),
                  delta_l2_weight_power=0.0, delta_l2_median=None,
                  delta_l2_weight_progress_max=None, delta_l2_weight_clip=(1.0, 6.0),
@@ -38,7 +40,12 @@ class DDPM:
         self.direction_loss_progress_max = (float(direction_loss_progress_max)
                                             if direction_loss_progress_max is not None else None)
         self.direction_loss_delta_waviness_positive_only = bool(direction_loss_delta_waviness_positive_only)
+        self.direction_vector_loss_weight = float(direction_vector_loss_weight)
+        self.direction_vector_loss_progress_max = (float(direction_vector_loss_progress_max)
+                                                  if direction_vector_loss_progress_max is not None else None)
         self.log_mag_loss_weight = float(log_mag_loss_weight)
+        self.self_condition = bool(self_condition)
+        self.self_condition_prob = float(self_condition_prob)
         self.waviness_weight_power = float(waviness_weight_power)
         self.waviness_median = float(waviness_median) if waviness_median else None
         self.waviness_clip = tuple(waviness_clip)
@@ -93,6 +100,13 @@ class DDPM:
             w = mask if w is None else w * mask
         return w
 
+    def _direction_vector_weight(self, batch, base_w):
+        w = base_w
+        if self.direction_vector_loss_progress_max is not None and "progress" in batch:
+            mask = (batch["progress"].reshape(-1) <= self.direction_vector_loss_progress_max).float()
+            w = mask if w is None else w * mask
+        return w
+
     def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None):
         if noise is None:
             noise = torch.randn_like(x0)
@@ -141,20 +155,36 @@ class DDPM:
             return (x_t - torch.sqrt(a_bar) * out) / torch.sqrt(torch.clamp(1.0 - a_bar, min=1e-8))
         return out
 
+    def _model(self, model, x_t, grad, z_current, c, alpha, t, self_cond=None):
+        return model(x_t, grad, z_current, c, alpha, t, self_cond=self_cond)
+
+    def _self_condition_input(self, model, x_t, grad, z_current, c, alpha, t):
+        if not self.self_condition:
+            return None
+        if model.training and torch.rand((), device=x_t.device).item() > self.self_condition_prob:
+            return torch.zeros_like(x_t)
+        with torch.no_grad():
+            out0 = self._model(model, x_t, grad, z_current, c, alpha, t, self_cond=torch.zeros_like(x_t))
+            a_bar = self.alpha_bars[t].view(-1, 1, 1)
+            return self._x0_from_out(out0, x_t, a_bar).detach()
+
     def loss(self, model, batch):
         x0 = batch["delta"]
         x0, z_current, grad = self._augment_state(batch, x0)
         b = x0.shape[0]
         t = torch.randint(0, self.timesteps, (b,), device=x0.device).long()
         x_t, noise = self.q_sample(x0, t)
-        out = model(x_t, grad, z_current, batch["c"], batch["alpha"], t)
+        self_cond = self._self_condition_input(model, x_t, grad, z_current, batch["c"], batch["alpha"], t)
+        out = self._model(model, x_t, grad, z_current, batch["c"], batch["alpha"], t, self_cond=self_cond)
         target = x0 if self.prediction_type == "x0" else noise
 
         per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
         w = self._sample_weight(batch)
         total = self._reduce(per_sample, w)
 
-        if (self.direction_loss_weight > 0.0 or self.log_mag_loss_weight > 0.0)\
+        if (self.direction_loss_weight > 0.0
+                or self.direction_vector_loss_weight > 0.0
+                or self.log_mag_loss_weight > 0.0)\
                 and self.delta_mean is not None and self.delta_std is not None:
             a_bar = self.alpha_bars[t].view(-1, 1, 1)
             x0_pred = self._x0_from_out(out, x_t, a_bar)
@@ -163,6 +193,13 @@ class DDPM:
             if self.direction_loss_weight > 0.0:
                 d_per = 1.0 - F.cosine_similarity(pr, tr, dim=1, eps=1e-8)
                 total = total + self.direction_loss_weight * self._reduce(d_per, self._direction_weight(batch, w))
+            if self.direction_vector_loss_weight > 0.0:
+                pr_unit = F.normalize(pr, dim=1, eps=1e-8)
+                tr_unit = F.normalize(tr, dim=1, eps=1e-8)
+                dv = ((pr_unit - tr_unit) ** 2).mean(dim=1)
+                total = total + self.direction_vector_loss_weight * self._reduce(
+                    dv, self._direction_vector_weight(batch, w)
+                )
             if self.log_mag_loss_weight > 0.0:
                 lm = (torch.log((pr.norm(dim=1) + 1e-6) / (tr.norm(dim=1) + 1e-6)).clamp(-5.0, 5.0)) ** 2
                 total = total + self.log_mag_loss_weight * self._reduce(lm, w)
@@ -179,7 +216,8 @@ class DDPM:
         x = torch.randn(shape, device=self.device)
         for i in reversed(range(self.timesteps)):
             t = torch.full((shape[0],), i, device=self.device, dtype=torch.long)
-            out = model(x, grad, z_current, c, alpha, t)
+            self_cond = self._self_condition_input(model, x, grad, z_current, c, alpha, t)
+            out = self._model(model, x, grad, z_current, c, alpha, t, self_cond=self_cond)
             beta = self.betas[i]
             alpha_i = self.alphas[i]
             alpha_bar = self.alpha_bars[i]
@@ -200,7 +238,8 @@ class DDPM:
             t = int(seq[i].item())
             t_prev = int(seq[i + 1].item())
             tt = torch.full((shape[0],), t, device=self.device, dtype=torch.long)
-            out = model(x, grad, z_current, c, alpha, tt)
+            self_cond = self._self_condition_input(model, x, grad, z_current, c, alpha, tt)
+            out = self._model(model, x, grad, z_current, c, alpha, tt, self_cond=self_cond)
             a_bar = self.alpha_bars[t]
             a_bar_prev = self.alpha_bars[t_prev]
             x0 = self._x0_from_out(out, x, a_bar)

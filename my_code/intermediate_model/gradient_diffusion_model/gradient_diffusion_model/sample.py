@@ -53,11 +53,21 @@ def main():
     batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device) for k in ["grad", "c", "alpha", "z_current"]}
 
     z_channels, n_points = ckpt["z_shape"]
-    net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim, cfg.base_channels, cfg.time_dim).to(device)
+    net = SimpleGradientUNet1D(
+        z_channels,
+        n_points,
+        cfg.cond_dim,
+        cfg.alpha_dim,
+        cfg.base_channels,
+        cfg.time_dim,
+        self_condition=getattr(cfg, "self_condition", False),
+    ).to(device)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
     ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
-                prediction_type=cfg.prediction_type)
+                prediction_type=cfg.prediction_type,
+                self_condition=getattr(cfg, "self_condition", False),
+                self_condition_prob=getattr(cfg, "self_condition_prob", 0.5))
 
     delta_norm = ddpm.sample(net, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
     d_mean = torch.tensor(stats["d_mean"], device=device)

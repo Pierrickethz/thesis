@@ -61,8 +61,15 @@ def load_from_checkpoint(checkpoint, device, data_dir=None):
     cfg.device = str(device)
     ae = load_ae(cfg, device)
     z_channels, n_points = ckpt["z_shape"]
-    net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim,
-                               cfg.base_channels, cfg.time_dim).to(device)
+    net = SimpleGradientUNet1D(
+        z_channels,
+        n_points,
+        cfg.cond_dim,
+        cfg.alpha_dim,
+        cfg.base_channels,
+        cfg.time_dim,
+        self_condition=getattr(cfg, "self_condition", False),
+    ).to(device)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
     stats = ckpt["stats"]
@@ -70,13 +77,21 @@ def load_from_checkpoint(checkpoint, device, data_dir=None):
     ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
                 prediction_type=getattr(cfg, "prediction_type", "epsilon"),
                 delta_mean=stats["d_mean"], delta_std=stats["d_std"],
+                grad_mean=stats.get("g_mean"), grad_std=stats.get("g_std"),
                 direction_loss_weight=getattr(cfg, "direction_loss_weight", 0.0),
                 direction_loss_progress_max=getattr(cfg, "direction_loss_progress_max", None),
                 direction_loss_delta_waviness_positive_only=getattr(cfg, "direction_loss_delta_waviness_positive_only", False),
+                direction_vector_loss_weight=getattr(cfg, "direction_vector_loss_weight", 0.0),
+                direction_vector_loss_progress_max=getattr(cfg, "direction_vector_loss_progress_max", None),
+                self_condition=getattr(cfg, "self_condition", False),
+                self_condition_prob=getattr(cfg, "self_condition_prob", 0.5),
                 log_mag_loss_weight=getattr(cfg, "log_mag_loss_weight", 0.0),
                 delta_l2_weight_power=getattr(cfg, "delta_l2_weight_power", 0.0),
                 delta_l2_weight_progress_max=getattr(cfg, "delta_l2_weight_progress_max", None),
-                delta_l2_weight_clip=getattr(cfg, "delta_l2_weight_clip", (1.0, 6.0)))
+                delta_l2_weight_clip=getattr(cfg, "delta_l2_weight_clip", (1.0, 6.0)),
+                state_aug_prob=getattr(cfg, "state_aug_prob", 0.0),
+                state_aug_std=getattr(cfg, "state_aug_std", 0.0),
+                state_aug_progress_max=getattr(cfg, "state_aug_progress_max", None))
     (_, _), (_, _), (df_test, af_test) = load_raw_splits(cfg.data_dir)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
     test_ds = GradientTrajectoryDataset(test_pairs, stats=stats,

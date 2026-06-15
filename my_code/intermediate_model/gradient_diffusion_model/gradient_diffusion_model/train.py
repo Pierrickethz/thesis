@@ -132,7 +132,15 @@ def train(cfg: Config):
 
     cfg.cond_dim = int(train_ds.c.shape[1])
     z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2]
-    net = SimpleGradientUNet1D(z_channels, n_points, cfg.cond_dim, cfg.alpha_dim, cfg.base_channels, cfg.time_dim).to(device)
+    net = SimpleGradientUNet1D(
+        z_channels,
+        n_points,
+        cfg.cond_dim,
+        cfg.alpha_dim,
+        cfg.base_channels,
+        cfg.time_dim,
+        self_condition=cfg.self_condition,
+    ).to(device)
     ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
                 phase_weights=cfg.isw_phase_weights,
                 prediction_type=cfg.prediction_type,
@@ -141,6 +149,10 @@ def train(cfg: Config):
                 direction_loss_weight=cfg.direction_loss_weight,
                 direction_loss_progress_max=cfg.direction_loss_progress_max,
                 direction_loss_delta_waviness_positive_only=cfg.direction_loss_delta_waviness_positive_only,
+                direction_vector_loss_weight=cfg.direction_vector_loss_weight,
+                direction_vector_loss_progress_max=cfg.direction_vector_loss_progress_max,
+                self_condition=cfg.self_condition,
+                self_condition_prob=cfg.self_condition_prob,
                 log_mag_loss_weight=cfg.log_mag_loss_weight,
                 waviness_weight_power=cfg.waviness_weight_power,
                 waviness_median=(float(np.median(train_ds.target_waviness))
@@ -172,8 +184,11 @@ def train(cfg: Config):
         print("[arm] ISW phase weighting OFF (neutral loss)")
     print(f"[arm] direction_loss_weight = {cfg.direction_loss_weight}"
           f"{'  (1-cos in raw latent)' if cfg.direction_loss_weight > 0 else ''}")
+    print(f"[arm] direction_vector_loss_weight = {cfg.direction_vector_loss_weight}"
+          f"{'  (unit-vector MSE in raw latent)' if cfg.direction_vector_loss_weight > 0 else ''}")
     print(f"[arm] log_mag_loss_weight  = {cfg.log_mag_loss_weight}"
           f"{'  (log-magnitude in raw latent)' if cfg.log_mag_loss_weight > 0 else ''}")
+    print(f"[arm] self_condition = {cfg.self_condition}  prob={cfg.self_condition_prob}")
     print(f"[arm] progress conditioning = {cfg.use_progress_condition}  -> cond_dim={cfg.cond_dim}"
           f"{'  (progress appended to c)' if cfg.use_progress_condition else ''}")
     print(f"[arm] waviness reweighting power = {cfg.waviness_weight_power}"
@@ -326,6 +341,10 @@ def train(cfg: Config):
                 "direction_loss_weight": cfg.direction_loss_weight,
                 "direction_loss_progress_max": cfg.direction_loss_progress_max,
                 "direction_loss_delta_waviness_positive_only": cfg.direction_loss_delta_waviness_positive_only,
+                "direction_vector_loss_weight": cfg.direction_vector_loss_weight,
+                "direction_vector_loss_progress_max": cfg.direction_vector_loss_progress_max,
+                "self_condition": cfg.self_condition,
+                "self_condition_prob": cfg.self_condition_prob,
                 "log_mag_loss_weight": cfg.log_mag_loss_weight,
                 "use_progress_condition": cfg.use_progress_condition,
                 "waviness_weight_power": cfg.waviness_weight_power,
