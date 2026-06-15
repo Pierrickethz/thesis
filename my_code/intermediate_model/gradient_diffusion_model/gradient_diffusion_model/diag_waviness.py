@@ -556,13 +556,13 @@ def main():
     ae_next_by_direction = _ae_group_stats(next_ae_floor, labels, wav_next, wav_next_recon)
     ae_by_target_waviness = _ae_target_waviness_stats(next_ae_floor, wav_next, wav_next_recon)
     ae_rows = []
-    for direction in ("wavy_to_smooth", "flat", "smooth_to_wavy", "all"):
-        if direction not in ae_next_by_direction:
+    for direction_name in ("wavy_to_smooth", "flat", "smooth_to_wavy", "all"):
+        if direction_name not in ae_next_by_direction:
             continue
-        cur = ae_current_by_direction.get(direction, {})
-        nxt = ae_next_by_direction[direction]
+        cur = ae_current_by_direction.get(direction_name, {})
+        nxt = ae_next_by_direction[direction_name]
         ae_rows.append({
-            "direction": direction,
+            "direction": direction_name,
             "n": int(nxt["n"]),
             "current_ae_xy_mse_median": cur.get("xy_mse_median", float("nan")),
             "next_ae_xy_mse_median": nxt.get("xy_mse_median", float("nan")),

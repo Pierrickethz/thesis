@@ -6,6 +6,7 @@ DEVICE="${DEVICE:-cuda}"
 MAX_SAMPLES="${MAX_SAMPLES:-512}"
 WAIT="${WAIT:-0}"
 SLEEP_SECONDS="${SLEEP_SECONDS:-300}"
+N_CASES="${N_CASES:-}"
 
 SUITE="${SUITE:-current}"
 if [[ "${SUITE}" == "next" ]]; then
@@ -21,6 +22,12 @@ elif [[ "${SUITE}" == "logmag_next" ]]; then
     x0_progress_logmag_early_bigstepw
     x0_progress_logmag_wavy_bigstepw
   )
+elif [[ "${SUITE}" == "beta_sweep" ]]; then
+  ARMS=(
+    x0_progress_logmag_beta005
+    x0_progress_logmag_beta002
+    x0_progress_logmag_beta001
+  )
 elif [[ "${SUITE}" == "all" ]]; then
   ARMS=(
     x0_progress_logmag
@@ -35,6 +42,9 @@ elif [[ "${SUITE}" == "all" ]]; then
     x0_progress_logmag_bigstepw
     x0_progress_logmag_early_bigstepw
     x0_progress_logmag_wavy_bigstepw
+    x0_progress_logmag_beta005
+    x0_progress_logmag_beta002
+    x0_progress_logmag_beta001
   )
 else
   ARMS=(
@@ -56,11 +66,15 @@ SUMMARY_JSONL="${OUT_DIR}/tool_ablation_summaries.jsonl"
 cd "${ROOT}"
 
 echo "[eval-tool-ablation] root=${ROOT}"
-echo "[eval-tool-ablation] python=${PYTHON_BIN} device=${DEVICE} max_samples=${MAX_SAMPLES} wait=${WAIT} suite=${SUITE}"
+echo "[eval-tool-ablation] python=${PYTHON_BIN} device=${DEVICE} max_samples=${MAX_SAMPLES} wait=${WAIT} suite=${SUITE} n_cases=${N_CASES:-all}"
 echo "[eval-tool-ablation] output=${OUT_DIR}"
 
 for arm in "${ARMS[@]}"; do
-  ckpt="${ROOT}/outputs/gradient_ddpm_cp128_${arm}_frac100/best.pt"
+  if [[ -n "${N_CASES}" ]]; then
+    ckpt="${ROOT}/outputs/gradient_ddpm_cp128_${arm}_n${N_CASES}/best.pt"
+  else
+    ckpt="${ROOT}/outputs/gradient_ddpm_cp128_${arm}_frac100/best.pt"
+  fi
   echo
   echo "======================================================================"
   echo "[eval-tool-ablation] arm=${arm}"

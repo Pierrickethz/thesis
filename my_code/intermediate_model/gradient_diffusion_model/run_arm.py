@@ -55,6 +55,24 @@ ARMS = {
     "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
 
     "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
+    "x0_progress_logmag_beta005": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        beta_end=0.005,
+    ),
+    "x0_progress_logmag_beta002": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        beta_end=0.002,
+    ),
+    "x0_progress_logmag_beta001": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        beta_end=0.001,
+    ),
 
     "x0_progress_wavw": dict(prediction_type="x0", use_progress_condition=True, waviness_weight_power=1.5),
     "x0_progress_early_dir": dict(
@@ -145,7 +163,7 @@ def main():
     ap.add_argument("--device", type=str, default="cuda")
     args = ap.parse_args()
 
-    overrides = ARMS[args.arm]
+    overrides = dict(ARMS[args.arm])
     seed_tag = "" if args.seed == 42 else f"_s{args.seed}"
     if args.n_cases is not None:
         abl_tag = f"n{args.n_cases}"
@@ -153,6 +171,7 @@ def main():
         abl_tag = f"frac{int(round(args.frac))}"
     else:
         abl_tag = "frac100"
+    beta_end = float(overrides.pop("beta_end", 0.02))
     cfg = Config(
         data_dir=str(data_dir),
         output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_{abl_tag}{seed_tag}"),
@@ -160,7 +179,7 @@ def main():
         batch_size=32,
         epochs=args.epochs,
         step=1,
-        beta_end=0.02,
+        beta_end=beta_end,
         eval_ddim_steps=5,
         eval_n_avg=8,
         seed=args.seed,

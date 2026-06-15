@@ -29,10 +29,16 @@ LOGMAG_NEXT_ARMS = (
     "x0_progress_logmag_wavy_bigstepw",
 )
 
+BETA_SWEEP_ARMS = (
+    "x0_progress_logmag_beta005",
+    "x0_progress_logmag_beta002",
+    "x0_progress_logmag_beta001",
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare or run isolated gradient-model tool ablations.")
-    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "all"], default="current")
+    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "beta_sweep", "all"], default="current")
     parser.add_argument("--epochs", type=int, default=4500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_cases", type=int, default=None)
@@ -81,8 +87,10 @@ def main() -> None:
         arms = NEXT_ARMS
     elif args.suite == "logmag_next":
         arms = LOGMAG_NEXT_ARMS
+    elif args.suite == "beta_sweep":
+        arms = BETA_SWEEP_ARMS
     else:
-        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS
+        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS + BETA_SWEEP_ARMS
     commands = [command_for_arm(arm, args) for arm in arms]
     diag_commands = [diag_command_for_arm(arm, args) for arm in arms]
     print("Isolated train arms:")
