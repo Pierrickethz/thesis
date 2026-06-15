@@ -156,6 +156,18 @@ for obj in rows:
     key = obj.get("key_metrics", {})
     extra = obj.get("extra", {})
     variants = extra.get("rollout_variants")
+    if not variants:
+        variants = []
+        for source_key, variant_name in (
+            ("first25_baseline_rollout", "baseline"),
+            ("first25_best_early_scale_rollout", "early_scale"),
+            ("first25_teacher_force_rollout", "teacher_force_first25"),
+        ):
+            row = key.get(source_key)
+            if isinstance(row, dict):
+                row = dict(row)
+                row.setdefault("variant", variant_name)
+                variants.append(row)
     base = rollout_variant(variants, "baseline")
     teacher = rollout_variant(variants, "teacher_force_first25")
     base_xy = f(dig(base or {}, "final_xy_mse_mean"))
@@ -163,7 +175,7 @@ for obj in rows:
     gain = None
     if base_xy is not None and teacher_xy is not None and base_xy > 0:
         gain = (base_xy - teacher_xy) / base_xy
-    oracle = extra.get("oracle_smooth_to_wavy") or {}
+    oracle = extra.get("oracle_smooth_to_wavy") or key.get("oracle_smooth_to_wavy") or {}
     lines.append(
         arm.ljust(31)
         + fmt(key.get("one_step_xy_mse")).rjust(14)
