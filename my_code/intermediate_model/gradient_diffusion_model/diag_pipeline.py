@@ -45,6 +45,13 @@ DIAGNOSTICS: tuple[Diagnostic, ...] = (
         expected_json=("sampler_sweep.json",),
     ),
     Diagnostic(
+        key="first25",
+        module="gradient_diffusion_model.diag_first25",
+        output_dir="diag_first25",
+        purpose="First-25-percent local quality plus early rollout scale/teacher-force variants.",
+        expected_json=("first25_diagnosis.json",),
+    ),
+    Diagnostic(
         key="oracle_magnitude",
         module="gradient_diffusion_model.diag_oracle_magnitude",
         output_dir="diag_oracle_magnitude",
@@ -125,7 +132,7 @@ def run_diag(diag: Diagnostic, checkpoint: Path, args: argparse.Namespace) -> di
     ]
     if args.data_dir:
         cmd.extend(["--data_dir", args.data_dir])
-    if diag.key in {"single_step", "sampler"}:
+    if diag.key in {"single_step", "sampler", "first25"}:
         cmd.extend(["--max_samples", str(args.max_samples)])
     if diag.key == "rollout":
         cmd.extend(["--rollout_eval", "--delta_clip", "0.075"])
@@ -157,6 +164,7 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
     single = load_json(run_dir / "diag" / "diag_analyse.json") or {}
     wav = load_json(run_dir / "diag_waviness" / "waviness_diagnosis.json") or {}
     sampler = load_json(run_dir / "sampler_sweep" / "sampler_sweep.json") or {}
+    first25 = load_json(run_dir / "diag_first25" / "first25_diagnosis.json") or {}
     oracle = load_json(run_dir / "diag_oracle_magnitude" / "oracle_magnitude_diagnosis.json") or {}
     rollout_clip = load_json(run_dir / "plots" / "rollout_eval_clip0.075.json") or {}
     rollout_unclip = load_json(run_dir / "plots" / "rollout_eval_clip0.0.json") or {}
@@ -219,6 +227,21 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "interpretation": "Use this to decide whether the next fix should target magnitude or direction.",
         })
 
+    first25_local = first25.get("local_first25") if isinstance(first25, dict) else None
+    first25_later = first25.get("local_after25") if isinstance(first25, dict) else None
+    rollout_variants = first25.get("rollout_variants") if isinstance(first25, dict) else None
+    if first25_local:
+        findings.append({
+            "priority": "P0",
+            "name": "First 25 percent progress diagnosis is available",
+            "evidence": {
+                "local_first25": first25_local,
+                "local_after25": first25_later,
+                "rollout_variants": rollout_variants,
+            },
+            "interpretation": "This separates local early-step quality from accumulated rollout damage and tests early-step scale as a rollout-only lever.",
+        })
+
     r2 = as_float(g.get("linear_R2_delta_from_conditions"))
     knn = as_float(g.get("knn_delta_coherence_mean"))
     if r2 is not None:
@@ -273,11 +296,13 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "smooth_to_wavy_model_residual_median": sw_resid,
             "frac_delta_below_noise_floor": frac_noise,
             "oracle_smooth_to_wavy": oracle_sw or None,
+            "first25_local": first25_local,
         },
         "findings": findings,
         "already_tried_or_available": tried,
         "recommendations": recommendations,
         "sampler_sweep_available": bool(sampler),
+        "first25_available": bool(first25),
         "oracle_magnitude_available": bool(oracle),
     }
 
