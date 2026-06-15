@@ -59,10 +59,19 @@ LOGMAG_REFINE_N50_ARMS = (
     "x0_progress_logmag_lr5e5_wavw05",
 )
 
+LOGMAG_STATE_N50_ARMS = (
+    "x0_progress_logmag_stateaug025",
+    "x0_progress_logmag_stateaug050",
+    "x0_progress_logmag_stateaug_all025",
+    "x0_progress_logmag_lr5e5_stateaug025",
+    "x0_progress_logmag_lr5e5_stateaug050",
+    "x0_progress_logmag_lr5e5_stateaug025_dir002",
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare or run isolated gradient-model tool ablations.")
-    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "beta_sweep", "logmag_n50_sweep", "logmag_refine_n50", "all"], default="current")
+    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "beta_sweep", "logmag_n50_sweep", "logmag_refine_n50", "logmag_state_n50", "all"], default="current")
     parser.add_argument("--epochs", type=int, default=4500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_cases", type=int, default=None)
@@ -117,8 +126,10 @@ def main() -> None:
         arms = LOGMAG_N50_SWEEP_ARMS
     elif args.suite == "logmag_refine_n50":
         arms = LOGMAG_REFINE_N50_ARMS
+    elif args.suite == "logmag_state_n50":
+        arms = LOGMAG_STATE_N50_ARMS
     else:
-        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS + BETA_SWEEP_ARMS + LOGMAG_N50_SWEEP_ARMS + LOGMAG_REFINE_N50_ARMS
+        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS + BETA_SWEEP_ARMS + LOGMAG_N50_SWEEP_ARMS + LOGMAG_REFINE_N50_ARMS + LOGMAG_STATE_N50_ARMS
     commands = [command_for_arm(arm, args) for arm in arms]
     diag_commands = [diag_command_for_arm(arm, args) for arm in arms]
     print("Isolated train arms:")

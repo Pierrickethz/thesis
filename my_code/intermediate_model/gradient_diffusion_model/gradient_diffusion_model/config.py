@@ -60,6 +60,10 @@ class Config:
     delta_l2_weight_progress_max: float | None = None
     delta_l2_weight_clip: tuple = (1.0, 6.0)
 
+    state_aug_prob: float = 0.0
+    state_aug_std: float = 0.0
+    state_aug_progress_max: float | None = None
+
     train_aoa_head: bool = True
     aoa_head_mode: str = "diffusion"
 

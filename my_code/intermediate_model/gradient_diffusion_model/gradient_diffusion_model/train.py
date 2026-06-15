@@ -137,6 +137,7 @@ def train(cfg: Config):
                 phase_weights=cfg.isw_phase_weights,
                 prediction_type=cfg.prediction_type,
                 delta_mean=train_ds.stats["d_mean"], delta_std=train_ds.stats["d_std"],
+                grad_mean=train_ds.stats["g_mean"], grad_std=train_ds.stats["g_std"],
                 direction_loss_weight=cfg.direction_loss_weight,
                 direction_loss_progress_max=cfg.direction_loss_progress_max,
                 direction_loss_delta_waviness_positive_only=cfg.direction_loss_delta_waviness_positive_only,
@@ -150,7 +151,10 @@ def train(cfg: Config):
                     train_ds.delta.reshape(len(train_ds), -1), axis=1)))
                     if cfg.delta_l2_weight_power > 0 else None),
                 delta_l2_weight_progress_max=cfg.delta_l2_weight_progress_max,
-                delta_l2_weight_clip=cfg.delta_l2_weight_clip)
+                delta_l2_weight_clip=cfg.delta_l2_weight_clip,
+                state_aug_prob=cfg.state_aug_prob,
+                state_aug_std=cfg.state_aug_std,
+                state_aug_progress_max=cfg.state_aug_progress_max)
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
     print("=" * 70)
@@ -179,6 +183,8 @@ def train(cfg: Config):
           + (f"  (median={ddpm.delta_l2_median:.4f}, clip={tuple(cfg.delta_l2_weight_clip)}, "
              f"progress_max={cfg.delta_l2_weight_progress_max})"
              if cfg.delta_l2_weight_power > 0 else ""))
+    print(f"[arm] state augmentation = prob {cfg.state_aug_prob}, std {cfg.state_aug_std}, "
+          f"progress_max {cfg.state_aug_progress_max}")
     print("=" * 70)
 
     with torch.no_grad():
@@ -325,6 +331,9 @@ def train(cfg: Config):
                 "waviness_weight_power": cfg.waviness_weight_power,
                 "delta_l2_weight_power": cfg.delta_l2_weight_power,
                 "delta_l2_weight_progress_max": cfg.delta_l2_weight_progress_max,
+                "state_aug_prob": cfg.state_aug_prob,
+                "state_aug_std": cfg.state_aug_std,
+                "state_aug_progress_max": cfg.state_aug_progress_max,
                 "cond_dim": cfg.cond_dim,
             },
             "pairing": {"stepcompression": int(cfg.step), "n_train_cases": (int(cfg.n_train_cases) if cfg.n_train_cases is not None else None), "data_fraction": float(cfg.data_fraction), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},

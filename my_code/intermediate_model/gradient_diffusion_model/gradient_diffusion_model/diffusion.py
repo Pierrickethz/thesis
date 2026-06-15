@@ -6,11 +6,13 @@ class DDPM:
     def __init__(self, timesteps=1000, beta_start=1e-4, beta_end=2e-2, device="cpu",
                  phase_weights=None, prediction_type="epsilon",
                  delta_mean=None, delta_std=None,
+                 grad_mean=None, grad_std=None,
                  direction_loss_weight=0.0, log_mag_loss_weight=0.0,
                  direction_loss_progress_max=None, direction_loss_delta_waviness_positive_only=False,
                  waviness_weight_power=0.0, waviness_median=None, waviness_clip=(1.0, 6.0),
                  delta_l2_weight_power=0.0, delta_l2_median=None,
-                 delta_l2_weight_progress_max=None, delta_l2_weight_clip=(1.0, 6.0)):
+                 delta_l2_weight_progress_max=None, delta_l2_weight_clip=(1.0, 6.0),
+                 state_aug_prob=0.0, state_aug_std=0.0, state_aug_progress_max=None):
         self.timesteps = int(timesteps)
         self.device = torch.device(device)
         self.betas = torch.linspace(beta_start, beta_end, self.timesteps, device=self.device)
@@ -28,6 +30,10 @@ class DDPM:
                            if delta_mean is not None else None)
         self.delta_std = (torch.as_tensor(delta_std, dtype=torch.float32, device=self.device)
                           if delta_std is not None else None)
+        self.grad_mean = (torch.as_tensor(grad_mean, dtype=torch.float32, device=self.device)
+                          if grad_mean is not None else None)
+        self.grad_std = (torch.as_tensor(grad_std, dtype=torch.float32, device=self.device)
+                         if grad_std is not None else None)
         self.direction_loss_weight = float(direction_loss_weight)
         self.direction_loss_progress_max = (float(direction_loss_progress_max)
                                             if direction_loss_progress_max is not None else None)
@@ -41,6 +47,10 @@ class DDPM:
         self.delta_l2_weight_progress_max = (float(delta_l2_weight_progress_max)
                                              if delta_l2_weight_progress_max is not None else None)
         self.delta_l2_weight_clip = tuple(delta_l2_weight_clip)
+        self.state_aug_prob = float(state_aug_prob)
+        self.state_aug_std = float(state_aug_std)
+        self.state_aug_progress_max = (float(state_aug_progress_max)
+                                       if state_aug_progress_max is not None else None)
 
     def _phase_weight(self, progress: torch.Tensor) -> torch.Tensor:
         """Map trajectory position in [0,1) to its phase-bin weight."""
@@ -89,6 +99,35 @@ class DDPM:
         a_bar = self.alpha_bars[t].view(-1, 1, 1)
         return torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise, noise
 
+    def _augment_state(self, batch, x0):
+        if (self.state_aug_prob <= 0.0 or self.state_aug_std <= 0.0
+                or self.delta_mean is None or self.delta_std is None):
+            return x0, batch["z_current"], batch["grad"]
+
+        b = x0.shape[0]
+        mask = torch.rand(b, device=x0.device) < self.state_aug_prob
+        if self.state_aug_progress_max is not None and "progress" in batch:
+            mask = mask & (batch["progress"].reshape(-1) <= self.state_aug_progress_max)
+        if not bool(mask.any()):
+            return x0, batch["z_current"], batch["grad"]
+
+        raw_delta = x0 * self.delta_std + self.delta_mean
+        delta_l2 = raw_delta.flatten(1).norm(dim=1).clamp_min(1e-8)
+        noise = torch.randn_like(raw_delta)
+        noise = noise / noise.flatten(1).norm(dim=1).clamp_min(1e-8).view(-1, 1, 1)
+        noise = noise * (self.state_aug_std * delta_l2).view(-1, 1, 1)
+        noise = torch.where(mask.view(-1, 1, 1), noise, torch.zeros_like(noise))
+
+        z_current = batch["z_current"] + noise
+        x0_aug_raw = raw_delta - noise
+        x0_aug = (x0_aug_raw - self.delta_mean) / self.delta_std
+
+        grad = batch["grad"]
+        if self.grad_mean is not None and self.grad_std is not None:
+            grad_raw = grad * self.grad_std + self.grad_mean
+            grad = (grad_raw + noise - self.grad_mean) / self.grad_std
+        return x0_aug, z_current, grad
+
     def _x0_from_out(self, out, x_t, a_bar):
         """Recover the clean delta (x0) from the model output, given alpha_bar
         (broadcastable). x0-mode: the output *is* x0. epsilon-mode: closed form."""
@@ -104,10 +143,11 @@ class DDPM:
 
     def loss(self, model, batch):
         x0 = batch["delta"]
+        x0, z_current, grad = self._augment_state(batch, x0)
         b = x0.shape[0]
         t = torch.randint(0, self.timesteps, (b,), device=x0.device).long()
         x_t, noise = self.q_sample(x0, t)
-        out = model(x_t, batch["grad"], batch["z_current"], batch["c"], batch["alpha"], t)
+        out = model(x_t, grad, z_current, batch["c"], batch["alpha"], t)
         target = x0 if self.prediction_type == "x0" else noise
 
         per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
