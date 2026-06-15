@@ -110,6 +110,38 @@ def progress_bin_table(metrics):
     return rows
 
 
+def interval_metric_table(metrics, early_threshold=0.25):
+    progress = np.asarray(metrics["progress"], dtype=np.float32)
+    intervals = {
+        "first25": progress <= float(early_threshold) + 1e-6,
+        "after25": progress > float(early_threshold) + 1e-6,
+        "all": np.ones(len(progress), dtype=bool),
+    }
+    rows = []
+    for name, mask in intervals.items():
+        if not np.any(mask):
+            continue
+        true_l2 = np.asarray(metrics["true_delta_l2"], dtype=np.float64)[mask]
+        pred_l2 = np.asarray(metrics["pred_delta_l2"], dtype=np.float64)[mask]
+        mag = np.asarray(metrics["magnitude_ratio"], dtype=np.float64)[mask]
+        rows.append({
+            "interval": name,
+            "n": int(np.sum(mask)),
+            "xy_mse_mean": _finite_mean(np.asarray(metrics["xy_mse"])[mask]),
+            "xy_mse_median": _finite_median(np.asarray(metrics["xy_mse"])[mask]),
+            "cos_raw_median": _finite_median(np.asarray(metrics["cos_raw"])[mask]),
+            "cos_norm_median": _finite_median(np.asarray(metrics["cos_norm"])[mask]),
+            "magnitude_ratio_mean": _finite_mean(mag),
+            "magnitude_ratio_median": _finite_median(mag),
+            "true_delta_l2_mean": _finite_mean(true_l2),
+            "true_delta_l2_median": _finite_median(true_l2),
+            "pred_delta_l2_mean": _finite_mean(pred_l2),
+            "pred_delta_l2_median": _finite_median(pred_l2),
+            "delta_l2_median_ratio": _finite_median(pred_l2) / max(_finite_median(true_l2), 1e-12),
+        })
+    return rows
+
+
 @torch.no_grad()
 def rollout_case_variant(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5,
                          delta_clip=0.075, early_threshold=0.25, early_scale=1.0,
@@ -238,6 +270,88 @@ def plot_rollout_variants(rows, out_png):
     plt.close(fig)
 
 
+def rollout_progress_table(rollout_rows, early_threshold=0.25):
+    edges = np.asarray([0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.50, 0.75, 1.000001], dtype=np.float32)
+    rows = []
+    for row in rollout_rows:
+        progress = np.asarray(row.get("step_progress", []), dtype=np.float32)
+        xy = np.asarray(row.get("step_xy_mse", []), dtype=np.float64)
+        if len(progress) == 0:
+            continue
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            mask = (progress >= lo) & (progress < hi)
+            if not np.any(mask):
+                continue
+            rows.append({
+                "variant": row["variant"],
+                "early_scale": float(row.get("early_scale", 1.0)),
+                "progress_lo": float(lo),
+                "progress_hi": float(min(hi, 1.0)),
+                "progress_mid": float(0.5 * (lo + min(hi, 1.0))),
+                "is_first25": bool(hi <= early_threshold + 1e-6),
+                "n_steps": int(np.sum(mask)),
+                "rollout_step_xy_mse_mean": _finite_mean(xy[mask]),
+                "rollout_step_xy_mse_median": _finite_median(xy[mask]),
+            })
+    return rows
+
+
+def plot_rollout_progress(rows, out_png):
+    keep = []
+    for row in rows:
+        label = row["variant"] if row["variant"] != "early_scale" else f"early_scale={row['early_scale']:.2f}"
+        if label in {"baseline", "teacher_force_first25", "early_scale=0.75"}:
+            keep.append((label, row))
+    labels = []
+    for label, _ in keep:
+        if label not in labels:
+            labels.append(label)
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    colors = {"baseline": "#1f77b4", "teacher_force_first25": "#2ca02c", "early_scale=0.75": "#ff7f0e"}
+    for label in labels:
+        rs = [r for lab, r in keep if lab == label]
+        rs = sorted(rs, key=lambda r: r["progress_mid"])
+        ax.plot(
+            [r["progress_mid"] for r in rs],
+            [r["rollout_step_xy_mse_mean"] for r in rs],
+            "o-",
+            label=label,
+            color=colors.get(label),
+        )
+    ax.axvspan(0.0, 0.25, color="tomato", alpha=0.12)
+    ax.set_xlabel("normalized optimization progress")
+    ax.set_ylabel("autoregressive step XY MSE mean")
+    ax.set_title("Accumulation error during rollout, with first 25% isolated")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=180)
+    plt.close(fig)
+
+
+def plot_interval_metrics(rows, out_png):
+    intervals = [r["interval"] for r in rows]
+    xs = np.arange(len(rows))
+    fig, ax = plt.subplots(1, 3, figsize=(13, 4))
+    ax[0].bar(xs, [r["xy_mse_mean"] for r in rows], color="#1f77b4")
+    ax[0].set_xticks(xs); ax[0].set_xticklabels(intervals)
+    ax[0].set_title("one-step decoded XY MSE")
+    ax[0].set_ylabel("mean")
+    ax[1].bar(xs, [r["cos_norm_median"] for r in rows], color="#9467bd")
+    ax[1].set_xticks(xs); ax[1].set_xticklabels(intervals)
+    ax[1].set_title("direction")
+    ax[1].set_ylabel("median cos_norm")
+    ax[2].bar(xs, [r["magnitude_ratio_median"] for r in rows], color="#2ca02c")
+    ax[2].axhline(1.0, color="k", linestyle="--", linewidth=1.0)
+    ax[2].set_xticks(xs); ax[2].set_xticklabels(intervals)
+    ax[2].set_title("magnitude")
+    ax[2].set_ylabel("median pred/true L2")
+    fig.suptitle("First25 one-step metrics vs later trajectory", fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(out_png, dpi=180)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
@@ -257,8 +371,11 @@ def main():
 
     local = local_progress_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device, max_samples=args.max_samples)
     bin_rows = progress_bin_table(local)
+    interval_rows = interval_metric_table(local, early_threshold=args.early_threshold)
     write_csv(bin_rows, out / "first25_progress_bins.csv")
+    write_csv(interval_rows, out / "first25_single_step_metrics.csv")
     plot_progress_table(bin_rows, out / "first25_progress_bins.png")
+    plot_interval_metrics(interval_rows, out / "first25_single_step_metrics.png")
 
     rollout_rows = []
     rollout_rows.append(rollout_variant_eval(ae, net, ddpm, ds, pairs, stats, cfg, device, "baseline",
@@ -277,6 +394,9 @@ def main():
     ]
     write_csv(compact_rows, out / "first25_rollout_variants.csv")
     plot_rollout_variants(compact_rows, out / "first25_rollout_variants.png")
+    rollout_progress_rows = rollout_progress_table(rollout_rows, early_threshold=args.early_threshold)
+    write_csv(rollout_progress_rows, out / "first25_rollout_accumulation.csv")
+    plot_rollout_progress(rollout_progress_rows, out / "first25_rollout_accumulation.png")
 
     first25 = [r for r in bin_rows if r["progress_hi"] <= args.early_threshold + 1e-6]
     later = [r for r in bin_rows if r["progress_lo"] >= args.early_threshold - 1e-6]
@@ -294,8 +414,13 @@ def main():
             "magnitude_ratio_median": _finite_median([r["magnitude_ratio_median"] for r in later]),
             "true_delta_l2_median": _finite_median([r["true_delta_l2_median"] for r in later]),
         },
+        "single_step_interval_metrics": interval_rows,
         "progress_bins_csv": "first25_progress_bins.csv",
+        "single_step_metrics_csv": "first25_single_step_metrics.csv",
+        "single_step_metrics_plot": "first25_single_step_metrics.png",
         "rollout_variants": compact_rows,
+        "rollout_accumulation_csv": "first25_rollout_accumulation.csv",
+        "rollout_accumulation_plot": "first25_rollout_accumulation.png",
         "interpretation": "If teacher_force_first25 is much lower than baseline, early rollout errors dominate. If a scale variant is lower, early-step magnitude calibration can be used as a deployment-time fix candidate.",
     }
     save_json(summary, out / "first25_diagnosis.json")

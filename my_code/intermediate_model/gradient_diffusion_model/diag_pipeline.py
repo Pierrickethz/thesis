@@ -12,7 +12,6 @@ from typing import Any
 
 LOCAL = Path(__file__).resolve().parent
 OUT = LOCAL / "outputs" / "diag_pipeline"
-LOG_DIR = OUT / "logs"
 
 @dataclass(frozen=True)
 class Diagnostic:
@@ -24,46 +23,53 @@ class Diagnostic:
 
 DIAGNOSTICS: tuple[Diagnostic, ...] = (
     Diagnostic(
-        key="single_step",
-        module="gradient_diffusion_model.diag_analyse",
-        output_dir="diag",
-        purpose="Noise, magnitude, direction, conditioning, diversity, and data-level ambiguity.",
-        expected_json=("diag_analyse.json",),
-    ),
-    Diagnostic(
-        key="waviness",
-        module="gradient_diffusion_model.diag_waviness",
-        output_dir="diag_waviness",
-        purpose="Smooth-to-wavy vs wavy-to-smooth bottleneck split.",
-        expected_json=("waviness_diagnosis.json",),
-    ),
-    Diagnostic(
-        key="sampler",
-        module="gradient_diffusion_model.sampler_sweep",
-        output_dir="sampler_sweep",
-        purpose="DDPM/DDIM/sample-averaging and beta_end SNR sweep.",
-        expected_json=("sampler_sweep.json",),
-    ),
-    Diagnostic(
-        key="first25",
-        module="gradient_diffusion_model.diag_first25",
-        output_dir="diag_first25",
-        purpose="First-25-percent local quality plus early rollout scale/teacher-force variants.",
-        expected_json=("first25_diagnosis.json",),
+        key="rollout",
+        module="gradient_diffusion_model.rollout",
+        output_dir="diag_pipeline/rollout",
+        purpose="Autoregressive rollout final XY-MSE over all test cases.",
+        expected_json=("rollout_eval_clip0.075.json", "rollout_eval_clip0.0.json"),
     ),
     Diagnostic(
         key="oracle_magnitude",
         module="gradient_diffusion_model.diag_oracle_magnitude",
-        output_dir="diag_oracle_magnitude",
+        output_dir="diag_pipeline/oracle_magnitude",
         purpose="Oracle split: model direction with true magnitude vs true direction with model magnitude.",
         expected_json=("oracle_magnitude_diagnosis.json",),
     ),
     Diagnostic(
-        key="rollout",
-        module="gradient_diffusion_model.rollout",
-        output_dir="plots",
-        purpose="Autoregressive rollout final XY-MSE over all test cases.",
-        expected_json=("rollout_eval_clip0.075.json", "rollout_eval_clip0.0.json"),
+        key="first25",
+        module="gradient_diffusion_model.diag_first25",
+        output_dir="diag_pipeline/first25",
+        purpose="First-25-percent local quality plus early rollout scale/teacher-force variants.",
+        expected_json=("first25_diagnosis.json",),
+    ),
+    Diagnostic(
+        key="sampler",
+        module="gradient_diffusion_model.sampler_sweep",
+        output_dir="diag_pipeline/sampler",
+        purpose="DDPM/DDIM/sample-averaging and beta_end SNR sweep.",
+        expected_json=("sampler_sweep.json",),
+    ),
+    Diagnostic(
+        key="waviness",
+        module="gradient_diffusion_model.diag_waviness",
+        output_dir="diag_pipeline/waviness",
+        purpose="Smooth-to-wavy vs wavy-to-smooth bottleneck split.",
+        expected_json=("waviness_diagnosis.json",),
+    ),
+    Diagnostic(
+        key="single_step",
+        module="gradient_diffusion_model.diag_analyse",
+        output_dir="diag_pipeline/single_step",
+        purpose="Noise, magnitude, direction, conditioning, diversity, and data-level ambiguity.",
+        expected_json=("diag_analyse.json",),
+    ),
+    Diagnostic(
+        key="aoa",
+        module="gradient_diffusion_model.diag_aoa_information",
+        output_dir="diag_pipeline/aoa",
+        purpose="AoA information probes plus trained separate AoA-head check.",
+        expected_json=("aoa_information_diagnosis.json",),
     ),
 )
 
@@ -119,7 +125,7 @@ def as_float(value: Any) -> float | None:
 def run_diag(diag: Diagnostic, checkpoint: Path, args: argparse.Namespace) -> dict[str, Any]:
     run_dir = checkpoint.parent
     out_dir = run_dir / diag.output_dir
-    cmd = [
+    base_cmd = [
         sys.executable,
         "-m",
         diag.module,
@@ -131,27 +137,38 @@ def run_diag(diag: Diagnostic, checkpoint: Path, args: argparse.Namespace) -> di
         args.device,
     ]
     if args.data_dir:
-        cmd.extend(["--data_dir", args.data_dir])
+        base_cmd.extend(["--data_dir", args.data_dir])
     if diag.key in {"single_step", "sampler", "first25"}:
-        cmd.extend(["--max_samples", str(args.max_samples)])
+        base_cmd.extend(["--max_samples", str(args.max_samples)])
+    commands = [base_cmd]
     if diag.key == "rollout":
-        cmd.extend(["--rollout_eval", "--delta_clip", "0.075"])
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / f"{diag.key}.log"
+        commands = [
+            base_cmd + ["--rollout_eval", "--delta_clip", "0.075"],
+            base_cmd + ["--rollout_eval", "--delta_clip", "0.0"],
+        ]
+    log_dir = run_dir / "diag_pipeline" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{diag.key}.log"
     start = time.time()
+    returncodes = []
     with log_path.open("w", encoding="utf-8") as log:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(LOCAL),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            timeout=(args.timeout or None),
-            text=True,
-        )
+        for cmd in commands:
+            log.write("$ " + " ".join(cmd) + "\n")
+            proc = subprocess.run(
+                cmd,
+                cwd=str(LOCAL),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=(args.timeout or None),
+                text=True,
+            )
+            returncodes.append(proc.returncode)
+            if proc.returncode != 0:
+                break
     return {
         "key": diag.key,
-        "command": cmd,
-        "returncode": proc.returncode,
+        "command": commands[0] if len(commands) == 1 else commands,
+        "returncode": max(returncodes) if returncodes else -1,
         "seconds": round(time.time() - start, 2),
         "log": str(log_path),
         "output_dir": str(out_dir),
@@ -160,14 +177,19 @@ def run_diag(diag: Diagnostic, checkpoint: Path, args: argparse.Namespace) -> di
 
 def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> dict[str, Any]:
     run_dir = checkpoint.parent
+    pipe_dir = run_dir / "diag_pipeline"
+    def load_pipe_json(new_subdir: str, old_subdir: str, filename: str) -> Any | None:
+        return load_json(pipe_dir / new_subdir / filename) or load_json(run_dir / old_subdir / filename)
+
     metrics = load_json(run_dir / "metrics" / "metrics_summary.json") or load_json(run_dir / "eval" / "metrics_summary.json") or {}
-    single = load_json(run_dir / "diag" / "diag_analyse.json") or {}
-    wav = load_json(run_dir / "diag_waviness" / "waviness_diagnosis.json") or {}
-    sampler = load_json(run_dir / "sampler_sweep" / "sampler_sweep.json") or {}
-    first25 = load_json(run_dir / "diag_first25" / "first25_diagnosis.json") or {}
-    oracle = load_json(run_dir / "diag_oracle_magnitude" / "oracle_magnitude_diagnosis.json") or {}
-    rollout_clip = load_json(run_dir / "plots" / "rollout_eval_clip0.075.json") or {}
-    rollout_unclip = load_json(run_dir / "plots" / "rollout_eval_clip0.0.json") or {}
+    single = load_pipe_json("single_step", "diag", "diag_analyse.json") or {}
+    wav = load_pipe_json("waviness", "diag_waviness", "waviness_diagnosis.json") or {}
+    sampler = load_pipe_json("sampler", "sampler_sweep", "sampler_sweep.json") or {}
+    first25 = load_pipe_json("first25", "diag_first25", "first25_diagnosis.json") or {}
+    oracle = load_pipe_json("oracle_magnitude", "diag_oracle_magnitude", "oracle_magnitude_diagnosis.json") or {}
+    rollout_clip = load_pipe_json("rollout", "plots", "rollout_eval_clip0.075.json") or {}
+    rollout_unclip = load_pipe_json("rollout", "plots", "rollout_eval_clip0.0.json") or {}
+    aoa = load_pipe_json("aoa", "diag_aoa_information", "aoa_information_diagnosis.json") or {}
 
     gm = dig(metrics, "DDM", "generation_metrics") or {}
     ae_target = dig(metrics, "AE_floor", "target") or dig(metrics, "AE_floor") or {}
@@ -198,8 +220,9 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
     waviness_outputs = wav.get("case_progress_outputs") if isinstance(wav, dict) else None
     waviness_plot_paths = {}
     if isinstance(waviness_outputs, dict):
+        waviness_dir = pipe_dir / "waviness" if (pipe_dir / "waviness").exists() else run_dir / "diag_waviness"
         waviness_plot_paths = {
-            key: str(run_dir / "diag_waviness" / value)
+            key: str(waviness_dir / value)
             for key, value in waviness_outputs.items()
         }
     if sw_mag is not None:
@@ -318,6 +341,28 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "interpretation": "The model is sensitive to accumulated step errors; clipping helps, but the first25/oracle diagnostics decide whether the next lever is direction, magnitude, or state reset.",
         })
 
+    best_alpha_probe = aoa.get("best_alpha_next_probe") if isinstance(aoa, dict) else None
+    best_final_probe = aoa.get("best_final_from_delta_probe") if isinstance(aoa, dict) else None
+    aoa_head_metrics = aoa.get("trained_aoa_head_metrics") if isinstance(aoa, dict) else None
+    if isinstance(best_alpha_probe, dict) or isinstance(aoa_head_metrics, dict):
+        probe_mae = as_float(dig(best_alpha_probe, "alpha_next", "mae"))
+        final_probe_mae = as_float(dig(best_final_probe, "final_from_delta", "mae"))
+        head_final_mae = as_float((aoa_head_metrics or {}).get("aoa_mae"))
+        findings.append({
+            "priority": "P1",
+            "name": "AoA information diagnosis is available",
+            "evidence": {
+                "best_alpha_next_probe": best_alpha_probe,
+                "best_final_from_delta_probe": best_final_probe,
+                "trained_aoa_head_metrics": aoa_head_metrics,
+            },
+            "interpretation": (
+                "Simple deployable AoA probes beat the trained AoA head; use a deterministic AoA head on conditions+alpha_current instead of diffusion-style delta accumulation."
+                if head_final_mae is not None and final_probe_mae is not None and head_final_mae > final_probe_mae
+                else "Use the AoA probes to decide whether AoA information comes from conditions/alpha_current or from latent geometry."
+            ),
+        })
+
     tried = {
         "baseline_epsilon": "worse local xy_mse around 8e-5 in stored outputs.",
         "stepcompression_5": "did not solve it; magnitude and direction degraded in stored diagnosis.",
@@ -363,6 +408,9 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
             "first25_baseline_rollout": first25_baseline,
             "first25_best_early_scale_rollout": first25_best_scale,
             "first25_teacher_force_rollout": first25_teacher,
+            "aoa_best_alpha_next_probe_mae": probe_mae if "probe_mae" in locals() else None,
+            "aoa_best_final_from_delta_probe_mae": final_probe_mae if "final_probe_mae" in locals() else None,
+            "aoa_trained_head_final_mae": head_final_mae if "head_final_mae" in locals() else None,
         },
         "findings": findings,
         "already_tried_or_available": tried,
@@ -397,8 +445,10 @@ def main() -> None:
                 break
 
     summary = summarize_existing(checkpoint, run_results)
+    run_summary_path = checkpoint.parent / "diag_pipeline" / "gradient_bottleneck_summary.json"
+    save_json(summary, run_summary_path)
     save_json(summary, OUT / "gradient_bottleneck_summary.json")
-    print(f"[diag-pipeline] summary -> {OUT / 'gradient_bottleneck_summary.json'}")
+    print(f"[diag-pipeline] summary -> {run_summary_path}")
     print(summary["headline"])
     for finding in summary["findings"]:
         print(f"- {finding['priority']} {finding['name']}: {finding['interpretation']}")

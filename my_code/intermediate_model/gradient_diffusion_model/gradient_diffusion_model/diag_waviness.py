@@ -165,6 +165,11 @@ def _finite_median(values):
     arr = arr[np.isfinite(arr)]
     return float(np.median(arr)) if arr.size else float("nan")
 
+def _finite_std(values):
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    return float(np.std(arr)) if arr.size else float("nan")
+
 def _write_csv(rows, path):
     if not rows:
         return
@@ -179,6 +184,146 @@ def _direction_labels(delta_wav, lo, hi):
     labels[delta_wav <= lo] = "wavy_to_smooth"
     labels[delta_wav >= hi] = "smooth_to_wavy"
     return labels
+
+def _xy_mse_rows(targets, recon):
+    targets = np.asarray(targets, dtype=np.float32)
+    recon = np.asarray(recon, dtype=np.float32)
+    out = np.full(len(targets), np.nan, dtype=np.float32)
+    for i in range(len(targets)):
+        t = renorm_airfoil(targets[i])
+        r = renorm_airfoil(recon[i])
+        if t is not None and r is not None and t.shape == r.shape:
+            out[i] = float(np.mean((r - t) ** 2))
+    return out
+
+def _ae_group_stats(values, labels, wav_true, wav_recon):
+    rows = {}
+    for direction in ("wavy_to_smooth", "flat", "smooth_to_wavy", "all"):
+        mask = np.ones(len(values), dtype=bool) if direction == "all" else labels == direction
+        if not np.any(mask):
+            continue
+        err = np.asarray(values, dtype=np.float64)[mask]
+        wt = np.asarray(wav_true, dtype=np.float64)[mask]
+        wr = np.asarray(wav_recon, dtype=np.float64)[mask]
+        rows[direction] = {
+            "n": int(np.sum(mask)),
+            "xy_mse_mean": _finite_mean(err),
+            "xy_mse_median": _finite_median(err),
+            "xy_mse_std": _finite_std(err),
+            "true_waviness_mean": _finite_mean(wt),
+            "recon_waviness_mean": _finite_mean(wr),
+            "waviness_abs_error_mean": _finite_mean(np.abs(wr - wt)),
+            "waviness_ratio_mean": _finite_mean(wr / np.maximum(wt, 1e-12)),
+        }
+    return rows
+
+def _ae_target_waviness_stats(values, wav_true, wav_recon):
+    q33, q66, q90 = np.percentile(wav_true, [33, 67, 90])
+    groups = {
+        "smooth_target": wav_true <= q33,
+        "mid_target": (wav_true > q33) & (wav_true < q66),
+        "wavy_target": wav_true >= q66,
+        "waviest_10pct": wav_true >= q90,
+        "all": np.ones(len(wav_true), dtype=bool),
+    }
+    rows = {}
+    for name, mask in groups.items():
+        rows[name] = {
+            "n": int(np.sum(mask)),
+            "xy_mse_mean": _finite_mean(values[mask]),
+            "xy_mse_median": _finite_median(values[mask]),
+            "true_waviness_mean": _finite_mean(wav_true[mask]),
+            "recon_waviness_mean": _finite_mean(wav_recon[mask]),
+            "waviness_abs_error_mean": _finite_mean(np.abs(wav_recon[mask] - wav_true[mask])),
+            "waviness_ratio_mean": _finite_mean(wav_recon[mask] / np.maximum(wav_true[mask], 1e-12)),
+        }
+    return rows
+
+def _plot_ae_group_summary(next_stats, current_stats, out_png):
+    order = ["wavy_to_smooth", "flat", "smooth_to_wavy"]
+    xs = np.arange(len(order))
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
+    ax[0].bar(xs - 0.17, [current_stats[k]["xy_mse_median"] for k in order], 0.34, label="current AE floor")
+    ax[0].bar(xs + 0.17, [next_stats[k]["xy_mse_median"] for k in order], 0.34, label="next AE floor")
+    ax[0].set_xticks(xs)
+    ax[0].set_xticklabels([k.replace("_", "→") for k in order], rotation=15, ha="right")
+    ax[0].set_ylabel("median AE xy_mse")
+    ax[0].set_title("AE floor by transition direction")
+    ax[0].legend(fontsize=8)
+
+    ax[1].bar(xs - 0.17, [current_stats[k]["waviness_abs_error_mean"] for k in order], 0.34, label="current")
+    ax[1].bar(xs + 0.17, [next_stats[k]["waviness_abs_error_mean"] for k in order], 0.34, label="next")
+    ax[1].set_xticks(xs)
+    ax[1].set_xticklabels([k.replace("_", "→") for k in order], rotation=15, ha="right")
+    ax[1].set_ylabel("mean |waviness recon error|")
+    ax[1].set_title("AE waviness error by direction")
+    ax[1].legend(fontsize=8)
+
+    ax[2].bar(xs - 0.17, [current_stats[k]["waviness_ratio_mean"] for k in order], 0.34, label="current")
+    ax[2].bar(xs + 0.17, [next_stats[k]["waviness_ratio_mean"] for k in order], 0.34, label="next")
+    ax[2].axhline(1.0, color="k", linestyle="--", linewidth=1.0)
+    ax[2].set_xticks(xs)
+    ax[2].set_xticklabels([k.replace("_", "→") for k in order], rotation=15, ha="right")
+    ax[2].set_ylabel("recon waviness / true waviness")
+    ax[2].set_title("AE waviness preservation")
+    ax[2].legend(fontsize=8)
+
+    fig.suptitle("AE waviness floor inside Gradient-Diffusion test pairs", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(out_png, dpi=220)
+    plt.close(fig)
+
+def _plot_ae_examples(targets, recon, waviness, labels, delta_wav, out_png, title, n=8):
+    candidates = np.arange(len(targets))
+    if title == "most_wavy":
+        order = candidates[np.argsort(-waviness)[:n]]
+        heading = "Most wavy target airfoils: true vs AE reconstruction"
+    elif title == "strongest_smooth_to_wavy":
+        mask = labels == "smooth_to_wavy"
+        order = candidates[mask][np.argsort(-delta_wav[mask])[:n]] if np.any(mask) else candidates[:0]
+        heading = "Strongest smooth→wavy targets: true vs AE reconstruction"
+    elif title == "strongest_wavy_to_smooth":
+        mask = labels == "wavy_to_smooth"
+        order = candidates[mask][np.argsort(delta_wav[mask])[:n]] if np.any(mask) else candidates[:0]
+        heading = "Strongest wavy→smooth targets: true vs AE reconstruction"
+    else:
+        order = candidates[:n]
+        heading = "AE examples"
+    if len(order) == 0:
+        return
+
+    rows = len(order)
+    fig, ax = plt.subplots(rows, 2, figsize=(10, max(2.0 * rows, 3.0)))
+    if rows == 1:
+        ax = np.asarray([ax])
+    for r, idx in enumerate(order):
+        t = renorm_airfoil(targets[idx])
+        a = renorm_airfoil(recon[idx])
+        if t is None or a is None:
+            continue
+        for col, zoom in enumerate((False, True)):
+            axi = ax[r, col]
+            axi.plot(t[0], t[1], color="black", linewidth=1.5, label="target")
+            axi.plot(a[0], a[1], color="#9467bd", linewidth=1.1, label="AE recon")
+            if zoom:
+                axi.set_xlim(0.2, 0.8)
+                mask = (t[0] >= 0.2) & (t[0] <= 0.8)
+                if np.any(mask):
+                    y = t[1][mask]
+                    pad = max(float(np.ptp(y)) * 0.25, 0.01)
+                    axi.set_ylim(float(np.min(y)) - pad, float(np.max(y)) + pad)
+                axi.grid(alpha=0.25)
+                axi.set_title(f"mid chord | wav={waviness[idx]:.3e} | Δwav={delta_wav[idx]:+.3e}", fontsize=8)
+            else:
+                axi.set_aspect("equal")
+                axi.axis("off")
+                axi.set_title(f"pair {idx} | {labels[idx]}", fontsize=8)
+            if r == 0 and col == 0:
+                axi.legend(fontsize=7)
+    fig.suptitle(heading, fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.98))
+    fig.savefig(out_png, dpi=220)
+    plt.close(fig)
 
 def _case_and_progress_rows(pairs, m, wav_curr, wav_next, delta_wav, labels):
     case_nums = np.asarray(pairs["case_nums_np"], dtype=np.int64)
@@ -398,16 +543,70 @@ def main():
         "wavy_target":   _bucket_stats(wav_next >= thi, m, wav_next, delta_wav),
     }
 
+    with torch.no_grad():
+        z_current = torch.as_tensor(pairs["z_current"], dtype=torch.float32, device=device)
+        z_next = torch.as_tensor(pairs["z_next"], dtype=torch.float32, device=device)
+        current_recon = _decode_z(ae, z_current, cfg)
+        next_recon = _decode_z(ae, z_next, cfg)
+    current_ae_floor = _xy_mse_rows(pairs["current_airfoils_np"], current_recon)
+    next_ae_floor = _xy_mse_rows(pairs["next_airfoils_np"], next_recon)
+    wav_current_recon = waviness_scores(current_recon)
+    wav_next_recon = waviness_scores(next_recon)
+    ae_current_by_direction = _ae_group_stats(current_ae_floor, labels, wav_curr, wav_current_recon)
+    ae_next_by_direction = _ae_group_stats(next_ae_floor, labels, wav_next, wav_next_recon)
+    ae_by_target_waviness = _ae_target_waviness_stats(next_ae_floor, wav_next, wav_next_recon)
+    ae_rows = []
+    for direction in ("wavy_to_smooth", "flat", "smooth_to_wavy", "all"):
+        if direction not in ae_next_by_direction:
+            continue
+        cur = ae_current_by_direction.get(direction, {})
+        nxt = ae_next_by_direction[direction]
+        ae_rows.append({
+            "direction": direction,
+            "n": int(nxt["n"]),
+            "current_ae_xy_mse_median": cur.get("xy_mse_median", float("nan")),
+            "next_ae_xy_mse_median": nxt.get("xy_mse_median", float("nan")),
+            "current_waviness_abs_error_mean": cur.get("waviness_abs_error_mean", float("nan")),
+            "next_waviness_abs_error_mean": nxt.get("waviness_abs_error_mean", float("nan")),
+            "current_waviness_ratio_mean": cur.get("waviness_ratio_mean", float("nan")),
+            "next_waviness_ratio_mean": nxt.get("waviness_ratio_mean", float("nan")),
+        })
+    _write_csv(ae_rows, out / "ae_waviness_direction_metrics.csv")
+    _plot_ae_group_summary(ae_next_by_direction, ae_current_by_direction, out / "W4_ae_waviness_floor_by_direction.png")
+    _plot_ae_examples(
+        pairs["next_airfoils_np"], next_recon, wav_next, labels, delta_wav,
+        out / "W5_ae_most_wavy_examples.png", "most_wavy"
+    )
+    _plot_ae_examples(
+        pairs["next_airfoils_np"], next_recon, wav_next, labels, delta_wav,
+        out / "W6_ae_smooth_to_wavy_examples.png", "strongest_smooth_to_wavy"
+    )
+    _plot_ae_examples(
+        pairs["next_airfoils_np"], next_recon, wav_next, labels, delta_wav,
+        out / "W7_ae_wavy_to_smooth_examples.png", "strongest_wavy_to_smooth"
+    )
+
     results = {
         "waviness_metric": "wavy_ae waviness_scores: std of mid-chord (x in [0.2,0.8]) 2nd-difference curvature",
         "n_pairs": int(len(ds)),
         "step1_2_by_waviness_direction": direction,
         "by_target_waviness": target_wav,
+        "ae_waviness_floor": {
+            "description": "AE-only encode/decode floor on current and next airfoils, stratified by the same transition labels.",
+            "current_by_transition_direction": ae_current_by_direction,
+            "next_by_transition_direction": ae_next_by_direction,
+            "next_by_target_waviness": ae_by_target_waviness,
+        },
         "case_progress_outputs": {
             "per_pair_csv": "waviness_per_pair_metrics.csv",
             "case_direction_csv": "waviness_case_direction_metrics.csv",
             "progress_direction_csv": "waviness_progress_direction_metrics.csv",
+            "ae_direction_csv": "ae_waviness_direction_metrics.csv",
             "case_progress_plot": "W3_case_progress_lengthscale_bottleneck.png",
+            "ae_direction_plot": "W4_ae_waviness_floor_by_direction.png",
+            "ae_most_wavy_examples": "W5_ae_most_wavy_examples.png",
+            "ae_smooth_to_wavy_examples": "W6_ae_smooth_to_wavy_examples.png",
+            "ae_wavy_to_smooth_examples": "W7_ae_wavy_to_smooth_examples.png",
         },
         "note": "model_residual = decoded xy_mse - AE floor (isolates the model from the AE limit).",
     }
