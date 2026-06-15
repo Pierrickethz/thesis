@@ -24,31 +24,69 @@ def _save(fig, path):
     fig.tight_layout(); fig.savefig(path, dpi=170); plt.close(fig)
 
 
-# --------------------------------------------------------------- 1. geometry vs AE floor
+# --------------------------------------------------------------- 1. geometry errors (absolute)
 def plot_geometry_vs_floor(t5_a, t5_b, floor, path):
-    keys = ["coord_mse_mean", "chamfer_mean"] + [f"desc:{k}" for k in floor.get("descriptor_mae", {})]
-    labels = ["coord MSE", "Chamfer"] + list(floor.get("descriptor_mae", {}).keys())
-
-    def ratio(t5, key):
+    """Absolute geometry errors for both models + AE floor as dashed reference.
+    coord MSE and Chamfer on left panel (×10⁻⁵); per-descriptor MAE on right panel."""
+    def _v(t5, key):
         if t5 is None:
             return np.nan
         if key.startswith("desc:"):
-            k = key[5:]
-            num = t5["descriptor_mae"].get(k, np.nan); den = floor["descriptor_mae"].get(k, np.nan)
-        else:
-            num = t5.get(key, np.nan); den = floor.get(key, np.nan)
-        return num / den if den and np.isfinite(den) and den > 0 else np.nan
+            return t5.get("descriptor_mae", {}).get(key[5:], np.nan)
+        return t5.get(key, np.nan)
 
-    ra = [ratio(t5_a, k) for k in keys]; rb = [ratio(t5_b, k) for k in keys]
-    x = np.arange(len(keys)); w = 0.38
-    fig, ax = plt.subplots(figsize=(max(7, 1.1 * len(keys)), 5))
-    ax.bar(x - w / 2, ra, w, label=LA, color=CA)
-    ax.bar(x + w / 2, rb, w, label=LB, color=CB)
-    ax.axhline(1.0, color="k", lw=1, ls="--", label="AE floor (=1)")
-    ax.set_xticks(x); ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
-    ax.set_ylabel("error / AE-floor  (1 = AE-limited, lower better)")
-    ax.set_title("Geometry accuracy relative to the shared AE floor")
-    ax.legend(fontsize=8)
+    def _f(key):
+        if key.startswith("desc:"):
+            return floor.get("descriptor_mae", {}).get(key[5:], np.nan)
+        return floor.get(key, np.nan)
+
+    main_keys   = ["coord_mse_mean", "chamfer_mean"]
+    main_labels = ["coord MSE", "Chamfer"]
+    desc_keys   = [f"desc:{k}" for k in (floor.get("descriptor_mae") or {})]
+    desc_labels = list((floor.get("descriptor_mae") or {}).keys())
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+
+    # ── left: coord MSE + Chamfer (scale ×10⁻⁵) ──
+    scale = 1e5
+    x1 = np.arange(len(main_keys)); w = 0.32
+    va = [_v(t5_a, k) for k in main_keys]
+    vb = [_v(t5_b, k) for k in main_keys]
+    fl = [_f(k)       for k in main_keys]
+    ax1.bar(x1 - w / 2, [v * scale if np.isfinite(v) else np.nan for v in va], w, color=CA, label=LA)
+    ax1.bar(x1 + w / 2, [v * scale if np.isfinite(v) else np.nan for v in vb], w, color=CB, label=LB)
+    for xi, fv in zip(x1, fl):
+        if np.isfinite(fv):
+            ax1.plot([xi - w, xi + w], [fv * scale, fv * scale], color="k", lw=1.5, ls="--")
+    ax1.set_xticks(x1); ax1.set_xticklabels(main_labels, fontsize=10)
+    ax1.set_ylabel("error  (×10⁻⁵)"); ax1.set_title("coord MSE & Chamfer")
+    ax1.legend(fontsize=8); ax1.grid(axis="y", alpha=0.3)
+    # value labels on bars
+    for bars in (ax1.patches[:len(main_keys)], ax1.patches[len(main_keys):2*len(main_keys)]):
+        for bar in bars:
+            h = bar.get_height()
+            if np.isfinite(h) and h > 0:
+                ax1.text(bar.get_x() + bar.get_width() / 2, h + 0.3,
+                         f"{h:.2f}", ha="center", va="bottom", fontsize=8)
+
+    # ── right: per-descriptor MAE ──
+    if desc_keys:
+        x2 = np.arange(len(desc_keys))
+        da = [_v(t5_a, k) for k in desc_keys]
+        db = [_v(t5_b, k) for k in desc_keys]
+        df = [_f(k)       for k in desc_keys]
+        ax2.bar(x2 - w / 2, da, w, color=CA, label=LA)
+        ax2.bar(x2 + w / 2, db, w, color=CB, label=LB)
+        for xi, fv in zip(x2, df):
+            if np.isfinite(fv):
+                ax2.plot([xi - w, xi + w], [fv, fv], color="k", lw=1.5, ls="--")
+        ax2.set_xticks(x2); ax2.set_xticklabels(desc_labels, rotation=30, ha="right", fontsize=8)
+        ax2.set_ylabel("descriptor MAE (absolute)"); ax2.set_title("Per-descriptor errors")
+        ax2.legend(fontsize=8); ax2.grid(axis="y", alpha=0.3)
+    else:
+        ax2.axis("off")
+
+    fig.suptitle("Plot 1 — Geometry errors  (dashed = shared AE floor)", fontsize=11)
     _save(fig, path)
 
 
@@ -57,16 +95,19 @@ def plot_accumulation(t3_a, t3_b, path):
     fig, ax, _ = _ax(path)
     if t3_b and t3_b.get("_curve_mean") is not None:
         g = np.asarray(t3_b["_grid"]); m = np.asarray(t3_b["_curve_mean"]); s = np.asarray(t3_b["_curve_std"])
-        ax.plot(g, m, color=CB, lw=2, label=f"{LB} rollout (mean)")
-        ax.fill_between(g, m - s, m + s, color=CB, alpha=0.2, label="±1σ over cases")
-    if t3_a:
-        ax.scatter([1.0], [t3_a["final_error_mean"]], color=CA, s=80, zorder=5,
-                   label=f"{LA} one-shot final")
+        ax.plot(g, m, color=CB, lw=2, label=f"{LB} rollout (mean ±1σ)")
+        ax.fill_between(g, m - s, m + s, color=CB, alpha=0.2)
     if t3_b:
         ax.scatter([1.0], [t3_b["final_error_mean"]], color=CB, marker="D", s=70, zorder=5,
-                   label=f"{LB} rollout final")
+                   label=f"{LB} rollout final = {t3_b['final_error_mean']:.2e}")
+    if t3_a:
+        # model_a is one-shot: its error is independent of trajectory progress.
+        # Draw as a horizontal constant line spanning the full progress axis.
+        err_a = t3_a["final_error_mean"]
+        ax.axhline(err_a, color=CA, lw=2, ls="--",
+                   label=f"{LA} one-shot = {err_a:.2e}  (constant — progress-independent)")
     ax.set_xlabel("normalized optimization progress"); ax.set_ylabel("decoded-shape coord MSE")
-    ax.set_title("Theme 3 — accumulation: rollout error vs progress (fair endpoints)")
+    ax.set_title("Plot 2 — Accumulation error vs progress")
     ax.legend(fontsize=8)
     _save(fig, path)
 
