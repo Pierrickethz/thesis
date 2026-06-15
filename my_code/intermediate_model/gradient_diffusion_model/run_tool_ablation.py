@@ -23,10 +23,16 @@ NEXT_ARMS = (
     "x0_progress_wavy_bigstepw",
 )
 
+LOGMAG_NEXT_ARMS = (
+    "x0_progress_logmag_bigstepw",
+    "x0_progress_logmag_early_bigstepw",
+    "x0_progress_logmag_wavy_bigstepw",
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare or run isolated gradient-model tool ablations.")
-    parser.add_argument("--suite", choices=["current", "next", "all"], default="current")
+    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "all"], default="current")
     parser.add_argument("--epochs", type=int, default=4500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_cases", type=int, default=None)
@@ -69,7 +75,14 @@ def diag_command_for_arm(arm: str, args: argparse.Namespace) -> list[str]:
 
 def main() -> None:
     args = parse_args()
-    arms = TRAIN_ARMS if args.suite == "current" else NEXT_ARMS if args.suite == "next" else TRAIN_ARMS + NEXT_ARMS
+    if args.suite == "current":
+        arms = TRAIN_ARMS
+    elif args.suite == "next":
+        arms = NEXT_ARMS
+    elif args.suite == "logmag_next":
+        arms = LOGMAG_NEXT_ARMS
+    else:
+        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS
     commands = [command_for_arm(arm, args) for arm in arms]
     diag_commands = [diag_command_for_arm(arm, args) for arm in arms]
     print("Isolated train arms:")

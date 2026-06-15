@@ -15,6 +15,12 @@ if [[ "${SUITE}" == "next" ]]; then
     x0_progress_early_bigstepw
     x0_progress_wavy_bigstepw
   )
+elif [[ "${SUITE}" == "logmag_next" ]]; then
+  ARMS=(
+    x0_progress_logmag_bigstepw
+    x0_progress_logmag_early_bigstepw
+    x0_progress_logmag_wavy_bigstepw
+  )
 elif [[ "${SUITE}" == "all" ]]; then
   ARMS=(
     x0_progress_logmag
@@ -26,6 +32,9 @@ elif [[ "${SUITE}" == "all" ]]; then
     x0_progress_bigstepw
     x0_progress_early_bigstepw
     x0_progress_wavy_bigstepw
+    x0_progress_logmag_bigstepw
+    x0_progress_logmag_early_bigstepw
+    x0_progress_logmag_wavy_bigstepw
   )
 else
   ARMS=(
