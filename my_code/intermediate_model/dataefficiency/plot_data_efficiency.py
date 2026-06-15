@@ -88,10 +88,10 @@ def extract_aoa_mae(summary: dict) -> tuple[float | None, str | None]:
 def extract_contour_rate(summary: dict) -> tuple[float | None, str | None]:
     """Contour extraction success rate (0–1).
 
-    After generation, renorm_airfoil() checks whether the airfoil contour is
-    geometrically valid (closed, non-self-intersecting, finite).  A rate < 1
-    means some generated designs were geometrically invalid and had to be
-    dropped.  Low-data regimes tend to produce more degenerate shapes.
+    After generation, the evaluation first renormalizes the generated airfoil
+    and then tries to compute upper/lower-surface geometry statistics.  A rate
+    < 1 means some generated designs were finite enough to sample but not
+    usable for those geometry statistics.
     """
     candidates = [
         (
@@ -350,7 +350,7 @@ def plot_metric_curve(
     log_scale: bool = True,
     invert_better: bool = False,
 ) -> None:
-    """One data-efficiency curve per model, Gabe's paper style."""
+    """One data-efficiency curve per model, with mean line and shaded seed spread."""
     import numpy as np
     import matplotlib.pyplot as plt
 
@@ -360,6 +360,7 @@ def plot_metric_curve(
 
     _apply_paper_style()
     fig, ax = plt.subplots(figsize=(8.0, 5.2))
+    y_bounds: list[float] = []
 
     models_present = sorted(
         {str(r["model"]) for r in aggregate if not math.isnan(r.get(f"{metric_key}_mean", float("nan")))}
@@ -373,19 +374,28 @@ def plot_metric_curve(
         x    = np.asarray([int(r["n_train_case_nums"])       for r in model_rows], dtype=np.float64)
         y    = np.asarray([float(r[f"{metric_key}_mean"])    for r in model_rows], dtype=np.float64)
         yerr = np.asarray([float(r[f"{metric_key}_std"])     for r in model_rows], dtype=np.float64)
+        finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(yerr)
+        x, y, yerr = x[finite], y[finite], yerr[finite]
+        if not len(x):
+            continue
 
         style = MODEL_STYLES.get(model, {})
-        ax.errorbar(
-            x, y, yerr=yerr,
-            marker=style.get("marker", "o"),
-            color=style.get("color", None),
+        color = style.get("color", None)
+        marker = style.get("marker", "o")
+        ax.plot(
+            x, y,
+            marker=marker,
+            color=color,
             linewidth=2.0,
             markersize=7,
-            capsize=4,
-            capthick=1.5,
-            elinewidth=1.2,
             label=MODEL_LABELS.get(model, model),
         )
+        lower = y - yerr
+        upper = y + yerr
+        if log_scale:
+            lower = np.maximum(lower, np.finfo(float).tiny)
+        ax.fill_between(x, lower, upper, color=color, alpha=0.18, linewidth=0)
+        y_bounds.extend([float(np.min(lower)), float(np.max(upper))])
 
     xticks = sorted({int(r["n_train_case_nums"]) for r in aggregate})
     ax.set_xticks(xticks)
@@ -396,6 +406,30 @@ def plot_metric_curve(
         ax.yaxis.set_minor_locator(plt.LogLocator(base=10.0, subs="auto", numticks=10))
         ax.yaxis.set_minor_formatter(plt.NullFormatter())
         ax.grid(True, which="minor", color="white", linewidth=0.6, alpha=0.7)
+        if y_bounds:
+            y_min = min(v for v in y_bounds if v > 0)
+            y_max = max(y_bounds)
+            pad = (y_max / y_min) ** 0.06
+            y_lo = y_min / pad
+            y_hi = y_max * pad
+            y_mid = (y_lo * y_hi) ** 0.5
+            ax.set_ylim(y_lo, y_hi)
+            ax.set_yticks([y_lo, y_mid, y_hi])
+            ax.set_yticklabels([f"{v:.1e}" for v in [y_lo, y_mid, y_hi]])
+    elif metric_key == "contour_rate":
+        ax.set_ylim(0.0, 1.02)
+        ax.set_yticks([0.0, 0.5, 1.0])
+        ax.set_yticklabels(["0.0", "0.5", "1.0"])
+    elif y_bounds:
+        y_min = min(y_bounds)
+        y_max = max(y_bounds)
+        pad = 0.05 * max(y_max - y_min, abs(y_max), 1.0)
+        y_lo = max(0.0, y_min - pad)
+        y_hi = y_max + pad
+        y_mid = 0.5 * (y_lo + y_hi)
+        ax.set_ylim(y_lo, y_hi)
+        ax.set_yticks([y_lo, y_mid, y_hi])
+        ax.set_yticklabels([f"{v:.2f}" for v in [y_lo, y_mid, y_hi]])
 
     ax.set_xlabel("Dataset Size (training optimization runs)", labelpad=6)
     ax.set_ylabel(ylabel, labelpad=6)
