@@ -88,7 +88,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 def default_checkpoint() -> Path:
-    return LOCAL / "outputs" / "gradient_ddpm_cp128_x0_progress_frac100" / "best.pt"
+    return LOCAL / "outputs" / "gradient_ddpm_cp128_x0_progress_logmag_frac100" / "best.pt"
 
 def selected(args: argparse.Namespace) -> list[Diagnostic]:
     allowed = set(args.only) if args.only else {d.key for d in DIAGNOSTICS}
@@ -102,6 +102,9 @@ def load_json(path: Path) -> Any | None:
         return json.loads(path.read_text())
     except Exception as exc:
         return {"_error": f"{type(exc).__name__}: {exc}"}
+
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 def save_json(obj: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,27 +183,52 @@ def summarize_existing(checkpoint: Path, diagnostics: list[dict[str, Any]]) -> d
     pipe_dir = run_dir / "diag_pipeline"
     def load_pipe_json(new_subdir: str, old_subdir: str, filename: str) -> Any | None:
         return load_json(pipe_dir / new_subdir / filename) or load_json(run_dir / old_subdir / filename)
+    def load_pipe_dict(new_subdir: str, old_subdir: str, filename: str) -> dict[str, Any]:
+        for value in (
+            load_json(pipe_dir / new_subdir / filename),
+            load_json(run_dir / old_subdir / filename),
+        ):
+            if isinstance(value, dict):
+                return value
+        return {}
 
-    metrics = load_json(run_dir / "metrics" / "metrics_summary.json") or load_json(run_dir / "eval" / "metrics_summary.json") or {}
-    single = load_pipe_json("single_step", "diag", "diag_analyse.json") or {}
-    wav = load_pipe_json("waviness", "diag_waviness", "waviness_diagnosis.json") or {}
-    sampler = load_pipe_json("sampler", "sampler_sweep", "sampler_sweep.json") or {}
-    first25 = load_pipe_json("first25", "diag_first25", "first25_diagnosis.json") or {}
-    oracle = load_pipe_json("oracle_magnitude", "diag_oracle_magnitude", "oracle_magnitude_diagnosis.json") or {}
-    rollout_clip = load_pipe_json("rollout", "plots", "rollout_eval_clip0.075.json") or {}
-    rollout_unclip = load_pipe_json("rollout", "plots", "rollout_eval_clip0.0.json") or {}
-    aoa = load_pipe_json("aoa", "diag_aoa_information", "aoa_information_diagnosis.json") or {}
+    metrics = as_dict(load_json(run_dir / "metrics" / "metrics_summary.json") or load_json(run_dir / "eval" / "metrics_summary.json"))
+    single = load_pipe_dict("single_step", "diag", "diag_analyse.json")
+    wav = load_pipe_dict("waviness", "diag_waviness", "waviness_diagnosis.json")
+    sampler = load_pipe_dict("sampler", "sampler_sweep", "sampler_sweep.json")
+    first25 = load_pipe_dict("first25", "diag_first25", "first25_diagnosis.json")
+    oracle = load_pipe_dict("oracle_magnitude", "diag_oracle_magnitude", "oracle_magnitude_diagnosis.json")
+    rollout_clip = load_pipe_dict("rollout", "plots", "rollout_eval_clip0.075.json")
+    rollout_unclip = load_pipe_dict("rollout", "plots", "rollout_eval_clip0.0.json")
+    aoa = load_pipe_dict("aoa", "diag_aoa_information", "aoa_information_diagnosis.json")
 
     gm = dig(metrics, "DDM", "generation_metrics") or {}
     ae_target = dig(metrics, "AE_floor", "target") or dig(metrics, "AE_floor") or {}
     b = dig(single, "B_magnitude_direction") or {}
     c = dig(single, "C_conditioning") or {}
     g = dig(single, "G_data_level") or {}
-    wav_dir = dig(wav, "step1_2_by_waviness_direction") or {}
+    wav_dir = as_dict(dig(wav, "step1_2_by_waviness_direction"))
     sw = wav_dir.get("smooth_to_wavy") or {}
     ws = wav_dir.get("wavy_to_smooth") or {}
 
     findings: list[dict[str, Any]] = []
+    failed_diags = [
+        {
+            "key": d.get("key"),
+            "returncode": d.get("returncode"),
+            "log": d.get("log"),
+            "output_dir": d.get("output_dir"),
+        }
+        for d in diagnostics
+        if d.get("returncode") not in (0, None)
+    ]
+    if failed_diags:
+        findings.append({
+            "priority": "P0",
+            "name": "One or more diagnostics failed",
+            "evidence": {"failed_diagnostics": failed_diags},
+            "interpretation": "The summary was generated from the diagnostics that completed; inspect the listed logs before trusting missing sections.",
+        })
     xy = as_float(gm.get("xy_mse"))
     ae_floor = as_float(ae_target.get("ae_floor_xy_recon_mse"))
     if xy is not None and ae_floor is not None:
