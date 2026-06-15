@@ -12,6 +12,8 @@ python -u model_a_diag.py \
   --out "$REPO/dataefficiency/outputs/model_a_newAE_kopie_new_n748" --device auto
 
 # 2) the unified comparison (same cases, same metric code, same frozen AE for both models)
+#    --ae_floor omitted -> uses ae.forward() (recon_direct), which gives the TRUE shared floor
+#    matching model_a's own evaluate_bezier_autoencoder (~7.5e-7).
 cd "$REPO/Model_Diagnose"
 python -u run_diagnose.py \
   --gradient_ckpt "$REPO/dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_n748/best.pt" \

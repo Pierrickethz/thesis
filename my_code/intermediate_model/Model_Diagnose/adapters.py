@@ -64,14 +64,39 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
         return _encode_chunked(np.stack([_np(x) for x in xy_list], axis=0), False)  # raw AE latents
 
     def recon(xy_list):
-        """AE encode->decode round-trip (the reconstruction FLOOR), via the shared AE in the
-        normalized space _decode_z expects. Returns the reconstructed airfoils."""
+        """AE encode->decode round-trip via gradient's z_ae_mode path. NOTE: this gives the
+        gradient-pipeline floor (~2.8e-5) NOT the true AE floor (~7.5e-7), because cp_transform
+        maps the encoder's raw NN output through a [-1,1]->bound transform that introduces error.
+        Kept for reference; use recon_direct() for the true shared AE floor."""
         z = _encode_chunked(np.stack([_np(x) for x in xy_list], axis=0), True)  # normalized
         out = []
         for i in range(len(z)):
             lat = torch.as_tensor(z[i:i + 1], dtype=torch.float32, device=dev)
             out.append(_np(_decode_z(ae, lat, cfg)[0]))
         return out
+
+    def recon_direct(xy_list):
+        """True shared AE floor via ae.forward() — identical to model_a's evaluate_bezier_autoencoder.
+        Bypasses z_ae_mode / cp_transform; gives ~7.5e-7 (same as model_a's own floor metric)."""
+        arr = np.stack([_np(x) for x in xy_list], axis=0).astype(np.float32)
+        out = []
+        with torch.no_grad():
+            for i0 in range(0, len(arr), abs_):
+                chunk = arr[i0:i0 + abs_]; m = len(chunk)
+                if m < abs_:
+                    chunk = np.concatenate([chunk, np.repeat(chunk[-1:], abs_ - m, axis=0)], axis=0)
+                xt = torch.as_tensor(chunk, dtype=torch.float32, device=dev)
+                try:
+                    ae.change_auto_batch(True)
+                except Exception:
+                    pass
+                recon_xy, _, _, _, _ = ae(xt)  # ae.forward() = encode(z_ae_mode=False) -> decode
+                try:
+                    ae.change_auto_batch(False)
+                except Exception:
+                    pass
+                out.extend([_np(recon_xy[j]) for j in range(m)])
+        return out[:len(arr)]
 
     # optional decoupled AoA head (per-case final AoA via init + accumulated increments)
     aoa_by_case = {}
@@ -152,6 +177,7 @@ def gradient_records(checkpoint, device="cuda", k_samples=0, delta_clip=0.075, d
     if hasattr(ae, "change_auto_batch"):
         ae.change_auto_batch(True)
     return records, {"ae": ae, "cfg": cfg, "encode_raw": encode_raw, "recon": recon,
+                     "recon_direct": recon_direct,
                      "stepdelta": stepdelta, "device": dev}
 
 

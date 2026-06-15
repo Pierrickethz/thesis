@@ -71,25 +71,30 @@ def _floor_metrics(floor_xy, true_xy):
             "descriptor_mae": {k: float(np.nanmean(desc[k])) for k in C.DESCRIPTOR_KEYS}}
 
 
-def _ae_floor(records, recon):
-    """AE reconstruction floor on the true finals. PRIMARY = the PRE-ENCODED decode
-    (records' xy_floor_final = decode(z_next)), the gradient's proven safe_ae_floor method and a
-    faithful single round-trip. A re-encode round-trip is added only as a cross-check, because it
-    was ~20x too high and wrongly made the models look AE-limited."""
+def _ae_floor(records, recon_direct, ae_floor_override=None):
+    """True shared AE floor via ae.forward() (bypasses z_ae_mode / cp_transform).
+
+    ae_floor_override: if provided (float), use this as the coord_mse floor directly
+    (e.g. pass 7.506e-7 from model_a's own metrics_summary). Useful when recon_direct
+    is unavailable.  Otherwise computes from recon_direct(true_finals).
+    """
     true_xy = [r["xy_true_final"] for r in records]
-    pre = [r.get("xy_floor_final") for r in records]
     try:
-        if all(f is not None for f in pre):
-            out = _floor_metrics(pre, true_xy); out["method"] = "pre_encoded_decode(z_next)"
+        if ae_floor_override is not None:
+            out = {"coord_mse_mean": float(ae_floor_override),
+                   "method": f"manual_override({ae_floor_override:.3e})"}
+            # still compute descriptor floor via recon_direct for Plot 1
             try:
-                rc = _floor_metrics(recon(true_xy), true_xy)
-                out["coord_mse_reencode_xcheck"] = rc["coord_mse_mean"]
+                rd = _floor_metrics(recon_direct(true_xy), true_xy)
+                out["chamfer_mean"] = rd["chamfer_mean"]
+                out["descriptor_mae"] = rd["descriptor_mae"]
             except Exception:
-                pass
+                out["chamfer_mean"] = float("nan")
+                out["descriptor_mae"] = {k: float("nan") for k in C.DESCRIPTOR_KEYS}
         else:
-            out = _floor_metrics(recon(true_xy), true_xy); out["method"] = "re_encode_roundtrip(lossy!)"
-        print(f"[run] AE floor coord_mse={out['coord_mse_mean']:.3e} (method={out['method']}"
-              f"{'; re-encode xcheck=%.3e' % out['coord_mse_reencode_xcheck'] if 'coord_mse_reencode_xcheck' in out else ''})")
+            out = _floor_metrics(recon_direct(true_xy), true_xy)
+            out["method"] = "ae_forward()"  # ae.forward() = true AE floor, same as model_a eval
+        print(f"[run] AE floor coord_mse={out['coord_mse_mean']:.3e} (method={out['method']})")
         return out
     except Exception as e:
         print(f"[run] AE floor failed ({type(e).__name__}: {e}); ratios will be NaN.")
@@ -166,6 +171,9 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--k_samples", type=int, default=0, help="K stochastic gradient finals per case (diversity)")
     ap.add_argument("--delta_clip", type=float, default=0.075)
+    ap.add_argument("--ae_floor", type=float, default=None,
+                    help="Override AE floor coord_mse (e.g. 7.506e-7 from model_a metrics_summary). "
+                         "If omitted, computed via ae.forward() (recon_direct).")
     args = ap.parse_args()
 
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
@@ -191,7 +199,7 @@ def main():
         print(f"[run] consistency A-vs-B: true_final coord_mse mean={consistency['true_final_coord_mse_mean']:.2e} "
               f"max={consistency['true_final_coord_mse_max']:.2e} | init mean={consistency['init_coord_mse_mean']:.2e}")
 
-    floor = _ae_floor(rec_b, ctx["recon"])
+    floor = _ae_floor(rec_b, ctx["recon_direct"], ae_floor_override=args.ae_floor)
     res_b, wstd = _themes(rec_b, ctx)                       # gradient sets the whitening std
     res_a, _ = _themes(rec_a, ctx, whiten_std=wstd) if rec_a else ({}, None)
     theme6 = CMP.theme6_distribution(rec_a, rec_b)
