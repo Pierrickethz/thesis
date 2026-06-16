@@ -34,7 +34,7 @@ def main() -> None:
     import pipeline
 
     prepared = pipeline.prepare_data_b(step=5)
-    all_cases = np.asarray(prepared["train_trajectory"]["case_nums"], dtype=np.int64)
+    all_cases = np.asarray(prepared["train_trajectory"]["case_nums_np"], dtype=np.int64)
     unique_cases = np.asarray(sorted(set(int(c) for c in all_cases)), dtype=np.int64)
 
     model.LOADING_DDM = False
