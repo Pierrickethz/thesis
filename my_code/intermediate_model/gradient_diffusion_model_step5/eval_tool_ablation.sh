@@ -150,6 +150,10 @@ elif [[ "${SUITE}" == "bwd2grad_wavy_dir150_early_n50" ]]; then
     x0_progress_logmag_bwd2grad_wavy_dir150_early0625
     x0_progress_logmag_bwd2grad_wavy_dir150_early075
   )
+elif [[ "${SUITE}" == "best_early075" ]]; then
+  ARMS=(
+    x0_progress_logmag_bwd2grad_wavy_dir150_early075
+  )
 elif [[ "${SUITE}" == "all" ]]; then
   ARMS=(
     x0_progress_logmag
