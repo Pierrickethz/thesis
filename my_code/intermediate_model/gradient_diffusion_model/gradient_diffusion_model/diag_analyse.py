@@ -69,6 +69,8 @@ def load_from_checkpoint(checkpoint, device, data_dir=None):
         cfg.base_channels,
         cfg.time_dim,
         self_condition=getattr(cfg, "self_condition", False),
+        use_z_initial_condition=getattr(cfg, "use_z_initial_condition", False),
+        use_z_from_initial_condition=getattr(cfg, "use_z_from_initial_condition", False),
     ).to(device)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
@@ -100,7 +102,7 @@ def load_from_checkpoint(checkpoint, device, data_dir=None):
 
 def _batch(ds, idxs, device):
     return {k: torch.stack([ds[i][k] for i in idxs]).to(device)
-            for k in ["delta", "grad", "z_current", "c", "alpha"]}
+            for k in ["delta", "grad", "z_current", "c", "alpha", "z_initial", "z_from_initial"]}
 
 def _cos(a, b, eps=1e-12):
     a = a.reshape(a.shape[0], -1)
@@ -121,7 +123,16 @@ def diag_per_timestep_loss(net, ddpm, ds, device, out_dir, n_t=25, max_samples=1
     for t in ts:
         tt = torch.full((delta0.shape[0],), int(t), device=device, dtype=torch.long)
         x_t, noise = ddpm.q_sample(delta0, tt)
-        pred = net(x_t, b["grad"], b["z_current"], b["c"], b["alpha"], tt)
+        pred = net(
+            x_t,
+            b["grad"],
+            b["z_current"],
+            b["c"],
+            b["alpha"],
+            tt,
+            z_initial=b["z_initial"],
+            z_from_initial=b["z_from_initial"],
+        )
 
         target = delta0 if getattr(ddpm, "prediction_type", "epsilon") == "x0" else noise
         l = F.mse_loss(pred, target).item()
@@ -150,7 +161,16 @@ def diag_magnitude_direction(net, ddpm, ae, ds, pairs, stats, cfg, device, out_d
     d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
     d_std = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=device)
 
-    delta_pred_norm = ddpm.sample(net, (n, zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"])
+    delta_pred_norm = ddpm.sample(
+        net,
+        (n, zc, npnts),
+        b["grad"],
+        b["z_current"],
+        b["c"],
+        b["alpha"],
+        z_initial=b["z_initial"],
+        z_from_initial=b["z_from_initial"],
+    )
     delta_pred = delta_pred_norm * d_std + d_mean
     delta_true = b["delta"] * d_std + d_mean
     mag_ratio = (delta_pred.reshape(n, -1).norm(dim=1) /
@@ -225,7 +245,17 @@ def diag_magnitude_vs_trajectory(net, ddpm, ds, pairs, stats, cfg, device, out_d
     idxs = np.linspace(0, len(ds) - 1, n).astype(int)
     b = _batch(ds, idxs, device)
     zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
-    dp = ddpm.ddim_sample(net, (n, zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"], num_steps=5)
+    dp = ddpm.ddim_sample(
+        net,
+        (n, zc, npnts),
+        b["grad"],
+        b["z_current"],
+        b["c"],
+        b["alpha"],
+        num_steps=5,
+        z_initial=b["z_initial"],
+        z_from_initial=b["z_from_initial"],
+    )
     pred_l2 = (dp * d_std + d_mean).reshape(n, -1).norm(dim=1).cpu().numpy()
     frac_sub = frac_all[idxs]
 
@@ -257,8 +287,21 @@ def diag_conditioning(net, ddpm, ds, stats, device, out_dir, max_samples=128, se
     zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
     perm = torch.randperm(n, device=device)
 
-    def gen(grad, z_current, c, alpha):
-        return ddpm.sample(net, (n, zc, npnts), grad, z_current, c, alpha)
+    def gen(grad, z_current, c, alpha, z_initial=None, z_from_initial=None):
+        if z_initial is None:
+            z_initial = b["z_initial"]
+        if z_from_initial is None:
+            z_from_initial = b["z_from_initial"]
+        return ddpm.sample(
+            net,
+            (n, zc, npnts),
+            grad,
+            z_current,
+            c,
+            alpha,
+            z_initial=z_initial,
+            z_from_initial=z_from_initial,
+        )
 
     base = gen(b["grad"], b["z_current"], b["c"], b["alpha"])
     base_norm = torch.clamp(base.reshape(n, -1).norm(dim=1), min=1e-12)
@@ -266,7 +309,14 @@ def diag_conditioning(net, ddpm, ds, stats, device, out_dir, max_samples=128, se
         "shuffle_c": gen(b["grad"], b["z_current"], b["c"][perm], b["alpha"]),
         "shuffle_grad": gen(b["grad"][perm], b["z_current"], b["c"], b["alpha"]),
         "zero_grad": gen(torch.zeros_like(b["grad"]), b["z_current"], b["c"], b["alpha"]),
-        "shuffle_z_current": gen(b["grad"], b["z_current"][perm], b["c"], b["alpha"]),
+        "shuffle_z_current": gen(
+            b["grad"],
+            b["z_current"][perm],
+            b["c"],
+            b["alpha"],
+            z_initial=b["z_initial"][perm],
+            z_from_initial=b["z_from_initial"][perm],
+        ),
     }
     out = {}
     for k, v in variants.items():
@@ -294,7 +344,8 @@ def diag_diversity(net, ddpm, ds, stats, device, out_dir, n_cond=16, k_samples=8
 
     rep = lambda x: x.repeat_interleave(k_samples, dim=0)
     big = ddpm.sample(net, (n_cond * k_samples, zc, npnts),
-                      rep(b["grad"]), rep(b["z_current"]), rep(b["c"]), rep(b["alpha"]))
+                      rep(b["grad"]), rep(b["z_current"]), rep(b["c"]), rep(b["alpha"]),
+                      z_initial=rep(b["z_initial"]), z_from_initial=rep(b["z_from_initial"]))
     big = big.reshape(n_cond, k_samples, -1)
     within_std = big.std(dim=1).mean(dim=1)
     delta_scale = big.mean(dim=1).norm(dim=1)

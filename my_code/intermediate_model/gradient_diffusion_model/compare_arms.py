@@ -62,11 +62,18 @@ LOGMAG_NEXTGEN_N50_ARMS = (
     "x0_progress_logmag_lr5e5_early_specialist",
 )
 
+LOGMAG_HISTORY_N50_ARMS = (
+    "x0_progress_logmag_hist_init",
+    "x0_progress_logmag_hist_delta",
+    "x0_progress_logmag_hist_both",
+)
+
 SUITE_ARMS = {
     "logmag_n50_sweep": LOGMAG_N50_SWEEP_ARMS,
     "logmag_refine_n50": LOGMAG_REFINE_N50_ARMS,
     "logmag_state_n50": LOGMAG_STATE_N50_ARMS,
     "logmag_nextgen_n50": LOGMAG_NEXTGEN_N50_ARMS,
+    "logmag_history_n50": LOGMAG_HISTORY_N50_ARMS,
 }
 
 

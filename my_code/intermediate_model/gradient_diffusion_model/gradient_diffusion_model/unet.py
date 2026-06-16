@@ -39,7 +39,8 @@ class SimpleGradientUNet1D(nn.Module):
     Output is predicted noise with same shape as noisy_delta.
     """
     def __init__(self, z_channels: int, n_points: int, cond_dim: int = 4, alpha_dim: int = 1,
-                 base: int = 64, time_dim: int = 64, self_condition: bool = False):
+                 base: int = 64, time_dim: int = 64, self_condition: bool = False,
+                 use_z_initial_condition: bool = False, use_z_from_initial_condition: bool = False):
         super().__init__()
         self.z_channels = z_channels
         self.n_points = n_points
@@ -47,9 +48,18 @@ class SimpleGradientUNet1D(nn.Module):
         self.alpha_dim = alpha_dim
         self.time_dim = time_dim
         self.self_condition = bool(self_condition)
+        self.use_z_initial_condition = bool(use_z_initial_condition)
+        self.use_z_from_initial_condition = bool(use_z_from_initial_condition)
 
         scalar_channels = cond_dim + alpha_dim + time_dim
-        latent_channels = 4 * z_channels if self.self_condition else 3 * z_channels
+        n_latent_inputs = 3
+        if self.self_condition:
+            n_latent_inputs += 1
+        if self.use_z_initial_condition:
+            n_latent_inputs += 1
+        if self.use_z_from_initial_condition:
+            n_latent_inputs += 1
+        latent_channels = n_latent_inputs * z_channels
         in_ch = latent_channels + scalar_channels
 
         self.time = SinusoidalTimeEmbedding(time_dim)
@@ -69,7 +79,8 @@ class SimpleGradientUNet1D(nn.Module):
             return x[..., :target_len]
         return F.pad(x, (0, target_len - x.shape[-1]))
 
-    def forward(self, delta_t, grad, z_current, c, alpha, t, self_cond=None):
+    def forward(self, delta_t, grad, z_current, c, alpha, t, self_cond=None,
+                z_initial=None, z_from_initial=None):
         b, _, n = delta_t.shape
         t_emb = self.time(t).unsqueeze(-1).repeat(1, 1, n)
         c_map = c.unsqueeze(-1).repeat(1, 1, n)
@@ -79,6 +90,14 @@ class SimpleGradientUNet1D(nn.Module):
             if self_cond is None:
                 self_cond = torch.zeros_like(delta_t)
             parts.append(self_cond)
+        if self.use_z_initial_condition:
+            if z_initial is None:
+                z_initial = torch.zeros_like(delta_t)
+            parts.append(z_initial)
+        if self.use_z_from_initial_condition:
+            if z_from_initial is None:
+                z_from_initial = torch.zeros_like(delta_t)
+            parts.append(z_from_initial)
         x = torch.cat([*parts, c_map, a_map, t_emb], dim=1)
 
         s1 = self.down1(x)

@@ -82,6 +82,7 @@ def prepare_split(df, airfoils, ae, cfg, device):
     pairs = build_trajectory_pairs(df, airfoils, step=cfg.step)
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_next"] = encode_airfoils(ae, pairs["next_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    pairs["z_initial"] = encode_airfoils(ae, pairs["initial_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
 
     prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
     z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
@@ -140,6 +141,8 @@ def train(cfg: Config):
         cfg.base_channels,
         cfg.time_dim,
         self_condition=cfg.self_condition,
+        use_z_initial_condition=cfg.use_z_initial_condition,
+        use_z_from_initial_condition=cfg.use_z_from_initial_condition,
     ).to(device)
     ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
                 phase_weights=cfg.isw_phase_weights,
@@ -189,6 +192,8 @@ def train(cfg: Config):
     print(f"[arm] log_mag_loss_weight  = {cfg.log_mag_loss_weight}"
           f"{'  (log-magnitude in raw latent)' if cfg.log_mag_loss_weight > 0 else ''}")
     print(f"[arm] self_condition = {cfg.self_condition}  prob={cfg.self_condition_prob}")
+    print(f"[arm] history conditioning = z_initial {cfg.use_z_initial_condition}, "
+          f"z_current_minus_initial {cfg.use_z_from_initial_condition}")
     print(f"[arm] progress conditioning = {cfg.use_progress_condition}  -> cond_dim={cfg.cond_dim}"
           f"{'  (progress appended to c)' if cfg.use_progress_condition else ''}")
     print(f"[arm] waviness reweighting power = {cfg.waviness_weight_power}"
@@ -345,6 +350,8 @@ def train(cfg: Config):
                 "direction_vector_loss_progress_max": cfg.direction_vector_loss_progress_max,
                 "self_condition": cfg.self_condition,
                 "self_condition_prob": cfg.self_condition_prob,
+                "use_z_initial_condition": cfg.use_z_initial_condition,
+                "use_z_from_initial_condition": cfg.use_z_from_initial_condition,
                 "log_mag_loss_weight": cfg.log_mag_loss_weight,
                 "use_progress_condition": cfg.use_progress_condition,
                 "waviness_weight_power": cfg.waviness_weight_power,

@@ -91,8 +91,11 @@ def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
         def one():
             if steps:
                 return ddpm.ddim_sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"],
-                                        b["c"], b["alpha"], num_steps=int(steps))
-            return ddpm.sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"])
+                                        b["c"], b["alpha"], num_steps=int(steps),
+                                        z_initial=b["z_initial"], z_from_initial=b["z_from_initial"])
+            return ddpm.sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"],
+                               b["c"], b["alpha"],
+                               z_initial=b["z_initial"], z_from_initial=b["z_from_initial"])
         samples = torch.stack([one() for _ in range(na)], 0)
         mean_delta = samples.mean(0)
         if avg_mode == "magpreserve" and na > 1:

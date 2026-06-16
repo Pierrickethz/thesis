@@ -64,7 +64,9 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
     df["_row_idx"] = np.arange(len(df), dtype=np.int64)
     rows = []
 
+    initial_idx_by_case = {}
     for case_num, group in df.sort_values(["case_num", "slice_num"]).groupby("case_num"):
+        initial_idx_by_case[case_num] = int(group.iloc[0]["_row_idx"])
         g = group.reset_index(drop=True)
         if len(g) <= step:
             continue
@@ -85,10 +87,12 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
     idx_current = pair_rows["idx_current"].to_numpy(np.int64)
     idx_next = pair_rows["idx_next"].to_numpy(np.int64)
     idx_prev = pair_rows["idx_prev"].to_numpy(np.int64)
+    idx_initial = np.asarray([initial_idx_by_case[cn] for cn in pair_rows["case_num"].to_numpy()], dtype=np.int64)
 
     current_airfoils = airfoils_split[idx_current].astype(np.float32)
     next_airfoils = airfoils_split[idx_next].astype(np.float32)
     prev_airfoils = airfoils_split[idx_prev].astype(np.float32)
+    initial_airfoils = airfoils_split[idx_initial].astype(np.float32)
     grad_proxy_airfoils = (current_airfoils - prev_airfoils).astype(np.float32)
 
     area_initial_by_case = {}
@@ -114,6 +118,7 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
     return {
         "current_airfoils_np": current_airfoils,
         "next_airfoils_np": next_airfoils,
+        "initial_airfoils_np": initial_airfoils,
         "grad_proxy_airfoils_np": grad_proxy_airfoils,
         "conditions_np": conditions,
         "alpha_np": alpha,
@@ -121,6 +126,7 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "case_nums_np": pair_rows["case_num"].to_numpy(np.int64),
         "idx_current_np": idx_current,
         "idx_next_np": idx_next,
+        "idx_initial_np": idx_initial,
         "slice_curr_np": pair_rows["slice_curr"].to_numpy(np.int64),
         "slice_next_np": pair_rows["slice_next"].to_numpy(np.int64),
         "progress_np": pair_rows["progress"].to_numpy(np.float32),
@@ -141,6 +147,8 @@ class GradientTrajectoryDataset(Dataset):
     def __init__(self, pairs: dict, stats: dict | None = None, use_progress_condition: bool = False):
         self.z_current = pairs["z_current"].astype(np.float32)
         self.z_next = pairs["z_next"].astype(np.float32)
+        self.z_initial = pairs.get("z_initial", self.z_current).astype(np.float32)
+        self.z_from_initial = (self.z_current - self.z_initial).astype(np.float32)
         self.delta = (self.z_next - self.z_current).astype(np.float32)
         self.grad = pairs["grad_z"].astype(np.float32)
         n_pairs = len(self.delta)
@@ -195,6 +203,8 @@ class GradientTrajectoryDataset(Dataset):
             "c": torch.from_numpy(self.c[idx]),
             "alpha": torch.from_numpy(self.alpha[idx]),
             "z_current": torch.from_numpy(self.z_current[idx]),
+            "z_initial": torch.from_numpy(self.z_initial[idx]),
+            "z_from_initial": torch.from_numpy(self.z_from_initial[idx]),
             "progress": torch.from_numpy(self.progress[idx]),
             "waviness": torch.from_numpy(self.target_waviness[idx]),
             "delta_waviness": torch.from_numpy(self.delta_waviness[idx]),

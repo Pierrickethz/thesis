@@ -291,6 +291,25 @@ ARMS = {
         state_aug_std=0.25,
         state_aug_progress_max=0.25,
     ),
+    "x0_progress_logmag_hist_init": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        use_z_initial_condition=True,
+    ),
+    "x0_progress_logmag_hist_delta": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        use_z_from_initial_condition=True,
+    ),
+    "x0_progress_logmag_hist_both": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        use_z_initial_condition=True,
+        use_z_from_initial_condition=True,
+    ),
     "x0_progress_logmag_beta005": dict(
         prediction_type="x0",
         use_progress_condition=True,

@@ -73,6 +73,12 @@ elif [[ "${SUITE}" == "logmag_nextgen_n50" ]]; then
     x0_progress_logmag_early_specialist
     x0_progress_logmag_lr5e5_early_specialist
   )
+elif [[ "${SUITE}" == "logmag_history_n50" ]]; then
+  ARMS=(
+    x0_progress_logmag_hist_init
+    x0_progress_logmag_hist_delta
+    x0_progress_logmag_hist_both
+  )
 elif [[ "${SUITE}" == "all" ]]; then
   ARMS=(
     x0_progress_logmag
@@ -123,6 +129,9 @@ elif [[ "${SUITE}" == "all" ]]; then
     x0_progress_logmag_lr5e5_early_dirvec005
     x0_progress_logmag_early_specialist
     x0_progress_logmag_lr5e5_early_specialist
+    x0_progress_logmag_hist_init
+    x0_progress_logmag_hist_delta
+    x0_progress_logmag_hist_both
   )
 else
   ARMS=(

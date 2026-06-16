@@ -33,9 +33,28 @@ def _gen_delta(ddpm, net, b, shape, sampler, num_steps, n_avg):
     acc = None
     for _ in range(int(n_avg)):
         if sampler == "ddim":
-            d = ddpm.ddim_sample(net, shape, b["grad"], b["z_current"], b["c"], b["alpha"], num_steps=num_steps)
+            d = ddpm.ddim_sample(
+                net,
+                shape,
+                b["grad"],
+                b["z_current"],
+                b["c"],
+                b["alpha"],
+                num_steps=num_steps,
+                z_initial=b["z_initial"],
+                z_from_initial=b["z_from_initial"],
+            )
         else:
-            d = ddpm.sample(net, shape, b["grad"], b["z_current"], b["c"], b["alpha"])
+            d = ddpm.sample(
+                net,
+                shape,
+                b["grad"],
+                b["z_current"],
+                b["c"],
+                b["alpha"],
+                z_initial=b["z_initial"],
+                z_from_initial=b["z_from_initial"],
+            )
         acc = d if acc is None else acc + d
     return acc / float(n_avg)
 

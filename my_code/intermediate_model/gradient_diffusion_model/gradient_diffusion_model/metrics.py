@@ -205,7 +205,8 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
     if seed is not None: torch.manual_seed(int(seed))
     unet.eval(); ae.eval()
     n = len(ds) if max_samples is None else min(int(max_samples), len(ds))
-    batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device) for k in ["grad","z_current","c","alpha"]}
+    batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device)
+             for k in ["grad", "z_current", "c", "alpha", "z_initial", "z_from_initial"]}
     z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
     ddim_steps = getattr(cfg, "eval_ddim_steps", None)
     n_avg = max(1, int(getattr(cfg, "eval_n_avg", 1) or 1))
@@ -213,8 +214,11 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
     def _one():
         if ddim_steps:
             return sampler.ddim_sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"],
-                                       batch["c"], batch["alpha"], num_steps=int(ddim_steps))
-        return sampler.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
+                                       batch["c"], batch["alpha"], num_steps=int(ddim_steps),
+                                       z_initial=batch["z_initial"], z_from_initial=batch["z_from_initial"])
+        return sampler.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"],
+                              batch["c"], batch["alpha"],
+                              z_initial=batch["z_initial"], z_from_initial=batch["z_from_initial"])
 
     avg_mode = getattr(cfg, "eval_avg_mode", "mean")
     samples = torch.stack([_one() for _ in range(n_avg)], 0)

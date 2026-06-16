@@ -35,9 +35,28 @@ def generate_pred_delta(net, ddpm, ds, cfg, device, batch_size=256):
         samples = []
         for _ in range(n_avg):
             if steps:
-                samples.append(ddpm.ddim_sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"], num_steps=int(steps)))
+                samples.append(ddpm.ddim_sample(
+                    net,
+                    (len(idx), zc, npnts),
+                    b["grad"],
+                    b["z_current"],
+                    b["c"],
+                    b["alpha"],
+                    num_steps=int(steps),
+                    z_initial=b["z_initial"],
+                    z_from_initial=b["z_from_initial"],
+                ))
             else:
-                samples.append(ddpm.sample(net, (len(idx), zc, npnts), b["grad"], b["z_current"], b["c"], b["alpha"]))
+                samples.append(ddpm.sample(
+                    net,
+                    (len(idx), zc, npnts),
+                    b["grad"],
+                    b["z_current"],
+                    b["c"],
+                    b["alpha"],
+                    z_initial=b["z_initial"],
+                    z_from_initial=b["z_from_initial"],
+                ))
         samples_t = torch.stack(samples, 0)
         mean_delta = samples_t.mean(0)
         if avg_mode == "magpreserve" and n_avg > 1:

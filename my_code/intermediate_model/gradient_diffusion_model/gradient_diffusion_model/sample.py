@@ -43,6 +43,7 @@ def main():
         if isinstance(pairs[k], np.ndarray):
             pairs[k] = pairs[k][:n]
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    pairs["z_initial"] = encode_airfoils(ae, pairs["initial_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
     z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_next"] = pairs["z_current"].copy()
@@ -50,7 +51,8 @@ def main():
 
     stats = ckpt["stats"]
     ds = GradientTrajectoryDataset(pairs, stats=stats, use_progress_condition=cfg.use_progress_condition)
-    batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device) for k in ["grad", "c", "alpha", "z_current"]}
+    batch = {k: torch.stack([ds[i][k] for i in range(n)]).to(device)
+             for k in ["grad", "c", "alpha", "z_current", "z_initial", "z_from_initial"]}
 
     z_channels, n_points = ckpt["z_shape"]
     net = SimpleGradientUNet1D(
@@ -61,6 +63,8 @@ def main():
         cfg.base_channels,
         cfg.time_dim,
         self_condition=getattr(cfg, "self_condition", False),
+        use_z_initial_condition=getattr(cfg, "use_z_initial_condition", False),
+        use_z_from_initial_condition=getattr(cfg, "use_z_from_initial_condition", False),
     ).to(device)
     net.load_state_dict(ckpt["model_state_dict"])
     net.eval()
@@ -69,7 +73,16 @@ def main():
                 self_condition=getattr(cfg, "self_condition", False),
                 self_condition_prob=getattr(cfg, "self_condition_prob", 0.5))
 
-    delta_norm = ddpm.sample(net, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
+    delta_norm = ddpm.sample(
+        net,
+        (n, z_channels, n_points),
+        batch["grad"],
+        batch["z_current"],
+        batch["c"],
+        batch["alpha"],
+        z_initial=batch["z_initial"],
+        z_from_initial=batch["z_from_initial"],
+    )
     d_mean = torch.tensor(stats["d_mean"], device=device)
     d_std = torch.tensor(stats["d_std"], device=device)
     delta = delta_norm * d_std + d_mean

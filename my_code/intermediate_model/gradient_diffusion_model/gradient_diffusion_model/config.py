@@ -57,6 +57,8 @@ class Config:
 
     self_condition: bool = False
     self_condition_prob: float = 0.5
+    use_z_initial_condition: bool = False
+    use_z_from_initial_condition: bool = False
 
     waviness_weight_power: float = 0.0
     waviness_weight_clip: tuple = (1.0, 6.0)

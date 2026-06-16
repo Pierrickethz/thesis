@@ -152,6 +152,7 @@ def rollout_case_variant(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, 
     d_std = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=device)
     first = int(idx_seq[0])
     z = torch.as_tensor(pairs["z_current"][first], dtype=torch.float32, device=device).unsqueeze(0)
+    z_initial = z.clone()
     grad0_raw = torch.as_tensor(pairs["grad_z"][first], dtype=torch.float32, device=device).unsqueeze(0)
     z_prev = z - grad0_raw
     zc, npnts = z.shape[1], z.shape[2]
@@ -168,7 +169,17 @@ def rollout_case_variant(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, 
             c = item["c"].to(device).unsqueeze(0)
             alpha = item["alpha"].to(device).unsqueeze(0)
             grad_norm = ((z - z_prev) - g_mean) / g_std
-            dn = ddpm.ddim_sample(net, (1, zc, npnts), grad_norm, z, c, alpha, num_steps=int(ddim_steps))
+            dn = ddpm.ddim_sample(
+                net,
+                (1, zc, npnts),
+                grad_norm,
+                z,
+                c,
+                alpha,
+                num_steps=int(ddim_steps),
+                z_initial=z_initial,
+                z_from_initial=z - z_initial,
+            )
             delta = dn * d_std + d_mean
             if progress <= early_threshold:
                 delta = delta * float(early_scale)

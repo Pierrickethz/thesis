@@ -155,16 +155,39 @@ class DDPM:
             return (x_t - torch.sqrt(a_bar) * out) / torch.sqrt(torch.clamp(1.0 - a_bar, min=1e-8))
         return out
 
-    def _model(self, model, x_t, grad, z_current, c, alpha, t, self_cond=None):
-        return model(x_t, grad, z_current, c, alpha, t, self_cond=self_cond)
+    def _model(self, model, x_t, grad, z_current, c, alpha, t, self_cond=None,
+               z_initial=None, z_from_initial=None):
+        return model(
+            x_t,
+            grad,
+            z_current,
+            c,
+            alpha,
+            t,
+            self_cond=self_cond,
+            z_initial=z_initial,
+            z_from_initial=z_from_initial,
+        )
 
-    def _self_condition_input(self, model, x_t, grad, z_current, c, alpha, t):
+    def _self_condition_input(self, model, x_t, grad, z_current, c, alpha, t,
+                              z_initial=None, z_from_initial=None):
         if not self.self_condition:
             return None
         if model.training and torch.rand((), device=x_t.device).item() > self.self_condition_prob:
             return torch.zeros_like(x_t)
         with torch.no_grad():
-            out0 = self._model(model, x_t, grad, z_current, c, alpha, t, self_cond=torch.zeros_like(x_t))
+            out0 = self._model(
+                model,
+                x_t,
+                grad,
+                z_current,
+                c,
+                alpha,
+                t,
+                self_cond=torch.zeros_like(x_t),
+                z_initial=z_initial,
+                z_from_initial=z_from_initial,
+            )
             a_bar = self.alpha_bars[t].view(-1, 1, 1)
             return self._x0_from_out(out0, x_t, a_bar).detach()
 
@@ -174,8 +197,31 @@ class DDPM:
         b = x0.shape[0]
         t = torch.randint(0, self.timesteps, (b,), device=x0.device).long()
         x_t, noise = self.q_sample(x0, t)
-        self_cond = self._self_condition_input(model, x_t, grad, z_current, batch["c"], batch["alpha"], t)
-        out = self._model(model, x_t, grad, z_current, batch["c"], batch["alpha"], t, self_cond=self_cond)
+        z_initial = batch.get("z_initial")
+        z_from_initial = batch.get("z_from_initial")
+        self_cond = self._self_condition_input(
+            model,
+            x_t,
+            grad,
+            z_current,
+            batch["c"],
+            batch["alpha"],
+            t,
+            z_initial=z_initial,
+            z_from_initial=z_from_initial,
+        )
+        out = self._model(
+            model,
+            x_t,
+            grad,
+            z_current,
+            batch["c"],
+            batch["alpha"],
+            t,
+            self_cond=self_cond,
+            z_initial=z_initial,
+            z_from_initial=z_from_initial,
+        )
         target = x0 if self.prediction_type == "x0" else noise
 
         per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
@@ -212,12 +258,18 @@ class DDPM:
         return (w * per_sample).sum() / torch.clamp(w.sum(), min=1e-8)
 
     @torch.no_grad()
-    def sample(self, model, shape, grad, z_current, c, alpha):
+    def sample(self, model, shape, grad, z_current, c, alpha, z_initial=None, z_from_initial=None):
         x = torch.randn(shape, device=self.device)
         for i in reversed(range(self.timesteps)):
             t = torch.full((shape[0],), i, device=self.device, dtype=torch.long)
-            self_cond = self._self_condition_input(model, x, grad, z_current, c, alpha, t)
-            out = self._model(model, x, grad, z_current, c, alpha, t, self_cond=self_cond)
+            self_cond = self._self_condition_input(
+                model, x, grad, z_current, c, alpha, t,
+                z_initial=z_initial, z_from_initial=z_from_initial
+            )
+            out = self._model(
+                model, x, grad, z_current, c, alpha, t,
+                self_cond=self_cond, z_initial=z_initial, z_from_initial=z_from_initial
+            )
             beta = self.betas[i]
             alpha_i = self.alphas[i]
             alpha_bar = self.alpha_bars[i]
@@ -228,7 +280,8 @@ class DDPM:
         return x
 
     @torch.no_grad()
-    def ddim_sample(self, model, shape, grad, z_current, c, alpha, num_steps=5, eta=0.0):
+    def ddim_sample(self, model, shape, grad, z_current, c, alpha, num_steps=5, eta=0.0,
+                    z_initial=None, z_from_initial=None):
         """Deterministic (eta=0) DDIM sampling on a sub-sequence of `num_steps`
         timesteps — far fewer model calls and no per-step injected noise, so the
         single-shot estimate is much less variable than ancestral DDPM."""
@@ -238,8 +291,14 @@ class DDPM:
             t = int(seq[i].item())
             t_prev = int(seq[i + 1].item())
             tt = torch.full((shape[0],), t, device=self.device, dtype=torch.long)
-            self_cond = self._self_condition_input(model, x, grad, z_current, c, alpha, tt)
-            out = self._model(model, x, grad, z_current, c, alpha, tt, self_cond=self_cond)
+            self_cond = self._self_condition_input(
+                model, x, grad, z_current, c, alpha, tt,
+                z_initial=z_initial, z_from_initial=z_from_initial
+            )
+            out = self._model(
+                model, x, grad, z_current, c, alpha, tt,
+                self_cond=self_cond, z_initial=z_initial, z_from_initial=z_from_initial
+            )
             a_bar = self.alpha_bars[t]
             a_bar_prev = self.alpha_bars[t_prev]
             x0 = self._x0_from_out(out, x, a_bar)

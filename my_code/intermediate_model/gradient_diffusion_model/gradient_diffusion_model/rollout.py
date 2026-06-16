@@ -64,6 +64,7 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
 
     first = int(idx_seq[0])
     z = torch.as_tensor(pairs["z_current"][first], dtype=torch.float32, device=device).unsqueeze(0)
+    z_initial = z.clone()
 
     grad0_raw = torch.as_tensor(pairs["grad_z"][first], dtype=torch.float32, device=device).unsqueeze(0)
     z_prev = z - grad0_raw
@@ -75,7 +76,17 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
         c = item["c"].to(device).unsqueeze(0)
         alpha = item["alpha"].to(device).unsqueeze(0)
         grad_norm = ((z - z_prev) - g_mean) / g_std
-        dn = ddpm.ddim_sample(net, (1, zc, npnts), grad_norm, z, c, alpha, num_steps=int(ddim_steps))
+        dn = ddpm.ddim_sample(
+            net,
+            (1, zc, npnts),
+            grad_norm,
+            z,
+            c,
+            alpha,
+            num_steps=int(ddim_steps),
+            z_initial=z_initial,
+            z_from_initial=z - z_initial,
+        )
         delta = dn * d_std + d_mean
         if delta_clip and delta_clip > 0.0:
             step_l2 = delta.flatten(1).norm(dim=1)
