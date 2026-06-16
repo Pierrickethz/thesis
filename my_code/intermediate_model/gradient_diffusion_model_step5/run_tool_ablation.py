@@ -86,10 +86,19 @@ LOGMAG_HISTORY_N50_ARMS = (
     "x0_progress_logmag_hist_both",
 )
 
+BWD2GRAD_WAVY_DIR_N50_ARMS = (
+    "x0_progress_logmag_bwd2grad",
+    "x0_progress_logmag_bwd2grad_wavy_dir005",
+    "x0_progress_logmag_bwd2grad_wavy_dir010",
+    "x0_progress_logmag_bwd2grad_wavy_dir020",
+    "x0_progress_logmag_bwd2grad_wavy_dir050",
+    "x0_progress_logmag_bwd2grad_wavy_dir100",
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare or run isolated gradient-model tool ablations.")
-    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "beta_sweep", "logmag_n50_sweep", "logmag_refine_n50", "logmag_state_n50", "logmag_nextgen_n50", "logmag_history_n50", "all"], default="current")
+    parser.add_argument("--suite", choices=["current", "next", "logmag_next", "beta_sweep", "logmag_n50_sweep", "logmag_refine_n50", "logmag_state_n50", "logmag_nextgen_n50", "logmag_history_n50", "bwd2grad_wavy_dir_n50", "all"], default="current")
     parser.add_argument("--epochs", type=int, default=4500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_cases", type=int, default=None)
@@ -150,8 +159,10 @@ def main() -> None:
         arms = LOGMAG_NEXTGEN_N50_ARMS
     elif args.suite == "logmag_history_n50":
         arms = LOGMAG_HISTORY_N50_ARMS
+    elif args.suite == "bwd2grad_wavy_dir_n50":
+        arms = BWD2GRAD_WAVY_DIR_N50_ARMS
     else:
-        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS + BETA_SWEEP_ARMS + LOGMAG_N50_SWEEP_ARMS + LOGMAG_REFINE_N50_ARMS + LOGMAG_STATE_N50_ARMS + LOGMAG_NEXTGEN_N50_ARMS + LOGMAG_HISTORY_N50_ARMS
+        arms = TRAIN_ARMS + NEXT_ARMS + LOGMAG_NEXT_ARMS + BETA_SWEEP_ARMS + LOGMAG_N50_SWEEP_ARMS + LOGMAG_REFINE_N50_ARMS + LOGMAG_STATE_N50_ARMS + LOGMAG_NEXTGEN_N50_ARMS + LOGMAG_HISTORY_N50_ARMS + BWD2GRAD_WAVY_DIR_N50_ARMS
     commands = [command_for_arm(arm, args) for arm in arms]
     diag_commands = [diag_command_for_arm(arm, args) for arm in arms]
     print("Isolated train arms:")

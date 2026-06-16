@@ -111,6 +111,15 @@ elif [[ "${SUITE}" == "logmag_history_n50" ]]; then
     x0_progress_logmag_hist_delta
     x0_progress_logmag_hist_both
   )
+elif [[ "${SUITE}" == "bwd2grad_wavy_dir_n50" ]]; then
+  ARMS=(
+    x0_progress_logmag_bwd2grad
+    x0_progress_logmag_bwd2grad_wavy_dir005
+    x0_progress_logmag_bwd2grad_wavy_dir010
+    x0_progress_logmag_bwd2grad_wavy_dir020
+    x0_progress_logmag_bwd2grad_wavy_dir050
+    x0_progress_logmag_bwd2grad_wavy_dir100
+  )
 elif [[ "${SUITE}" == "all" ]]; then
   ARMS=(
     x0_progress_logmag
@@ -172,6 +181,11 @@ elif [[ "${SUITE}" == "all" ]]; then
     x0_progress_logmag_hist_init
     x0_progress_logmag_hist_delta
     x0_progress_logmag_hist_both
+    x0_progress_logmag_bwd2grad_wavy_dir005
+    x0_progress_logmag_bwd2grad_wavy_dir010
+    x0_progress_logmag_bwd2grad_wavy_dir020
+    x0_progress_logmag_bwd2grad_wavy_dir050
+    x0_progress_logmag_bwd2grad_wavy_dir100
   )
 else
   ARMS=(
