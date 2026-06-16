@@ -55,9 +55,13 @@ ARMS = {
     "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
 
     "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
+    "x0_progress_logmag0005": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.0005),
     "x0_progress_logmag001": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.001),
     "x0_progress_logmag002": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.002),
+    "x0_progress_logmag0035": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.0035),
+    "x0_progress_logmag0075": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.0075),
     "x0_progress_logmag010": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.010),
+    "x0_progress_logmag015": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.015),
     "x0_progress_logmag_dir005": dict(
         prediction_type="x0",
         use_progress_condition=True,
