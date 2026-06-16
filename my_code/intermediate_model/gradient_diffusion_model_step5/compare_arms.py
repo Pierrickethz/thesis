@@ -50,6 +50,18 @@ LOGMAG_STEP_N50_ARMS = (
     "x0_progress_logmag_step5",
 )
 
+STEP5_SECOND_TRY_N50_ARMS = (
+    "x0_progress_logmag0035",
+    "x0_progress_logmag_beta002",
+    "x0_progress_logmag_beta001",
+    "x0_progress_logmag0035_beta002",
+    "x0_progress_logmag0035_beta001",
+    "x0_progress_logmag_bwd2grad",
+    "x0_progress_logmag0035_bwd2grad",
+    "x0_progress_logmag0035_dir002",
+    "x0_progress_logmag0035_wavy_dir002",
+)
+
 LOGMAG_REFINE_N50_ARMS = (
     "x0_progress_logmag_lr5e5_dir002",
     "x0_progress_logmag_lr5e5_early_dir002",
@@ -90,6 +102,7 @@ SUITE_ARMS = {
     "logmag_n50_sweep": LOGMAG_N50_SWEEP_ARMS,
     "logmag_strength_n50": LOGMAG_STRENGTH_N50_ARMS,
     "logmag_step_n50": LOGMAG_STEP_N50_ARMS,
+    "step5_second_try_n50": STEP5_SECOND_TRY_N50_ARMS,
     "logmag_refine_n50": LOGMAG_REFINE_N50_ARMS,
     "logmag_state_n50": LOGMAG_STATE_N50_ARMS,
     "logmag_nextgen_n50": LOGMAG_NEXTGEN_N50_ARMS,
