@@ -1,0 +1,80 @@
+[
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir100_n50",
+    "status": "ok",
+    "rollout_clip": 5.466804451056565e-05,
+    "rollout_unclip": 0.00010166895360401084,
+    "one_step": 6.252052800333159e-05,
+    "sw_xy_mse": null,
+    "sw_resid": null,
+    "mag_ratio": null,
+    "cos_norm": null,
+    "oracle_bottleneck": "direction",
+    "dir": "/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir100_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir010_n50",
+    "status": "ok",
+    "rollout_clip": 6.0792945896537275e-05,
+    "rollout_unclip": 9.923499722260333e-05,
+    "one_step": 6.652322599040292e-05,
+    "sw_xy_mse": null,
+    "sw_resid": null,
+    "mag_ratio": null,
+    "cos_norm": null,
+    "oracle_bottleneck": "direction",
+    "dir": "/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir010_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir050_n50",
+    "status": "ok",
+    "rollout_clip": 6.145636187154326e-05,
+    "rollout_unclip": 0.00011427783960503543,
+    "one_step": 6.902120482919058e-05,
+    "sw_xy_mse": null,
+    "sw_resid": null,
+    "mag_ratio": null,
+    "cos_norm": null,
+    "oracle_bottleneck": "direction",
+    "dir": "/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir050_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir020_n50",
+    "status": "ok",
+    "rollout_clip": 6.151478873367263e-05,
+    "rollout_unclip": 0.00011078038437517534,
+    "one_step": 7.043380603491769e-05,
+    "sw_xy_mse": null,
+    "sw_resid": null,
+    "mag_ratio": null,
+    "cos_norm": null,
+    "oracle_bottleneck": "direction",
+    "dir": "/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir020_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir005_n50",
+    "status": "ok",
+    "rollout_clip": 6.387811327255934e-05,
+    "rollout_unclip": 0.00011048427681349234,
+    "one_step": 6.704182633635962e-05,
+    "sw_xy_mse": null,
+    "sw_resid": null,
+    "mag_ratio": null,
+    "cos_norm": null,
+    "oracle_bottleneck": "direction",
+    "dir": "/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir005_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_n50",
+    "status": "ok",
+    "rollout_clip": 6.650396206363699e-05,
+    "rollout_unclip": 0.00011820999155003977,
+    "one_step": 6.900065540247778e-05,
+    "sw_xy_mse": 8.381970110349357e-05,
+    "sw_resid": 5.688177770934999e-05,
+    "mag_ratio": 1.2345161437988281,
+    "cos_norm": 0.3090188205242157,
+    "oracle_bottleneck": "direction",
+    "dir": "/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_n50"
+  }
+]

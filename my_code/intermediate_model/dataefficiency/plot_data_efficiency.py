@@ -12,7 +12,10 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "outputs"
 RUNS_DIR = DEFAULT_OUTPUT_DIR / "runs"
-GRADIENT_OUTPUT_DIR = SCRIPT_DIR.parent / "gradient_diffusion_model" / "outputs"
+GRADIENT_OUTPUT_DIRS = [
+    SCRIPT_DIR.parent / "gradient_diffusion_model_step5" / "outputs",
+    SCRIPT_DIR.parent / "gradient_diffusion_model" / "outputs",
+]
 
 # ── Model display configuration ────────────────────────────────────────────────
 # Model A = direct inverse design.
@@ -20,7 +23,7 @@ GRADIENT_OUTPUT_DIR = SCRIPT_DIR.parent / "gradient_diffusion_model" / "outputs"
 MODEL_LABELS = {
     "model_a": "Model A (Direct)",
     "model_b": "Model B (Trajectory)",
-    "gradient_diffusion_model": "Gradient Diffusion (logmag)",
+    "gradient_diffusion_model": "Gradient Diffusion (winner)",
 }
 MODEL_STYLES = {
     "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle
@@ -29,6 +32,7 @@ MODEL_STYLES = {
 }
 
 GRADIENT_DDM_VARIANTS = (
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early075",
     "x0_progress_logmag",
     "x0_progress",
 )
@@ -166,6 +170,7 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
 
     - model_a_newAE_kopie_new_n50_s43
     - gradient_ddpm_cp128_x0_progress_n50_s43
+    - gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n50_s43
     - gradient_ddpm_cp128_x0_progress_logmag_n50_s43
     - ..._n748 (seed omitted -> canonical seed 42)
     """
@@ -173,7 +178,7 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
     patterns = [
         (r"^model_a_newAE_kopie_new_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$", "model_a"),
         (
-            r"^gradient_ddpm_cp128_(?P<variant>x0_progress(?:_logmag)?)_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$",
+            r"^gradient_ddpm_cp128_(?P<variant>x0_progress(?:[A-Za-z0-9_]+)?)_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$",
             "gradient_diffusion_model",
         ),
     ]
@@ -202,8 +207,8 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
 def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False) -> list[dict[str, Any]]:
     parsed_runs: list[dict[str, Any]] = []
     search_dirs = [output_dir]
-    if output_dir == DEFAULT_OUTPUT_DIR and GRADIENT_OUTPUT_DIR.exists():
-        search_dirs.append(GRADIENT_OUTPUT_DIR)
+    if output_dir == DEFAULT_OUTPUT_DIR:
+        search_dirs.extend(p for p in GRADIENT_OUTPUT_DIRS if p.exists())
     seen_dirs: set[Path] = set()
     for root in search_dirs:
         if not root.exists():
@@ -262,7 +267,7 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
                 "seed": int(parsed["seed"]),
                 "model": model_key,
                 "model_label": (
-                    "Gradient Diffusion (logmag)"
+                    "Gradient Diffusion (winner)"
                     if model_key == "gradient_diffusion_model" and parsed.get("variant") == PREFERRED_GRADIENT_DDM_VARIANT
                     else MODEL_LABELS.get(model_key, model_key)
                 ),
@@ -553,7 +558,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-gradient-fallback",
         action="store_true",
-        help="Fill missing Gradient Diffusion logmag regimes with old x0_progress runs. Default: strict logmag only.",
+        help="Fill missing Gradient Diffusion winner regimes with older gradient variants. Default: strict winner only.",
     )
     args = parser.parse_args()
 
@@ -562,7 +567,7 @@ def main() -> None:
         raise RuntimeError(
             f"No run metrics found in {args.output_dir}. Expected folders like "
             "model_a_newAE_kopie_new_n50_s43/metrics/metrics_summary.json or "
-            "gradient_ddpm_cp128_x0_progress_logmag_n50_s43/metrics/metrics_summary.json "
+            "gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n50_s43/metrics/metrics_summary.json "
             "(preferred) or gradient_ddpm_cp128_x0_progress_n50_s43/metrics/metrics_summary.json "
             "(fallback). "
             "Run pipeline.py first."
