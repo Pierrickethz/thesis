@@ -36,6 +36,238 @@ Die isolierten Trainingsarme sind:
 
 Verglichen wird jeder Arm gegen den unveraenderten Champion `x0_progress`, nicht gegen Teacher-Force. Teacher-Force bleibt die Upper-Bound-Referenz.
 
+Ergebnis der ersten Tool-Ablation: `x0_progress_logmag` ist der neue beste Geometry-Run.
+
+- alter Champion `x0_progress`: one-step `5.317e-05`, clipped rollout `5.028e-05`
+- neuer Champion `x0_progress_logmag`: one-step `5.272e-05`, clipped rollout `4.101e-05`
+- Rollout-Verbesserung: ca. `18.4%`
+- Median-Rollout verbessert sich von `3.627e-05` auf `2.587e-05`
+- P90 verbessert sich von `8.140e-05` auf `6.516e-05`
+
+Interpretation: `logmag` verbessert den one-step MSE nur minimal, aber den Rollout deutlich. Damit ist der aktuelle Engpass nicht primaer ein lokaler one-step MSE, sondern Schrittgroessen-/Magnitude-Kalibrierung im autoregressiven Rollout. Direction-Loss-Arms waren nicht erfolgreich:
+
+- `x0_progress_early_dir`: Rollout ca. `+27.5%` schlechter
+- `x0_progress_wavy_dir`: Rollout ca. `+50.0%` schlechter
+- `x0_progress_wavw`: Rollout ca. `+11.8%` schlechter
+- `x0_progress_early_wavy_dir`: Rollout ca. `+5.1%` schlechter
+
+Damit wird `x0_progress_logmag` ab jetzt als bester Gradient-Diffusion-Geometry-Run gefuehrt. Alle naechsten Hebel sollen gegen `x0_progress_logmag` verglichen werden, nicht mehr gegen `x0_progress`.
+
+Naechster Diagnose-Schritt fuer den neuen Champion:
+
+```bash
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model
+python diag_pipeline.py \
+  --checkpoint outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/best.pt \
+  --only single_step waviness sampler first25 oracle_magnitude rollout \
+  --device cuda
+```
+
+Wenn nur schnell zusammengefasst werden soll, nachdem die Einzel-Diagnosen schon existieren:
+
+```bash
+python diag_pipeline.py \
+  --checkpoint outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/best.pt \
+  --summarize-only
+```
+
+Diagnose des neuen Champions `x0_progress_logmag`:
+
+- full rollout nach erneuter Pipeline: `4.246e-05` mean, `2.666e-05` median, `6.435e-05` p90
+- one-step bleibt bei `5.272e-05`; der Gewinn ist also wirklich rollout-seitig
+- globale Magnitude ist jetzt gut kalibriert (`magnitude_ratio_median=0.972`), aber per-dim dispersion ist niedriger (`0.908`), also etwas mean-reverting/unterdispers
+- `DDIM-5 x8` bleibt im Sampler-Sweep am besten (`5.302e-05` one-step sweep), besser als DDPM-1000
+- `first25` ist nicht geloest, aber deutlich weniger kritisch: Teacher-Force-First25 verbessert nur noch ca. `7.8%` (`4.290e-05 -> 3.956e-05`), vorher war der Abstand groesser
+- rollout-only early scaling hilft jetzt leicht: `early_scale=0.75` senkt `4.290e-05 -> 4.030e-05`
+- smooth-to-wavy bleibt der klare lokale Bottleneck: `xy_mse_median=6.692e-05`, waehrend wavy-to-smooth bei `2.496e-05` liegt
+- smooth-to-wavy residual ist ca. `18.3x` hoeher als wavy-to-smooth residual
+- smooth-to-wavy magnitude ratio bleibt sehr niedrig (`0.503`), trotz guter globaler Magnitude; der Fehler ist also spezifisch fuer wavy-Aufbau
+- Oracle sagt weiter: wahre Richtung + Modell-Magnitude hilft (`4.226e-05`), Modellrichtung + wahre Magnitude schadet (`9.322e-05`). Direction/State ist im smooth-to-wavy Teil immer noch das eigentliche lokale Problem.
+
+Fuer die Thesis-Dokumentation wurde `diag_waviness` erweitert. Der zentrale Bottleneck-Plot ist:
+
+```text
+outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/diag_waviness/W3_case_progress_lengthscale_bottleneck.png
+```
+
+Zugehoerige Tabellen:
+
+```text
+waviness_per_pair_metrics.csv
+waviness_case_direction_metrics.csv
+waviness_progress_direction_metrics.csv
+```
+
+Damit kann die Lengthscale-Schwierigkeit nicht nur global, sondern pro Case und ueber Progress gezeigt werden: smooth-to-wavy erzeugt neue kurzskalige Welligkeit und bleibt deutlich hoeher in `xy_mse`, `model_residual`, schlechterer Direction-Cosine und unterschaetzter Magnitude, waehrend wavy-to-smooth fast am AE-Floor liegt.
+
+Aktualisierte Schlussfolgerung: `logmag` hat den globalen Rollout verbessert und den fruehen Rollout-Drift reduziert, aber den smooth-to-wavy Aufbau nicht wirklich geloest. Da die direkten Direction-Loss-Arms (`early_dir`, `wavy_dir`) den Rollout verschlechtert haben, ist der naechste Hebel nicht "mehr Direction-Loss", sondern ein vorsichtigerer, rollout-stabiler smooth-to-wavy/step-size Hebel auf Basis von `x0_progress_logmag`.
+
+Naechste sinnvolle Tests gegen den neuen Champion:
+
+- `x0_progress_logmag_earlyscale075_eval`: kein Training, nur Rollout mit `early_scale=0.75`, um zu pruefen ob Deployment-Skalierung robust genug ist
+- `x0_progress_logmag_bigstepw`: `logmag` behalten und grosse Schritte mild reweighten
+- `x0_progress_logmag_early_bigstepw`: `logmag` behalten und nur grosse fruehe Schritte mild reweighten
+- `x0_progress_logmag_wavy_bigstepw`: `logmag` behalten und smooth/wavy plus grosse Schritte mild reweighten
+- kein harter Direction-Loss als naechster Hauptpfad, weil die aktuelle Evidenz dagegen spricht
+
+Update nach dem Direction/Magnitude-Plot auf echten Test-Pairs:
+
+- Die ersten 25% sind lokal nicht wegen schlechterer Median-Richtung schlecht (`first25 cos ~0.81` vs. `after25 cos ~0.66`).
+- Die Magnitude ist ueberall leicht unterschaetzt (`mag < 1`), aber in den ersten 25% nicht schlechter als danach.
+- Die fruehen Schritte sind groesser und rollout-kritischer; kleine fruehe State-Fehler verschieben den gesamten spaeteren Rollout.
+
+Daraus folgt eine zweite, gezieltere Arm-Runde. Sie wird separat vorbereitet:
+
+```bash
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model
+python run_tool_ablation.py --suite next --dry-run
+```
+
+Neue Folge-Arms:
+
+- `x0_progress_isw4`: fruehe 25% bekommen 4x volle Diffusion-Loss-Gewichtung; testet reine Early-State-Sensitivitaet.
+- `x0_progress_bigstepw`: grosse wahre Latent-Schritte werden staerker gewichtet; testet absolute Step-Sensitivitaet.
+- `x0_progress_early_bigstepw`: grosse Schritte nur in den ersten 25% staerker gewichtet; direkteste Hypothese aus dem Plot.
+- `x0_progress_wavy_bigstepw`: Smooth/Wavy-Reweighting plus grosse Schritte; Follow-up, falls Waviness und Step-Groesse beide relevant sind.
+
+Evaluation der zweiten Runde:
+
+```bash
+SUITE=next bash eval_tool_ablation.sh
+```
+
+AoA wird separat diagnostiziert, weil der Kopf zwar entkoppelt ist, aber seine Eingaben `z_current`, `grad_z`, Bedingungen und `alpha_current` nutzen. Die neue Diagnose prueft mit Ridge-Probes, ob AoA bereits im AE-Latent steckt und ob der separate Kopf diese Information schlechter nutzt als eine einfache Probe:
+
+```bash
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model
+bash diag_aoa_information.sh
+```
+
+Wichtige Interpretation:
+
+- Wenn `z_current` oder `z_current_grad` besser ist als `conditions_alpha_current`, steckt AoA-relevante Information im AE-Latent.
+- Wenn `z_next_oracle` oder `delta_z_oracle` deutlich besser ist, steckt AoA in der Zielgeometrie, ist aber aus dem aktuellen Zustand schwer verfuegbar.
+- Wenn `full_deployable` besser ist als der trainierte `aoa_head.pt`, dann ist nicht die Information, sondern der AoA-Kopf bzw. sein Diffusion-Sampler der Engpass.
+
+AoA-Diagnose auf `x0_progress`: Der AE-Latent ist nicht die gute Informationsquelle fuer AoA. Die einfachen Probes zeigen:
+
+- `conditions_alpha_current` ist bester one-step/direct AoA-Probe: `alpha_next_mae=0.764`, `delta_alpha_mae=0.764`, `delta_alpha_corr=0.531`
+- `conditions` allein ist bester finaler Delta-Rollout-Probe: `final_AoA_MAE=0.773`
+- `z_current`, `z_next_oracle`, `delta_z_oracle`, `z_current_grad` und `full_deployable` sind deutlich schlechter und oft instabil, mit zu hoher Pred-Std
+- der trainierte separate Diffusion-AoA-Head im `x0_progress_logmag` Run ist deutlich schlechter: `final_AoA_MAE=2.954`, `RMSE=4.721`, `corr=-0.093`, `pred_std=4.316`
+
+Interpretation: AoA ist hier nicht "im AE versteckt und wird nur schlecht ausgelesen". Im Gegenteil: die AE-/Latent-Features verschlechtern einfache Probes. AoA scheint stark durch Bedingungen und aktuellen AoA-Zustand erklaerbar zu sein. Der separate Diffusion-Head ist fuer AoA aktuell der falsche oder zu instabile Kopf, besonders wegen Delta-AoA-Akkumulation. Der naechste sinnvolle AoA-Hebel ist daher ein einfacher deterministischer Kopf oder direkter `alpha_next`-/final-AoA-Kopf auf `conditions + alpha_current`, nicht ein weiterer high-dimensionaler Latent-Diffusion-Head.
+
+## Bottleneck Gradient Diffusion Model
+
+Aktueller bester Geometry-Run:
+
+```text
+my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100
+```
+
+Die zentrale Diagnose zeigt, dass der verbleibende Engpass nicht globale Rollout-Magnitude ist, sondern der Aufbau neuer kurzskaliger Welligkeit. Der wichtigste Plot ist:
+
+```text
+my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/diag_waviness/W3_case_progress_lengthscale_bottleneck.png
+```
+
+Zugehoerige Detailplots:
+
+```text
+my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/diag_waviness/W1_direction_and_scatter.png
+my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/diag_waviness/W2_diagnosis_by_direction.png
+my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/diag_oracle_magnitude/oracle_magnitude_by_waviness.png
+```
+
+**Kernaussage:** smooth-to-wavy Schritte sind eine andere Schwierigkeitsklasse als wavy-to-smooth Schritte. Das Modell kann vorhandene Welligkeit sehr gut abbauen, aber es kann neue kurzskalige Welligkeit nur unzureichend aufbauen. Das ist **nicht nur ein AE-Problem**: Der AE hat zwar einen messbaren Waviness-Floor, aber in dieser Diagnose liegen die smooth-to-wavy Fehler deutlich ueber dem AE-Floor, waehrend wavy-to-smooth fast am AE-Floor liegt.
+
+Globale Zahlen aus `waviness_diagnosis.json`:
+
+| Richtung | xy_mse median | AE floor median | model residual median | cos_norm median | magnitude ratio median |
+|---|---:|---:|---:|---:|---:|
+| wavy-to-smooth | `2.485e-05` | `2.080e-05` | `2.317e-06` | `0.995` | `0.951` |
+| flat | `2.987e-05` | `2.163e-05` | `4.279e-06` | `0.444` | `0.957` |
+| smooth-to-wavy | `6.675e-05` | `2.178e-05` | `4.331e-05` | `0.529` | `0.512` |
+
+Daraus folgt:
+
+- smooth-to-wavy hat ca. `2.69x` hoeheren median `xy_mse` als wavy-to-smooth.
+- Der model-only residual ist ca. `18.7x` hoeher (`4.331e-05` vs. `2.317e-06`).
+- Die AE floors sind aehnlich (`~2.1e-05`), also ist der Fehler nicht primaer ein AE-Rekonstruktionslimit.
+- wavy-to-smooth liegt fast am AE-Floor; smooth-to-wavy liegt deutlich darueber.
+
+Wichtig zur AE-Einordnung: Fruehere AE-Tests zeigen, dass der Autoencoder Waviness tatsaechlich etwas glättet und dass wavy Shapes schwieriger sind. Das erklaert einen Teil der Gesamtproblematik, aber nicht den aktuellen smooth-to-wavy DDM-Residual.
+
+AE-Zahlen aus den Zwischen-Slice-Tests auf Case `52`, Slices `1/7/19`:
+
+| AE / Metrik | alter Model-B-AE | shared/new AE | Interpretation |
+|---|---:|---:|---|
+| `xy_recon_mse_mean` | `2.30e-04` | `7.81e-06` | neuer AE global ca. `29x` besser |
+| `xy_recon_rmse_mean` | `1.52e-02` | `2.79e-03` | neuer AE deutlich naeher an der Kontur |
+| `middle_band_y_waviness_abs_error_mean` | `1.18e-04` | `1.11e-04` | Waviness lokal nur leicht besser |
+| `tip_error_l2_mean` | `7.25e-02` | `1.13e-02` | neuer AE deutlich besser am Tip |
+
+AE-Waviness-Kapazitaetstests:
+
+| Gruppe / AE | 32-CP erster AE | 32-CP wavy | 48-CP wavy | 64-CP wide |
+|---|---:|---:|---:|---:|
+| `smooth_third` shape_mse | `4.25e-04` | `4.33e-04` | `3.45e-04` | `3.66e-04` |
+| `wavy_third` shape_mse | `1.045e-03` | `9.65e-04` | `7.82e-04` | `5.96e-04` |
+| `waviest_10%` shape_mse | `1.003e-03` | `9.57e-04` | `8.15e-04` | `6.35e-04` |
+| `wavy/smooth` Gap | `2.46x` | ca. `2.23x` | `2.27x` | `1.63x` |
+
+Diese AE-Tests zeigen zwei Dinge gleichzeitig:
+
+- Ja, der AE hat einen Waviness-/Lengthscale-Floor: wavy Konturen sind schwerer zu rekonstruieren als glatte.
+- Aber der gewaehlte wavy/shared AE reduziert diesen Gap stark, und in der aktuellen Gradient-Diffusion-Diagnose ist der relevante Unterschied nicht der AE-Floor selbst: `smooth_to_wavy` AE floor `2.178e-05` vs. `wavy_to_smooth` AE floor `2.080e-05` ist fast gleich. Der grosse Unterschied entsteht im **DDM model residual** (`4.331e-05` vs. `2.317e-06`).
+
+Damit ist die praezise Aussage: Der AE begrenzt Waviness grundsaetzlich, aber der aktuell verbleibende Bottleneck des Gradient-Diffusion-Modells ist nicht nur AE-Rekonstruktion, sondern die gelernte Dynamik fuer das **Erzeugen** neuer kurzskaliger Welligkeit im Latent-Step.
+
+Was der Hauptplot zeigt:
+
+- Im Panel "Worst smooth-to-wavy cases" dominieren die roten Balken fast durchgehend. Bei schwierigen Cases ist also nicht der ganze Case schlecht, sondern spezifisch die Richtung, in der neue Welligkeit erzeugt werden muss.
+- Im Progress-Panel bleibt smooth-to-wavy ueber alle Progress-Bins der hoechste Fehler. Frueh ist der Effekt am staerksten (`~9e-05` mean xy_mse), aber selbst spaet bleibt smooth-to-wavy deutlich ueber wavy-to-smooth.
+- Im Residual-Panel sieht man die gleiche Struktur ohne AE-Floor: smooth-to-wavy bleibt deutlich hoeher, waehrend wavy-to-smooth nahe Null bleibt.
+- Im Direction/Magnitude-Panel ist der Mechanismus sichtbar: wavy-to-smooth hat fast perfekte Richtung (`cos_norm ~0.97-1.00`) und passende Magnitude (`~0.92-0.97`). Smooth-to-wavy faellt dagegen in Richtung und Magnitude ab; spaet liegt die Magnitude nur noch bei ca. `0.31`, Richtung ca. `0.41`.
+
+Die Top-Failure-Cases aus `waviness_case_direction_metrics.csv` bestaetigen das:
+
+| case | smooth-to-wavy xy_mse mean | model residual mean | cos_norm median | magnitude ratio median |
+|---:|---:|---:|---:|---:|
+| `742` | `3.78e-04` | `2.25e-04` | `-0.150` | `1.489` |
+| `470` | `2.07e-04` | `1.96e-04` | `0.060` | `0.655` |
+| `934` | `1.67e-04` | `1.49e-04` | `0.662` | `0.589` |
+| `961` | `1.74e-04` | `1.41e-04` | `0.359` | `0.500` |
+
+Diese Cases zeigen, dass der Fehler nicht nur ein kleiner globaler Bias ist. In den schwierigsten smooth-to-wavy Abschnitten kippt teils die Richtung, und/oder die Schrittgroesse ist stark falsch kalibriert.
+
+Progress-Struktur aus `waviness_progress_direction_metrics.csv`:
+
+| Progress-Bin | smooth-to-wavy xy_mse mean | wavy-to-smooth xy_mse mean | smooth-to-wavy cos_norm | smooth-to-wavy magnitude |
+|---|---:|---:|---:|---:|
+| `0.000-0.125` | `8.96e-05` | `3.48e-05` | `0.666` | `0.670` |
+| `0.125-0.250` | `8.44e-05` | `3.10e-05` | `0.580` | `0.599` |
+| `0.250-0.500` | `7.75e-05` | `3.06e-05` | `0.531` | `0.504` |
+| `0.500-0.750` | `6.73e-05` | `2.98e-05` | `0.439` | `0.406` |
+| `0.750-1.000` | `6.81e-05` | `3.39e-05` | `0.413` | `0.312` |
+
+Interpretation: Das Problem ist kein reines Early-Rollout-Problem mehr. Fruehe Schritte sind schwer, aber smooth-to-wavy bleibt ueber die gesamte Trajektorie schwieriger. Je spaeter die Trajektorie, desto staerker unterschiesst das Modell die smooth-to-wavy Magnitude.
+
+Oracle-Split:
+
+```text
+actual smooth-to-wavy median                  = 6.762e-05
+model direction + true magnitude              = 9.322e-05
+true direction + model magnitude              = 4.226e-05
+```
+
+Damit ist reine Magnitude-Korrektur nicht ausreichend. Wenn man nur die wahre Magnitude auf die Modellrichtung legt, wird smooth-to-wavy sogar schlechter. Die Richtung bzw. der lokale State ist der wichtigere Fehler. Gleichzeitig zeigen die negativen Ablations (`early_dir`, `wavy_dir`), dass ein harter Direction-Loss den Rollout destabilisiert. Der naechste Hebel sollte deshalb vorsichtig sein: `logmag` behalten, grosse bzw. smooth-to-wavy Schritte mild reweighten, aber keinen starken separaten Direction-Loss erzwingen.
+
+Kurzform fuer die Thesis:
+
+> The remaining bottleneck of the gradient diffusion model is asymmetric lengthscale generation, not merely AE reconstruction. The AE does have a measurable waviness floor, but in the current diagnostic the smooth-to-wavy and wavy-to-smooth AE floors are similar, while the model-only residual differs by about 18.7x. The model removes existing waviness almost at the AE floor, but fails to create new short-scale waviness. Smooth-to-wavy transitions have approximately 2.7x higher decoded median XY-MSE than wavy-to-smooth transitions, and the failure is visible across cases and progress bins through lower direction cosine and strong magnitude undershoot.
+
 ## Kontext
 
 Wir haben Model A erneut angeschaut, weil eine alternative Bezier-AE-Basis deutlich einfacher aufgebaut ist als unsere bisherige Model-A-Variante. Unser bisheriger AE war stark auf Airfoil-Geometrie zugeschnitten: groesseres Netz, eigene Tip-/Tail-Struktur, zusaetzliche Regularisierung und spezielle Constraints fuer Leading Edge und lokale Formstabilitaet.

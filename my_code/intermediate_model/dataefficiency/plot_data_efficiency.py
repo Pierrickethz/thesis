@@ -12,6 +12,7 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "outputs"
 RUNS_DIR = DEFAULT_OUTPUT_DIR / "runs"
+GRADIENT_OUTPUT_DIR = SCRIPT_DIR.parent / "gradient_diffusion_model" / "outputs"
 
 # ── Model display configuration ────────────────────────────────────────────────
 # Model A = direct inverse design.
@@ -19,13 +20,19 @@ RUNS_DIR = DEFAULT_OUTPUT_DIR / "runs"
 MODEL_LABELS = {
     "model_a": "Model A (Direct)",
     "model_b": "Model B (Trajectory)",
-    "gradient_diffusion_model": "Gradient Diffusion",
+    "gradient_diffusion_model": "Gradient Diffusion (logmag)",
 }
 MODEL_STYLES = {
     "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle
     "model_b": {"color": "#1f77b4", "marker": "s"},   # blue   / square
     "gradient_diffusion_model": {"color": "#1f77b4", "marker": "s"},
 }
+
+GRADIENT_DDM_VARIANTS = (
+    "x0_progress_logmag",
+    "x0_progress",
+)
+PREFERRED_GRADIENT_DDM_VARIANT = GRADIENT_DDM_VARIANTS[0]
 
 
 # ── Metric extraction helpers ───────────────────────────────────────────────────
@@ -128,12 +135,13 @@ def _read_training_time(output_dir: Path, regime: str, seed: int, model_key: str
         output_dir / f"{model_key}_n{regime}" / "training_time.json",
     ]
     if model_key == "gradient_diffusion_model":
-        candidates.extend(
-            [
-                output_dir / f"gradient_ddpm_cp128_x0_progress_n{regime}_s{seed}" / "training_time.json",
-                output_dir / f"gradient_ddpm_cp128_x0_progress_n{regime}" / "training_time.json",
-            ]
-        )
+        for variant in GRADIENT_DDM_VARIANTS:
+            candidates.extend(
+                [
+                    output_dir / f"gradient_ddpm_cp128_{variant}_n{regime}_s{seed}" / "training_time.json",
+                    output_dir / f"gradient_ddpm_cp128_{variant}_n{regime}" / "training_time.json",
+                ]
+            )
     if model_key == "model_a":
         candidates.extend(
             [
@@ -158,12 +166,16 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
 
     - model_a_newAE_kopie_new_n50_s43
     - gradient_ddpm_cp128_x0_progress_n50_s43
+    - gradient_ddpm_cp128_x0_progress_logmag_n50_s43
     - ..._n748 (seed omitted -> canonical seed 42)
     """
     name = run_dir.name
     patterns = [
         (r"^model_a_newAE_kopie_new_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$", "model_a"),
-        (r"^gradient_ddpm_cp128_x0_progress_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$", "gradient_diffusion_model"),
+        (
+            r"^gradient_ddpm_cp128_(?P<variant>x0_progress(?:_logmag)?)_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$",
+            "gradient_diffusion_model",
+        ),
     ]
     for pattern, model_key in patterns:
         m = re.match(pattern, name)
@@ -180,18 +192,57 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
             "n_train_case_nums": n_train,
             "seed": seed,
             "model": model_key,
+            "variant": m.groupdict().get("variant") or "",
             "summary_path": summary_path,
             "run_dir": run_dir,
         }
     return None
 
 
-def _collect_flat_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for run_dir in sorted(p for p in output_dir.iterdir() if p.is_dir()):
-        parsed = _parse_flat_run_dir(run_dir)
-        if parsed is None:
+def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False) -> list[dict[str, Any]]:
+    parsed_runs: list[dict[str, Any]] = []
+    search_dirs = [output_dir]
+    if output_dir == DEFAULT_OUTPUT_DIR and GRADIENT_OUTPUT_DIR.exists():
+        search_dirs.append(GRADIENT_OUTPUT_DIR)
+    seen_dirs: set[Path] = set()
+    for root in search_dirs:
+        if not root.exists():
             continue
+        for run_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            resolved = run_dir.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+            parsed = _parse_flat_run_dir(run_dir)
+            if parsed is None:
+                continue
+            parsed_runs.append(parsed)
+
+    best_by_key: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+    for parsed in parsed_runs:
+        key = (
+            str(parsed["regime"]),
+            int(parsed["n_train_case_nums"]),
+            int(parsed["seed"]),
+            str(parsed["model"]),
+        )
+        if parsed["model"] != "gradient_diffusion_model":
+            best_by_key[key] = parsed
+            continue
+        if not allow_gradient_fallback and parsed.get("variant") != PREFERRED_GRADIENT_DDM_VARIANT:
+            continue
+        current = best_by_key.get(key)
+        new_rank = GRADIENT_DDM_VARIANTS.index(parsed["variant"]) if parsed["variant"] in GRADIENT_DDM_VARIANTS else len(GRADIENT_DDM_VARIANTS)
+        old_rank = (
+            GRADIENT_DDM_VARIANTS.index(current["variant"])
+            if current and current.get("variant") in GRADIENT_DDM_VARIANTS
+            else len(GRADIENT_DDM_VARIANTS)
+        )
+        if current is None or new_rank < old_rank:
+            best_by_key[key] = parsed
+
+    rows: list[dict[str, Any]] = []
+    for parsed in sorted(best_by_key.values(), key=lambda r: (int(r["n_train_case_nums"]), str(r["model"]), int(r["seed"]))):
         with parsed["summary_path"].open("r", encoding="utf-8") as f:
             model_summary = json.load(f)
         model_key = str(parsed["model"])
@@ -210,7 +261,12 @@ def _collect_flat_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
                 "n_train_case_nums": int(parsed["n_train_case_nums"]),
                 "seed": int(parsed["seed"]),
                 "model": model_key,
-                "model_label": MODEL_LABELS.get(model_key, model_key),
+                "model_label": (
+                    "Gradient Diffusion (logmag)"
+                    if model_key == "gradient_diffusion_model" and parsed.get("variant") == PREFERRED_GRADIENT_DDM_VARIANT
+                    else MODEL_LABELS.get(model_key, model_key)
+                ),
+                "run_variant": str(parsed.get("variant") or ""),
                 "xy_mse": "" if xy_mse is None else xy_mse,
                 "aoa_mae": "" if aoa_mae is None else aoa_mae,
                 "contour_rate": "" if contour_rate is None else contour_rate,
@@ -223,8 +279,8 @@ def _collect_flat_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
-    flat_rows = _collect_flat_seed_rows(output_dir)
+def collect_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False) -> list[dict[str, Any]]:
+    flat_rows = _collect_flat_seed_rows(output_dir, allow_gradient_fallback=allow_gradient_fallback)
     if flat_rows:
         return flat_rows
 
@@ -250,6 +306,7 @@ def collect_seed_rows(output_dir: Path) -> list[dict[str, Any]]:
                         "seed": seed,
                         "model": model_key,
                         "model_label": MODEL_LABELS.get(model_key, model_key),
+                        "run_variant": "",
                         "xy_mse":       "" if xy_mse       is None else xy_mse,
                         "aoa_mae":      "" if aoa_mae      is None else aoa_mae,
                         "contour_rate": "" if contour_rate is None else contour_rate,
@@ -493,14 +550,21 @@ def main() -> None:
         description="Plot data-efficiency curves from per-run metrics_summary.json files."
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--allow-gradient-fallback",
+        action="store_true",
+        help="Fill missing Gradient Diffusion logmag regimes with old x0_progress runs. Default: strict logmag only.",
+    )
     args = parser.parse_args()
 
-    seed_rows = collect_seed_rows(args.output_dir)
+    seed_rows = collect_seed_rows(args.output_dir, allow_gradient_fallback=args.allow_gradient_fallback)
     if not seed_rows:
         raise RuntimeError(
             f"No run metrics found in {args.output_dir}. Expected folders like "
             "model_a_newAE_kopie_new_n50_s43/metrics/metrics_summary.json or "
-            "gradient_ddpm_cp128_x0_progress_n50_s43/metrics/metrics_summary.json. "
+            "gradient_ddpm_cp128_x0_progress_logmag_n50_s43/metrics/metrics_summary.json "
+            "(preferred) or gradient_ddpm_cp128_x0_progress_n50_s43/metrics/metrics_summary.json "
+            "(fallback). "
             "Run pipeline.py first."
         )
     print(f"[collect] read {len(seed_rows)} seed/model/regime rows from {args.output_dir}")
@@ -508,7 +572,7 @@ def main() -> None:
     aggregate = aggregate_rows(seed_rows)
 
     seed_fieldnames = [
-        "regime", "n_train_case_nums", "seed", "model", "model_label",
+        "regime", "n_train_case_nums", "seed", "model", "model_label", "run_variant",
         "xy_mse", "aoa_mae", "contour_rate", "training_time_s",
         "xy_mse_path", "aoa_mae_path", "summary_path",
     ]
