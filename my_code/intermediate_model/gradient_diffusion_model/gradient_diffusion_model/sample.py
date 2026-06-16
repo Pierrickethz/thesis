@@ -30,7 +30,7 @@ def main():
     cfg.ae_checkpoint = args.ae_checkpoint or cfg.ae_checkpoint
     cfg.device = args.device
 
-    from .train import load_ae
+    from .train import add_gradient_condition, load_ae
     ae = load_ae(cfg, device)
     ae.eval()
 
@@ -44,10 +44,8 @@ def main():
             pairs[k] = pairs[k][:n]
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_initial"] = encode_airfoils(ae, pairs["initial_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-    prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
-    z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_next"] = pairs["z_current"].copy()
-    pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
+    pairs = add_gradient_condition(pairs, ae, cfg, device)
 
     stats = ckpt["stats"]
     ds = GradientTrajectoryDataset(pairs, stats=stats, use_progress_condition=cfg.use_progress_condition)

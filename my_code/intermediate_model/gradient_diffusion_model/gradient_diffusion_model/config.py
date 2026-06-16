@@ -22,6 +22,7 @@ class Config:
 
     step: int = 1
     use_prev_delta_as_gradient: bool = True
+    gradient_mode: str = "prev_delta"
 
     n_control_points: int = 128
     n_data_points: int = 192

@@ -23,6 +23,29 @@ from .plotting import (
     plot_chainplot_inference,
 )
 
+def add_gradient_condition(pairs, ae, cfg: Config, device):
+    """Add deployable gradient proxy in latent space.
+
+    prev_delta: z_i - z_{i-1}
+    bwd2:      (3*z_i - 4*z_{i-1} + z_{i-2}) / 2 with early-step fallbacks.
+    """
+    mode = getattr(cfg, "gradient_mode", "prev_delta")
+    z_current = pairs["z_current"]
+    z_prev = encode_airfoils(ae, pairs["prev_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+    if mode == "prev_delta":
+        grad_z = z_current - z_prev
+    elif mode == "bwd2":
+        z_prev2 = encode_airfoils(ae, pairs["prev2_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
+        prev_same = pairs["idx_prev_np"] == pairs["idx_current_np"]
+        prev2_same = pairs["idx_prev2_np"] == pairs["idx_prev_np"]
+        grad_z = ((3.0 * z_current - 4.0 * z_prev + z_prev2) / 2.0).astype(np.float32)
+        grad_z[prev_same] = 0.0
+        grad_z[~prev_same & prev2_same] = (z_current - z_prev)[~prev_same & prev2_same]
+    else:
+        raise ValueError(f"Unknown gradient_mode={mode!r}; expected 'prev_delta' or 'bwd2'.")
+    pairs["grad_z"] = grad_z.astype(np.float32)
+    return pairs
+
 def load_ae(cfg: Config, device):
     import hashlib
 
@@ -83,11 +106,7 @@ def prepare_split(df, airfoils, ae, cfg, device):
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_next"] = encode_airfoils(ae, pairs["next_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
     pairs["z_initial"] = encode_airfoils(ae, pairs["initial_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-
-    prev_airfoils = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
-    z_prev = encode_airfoils(ae, prev_airfoils, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-    pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
-    return pairs
+    return add_gradient_condition(pairs, ae, cfg, device)
 
 def subset_train_cases(df_train, airfoils_train, n_train_cases=None, data_fraction=100.0):
     """Data-ablation (thesis O3): keep only the first N TRAINING cases = optimization RUNS, ordered
@@ -196,6 +215,7 @@ def train(cfg: Config):
           f"z_current_minus_initial {cfg.use_z_from_initial_condition}")
     print(f"[arm] progress conditioning = {cfg.use_progress_condition}  -> cond_dim={cfg.cond_dim}"
           f"{'  (progress appended to c)' if cfg.use_progress_condition else ''}")
+    print(f"[arm] stepcompression = {cfg.step}  gradient_mode = {cfg.gradient_mode}")
     print(f"[arm] waviness reweighting power = {cfg.waviness_weight_power}"
           + (f"  (median={ddpm.waviness_median:.4f}, clip={tuple(cfg.waviness_weight_clip)}, "
              f"upweights wavy targets)" if cfg.waviness_weight_power > 0 else ""))
@@ -361,9 +381,10 @@ def train(cfg: Config):
                 "state_aug_std": cfg.state_aug_std,
                 "state_aug_progress_max": cfg.state_aug_progress_max,
                 "cond_dim": cfg.cond_dim,
+                "gradient_mode": cfg.gradient_mode,
             },
             "pairing": {"stepcompression": int(cfg.step), "n_train_cases": (int(cfg.n_train_cases) if cfg.n_train_cases is not None else None), "data_fraction": float(cfg.data_fraction), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
-            "gradient_condition": "proxy previous latent step: z_i - z_{i-k}; replace with real SLSQP gradient when saved",
+            "gradient_condition": f"deployable latent proxy gradient_mode={cfg.gradient_mode}; replace with real SLSQP gradient when saved",
             "test_noise_metrics": test_metrics,
             "generation_metrics": gen_metrics,
             "early_stopping": early_stop_info,

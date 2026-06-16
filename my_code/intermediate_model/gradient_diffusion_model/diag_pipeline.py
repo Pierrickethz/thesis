@@ -75,7 +75,7 @@ DIAGNOSTICS: tuple[Diagnostic, ...] = (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run and summarize gradient_diffusion_model diagnostics.")
-    parser.add_argument("--checkpoint", default=None, help="best.pt path. Default: outputs/gradient_ddpm_cp128_x0_progress_frac100/best.pt")
+    parser.add_argument("--checkpoint", default=None, help="best.pt path. Default: outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/best.pt")
     parser.add_argument("--data_dir", default=None)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--max_samples", type=int, default=512)

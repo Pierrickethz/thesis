@@ -29,7 +29,7 @@ if __package__ in (None, ""):
 from .config import Config
 from .utils import pick_device, set_seed
 from .dataset import load_raw_splits, build_trajectory_pairs, encode_airfoils
-from .train import load_ae
+from .train import add_gradient_condition, load_ae
 from .metrics import save_json
 from .unet import SinusoidalTimeEmbedding
 
@@ -234,9 +234,7 @@ def _prepare(df, airfoils, ae, cfg, device):
     pairs = build_trajectory_pairs(df, airfoils, step=cfg.step)
     pairs["z_current"] = encode_airfoils(ae, pairs["current_airfoils_np"], device,
                                          cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-    prev = pairs["current_airfoils_np"] - pairs["grad_proxy_airfoils_np"]
-    z_prev = encode_airfoils(ae, prev, device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
-    pairs["grad_z"] = (pairs["z_current"] - z_prev).astype(np.float32)
+    pairs = add_gradient_condition(pairs, ae, cfg, device)
     return pairs
 
 def main():

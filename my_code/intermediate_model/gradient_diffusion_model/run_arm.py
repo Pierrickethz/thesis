@@ -55,6 +55,30 @@ ARMS = {
     "x0_progress": dict(prediction_type="x0", use_progress_condition=True),
 
     "x0_progress_logmag": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.005),
+    "x0_progress_logmag_bwd2grad": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        gradient_mode="bwd2",
+    ),
+    "x0_progress_logmag_step2": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        step=2,
+    ),
+    "x0_progress_logmag_step3": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        step=3,
+    ),
+    "x0_progress_logmag_step5": dict(
+        prediction_type="x0",
+        use_progress_condition=True,
+        log_mag_loss_weight=0.005,
+        step=5,
+    ),
     "x0_progress_logmag0005": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.0005),
     "x0_progress_logmag001": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.001),
     "x0_progress_logmag002": dict(prediction_type="x0", use_progress_condition=True, log_mag_loss_weight=0.002),
@@ -431,13 +455,14 @@ def main():
     else:
         abl_tag = "frac100"
     beta_end = float(overrides.pop("beta_end", 0.02))
+    step = int(overrides.pop("step", 1))
     cfg = Config(
         data_dir=str(data_dir),
         output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_{abl_tag}{seed_tag}"),
         ae_checkpoint=str(WAVY_AE_CHECKPOINT),
         batch_size=32,
         epochs=args.epochs,
-        step=1,
+        step=step,
         beta_end=beta_end,
         eval_ddim_steps=5,
         eval_n_avg=8,

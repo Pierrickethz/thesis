@@ -155,6 +155,7 @@ def rollout_case_variant(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, 
     z_initial = z.clone()
     grad0_raw = torch.as_tensor(pairs["grad_z"][first], dtype=torch.float32, device=device).unsqueeze(0)
     z_prev = z - grad0_raw
+    z_prev2 = z_prev.clone()
     zc, npnts = z.shape[1], z.shape[2]
     step_rows = []
     for step in idx_seq:
@@ -162,13 +163,18 @@ def rollout_case_variant(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, 
         progress = float(ds.progress[step, 0])
         true_next_latent = torch.as_tensor(pairs["z_next"][step], dtype=torch.float32, device=device).unsqueeze(0)
         if teacher_force_early and progress <= early_threshold:
+            z_prev2 = z_prev
             z_prev = z
             z = true_next_latent
         else:
             item = ds[step]
             c = item["c"].to(device).unsqueeze(0)
             alpha = item["alpha"].to(device).unsqueeze(0)
-            grad_norm = ((z - z_prev) - g_mean) / g_std
+            if getattr(cfg, "gradient_mode", "prev_delta") == "bwd2":
+                grad_raw = (3.0 * z - 4.0 * z_prev + z_prev2) / 2.0
+            else:
+                grad_raw = z - z_prev
+            grad_norm = (grad_raw - g_mean) / g_std
             dn = ddpm.ddim_sample(
                 net,
                 (1, zc, npnts),
@@ -187,6 +193,7 @@ def rollout_case_variant(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, 
                 step_l2 = delta.flatten(1).norm(dim=1)
                 scale = torch.clamp(delta_clip / (step_l2 + 1e-9), max=1.0).view(-1, *([1] * (delta.ndim - 1)))
                 delta = delta * scale
+            z_prev2 = z_prev
             z_prev = z
             z = z + delta
         step_rows.append({

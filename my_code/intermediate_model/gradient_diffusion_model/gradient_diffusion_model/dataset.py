@@ -56,9 +56,9 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
     Required columns: case_num, slice_num, mach, reynolds, cl_target, area_target.
     Optional: alpha. If alpha is missing, zeros are used.
 
-    The returned gradient is a simple proxy: previous trajectory step in airfoil space.
+    The returned gradient inputs are previous trajectory states in airfoil space.
     It is NOT the real SLSQP objective gradient. If you later save real gradients,
-    replace grad_airfoils_np with those values before encoding.
+    replace grad_z with those values after encoding.
     """
     df = df_split.reset_index(drop=True).copy()
     df["_row_idx"] = np.arange(len(df), dtype=np.int64)
@@ -74,24 +74,28 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         for j in range(0, len(g) - step):
             cur = g.iloc[j]
             nxt = g.iloc[j + step]
-            prev = g.iloc[j - step] if j - step >= 0 else cur
+            prev = g.iloc[j - 1] if j - 1 >= 0 else cur
+            prev2 = g.iloc[j - 2] if j - 2 >= 0 else prev
             progress = float(j) / denom
-            rows.append((case_num, int(cur["_row_idx"]), int(nxt["_row_idx"]), int(prev["_row_idx"]),
+            rows.append((case_num, int(cur["_row_idx"]), int(nxt["_row_idx"]),
+                         int(prev["_row_idx"]), int(prev2["_row_idx"]),
                          int(cur["slice_num"]), int(nxt["slice_num"]), progress))
 
     if not rows:
         raise RuntimeError(f"No trajectory pairs found. Check step={step} and dataframe columns.")
 
-    pair_rows = pd.DataFrame(rows, columns=["case_num", "idx_current", "idx_next", "idx_prev",
+    pair_rows = pd.DataFrame(rows, columns=["case_num", "idx_current", "idx_next", "idx_prev", "idx_prev2",
                                             "slice_curr", "slice_next", "progress"])
     idx_current = pair_rows["idx_current"].to_numpy(np.int64)
     idx_next = pair_rows["idx_next"].to_numpy(np.int64)
     idx_prev = pair_rows["idx_prev"].to_numpy(np.int64)
+    idx_prev2 = pair_rows["idx_prev2"].to_numpy(np.int64)
     idx_initial = np.asarray([initial_idx_by_case[cn] for cn in pair_rows["case_num"].to_numpy()], dtype=np.int64)
 
     current_airfoils = airfoils_split[idx_current].astype(np.float32)
     next_airfoils = airfoils_split[idx_next].astype(np.float32)
     prev_airfoils = airfoils_split[idx_prev].astype(np.float32)
+    prev2_airfoils = airfoils_split[idx_prev2].astype(np.float32)
     initial_airfoils = airfoils_split[idx_initial].astype(np.float32)
     grad_proxy_airfoils = (current_airfoils - prev_airfoils).astype(np.float32)
 
@@ -119,6 +123,8 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "current_airfoils_np": current_airfoils,
         "next_airfoils_np": next_airfoils,
         "initial_airfoils_np": initial_airfoils,
+        "prev_airfoils_np": prev_airfoils,
+        "prev2_airfoils_np": prev2_airfoils,
         "grad_proxy_airfoils_np": grad_proxy_airfoils,
         "conditions_np": conditions,
         "alpha_np": alpha,
@@ -126,6 +132,8 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "case_nums_np": pair_rows["case_num"].to_numpy(np.int64),
         "idx_current_np": idx_current,
         "idx_next_np": idx_next,
+        "idx_prev_np": idx_prev,
+        "idx_prev2_np": idx_prev2,
         "idx_initial_np": idx_initial,
         "slice_curr_np": pair_rows["slice_curr"].to_numpy(np.int64),
         "slice_next_np": pair_rows["slice_next"].to_numpy(np.int64),

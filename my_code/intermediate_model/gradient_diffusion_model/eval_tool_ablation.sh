@@ -54,6 +54,13 @@ elif [[ "${SUITE}" == "logmag_strength_n50" ]]; then
     x0_progress_logmag010
     x0_progress_logmag015
   )
+elif [[ "${SUITE}" == "logmag_step_n50" ]]; then
+  ARMS=(
+    x0_progress_logmag_bwd2grad
+    x0_progress_logmag_step2
+    x0_progress_logmag_step3
+    x0_progress_logmag_step5
+  )
 elif [[ "${SUITE}" == "logmag_refine_n50" ]]; then
   ARMS=(
     x0_progress_logmag_lr5e5_dir002
@@ -107,6 +114,10 @@ elif [[ "${SUITE}" == "all" ]]; then
     x0_progress_logmag_beta005
     x0_progress_logmag_beta002
     x0_progress_logmag_beta001
+    x0_progress_logmag_bwd2grad
+    x0_progress_logmag_step2
+    x0_progress_logmag_step3
+    x0_progress_logmag_step5
     x0_progress_logmag0005
     x0_progress_logmag001
     x0_progress_logmag002

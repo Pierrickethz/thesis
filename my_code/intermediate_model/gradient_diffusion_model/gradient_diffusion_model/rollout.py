@@ -52,6 +52,11 @@ def _case_order(pairs):
         order[int(cn)] = idx[np.argsort(slc[idx])]
     return order
 
+def _raw_grad(z, z_prev, z_prev2, cfg):
+    if getattr(cfg, "gradient_mode", "prev_delta") == "bwd2":
+        return (3.0 * z - 4.0 * z_prev + z_prev2) / 2.0
+    return z - z_prev
+
 @torch.no_grad()
 def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
     """Roll one case out. Returns (list of latent snapshots [init..final_pred],
@@ -68,6 +73,7 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
 
     grad0_raw = torch.as_tensor(pairs["grad_z"][first], dtype=torch.float32, device=device).unsqueeze(0)
     z_prev = z - grad0_raw
+    z_prev2 = z_prev.clone()
 
     zc, npnts = z.shape[1], z.shape[2]
     latents = [z.clone()]
@@ -75,7 +81,7 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
         item = ds[int(step)]
         c = item["c"].to(device).unsqueeze(0)
         alpha = item["alpha"].to(device).unsqueeze(0)
-        grad_norm = ((z - z_prev) - g_mean) / g_std
+        grad_norm = (_raw_grad(z, z_prev, z_prev2, cfg) - g_mean) / g_std
         dn = ddpm.ddim_sample(
             net,
             (1, zc, npnts),
@@ -92,6 +98,7 @@ def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_ste
             step_l2 = delta.flatten(1).norm(dim=1)
             scale = torch.clamp(delta_clip / (step_l2 + 1e-9), max=1.0).view(-1, *([1] * (delta.ndim - 1)))
             delta = delta * scale
+        z_prev2 = z_prev
         z_prev = z
         z = z + delta
         latents.append(z.clone())
