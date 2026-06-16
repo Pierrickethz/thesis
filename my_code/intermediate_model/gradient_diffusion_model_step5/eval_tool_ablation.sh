@@ -7,6 +7,8 @@ MAX_SAMPLES="${MAX_SAMPLES:-512}"
 WAIT="${WAIT:-0}"
 SLEEP_SECONDS="${SLEEP_SECONDS:-300}"
 N_CASES="${N_CASES:-}"
+ONLY_FINISHED="${ONLY_FINISHED:-0}"
+VALIDATE_DIAG="${VALIDATE_DIAG:-1}"
 
 SUITE="${SUITE:-current}"
 if [[ "${SUITE}" == "next" ]]; then
@@ -186,12 +188,18 @@ OUT_DIR="${ROOT}/outputs/tool_ablation_eval"
 mkdir -p "${OUT_DIR}"
 SUMMARY_TXT="${OUT_DIR}/tool_ablation_summary.txt"
 SUMMARY_JSONL="${OUT_DIR}/tool_ablation_summaries.jsonl"
+SKIPPED_TXT="${OUT_DIR}/tool_ablation_skipped.txt"
 : > "${SUMMARY_JSONL}"
+: > "${SKIPPED_TXT}"
 
 cd "${ROOT}"
 
 echo "[eval-tool-ablation] root=${ROOT}"
-echo "[eval-tool-ablation] python=${PYTHON_BIN} device=${DEVICE} max_samples=${MAX_SAMPLES} wait=${WAIT} suite=${SUITE} n_cases=${N_CASES:-all}"
+if [[ "${ONLY_FINISHED}" == "1" ]]; then
+  WAIT=0
+fi
+
+echo "[eval-tool-ablation] python=${PYTHON_BIN} device=${DEVICE} max_samples=${MAX_SAMPLES} wait=${WAIT} only_finished=${ONLY_FINISHED} validate_diag=${VALIDATE_DIAG} suite=${SUITE} n_cases=${N_CASES:-all}"
 echo "[eval-tool-ablation] output=${OUT_DIR}"
 
 for arm in "${ARMS[@]}"; do
@@ -214,6 +222,7 @@ for arm in "${ARMS[@]}"; do
 
   if [[ ! -f "${ckpt}" ]]; then
     echo "[eval-tool-ablation] SKIP ${arm}: checkpoint missing"
+    echo "${arm} ${ckpt}" >> "${SKIPPED_TXT}"
     continue
   fi
 
@@ -225,6 +234,30 @@ for arm in "${ARMS[@]}"; do
 
   arm_summary="${OUT_DIR}/${arm}_gradient_bottleneck_summary.json"
   cp "${ROOT}/outputs/diag_pipeline/gradient_bottleneck_summary.json" "${arm_summary}"
+  if [[ "${VALIDATE_DIAG}" == "1" ]]; then
+    if ! "${PYTHON_BIN}" - "${arm}" "${arm_summary}" >> "${SKIPPED_TXT}" <<'PY'
+import json
+import sys
+
+arm = sys.argv[1]
+path = sys.argv[2]
+required = {"rollout", "oracle_magnitude", "first25"}
+obj = json.load(open(path, "r", encoding="utf-8"))
+failed = [
+    row
+    for row in obj.get("diagnostics", [])
+    if row.get("key") in required and row.get("returncode") not in (0, None)
+]
+if failed:
+    details = ",".join(f"{row.get('key')}:{row.get('returncode')}" for row in failed)
+    print(f"{arm} diagnostics_failed {details} {path}")
+    sys.exit(1)
+PY
+    then
+      echo "[eval-tool-ablation] SKIP ${arm}: diagnostics failed"
+      continue
+    fi
+  fi
   "${PYTHON_BIN}" - "${arm}" "${arm_summary}" >> "${SUMMARY_JSONL}" <<'PY'
 import json
 import sys
@@ -238,7 +271,7 @@ print(json.dumps(obj, default=str))
 PY
 done
 
-"${PYTHON_BIN}" - "${SUMMARY_JSONL}" "${SUMMARY_TXT}" <<'PY'
+"${PYTHON_BIN}" - "${SUMMARY_JSONL}" "${SUMMARY_TXT}" "${SKIPPED_TXT}" <<'PY'
 import json
 import math
 import sys
@@ -246,6 +279,7 @@ from pathlib import Path
 
 jsonl = Path(sys.argv[1])
 out = Path(sys.argv[2])
+skipped_path = Path(sys.argv[3])
 
 def dig(obj, *keys):
     cur = obj
@@ -347,6 +381,15 @@ lines.append("")
 lines.append("Per-arm summary JSON files:")
 for obj in rows:
     lines.append(f"- {obj.get('arm')}: {obj.get('summary_path')}")
+
+skipped = []
+if skipped_path.exists():
+    skipped = [line.strip() for line in skipped_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+if skipped:
+    lines.append("")
+    lines.append("Skipped arms:")
+    for line in skipped:
+        lines.append(f"- {line}")
 
 text = "\n".join(lines)
 out.write_text(text + "\n", encoding="utf-8")
