@@ -140,6 +140,16 @@ elif [[ "${SUITE}" == "bwd2grad_wavy_dir150_logmag_n50" ]]; then
     x0_progress_logmag0075_bwd2grad_wavy_dir150
     x0_progress_logmag010_bwd2grad_wavy_dir150
   )
+elif [[ "${SUITE}" == "bwd2grad_wavy_dir150_early_n50" ]]; then
+  ARMS=(
+    x0_progress_logmag_bwd2grad_wavy_dir150
+    x0_progress_logmag_bwd2grad_wavy_dir150_early0125
+    x0_progress_logmag_bwd2grad_wavy_dir150_early025
+    x0_progress_logmag_bwd2grad_wavy_dir150_early0375
+    x0_progress_logmag_bwd2grad_wavy_dir150_early050
+    x0_progress_logmag_bwd2grad_wavy_dir150_early0625
+    x0_progress_logmag_bwd2grad_wavy_dir150_early075
+  )
 elif [[ "${SUITE}" == "all" ]]; then
   ARMS=(
     x0_progress_logmag
@@ -218,6 +228,12 @@ elif [[ "${SUITE}" == "all" ]]; then
     x0_progress_logmag0035_bwd2grad_wavy_dir150
     x0_progress_logmag0075_bwd2grad_wavy_dir150
     x0_progress_logmag010_bwd2grad_wavy_dir150
+    x0_progress_logmag_bwd2grad_wavy_dir150_early0125
+    x0_progress_logmag_bwd2grad_wavy_dir150_early025
+    x0_progress_logmag_bwd2grad_wavy_dir150_early0375
+    x0_progress_logmag_bwd2grad_wavy_dir150_early050
+    x0_progress_logmag_bwd2grad_wavy_dir150_early0625
+    x0_progress_logmag_bwd2grad_wavy_dir150_early075
   )
 else
   ARMS=(

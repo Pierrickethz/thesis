@@ -127,6 +127,16 @@ BWD2GRAD_WAVY_DIR150_LOGMAG_N50_ARMS = (
     "x0_progress_logmag010_bwd2grad_wavy_dir150",
 )
 
+BWD2GRAD_WAVY_DIR150_EARLY_N50_ARMS = (
+    "x0_progress_logmag_bwd2grad_wavy_dir150",
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early0125",
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early025",
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early0375",
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early050",
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early0625",
+    "x0_progress_logmag_bwd2grad_wavy_dir150_early075",
+)
+
 SUITE_ARMS = {
     "logmag_n50_sweep": LOGMAG_N50_SWEEP_ARMS,
     "logmag_strength_n50": LOGMAG_STRENGTH_N50_ARMS,
@@ -139,6 +149,7 @@ SUITE_ARMS = {
     "bwd2grad_wavy_dir_n50": BWD2GRAD_WAVY_DIR_N50_ARMS,
     "bwd2grad_wavy_dir_high_n50": BWD2GRAD_WAVY_DIR_HIGH_N50_ARMS,
     "bwd2grad_wavy_dir150_logmag_n50": BWD2GRAD_WAVY_DIR150_LOGMAG_N50_ARMS,
+    "bwd2grad_wavy_dir150_early_n50": BWD2GRAD_WAVY_DIR150_EARLY_N50_ARMS,
 }
 
 
