@@ -1,0 +1,45 @@
+[
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir150_n50",
+    "status": "ok",
+    "rollout_clip": 5.083775344506388e-05,
+    "rollout_unclip": 9.693067531770793e-05,
+    "one_step": 6.328581227805714e-05,
+    "sw_xy_mse": 7.565078703919426e-05,
+    "sw_resid": 4.8542591684963554e-05,
+    "mag_ratio": 1.4736863374710083,
+    "cos_norm": 0.33741098642349243,
+    "oracle_bottleneck": "direction",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_n50"
+  },
+  {
+    "arm": "x0_progress_logmag0005_bwd2grad_wavy_dir150_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag0005_bwd2grad_wavy_dir150_n50"
+  },
+  {
+    "arm": "x0_progress_logmag001_bwd2grad_wavy_dir150_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag001_bwd2grad_wavy_dir150_n50"
+  },
+  {
+    "arm": "x0_progress_logmag002_bwd2grad_wavy_dir150_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag002_bwd2grad_wavy_dir150_n50"
+  },
+  {
+    "arm": "x0_progress_logmag0035_bwd2grad_wavy_dir150_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag0035_bwd2grad_wavy_dir150_n50"
+  },
+  {
+    "arm": "x0_progress_logmag0075_bwd2grad_wavy_dir150_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag0075_bwd2grad_wavy_dir150_n50"
+  },
+  {
+    "arm": "x0_progress_logmag010_bwd2grad_wavy_dir150_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag010_bwd2grad_wavy_dir150_n50"
+  }
+]
