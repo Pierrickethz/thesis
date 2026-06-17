@@ -189,6 +189,9 @@ def train_aoa_head(
         "n_avg": int(n_avg),
         "ddim_steps": int(ddim_steps),
         "metrics": metrics,
+        "test_pred_delta": pred_delta.astype(np.float32),
+        "test_pred_final": pred_final.astype(np.float32),
+        "test_true_final": true_final.astype(np.float32),
     }
     return ckpt, metrics
 
@@ -202,4 +205,3 @@ def predict_delta(net, ddpm, st, X, device, n_avg: int = 8, ddim_steps: int = 20
         acc = s if acc is None else acc + s
     pred_norm = acc / max(1, int(n_avg))
     return pred_norm * st["y_std"] + st["y_mean"]
-

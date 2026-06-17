@@ -1467,6 +1467,10 @@ def main(prepared):
         )
         ensure_dir(DDM_CHECKPOINT_DIR)
         torch.save(aoa_ckpt, AOA_HEAD_PATH)
+        aoa_test_pred_final_np = np.asarray(
+            aoa_ckpt.get("test_pred_final", alpha_test_np.reshape(-1)),
+            dtype=np.float32,
+        ).reshape(-1)
         print(f"[aoa-head] final alpha mae={aoa_head_metrics['final_aoa_mae']:.3f} "
               f"rmse={aoa_head_metrics['final_aoa_rmse']:.3f} "
               f"bias={aoa_head_metrics['final_aoa_bias']:+.3f} "
@@ -1618,6 +1622,7 @@ def main(prepared):
         block_a_metrics["model_b_common_test_cases"] = (
             int(len(generation_case_indices)) if generation_case_nums is not None else None
         )
+        block_a_metrics["aoa_values_source"] = "separate AoA diffusion head; geometry plot/sampling still uses fixed true AoA conditioning"
         for src, dst in (
             ("final_aoa_mae", "aoa_mae"),
             ("final_aoa_rmse", "aoa_rmse"),
@@ -1785,6 +1790,7 @@ def main(prepared):
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
                 selected_indices=[108, 67, 52, 119, 42],
+                alpha_generated_test=aoa_test_pred_final_np,
                 latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
             plot_tip_diagnostic_airfoils_a_new(
