@@ -424,7 +424,7 @@ def train(cfg: Config):
     plot_true_vs_generated(
         ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
         bezier_plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png",
-        selected_case_indices=[108, 67, 52],
+        selected_case_nums=[436, 1226, 110],
         use_rollout_final=True,
         rollout_ddim_steps=5,
         rollout_delta_clip=0.075,

@@ -201,11 +201,20 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
             )
             first_idx = int(order[case_num][0])
             last_idx = int(order[case_num][-1])
+            target_xy = np.asarray(pairs["next_airfoils_np"][last_idx], dtype=np.float32)
+            generated_xy = renorm_airfoil(_decode_z(ae, latents[-1], cfg)[0])
+            target_renorm = renorm_airfoil(target_xy)
+            xy_mse = (
+                float(np.mean((generated_xy - target_renorm) ** 2))
+                if generated_xy is not None and target_renorm is not None and generated_xy.shape == target_renorm.shape
+                else float("nan")
+            )
             rows.append({
                 "case_num": case_num,
                 "initial_xy": np.asarray(pairs["initial_airfoils_np"][first_idx], dtype=np.float32),
-                "target_xy": np.asarray(pairs["next_airfoils_np"][last_idx], dtype=np.float32),
-                "generated_xy": renorm_airfoil(_decode_z(ae, latents[-1], cfg)[0]),
+                "target_xy": target_xy,
+                "generated_xy": generated_xy,
+                "xy_mse": xy_mse,
                 "slice_start": int(np.asarray(pairs["slice_curr_np"])[first_idx]),
                 "slice_final": int(np.asarray(pairs["slice_next_np"])[last_idx]),
             })
@@ -243,13 +252,16 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
         _plot_airfoil(ax[row, 1], item["target_xy"], color="black")
         ax[row, 1].set_title(f"target final\ns{item['slice_final']}")
         _plot_airfoil(ax[row, 2], item["generated_xy"], color=COLOR_REVERSE)
-        ax[row, 2].set_title(f"generated rollout\ns{item['slice_final']}" if use_rollout_final else "generated final")
+        if use_rollout_final and np.isfinite(item.get("xy_mse", float("nan"))):
+            ax[row, 2].set_title(f"generated rollout\ns{item['slice_final']} mse={item['xy_mse']:.1e}")
+        else:
+            ax[row, 2].set_title(f"generated rollout\ns{item['slice_final']}" if use_rollout_final else "generated final")
     plt.tight_layout()
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
     if use_rollout_final:
         msg = ", ".join(
-            f"case {r['case_num']}: s{r['slice_start']}->s{r['slice_final']}"
+            f"case {r['case_num']}: s{r['slice_start']}->s{r['slice_final']} mse={r.get('xy_mse', float('nan')):.3e}"
             for r in rows
         )
         print(f"[plot] true_vs_generated rollout endpoints: {msg}")
@@ -370,7 +382,11 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
     d_std = _stat_tensor(stats, "d_std", torch.zeros(1, device=device))
     T = ddpm.timesteps
     fwd = [min(max(int(s), 0), T - 1) for s in forward_steps]
-    rev_req = sorted({min(max(int(round(x)), 0), T - 1) for x in np.linspace(T - 1, T // 3, int(n_reverse))}, reverse=True)
+    rev_req = sorted(
+        {min(max(int(round(x)), 0), T - 1) for x in np.linspace(T - 1, T // 3, int(n_reverse))}
+        | {min(5, T - 1)},
+        reverse=True,
+    )
 
     n_rows = len(sel)
     n_cols = 1 + len(fwd) + len(rev_req) + 2
