@@ -608,18 +608,45 @@ def plot_ae_comparison(
 # Metrics helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
-def summarize(name: str, xy: np.ndarray, recon_xy: list[np.ndarray | None]) -> dict[str, Any]:
-    mses = [xy_mse(xy[i], recon_xy[i]) for i in range(len(xy))]
-    vals = [v for v in mses if np.isfinite(v)]
+def summarize_mses(name: str, mses: list[float]) -> dict[str, Any]:
+    vals = np.asarray([v for v in mses if np.isfinite(v)], dtype=np.float64)
     return {
         "model": name,
+        "metric": "xy_initial_vs_xy_final_mse",
         "n_samples": len(mses),
-        "valid": sum(1 for v in mses if np.isfinite(v)),
-        "valid_rate": len(vals) / len(mses) if mses else 0.0,
-        "mse_mean": float(np.mean(vals)) if vals else None,
-        "mse_median": float(np.median(vals)) if vals else None,
-        "mse_std": float(np.std(vals)) if vals else None,
+        "valid": int(vals.size),
+        "valid_rate": float(vals.size / len(mses)) if mses else 0.0,
+        "mse_mean": float(np.mean(vals)) if vals.size else None,
+        "mse_median": float(np.median(vals)) if vals.size else None,
+        "mse_std": float(np.std(vals)) if vals.size else None,
+        "mse_min": float(np.min(vals)) if vals.size else None,
+        "mse_max": float(np.max(vals)) if vals.size else None,
+        "mse_p90": float(np.percentile(vals, 90)) if vals.size else None,
     }
+
+
+def summarize(name: str, xy: np.ndarray, recon_xy: list[np.ndarray | None]) -> dict[str, Any]:
+    return summarize_mses(name, [xy_mse(xy[i], recon_xy[i]) for i in range(len(xy))])
+
+
+def print_xy_mse_report(results: dict[str, Any], per_model_mses: dict[str, list[float]]) -> None:
+    print("\n─── XY initial vs final MSE (recomputed) ───────────────")
+    print("  model                           valid/n     mean          median        std           min           p90           max")
+    for name, mses in per_model_mses.items():
+        s = summarize_mses(name, mses)
+        results["models"][name] = s
+        valid_n = f"{s['valid']}/{s['n_samples']}"
+        def fmt(value):
+            return "nan" if value is None else f"{value:.6e}"
+        print(
+            f"  {name:30s}  {valid_n:>7s}  "
+            f"{fmt(s['mse_mean']):>12s}  "
+            f"{fmt(s['mse_median']):>12s}  "
+            f"{fmt(s['mse_std']):>12s}  "
+            f"{fmt(s['mse_min']):>12s}  "
+            f"{fmt(s['mse_p90']):>12s}  "
+            f"{fmt(s['mse_max']):>12s}"
+        )
 
 
 def write_csv(path: Path, meta: list[dict], per_model_mses: dict[str, list[float]]) -> None:
@@ -774,12 +801,10 @@ def main() -> None:
     )
 
     # ── metrics ───────────────────────────────────────────────────────────────
+    print_xy_mse_report(results, per_model_mses)
     (metrics_dir / "ae_comparison_metrics.json").write_text(json.dumps(results, indent=2))
     write_csv(metrics_dir / "ae_comparison_per_sample.csv", meta, per_model_mses)
 
-    print("\n─── Summary ───────────────────────────────────────────")
-    for name, s in results["models"].items():
-        print(f"  {name:30s}  mse={s['mse_mean']}  valid={s['valid_rate']:.3f}")
     print(f"\nPlots saved to {plot_dir}")
     print(f"Metrics saved to {metrics_dir}")
 
