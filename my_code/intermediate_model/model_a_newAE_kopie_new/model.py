@@ -1792,7 +1792,7 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
-                selected_indices=[108, 67, 52],
+                selected_indices=[42, 119, 67],
                 alpha_generated_test=aoa_test_pred_final_np.reshape(-1),
                 latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
