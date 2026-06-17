@@ -421,7 +421,15 @@ def train(cfg: Config):
     bezier_plot_dir.mkdir(parents=True, exist_ok=True)
     print("[plots] rendering evaluation plots (AE recon, true_vs_reconstruction, chain) ...")
     plot_ae_reconstructions(ae, test_pairs["next_airfoils_np"], cfg, device,bezier_plot_dir / "bezier_ae_reconstructions_gradient_ddpm.png", seed=cfg.seed,)
-    plot_true_vs_generated(ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,bezier_plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png", seed=cfg.seed,)
+    plot_true_vs_generated(
+        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
+        bezier_plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png",
+        selected_case_indices=[108, 67, 52],
+        use_rollout_final=True,
+        rollout_ddim_steps=5,
+        rollout_delta_clip=0.075,
+        seed=cfg.seed,
+    )
     plot_chain_comparison(ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,bezier_plot_dir / "bezier_latent_chain_gradient_ddpm.png",idx=min(108, len(test_ds) - 1), seed=cfg.seed,)
     plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,bezier_plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed,)
     print(f"[plots] saved to {bezier_plot_dir}")

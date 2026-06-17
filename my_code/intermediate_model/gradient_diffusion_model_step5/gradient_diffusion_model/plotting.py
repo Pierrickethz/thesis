@@ -153,10 +153,29 @@ def plot_ae_reconstructions(ae, airfoils_np, cfg, device, out_png, seed=42, n_sa
 
 @torch.no_grad()
 def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
-                           selected_indices=None, seed=42, n_samples=5):
+                           selected_indices=None, selected_case_indices=None, selected_case_nums=None,
+                           use_rollout_final=False, rollout_ddim_steps=5, rollout_delta_clip=0.075,
+                           seed=42, n_samples=5):
     n_total = len(ds)
     if n_total == 0:
         return
+    case_nums = np.asarray(pairs.get("case_nums_np", np.arange(n_total, dtype=np.int64)), dtype=np.int64)
+    if selected_case_indices is not None:
+        unique_cases = np.unique(case_nums)
+        selected_case_nums = [
+            int(unique_cases[int(i)])
+            for i in selected_case_indices
+            if 0 <= int(i) < len(unique_cases)
+        ]
+
+    if selected_case_nums is not None:
+        selected_case_nums = [int(c) for c in selected_case_nums]
+        selected_indices = []
+        for case_num in selected_case_nums:
+            pos = np.where(case_nums == case_num)[0]
+            if pos.size:
+                selected_indices.append(int(pos[np.argmin(np.asarray(pairs["slice_curr_np"])[pos])]))
+
     if selected_indices is None:
         rng = np.random.default_rng(seed)
         n = min(n_samples, n_total)
@@ -167,27 +186,64 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
 
     torch.manual_seed(int(seed))
     n = len(selected_indices)
-    z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
-    batch = _gather_batch(ds, selected_indices, ["grad", "z_current", "c", "alpha"], device)
-    delta_norm = ddpm.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
-    d_mean = _stat_tensor(stats, "d_mean", delta_norm)
-    d_std = _stat_tensor(stats, "d_std", delta_norm)
-    z_pred = batch["z_current"] + delta_norm * d_std + d_mean
-    gen_xy = _decode_z(ae, z_pred, cfg)
+    if use_rollout_final:
+        from .rollout import _case_order, rollout_case
 
-    current_xy = pairs["current_airfoils_np"]
-    next_xy = pairs["next_airfoils_np"]
+        order = _case_order(pairs)
+        rows = []
+        for idx in selected_indices:
+            case_num = int(case_nums[idx])
+            if case_num not in order:
+                continue
+            latents, true_final = rollout_case(
+                ae, unet, ddpm, order[case_num], pairs, ds, stats, cfg, device,
+                ddim_steps=int(rollout_ddim_steps), delta_clip=float(rollout_delta_clip),
+            )
+            first_idx = int(order[case_num][0])
+            last_idx = int(order[case_num][-1])
+            rows.append({
+                "case_num": case_num,
+                "initial_xy": np.asarray(pairs["initial_airfoils_np"][first_idx], dtype=np.float32),
+                "target_xy": np.asarray(true_final, dtype=np.float32),
+                "generated_xy": renorm_airfoil(_decode_z(ae, latents[-1], cfg)[0]),
+                "slice_start": int(np.asarray(pairs["slice_curr_np"])[first_idx]),
+                "slice_final": int(np.asarray(pairs["slice_next_np"])[last_idx]),
+            })
+        if not rows:
+            return
+    else:
+        z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+        batch = _gather_batch(ds, selected_indices, ["grad", "z_current", "c", "alpha"], device)
+        delta_norm = ddpm.sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"], batch["c"], batch["alpha"])
+        d_mean = _stat_tensor(stats, "d_mean", delta_norm)
+        d_std = _stat_tensor(stats, "d_std", delta_norm)
+        z_pred = batch["z_current"] + delta_norm * d_std + d_mean
+        gen_xy = _decode_z(ae, z_pred, cfg)
+        current_xy = pairs["current_airfoils_np"]
+        next_xy = pairs["next_airfoils_np"]
+        rows = [
+            {
+                "case_num": int(case_nums[idx]),
+                "initial_xy": np.asarray(current_xy[idx], dtype=np.float32),
+                "target_xy": np.asarray(next_xy[idx], dtype=np.float32),
+                "generated_xy": renorm_airfoil(gen_xy[row]),
+                "slice_start": int(np.asarray(pairs.get("slice_curr_np", np.full(n_total, -1)))[idx]),
+                "slice_final": int(np.asarray(pairs.get("slice_next_np", np.full(n_total, -1)))[idx]),
+            }
+            for row, idx in enumerate(selected_indices)
+        ]
 
-    fig, ax = plt.subplots(n, 3, figsize=(12, 2.5 * n))
-    if n == 1:
+    n_rows = len(rows)
+    fig, ax = plt.subplots(n_rows, 3, figsize=(12, 2.5 * n_rows))
+    if n_rows == 1:
         ax = np.asarray([ax])
-    for row, idx in enumerate(selected_indices):
-        _plot_airfoil(ax[row, 0], np.asarray(current_xy[idx], dtype=np.float32), color="black")
-        ax[row, 0].set_title("initial (current)")
-        _plot_airfoil(ax[row, 1], np.asarray(next_xy[idx], dtype=np.float32), color="black")
-        ax[row, 1].set_title("target final (next)")
-        _plot_airfoil(ax[row, 2], renorm_airfoil(gen_xy[row]), color=COLOR_REVERSE)
-        ax[row, 2].set_title("generated final")
+    for row, item in enumerate(rows):
+        _plot_airfoil(ax[row, 0], item["initial_xy"], color="black")
+        ax[row, 0].set_title(f"initial\ncase {item['case_num']}")
+        _plot_airfoil(ax[row, 1], item["target_xy"], color="black")
+        ax[row, 1].set_title("target final")
+        _plot_airfoil(ax[row, 2], item["generated_xy"], color=COLOR_REVERSE)
+        ax[row, 2].set_title("generated rollout" if use_rollout_final else "generated final")
     plt.tight_layout()
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
@@ -330,8 +386,8 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
         def _abs_z(dn):
             return z_current + dn * d_std + d_mean
 
-        def _col(label, dn, color):
-            z_abs = _abs_z(dn)
+        def _col(label, dn, color, z_display=None):
+            z_abs = z_display if z_display is not None else _abs_z(dn)
             return (label, renorm_airfoil(_decode_z(ae, z_abs, cfg)[0]), color,
                     dn[0].detach().cpu().numpy())
 
@@ -341,10 +397,14 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
             if t == 0:
                 nd = delta0
                 lbl = "delta t=0 (clean)"
+                z_display = None
             else:
                 nd, _ = ddpm.q_sample(delta0, torch.tensor([t], device=device, dtype=torch.long))
                 lbl = f"fwd t={t}"
-            cols.append(_col(lbl, nd, COLOR_FORWARD))
+                alpha_bar = ddpm.alpha_bars[t].view(1, 1, 1)
+                z_clean = _abs_z(delta0)
+                z_display = torch.sqrt(alpha_bar) * z_clean + torch.sqrt(1.0 - alpha_bar) * torch.randn_like(z_clean)
+            cols.append(_col(lbl, nd, COLOR_FORWARD, z_display=z_display))
 
         _, snaps = _reverse_chain_with_snapshots(
             ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, rev_req, device)
