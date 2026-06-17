@@ -311,16 +311,6 @@ def run_model_a(args):
         "prediction_preview": prediction_preview(pred_rows),
     }
     attach_summary_to_run(run_dir, summary)
-    plot_indices = parse_int_list(args.plot_sample_indices)
-    labels = []
-    for idx in plot_indices:
-        if 0 <= idx < len(pred_final):
-            labels.append({"true": float(true_final[idx]), "pred": float(pred_final[idx])})
-    relabel_true_vs_generated_plot(
-        run_dir / "plots" / "bezier_test" / "true_vs_generated_bezier_airfoils_a_new.png",
-        labels,
-        x_frac=args.plot_x_frac,
-    )
     print(f"[aoa-path][model_a] wrote {out}")
     print(f"[aoa-path][model_a] direct MAE={metrics['direct_aoa_mae']:.4f} corr={metrics['direct_aoa_corr']:.4f}")
 
@@ -427,17 +417,6 @@ def run_model_b(args):
         "prediction_preview": prediction_preview(pred_rows),
     }
     attach_summary_to_run(run_dir, summary)
-    by_case = {int(row["case_num"]): row for row in pred_rows}
-    labels = []
-    for case_num in parse_int_list(args.plot_case_nums):
-        row = by_case.get(int(case_num))
-        if row is not None:
-            labels.append({"true": row["aoa_true_final"], "pred": row["aoa_pred_final"]})
-    relabel_true_vs_generated_plot(
-        run_dir / "plots" / "bezier_test" / "true_vs_generated_bezier_airfoils_gradient_ddpm.png",
-        labels,
-        x_frac=args.plot_x_frac,
-    )
     print(f"[aoa-path][model_b] wrote {out}")
     print(f"[aoa-path][model_b] final MAE={metrics['final_aoa_mae']:.4f} corr={metrics['final_aoa_corr']:.4f}")
 
@@ -450,9 +429,6 @@ def main():
     ap.add_argument("--epochs", type=int, default=3000)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--attach_run_dir", type=Path, default=None, help="Existing dataefficiency run dir whose metrics_summary*.json should receive an AoA_Path dict.")
-    ap.add_argument("--plot_sample_indices", default="108,67,52", help="Model A sample indices shown in true_vs_generated plot.")
-    ap.add_argument("--plot_case_nums", default="1081,663,508", help="Model B case numbers shown in true_vs_generated plot.")
-    ap.add_argument("--plot_x_frac", type=float, default=0.675, help="Horizontal text position as fraction of PNG width.")
     ap.add_argument("--data_dir", type=Path, default=Path("/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data"))
     ap.add_argument("--ae_checkpoint", type=Path, default=INTERMEDIATE_DIR / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt")
     args = ap.parse_args()
