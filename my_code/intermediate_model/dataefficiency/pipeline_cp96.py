@@ -128,6 +128,7 @@ def _subset_prepared_a(prepared: dict, train_case_nums) -> dict:
         "target_airfoils_train_np",
         "c_train_np",
         "alpha_train_np",
+        "alpha_init_train_np",
         "area_initial_train_np",
         "min_area_train_np",
         "case_nums_train_np",
