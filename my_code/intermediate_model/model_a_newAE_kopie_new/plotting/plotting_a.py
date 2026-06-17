@@ -444,6 +444,7 @@ def plot_true_vs_generated_airfoils_a_new(
     filename: str,
     seed: int = 42,
     selected_indices=None,
+    alpha_generated_test=None,
     latent_mean_std=None,
 ):
     if selected_indices is None:
@@ -491,6 +492,11 @@ def plot_true_vs_generated_airfoils_a_new(
                 gen_latent = gen_latent_model
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False)
             alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
+            alpha_label = (
+                float(np.asarray(alpha_generated_test).reshape(-1)[idx])
+                if alpha_generated_test is not None
+                else float(alpha_pred[0])
+            )
 
             _plot_airfoil(ax[row, 0], np.asarray(init_airfoils_xy[idx], dtype=np.float32), color="black")
             ax[row, 0].set_title("initial")
@@ -501,7 +507,7 @@ def plot_true_vs_generated_airfoils_a_new(
             ax[row, 2].text(
                 0.02,
                 0.95,
-                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={float(alpha_pred[0]):.3f}",
+                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={alpha_label:.3f}",
                 transform=ax[row, 2].transAxes,
                 ha="left",
                 va="top",
@@ -527,6 +533,7 @@ def plot_tip_diagnostic_airfoils_a_new(
     filename: str,
     seed: int = 42,
     selected_indices=None,
+    alpha_generated_test=None,
     latent_mean_std=None,
 ):
     if selected_indices is None:
@@ -583,6 +590,11 @@ def plot_tip_diagnostic_airfoils_a_new(
             gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=False, denormalize_output=True, normalized_data=False)
 
             alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
+            alpha_label = (
+                float(np.asarray(alpha_generated_test).reshape(-1)[idx])
+                if alpha_generated_test is not None
+                else float(alpha_pred[0])
+            )
 
             target_np = renorm_airfoil(np.asarray(target_airfoils_xy[idx], dtype=np.float32))
             ae_np = renorm_airfoil(ae_recon_xy[0].detach().cpu().numpy())
@@ -609,7 +621,7 @@ def plot_tip_diagnostic_airfoils_a_new(
             ax[row, 2].text(
                 0.02,
                 0.95,
-                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={float(alpha_pred[0]):.3f}",
+                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={alpha_label:.3f}",
                 transform=ax[row, 2].transAxes,
                 ha="left",
                 va="top",

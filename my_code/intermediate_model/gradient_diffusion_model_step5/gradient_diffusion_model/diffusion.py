@@ -60,15 +60,12 @@ class DDPM:
                                        if state_aug_progress_max is not None else None)
 
     def _phase_weight(self, progress: torch.Tensor) -> torch.Tensor:
-        """Map trajectory position in [0,1) to its phase-bin weight."""
         p = progress.reshape(-1).clamp(0.0, 1.0 - 1e-6)
         n = self.phase_weights.shape[0]
         idx = (p * n).long().clamp(0, n - 1)
         return self.phase_weights[idx]
 
     def _sample_weight(self, batch):
-        """Combined per-sample loss weight: ISW phase weight x waviness reweight.
-        Returns None if neither is active (=> plain mean)."""
         w = None
         if self.phase_weights is not None and "progress" in batch:
             w = self._phase_weight(batch["progress"])
@@ -143,8 +140,6 @@ class DDPM:
         return x0_aug, z_current, grad
 
     def _x0_from_out(self, out, x_t, a_bar):
-        """Recover the clean delta (x0) from the model output, given alpha_bar
-        (broadcastable). x0-mode: the output *is* x0. epsilon-mode: closed form."""
         if self.prediction_type == "x0":
             return out
         return (x_t - torch.sqrt(1.0 - a_bar) * out) / torch.sqrt(torch.clamp(a_bar, min=1e-8))
@@ -282,9 +277,6 @@ class DDPM:
     @torch.no_grad()
     def ddim_sample(self, model, shape, grad, z_current, c, alpha, num_steps=5, eta=0.0,
                     z_initial=None, z_from_initial=None):
-        """Deterministic (eta=0) DDIM sampling on a sub-sequence of `num_steps`
-        timesteps — far fewer model calls and no per-step injected noise, so the
-        single-shot estimate is much less variable than ancestral DDPM."""
         x = torch.randn(shape, device=self.device)
         seq = torch.linspace(self.timesteps - 1, 0, int(num_steps) + 1).round().long().to(self.device)
         for i in range(int(num_steps)):

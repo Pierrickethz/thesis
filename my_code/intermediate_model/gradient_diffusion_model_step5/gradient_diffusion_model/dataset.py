@@ -28,9 +28,6 @@ def load_raw_splits(data_dir: str | Path):
     return (df_train, np.asarray(airfoils_train, dtype=np.float32)), (df_val, np.asarray(airfoils_val, dtype=np.float32)), (df_test, np.asarray(airfoils_test, dtype=np.float32))
 
 def waviness_scores(airfoils, lo=0.2, hi=0.8):
-    """Per-contour mid-chord waviness (== wavy_ae): std of the local 2nd difference
-    (curvature proxy) over points whose renormalized x lies in [lo, hi].
-    Accepts (N,2,M) or (N,M,2)."""
     af = np.asarray(airfoils, dtype=np.float32)
     if af.ndim == 2:
         af = af[None]
@@ -51,15 +48,6 @@ def waviness_scores(airfoils, lo=0.2, hi=0.8):
     return out
 
 def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, step: int = 1):
-    """Build consecutive optimization pairs from the stored trajectory rows.
-
-    Required columns: case_num, slice_num, mach, reynolds, cl_target, area_target.
-    Optional: alpha. If alpha is missing, zeros are used.
-
-    The returned gradient inputs are previous trajectory states in airfoil space.
-    It is NOT the real SLSQP objective gradient. If you later save real gradients,
-    replace grad_z with those values after encoding.
-    """
     df = df_split.reset_index(drop=True).copy()
     df["_row_idx"] = np.arange(len(df), dtype=np.int64)
     rows = []

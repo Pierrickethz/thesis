@@ -665,6 +665,8 @@ def main():
     ap.add_argument("--seed", type=int, default=42,
                     help="seed (tags output dir as _s<seed> when !=42); use >=3 seeds per regime (O3)")
     ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument("--output_root", type=str, default=None,
+                    help="optional root for run outputs; default is this script's outputs/ directory")
     args = ap.parse_args()
 
     overrides = dict(ARMS[args.arm])
@@ -677,9 +679,10 @@ def main():
         abl_tag = "frac100"
     beta_end = float(overrides.pop("beta_end", 0.02))
     step = int(overrides.pop("step", 5))
+    output_root = Path(args.output_root) if args.output_root else local_root / "outputs"
     cfg = Config(
         data_dir=str(data_dir),
-        output_dir=str(local_root / "outputs" / f"gradient_ddpm_cp128_{args.arm}_{abl_tag}{seed_tag}"),
+        output_dir=str(output_root / f"gradient_ddpm_cp128_{args.arm}_{abl_tag}{seed_tag}"),
         ae_checkpoint=str(WAVY_AE_CHECKPOINT),
         batch_size=32,
         epochs=args.epochs,

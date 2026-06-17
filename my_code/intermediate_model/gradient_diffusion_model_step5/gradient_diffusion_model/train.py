@@ -16,19 +16,15 @@ from .diffusion import DDPM
 from .metrics import (
     save_json, save_loss_csv, train_test_loss_plot, train_loss_plot,
     smooth_train_test_loss_plot, plateau_summary, test_evaluation_delta,
-    evaluate_generation_delta, safe_ae_floor, readabilify,
+    evaluate_generation_delta, safe_ae_floor, readabilify, attach_rollout_metrics,
 )
 from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated, plot_chain_comparison,
     plot_chainplot_inference,
 )
 
+#bwd2:(3*z_i - 4*z_{i-1} + z_{i-2}) / 2 with early-step fallbacks.
 def add_gradient_condition(pairs, ae, cfg: Config, device):
-    """Add deployable gradient proxy in latent space.
-
-    prev_delta: z_i - z_{i-1}
-    bwd2:      (3*z_i - 4*z_{i-1} + z_{i-2}) / 2 with early-step fallbacks.
-    """
     mode = getattr(cfg, "gradient_mode", "prev_delta")
     z_current = pairs["z_current"]
     z_prev = encode_airfoils(ae, pairs["prev_airfoils_np"], device, cfg.batch_size, cfg.z_ae_mode, cfg.normalize_z)
@@ -136,13 +132,17 @@ def train(cfg: Config):
     out = cfg.output_path
     out.mkdir(parents=True, exist_ok=True)
 
+    #AE initialization
     ae = load_ae(cfg, device)
+
+    #train/val/test splits
     (df_train, af_train), (df_val, af_val), (df_test, af_test) = load_raw_splits(cfg.data_dir)
     df_train, af_train = subset_train_cases(df_train, af_train, cfg.n_train_cases, cfg.data_fraction)
     train_pairs = prepare_split(df_train, af_train, ae, cfg, device)
     val_pairs = prepare_split(df_val, af_val, ae, cfg, device)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
 
+    #data loaders
     train_ds = GradientTrajectoryDataset(train_pairs, use_progress_condition=cfg.use_progress_condition)
     val_ds = GradientTrajectoryDataset(val_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition)
     test_ds = GradientTrajectoryDataset(test_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition)
@@ -150,6 +150,7 @@ def train(cfg: Config):
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
     test_loader = DataLoader(test_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
 
+    #unet
     cfg.cond_dim = int(train_ds.c.shape[1])
     z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2]
     net = SimpleGradientUNet1D(
@@ -163,6 +164,8 @@ def train(cfg: Config):
         use_z_initial_condition=cfg.use_z_initial_condition,
         use_z_from_initial_condition=cfg.use_z_from_initial_condition,
     ).to(device)
+
+    #ddpm
     ddpm = DDPM(cfg.timesteps, cfg.beta_start, cfg.beta_end, device=device,
                 phase_weights=cfg.isw_phase_weights,
                 prediction_type=cfg.prediction_type,
@@ -189,6 +192,8 @@ def train(cfg: Config):
                 state_aug_prob=cfg.state_aug_prob,
                 state_aug_std=cfg.state_aug_std,
                 state_aug_progress_max=cfg.state_aug_progress_max)
+    
+    #optimizer
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr)
 
     print("=" * 70)
@@ -247,10 +252,12 @@ def train(cfg: Config):
     stopped_early = False
     patience = int(cfg.early_stop_patience or 0)
     history = {"train_loss_epoch": [], "train_loss": [], "val_loss_epoch": [], "val_loss": []}
+
+    # training loop
     for epoch in range(1, cfg.epochs + 1):
         net.train()
         train_losses = []
-        for batch in train_loader:
+        for batch in train_loader: 
             batch = {k: v.to(device) for k, v in batch.items()}
             loss = ddpm.loss(net, batch)
             opt.zero_grad(set_to_none=True)
@@ -258,6 +265,7 @@ def train(cfg: Config):
             opt.step()
             train_losses.append(loss.item())
 
+        #validation loop
         net.eval()
         val_losses = []
         with torch.no_grad():
@@ -270,12 +278,9 @@ def train(cfg: Config):
         history["train_loss_epoch"].append(epoch); history["train_loss"].append(tr)
         history["val_loss_epoch"].append(epoch); history["val_loss"].append(va)
 
-        ckpt = {
-            "model_state_dict": net.state_dict(),
-            "config": cfg.__dict__,
-            "stats": train_ds.stats,
-            "z_shape": (z_channels, n_points),
-        }
+        ckpt = {"model_state_dict": net.state_dict(),"config": cfg.__dict__,"stats": train_ds.stats,"z_shape": (z_channels, n_points),}
+        
+        #early stopping check, to prevent overfitting
         torch.save(ckpt, out / "last.pt")
         if va < best_val - float(cfg.early_stop_min_delta):
             best_val = va
@@ -328,6 +333,7 @@ def train(cfg: Config):
     train_loss_plot(csv_dir / "train_loss_ddm.csv", metrics_dir / "train_loss_plot_ddm.png", title="Gradient-DDPM Train Loss", y_max=None)
     smooth_train_test_loss_plot(csv_dir / "train_loss_ddm.csv", csv_dir / "test_loss_ddm.csv", metrics_dir / "train_test_loss_plot_ddm_smooth.png", title="Gradient-DDPM Smoothed Train vs Val Loss", window=20)
 
+    #test evaluation
     test_metrics = test_evaluation_delta(net, ddpm, test_loader, device=device)
     gen_metrics, airfoil_stats_df = evaluate_generation_delta(
         unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=train_ds.stats, cfg=cfg,
@@ -397,8 +403,9 @@ def train(cfg: Config):
             },
         }
     }
+    #save metrics 
+    metrics_summary = attach_rollout_metrics(metrics_summary, out, clip=0.075)
     save_json(metrics_summary, metrics_dir / "metrics_summary.json")
-
     save_json(readabilify(metrics_summary), metrics_dir / "metrics_summary_readable.json")
     save_json({
         "data_root": str(cfg.data_dir),
@@ -409,26 +416,14 @@ def train(cfg: Config):
         "note": "No alpha prediction head is used; alpha is only a conditioning scalar.",
     }, out / "run_summary.json")
 
+    #plotting
     bezier_plot_dir = out / "plots" / "bezier_test"
     bezier_plot_dir.mkdir(parents=True, exist_ok=True)
     print("[plots] rendering evaluation plots (AE recon, true_vs_reconstruction, chain) ...")
-    plot_ae_reconstructions(
-        ae, test_pairs["next_airfoils_np"], cfg, device,
-        bezier_plot_dir / "bezier_ae_reconstructions_gradient_ddpm.png", seed=cfg.seed,
-    )
-    plot_true_vs_generated(
-        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
-        bezier_plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png", seed=cfg.seed,
-    )
-    plot_chain_comparison(
-        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
-        bezier_plot_dir / "bezier_latent_chain_gradient_ddpm.png",
-        idx=min(108, len(test_ds) - 1), seed=cfg.seed,
-    )
-    plot_chainplot_inference(
-        ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,
-        bezier_plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed,
-    )
+    plot_ae_reconstructions(ae, test_pairs["next_airfoils_np"], cfg, device,bezier_plot_dir / "bezier_ae_reconstructions_gradient_ddpm.png", seed=cfg.seed,)
+    plot_true_vs_generated(ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,bezier_plot_dir / "true_vs_generated_bezier_airfoils_gradient_ddpm.png", seed=cfg.seed,)
+    plot_chain_comparison(ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,bezier_plot_dir / "bezier_latent_chain_gradient_ddpm.png",idx=min(108, len(test_ds) - 1), seed=cfg.seed,)
+    plot_chainplot_inference(ae, net, ddpm, test_ds, test_pairs, train_ds.stats, cfg, device,bezier_plot_dir / "chainplot_inference.png", n_steps=3, seed=cfg.seed,)
     print(f"[plots] saved to {bezier_plot_dir}")
     print(f"saved to {out}")
 

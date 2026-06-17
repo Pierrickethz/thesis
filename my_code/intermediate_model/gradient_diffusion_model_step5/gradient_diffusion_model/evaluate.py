@@ -23,7 +23,7 @@ if __package__ in (None, ""):
 from .utils import pick_device
 from .diag_analyse import load_from_checkpoint
 from .metrics import (save_json, test_evaluation_delta, evaluate_generation_delta,
-                      safe_ae_floor, readabilify)
+                      safe_ae_floor, readabilify, attach_rollout_metrics)
 from .plotting import (
     plot_ae_reconstructions, plot_true_vs_generated,
     plot_chain_comparison, plot_chainplot_inference,
@@ -79,6 +79,7 @@ def main():
     ae_floor = safe_ae_floor(ae, test_pairs, cfg, device)
     metrics_summary = {"AE_floor": ae_floor,
                        "DDM": {"test_noise_metrics": test_metrics, "generation_metrics": gen_metrics}}
+    metrics_summary = attach_rollout_metrics(metrics_summary, Path(args.checkpoint).resolve().parent, clip=0.075)
     save_json(metrics_summary, out / "metrics_summary.json")
     save_json(readabilify(metrics_summary), out / "metrics_summary_readable.json")
     csv_dir = out / "csv"; csv_dir.mkdir(parents=True, exist_ok=True)

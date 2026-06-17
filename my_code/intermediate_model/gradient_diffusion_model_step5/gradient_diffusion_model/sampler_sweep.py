@@ -1,17 +1,3 @@
-"""No-training tests on a trained gradient-DDPM checkpoint.
-
-Two questions, both answered WITHOUT retraining:
-  1. Is the high single-shot variance the problem? -> compare samplers and
-     K-sample averaging (DDPM-1000 vs DDIM-5, x1 vs xK) on the SAME best.pt.
-  2. Is the diffusion noise too large for these small steps? -> recompute the
-     normalized-delta SNR vs the noise floor for candidate beta_end values
-     (purely analytical: schedule + data, no model).
-
-    python -m gradient_diffusion_model.sampler_sweep \
-        --checkpoint outputs/gradient_ddpm_cp128_frac100/best.pt \
-        --out outputs/gradient_ddpm_cp128_frac100/sampler_sweep \
-        --max_samples 256 --n_avg 8 --ddim_steps 5 --device cuda
-"""
 from __future__ import annotations
 import argparse
 from pathlib import Path

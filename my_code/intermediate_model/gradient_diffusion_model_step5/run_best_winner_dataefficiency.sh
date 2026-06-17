@@ -12,9 +12,11 @@ ARM="${ARM:-x0_progress_logmag_bwd2grad_wavy_dir150_early075}"
 RUNS="${RUNS:-}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${ROOT}/outputs}"
 cd "${ROOT}"
 
 echo "[winner-dataeff] root=${ROOT}"
+echo "[winner-dataeff] output_root=${OUTPUT_ROOT}"
 echo "[winner-dataeff] arm=${ARM} epochs=${EPOCHS} device=${DEVICE}"
 echo "[winner-dataeff] seeds=${SEEDS}"
 echo "[winner-dataeff] n_cases=${N_CASES_LIST}"
@@ -39,7 +41,7 @@ run_one() {
   if [[ "${seed}" != "42" ]]; then
     seed_tag="_s${seed}"
   fi
-  out_dir="${ROOT}/outputs/gradient_ddpm_cp128_${ARM}_n${n_cases}${seed_tag}"
+  out_dir="${OUTPUT_ROOT}/gradient_ddpm_cp128_${ARM}_n${n_cases}${seed_tag}"
   ckpt="${out_dir}/best.pt"
 
   if [[ "${SKIP_DONE}" == "1" && -f "${ckpt}" ]]; then
@@ -53,7 +55,8 @@ run_one() {
     --epochs "${EPOCHS}" \
     --seed "${seed}" \
     --device "${DEVICE}" \
-    --n_cases "${n_cases}" &
+    --n_cases "${n_cases}" \
+    --output_root "${OUTPUT_ROOT}" &
 }
 
 if [[ -n "${RUNS}" ]]; then

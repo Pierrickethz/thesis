@@ -1,28 +1,3 @@
-"""Waviness-stratified diagnosis for the gradient delta-z DDPM.
-
-Tests the hypothesis that the model struggles on the smooth->wavy step:
-
-  Step 1  smooth->wavy vs wavy->smooth: is the decoded error really worse when the
-          target GAINS mid-chord waviness than when it LOSES it? Per bucket we also
-          report the AE floor (encode->decode of the true target) so we can separate
-          "model can't generate the wave" from "AE can't represent the wave".
-
-  Step 2  the full per-step diagnosis (magnitude ratio, cos_raw, cos_norm) restricted
-          to each direction bucket -> shows WHERE the smooth->wavy step breaks.
-
-  +  continuous view: scatter of delta-waviness (next-current) vs decoded xy_mse, and
-     vs the model-only residual (xy_mse - AE floor). Plus a secondary stratification by
-     ABSOLUTE target waviness, to disentangle "direction of waviness change" from
-     "target is wavy".
-
-Waviness metric == wavy_ae's `waviness_scores`: std of the local 2nd difference
-(curvature proxy) over the mid-chord points (renormalized x in [0.2, 0.8]).
-
-Run:
-    python -m gradient_diffusion_model.diag_waviness \
-        --checkpoint outputs/gradient_ddpm_cp128_x0_progress_frac100/best.pt \
-        --out outputs/gradient_ddpm_cp128_x0_progress_frac100/diag_waviness
-"""
 from __future__ import annotations
 import argparse
 import csv
@@ -51,8 +26,6 @@ from .plotting import _decode_z
 from .metrics import renorm_airfoil, save_json
 
 def waviness_scores(airfoils, lo=0.2, hi=0.8):
-    """wavy_ae waviness: std of the local 2nd difference over mid-chord points
-    (renormalized x in [lo, hi]). Accepts (N,2,M) or (N,M,2)."""
     af = np.asarray(airfoils, dtype=np.float32)
     if af.ndim == 2:
         af = af[None]
@@ -78,7 +51,6 @@ def _cos_rows(a, b, eps=1e-12):
 
 @torch.no_grad()
 def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
-    """Generate the predicted delta (normalized) for EVERY test pair, batched."""
     n = len(ds); zc, npnts = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
     steps = getattr(cfg, "eval_ddim_steps", None)
     avg_mode = getattr(cfg, "eval_avg_mode", "mean")
@@ -109,7 +81,6 @@ def _generate_all(net, ddpm, ds, cfg, device, n_avg, bs=256):
 
 @torch.no_grad()
 def _per_pair_metrics(ae, net, ddpm, ds, pairs, stats, cfg, device):
-    """Per-pair: cos_raw, cos_norm, magnitude_ratio, decoded xy_mse, AE-floor xy_mse."""
     n = len(ds)
     d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
     d_std = torch.as_tensor(stats["d_std"], dtype=torch.float32, device=device)

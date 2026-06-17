@@ -23,6 +23,64 @@ def save_json(obj, path):
     with open(path, "w") as f:
         json.dump(obj, f, indent=2, default=_default)
 
+def _load_json_if_exists(path):
+    path = Path(path)
+    if not path.exists():
+        return None
+    with open(path, "r") as f:
+        return json.load(f)
+
+def _insert_after_key(mapping, after_key, new_items):
+    out = {}
+    inserted = False
+    for key, value in mapping.items():
+        out[key] = value
+        if key == after_key:
+            out.update(new_items)
+            inserted = True
+    if not inserted:
+        out.update(new_items)
+    return out
+
+def attach_rollout_metrics(metrics_summary, run_dir, clip=0.075):
+    """Attach full-rollout diagnostics next to one-step xy_mse when available.
+
+    `generation_metrics.xy_mse` is the local one-step metric. The full final
+    rollout is produced by the diagnostic pipeline and saved separately; this
+    helper copies the clipped rollout headline into the normal metrics summary
+    without recomputing anything.
+    """
+    run_dir = Path(run_dir)
+    clip_str = str(float(clip))
+    candidates = [
+        run_dir / "diag_pipeline" / "rollout" / f"rollout_eval_clip{clip_str}.json",
+        run_dir / "plots" / f"rollout_eval_clip{clip_str}.json",
+    ]
+    rollout = None
+    rollout_path = None
+    for path in candidates:
+        rollout = _load_json_if_exists(path)
+        if rollout is not None:
+            rollout_path = path
+            break
+    if rollout is None:
+        return metrics_summary
+
+    ddm = metrics_summary.get("DDM", {})
+    gen = ddm.get("generation_metrics", {})
+    if not isinstance(gen, dict):
+        return metrics_summary
+
+    additions = {
+        f"rollout_clip_{str(clip).replace('.', '_')}_xy_mse": rollout.get("rollout_final_xy_mse_mean"),
+        f"rollout_clip_{str(clip).replace('.', '_')}_xy_mse_median": rollout.get("rollout_final_xy_mse_median"),
+        f"rollout_clip_{str(clip).replace('.', '_')}_n_cases": rollout.get("n_cases"),
+        f"rollout_clip_{str(clip).replace('.', '_')}_source": str(rollout_path.relative_to(run_dir)),
+    }
+    ddm["generation_metrics"] = _insert_after_key(gen, "xy_mse", additions)
+    metrics_summary["DDM"] = ddm
+    return metrics_summary
+
 def save_loss_csv(path, epochs, values):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"epoch": list(epochs), "loss": list(values)}).to_csv(path, index=False)

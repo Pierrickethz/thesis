@@ -1,18 +1,3 @@
-"""Decoupled AoA head (model_b-style DIFFUSION, but a SEPARATE network).
-
-Predicts the per-step AoA increment delta_AoA = alpha_next - alpha_current with a tiny
-CONDITIONAL SCALAR DDPM (same generative mechanism as model_b's working AoA), conditioned
-on the same inputs as the geometry diffusion (current latent z_current, proxy gradient,
-operating conditions c, current AoA). It is a SEPARATE network -> the geometry model
-(x0_progress) is left COMPLETELY unchanged (no AoA->geometry coupling).
-
-Two entry points (the head ALWAYS trains/evaluates alongside the geometry model):
-  - automatically inside train.py (cfg.train_aoa_head, default True) -> every geometry run,
-    incl. the data-ablation, also produces aoa_head.pt + fills the AoA metrics.
-  - standalone: python -m gradient_diffusion_model.aoa --ae_checkpoint ... --data_dir ...
-
-`mode="diffusion"` (default, model_b-like) or `mode="mlp"` (cheap deterministic fallback).
-"""
 from __future__ import annotations
 import argparse
 from pathlib import Path
@@ -137,7 +122,6 @@ class _ScalarDDPM:
 def train_aoa_head(train_pairs, val_pairs, test_pairs, device, mode="diffusion",
                    epochs=3000, lr=1e-3, hidden=256, batch_size=512, patience=400,
                    T=100, n_avg=8, ddim_steps=20, seed=42, verbose=True):
-    """Train the decoupled AoA head; return (ckpt_dict, test_aoa_metrics)."""
     set_seed(seed)
     Xtr, ytr = _raw_features(train_pairs)
     Xva, yva = _raw_features(val_pairs)

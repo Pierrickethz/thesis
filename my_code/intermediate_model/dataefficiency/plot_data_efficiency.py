@@ -60,22 +60,23 @@ def _get_nested(data: dict[str, Any], path: tuple[str, ...]) -> Any:
     return cur
 
 
-def extract_xy_mse(summary: dict) -> tuple[float | None, str | None]:
+def extract_xy_mse(summary: dict, model_key: str | None = None) -> tuple[float | None, str | None]:
     """Primary metric: generated airfoil XY-MSE vs target.
 
-    Model B: uses the full rollout (xy_mse_rollout = end-to-end trajectory result).
+    Gradient Diffusion: uses the clipped full rollout end-to-end trajectory result.
     Model A: uses xy_mse (single direct generation).
-    We try rollout first so model_b gets the correct end-to-end number.
     """
-    candidates = [
-        ("rollout_eval.rollout_final_xy_mse_mean",       ("rollout_eval", "rollout_final_xy_mse_mean")),
-        ("plots.rollout_summary.rollout_final_xy_mse_mean", ("plots", "rollout_summary", "rollout_final_xy_mse_mean")),
-        ("DDM.generation_metrics.xy_mse_rollout", ("DDM", "generation_metrics", "xy_mse_rollout")),
-        ("DDM.generation_metrics.xy_mse",          ("DDM", "generation_metrics", "xy_mse")),
-        ("DDM.generation_metrics.rollout_xy_mse",  ("DDM", "generation_metrics", "rollout_xy_mse")),
-        ("one_step.test_local_step.xy_mse",         ("one_step", "test_local_step", "xy_mse")),
-        ("one_step.direct_jump.xy_mse",             ("one_step", "direct_jump", "xy_mse")),
-    ]
+    if model_key == "gradient_diffusion_model":
+        candidates = [
+            ("DDM.generation_metrics.rollout_clip_0_075_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_075_xy_mse")),
+            ("rollout_eval.rollout_final_xy_mse_mean", ("rollout_eval", "rollout_final_xy_mse_mean")),
+        ]
+    else:
+        candidates = [
+            ("DDM.generation_metrics.xy_mse", ("DDM", "generation_metrics", "xy_mse")),
+            ("one_step.test_local_step.xy_mse", ("one_step", "test_local_step", "xy_mse")),
+            ("one_step.direct_jump.xy_mse", ("one_step", "direct_jump", "xy_mse")),
+        ]
     for label, path in candidates:
         v = _as_float(_get_nested(summary, path))
         if v is not None:
@@ -251,7 +252,7 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
         with parsed["summary_path"].open("r", encoding="utf-8") as f:
             model_summary = json.load(f)
         model_key = str(parsed["model"])
-        xy_mse, xy_path = extract_xy_mse(model_summary)
+        xy_mse, xy_path = extract_xy_mse(model_summary, model_key=model_key)
         aoa_mae, aoa_path = extract_aoa_mae(model_summary)
         contour_rate, cr_path = extract_contour_rate(model_summary)
         train_time = _read_training_time(
@@ -300,7 +301,7 @@ def collect_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False) -
         for seed_key, seed_payload in regime_summary.get("seeds", {}).items():
             seed = int(seed_payload.get("seed", seed_key.replace("seed_", "")))
             for model_key, model_summary in seed_payload.get("models", {}).items():
-                xy_mse,      xy_path  = extract_xy_mse(model_summary)
+                xy_mse,      xy_path  = extract_xy_mse(model_summary, model_key=model_key)
                 aoa_mae,     aoa_path = extract_aoa_mae(model_summary)
                 contour_rate, cr_path = extract_contour_rate(model_summary)
                 train_time            = _read_training_time(output_dir, regime, seed, model_key)

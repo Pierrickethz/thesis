@@ -32,12 +32,6 @@ class ConvBlock(nn.Module):
         return self.net(x)
 
 class SimpleGradientUNet1D(nn.Module):
-    """Small 1D U-Net.
-
-    Input channels are concatenated as:
-    noisy_delta, grad_condition, z_current, plus scalar condition maps.
-    Output is predicted noise with same shape as noisy_delta.
-    """
     def __init__(self, z_channels: int, n_points: int, cond_dim: int = 4, alpha_dim: int = 1,
                  base: int = 64, time_dim: int = 64, self_condition: bool = False,
                  use_z_initial_condition: bool = False, use_z_from_initial_condition: bool = False):

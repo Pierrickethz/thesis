@@ -1,21 +1,3 @@
-"""Autoregressive rollout for the gradient delta-z DDPM + rollout sequence plot.
-
-Starting from a case's INITIAL airfoil, the model walks the WHOLE optimization
-trajectory using only that initial shape + the case conditions: it predicts the next
-step delta (DDIM-5), adds it, and repeats — z_0 -> z_1 = z_0+Δ(z_0) -> z_2 = z_1+Δ(z_1)
--> ... -> z_K (predicted final). This is the true rollout (errors accumulate), unlike
-the chainplot which takes single steps from the ground-truth current state.
-
-The conditioning per step is taken from the dataset (so the standardized c — incl. the
-`progress` channel for progress-conditioned models — is correct), while z_current and the
-proxy gradient are computed from the ROLLED-OUT latents (z and z-z_prev), standardized
-with the training stats.
-
-Run:
-    python -m gradient_diffusion_model.rollout \
-        --checkpoint outputs/gradient_ddpm_cp128_x0_progress_frac100/best.pt \
-        --out outputs/gradient_ddpm_cp128_x0_progress_frac100/plots --n_cases 4 --ddim_steps 5
-"""
 from __future__ import annotations
 import argparse
 from pathlib import Path
@@ -44,7 +26,6 @@ from .plotting import (_decode_z, _plot_airfoil, _plot_latent_heatmap,
 from .metrics import renorm_airfoil, save_json
 
 def _case_order(pairs):
-    """case_num -> pair indices ordered along the trajectory (by slice_curr)."""
     case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
     order = {}
     for cn in np.unique(case):
@@ -53,14 +34,6 @@ def _case_order(pairs):
     return order
 
 def _step_rollout_order(idx_seq, pairs, cfg):
-    """Subsample overlapping training pairs into an autoregressive step-k rollout path.
-
-    Training with step=5 intentionally keeps overlapping pairs such as 0->5, 1->6,
-    2->7. Rollout must not consume all of them, otherwise it would add many more
-    5-step deltas than intended. We greedily follow exact slice_curr == previous
-    slice_next jumps. If the final slice is not exactly reachable by k-strides, we
-    append the pair that ends at the final slice as a final bridge.
-    """
     step = int(getattr(cfg, "step", 1) or 1)
     if step <= 1 or len(idx_seq) <= 1:
         return idx_seq
@@ -96,9 +69,6 @@ def _raw_grad(z, z_prev, z_prev2, cfg):
 
 @torch.no_grad()
 def rollout_case(ae, net, ddpm, idx_seq, pairs, ds, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
-    """Roll one case out. Returns (list of latent snapshots [init..final_pred],
-    true_final_airfoil_np). delta_clip>0 caps each step's raw-latent L2 (model_b-style,
-    prevents rollout error accumulation / late-step explosions)."""
     g_mean = torch.as_tensor(stats["g_mean"], dtype=torch.float32, device=device)
     g_std = torch.as_tensor(stats["g_std"], dtype=torch.float32, device=device)
     d_mean = torch.as_tensor(stats["d_mean"], dtype=torch.float32, device=device)
@@ -152,9 +122,6 @@ def _final_xy_mse(ae, latent_final, true_final_np, cfg):
 
 @torch.no_grad()
 def rollout_eval(ae, net, ddpm, ds, pairs, stats, cfg, device, ddim_steps=5, delta_clip=0.0):
-    """Full-set autoregressive rollout: roll EVERY case from its initial airfoil to its
-    final, decode, and measure the final xy_mse vs the true final. This is the
-    model_b-comparable rollout number (model_b best ~5.4e-5)."""
     order = _case_order(pairs)
     xy = []
     for cn in order:
@@ -278,10 +245,6 @@ def main():
     if args.rollout_eval:
         ev = rollout_eval(ae, net, ddpm, test_ds, test_pairs, stats, cfg, device, args.ddim_steps, args.delta_clip)
         save_json(ev, out_dir / f"rollout_eval_clip{args.delta_clip}.json")
-        print(f"[rollout-eval] ALL {ev['n_cases']} cases | delta_clip={args.delta_clip} | "
-              f"final xy_mse mean={ev['rollout_final_xy_mse_mean']:.3e} "
-              f"median={ev['rollout_final_xy_mse_median']:.3e} rmse={ev['rollout_final_xy_rmse']:.3e} "
-              f"(model_b best ~5.42e-5)")
 
 if __name__ == "__main__":
     main()
