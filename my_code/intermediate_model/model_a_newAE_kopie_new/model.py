@@ -353,6 +353,7 @@ def evaluate_generation(
     alpha_true_np,
     device: str,
     case_nums_np=None,
+    alpha_pred_override_np=None,
     latent_mean_std=None,
 ):
     c_scaled = normalize_with_stats(c_np, PARAMS_MEAN_STD)
@@ -400,6 +401,8 @@ def evaluate_generation(
     gen_latent_np = gen_latent.detach().cpu().numpy().astype(np.float32)
     target_latent_np = target_latent.detach().cpu().numpy().astype(np.float32)
     alpha_pred_np = alpha_pred.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
+    if alpha_pred_override_np is not None:
+        alpha_pred_np = np.asarray(alpha_pred_override_np, dtype=np.float32).reshape(-1, 1)
     alpha_true_arr = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
 
     # --- Model_Diagnose export: per-case RAW-AE latents (shared space, normalize_output=False)
@@ -1614,6 +1617,7 @@ def main(prepared):
             alpha_true_np=alpha_test_np[generation_case_indices],
             device=device,
             case_nums_np=generation_case_nums,
+            alpha_pred_override_np=aoa_test_pred_final_np[generation_case_indices],
             latent_mean_std=latent_mean_std,
         )
         block_a_metrics["sample_source"] = generation_sample_source
