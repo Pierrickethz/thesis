@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 
-N_HEAD = 5
+N_HEAD = 3
 DEFAULT_DECIMALS = 5
 
 
@@ -35,6 +35,33 @@ def default_data_dir() -> Path:
 
 def print_header(title: str) -> None:
     print(f"\n{'=' * 24} {title} {'=' * 24}")
+
+
+def print_compact_airfoil_rows(name: str, airfoils: np.ndarray, n: int = N_HEAD, decimals: int = DEFAULT_DECIMALS) -> None:
+    arr = np.asarray(airfoils)
+    print_header(f'{name}: first {n} airfoils from train_test_val_airfoils.pkl')
+    print(f'shape={arr.shape}, dtype={arr.dtype}')
+    n_show = min(n, len(arr)) if arr.ndim else 0
+    for i in range(n_show):
+        xy = np.asarray(arr[i], dtype=np.float64)
+        if xy.ndim == 2 and xy.shape[0] == 2:
+            preview = xy[:, :min(3, xy.shape[1])]
+            print(f'[{i}] shape={xy.shape}, first_3_xy_points=')
+            print(np.array2string(preview, precision=decimals, suppress_small=False, max_line_width=120))
+        else:
+            print(f'[{i}] shape={xy.shape}')
+            print(np.array2string(xy, precision=decimals, suppress_small=False, max_line_width=120))
+
+
+def print_pkl_preview(splits: dict[str, tuple[pd.DataFrame, np.ndarray]], n: int, decimals: int) -> None:
+    print_header('train_test_val.pkl preview')
+    for split_name, (df, _) in splits.items():
+        print(f'\n--- {split_name}: first {n} dataframe rows | shape={df.shape} ---')
+        print(df.head(n).to_string(index=False))
+
+    print_header('train_test_val_airfoils.pkl preview')
+    for split_name, (_, airfoils) in splits.items():
+        print_compact_airfoil_rows(split_name, airfoils, n=n, decimals=decimals)
 
 
 def print_dataframe_head(name: str, df: pd.DataFrame, n: int = N_HEAD) -> None:
@@ -212,7 +239,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--path-case', type=int, default=None, help='Specific case_num for the XY path print.')
     parser.add_argument('--n-paths', type=int, default=1, help='Number of presentation paths if --path-case is omitted.')
     parser.add_argument('--decimals', type=int, default=DEFAULT_DECIMALS)
-    parser.add_argument('--skip-heads', action='store_true', help='Only print stats and presentation paths.')
+    parser.add_argument('--skip-heads', action='store_true', help='Only print stats and presentation paths in --full mode.')
+    parser.add_argument('--full', action='store_true', help='Print full stats and presentation path output. Default is compact PKL preview only.')
     return parser.parse_args()
 
 
@@ -223,6 +251,10 @@ def main() -> None:
     print(data_dir)
 
     splits = load_splits(data_dir)
+
+    if not args.full:
+        print_pkl_preview(splits, args.head, args.decimals)
+        return
 
     if not args.skip_heads:
         for split_name, (df, airfoils) in splits.items():
