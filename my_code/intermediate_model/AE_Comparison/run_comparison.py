@@ -65,6 +65,10 @@ SDF_CHANNELWISE_DIR = _first_existing(
     Path("/cluster/home/pdeboer/thesis/my_code/intermediate_model/other/sdf_trains/model_kandidat1_1_channelwise_ddm_new"),
     INTERMEDIATE_DIR / "other" / "sdf_trains" / "model_kandidat1_1_channelwise_ddm_new",
 )
+MODEL_A_SDF_DIR = _first_existing(
+    Path("/cluster/home/pdeboer/thesis/my_code/intermediate_model/other/Model_A_SDF"),
+    INTERMEDIATE_DIR / "other" / "Model_A_SDF",
+)
 
 # SDF AE hyperparameters – must match the values used during training
 SDF_AE_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
@@ -380,6 +384,36 @@ def evaluate_sdf(
     return np.concatenate(latents_list, axis=0), recon_xy
 
 
+def evaluate_direct_sdf(
+    model_a_sdf_dir: Path,
+    xy: np.ndarray,
+    xy_for_spec: np.ndarray,
+) -> tuple[np.ndarray, list[np.ndarray | None]]:
+    """
+    Model_A_SDF has NO autoencoder — the raw SDF field IS the latent.
+
+    Returns:
+        latents  – (N, 1, 64, 64) raw SDF grids
+        recon_xy – contour extraction of each SDF (roundtrip xy)
+    """
+    sdf_py = model_a_sdf_dir / "components" / "SDF.py"
+    SDF_mod = import_module("ae_cmp_sdf_model_a_sdf", sdf_py, extra_sys_path=sdf_py.parent.parent)
+
+    spec = build_sdf_spec(SDF_mod, xy_for_spec)
+
+    print(f"[model_a_sdf] converting {len(xy)} airfoils to SDF …")
+    sdf_np = SDF_mod.batch_airfoils_to_sdf(xy, spec, verbose=False)  # (N, 1, H, W)
+
+    recon_xy = []
+    for i in range(len(sdf_np)):
+        pts = SDF_mod.sdf_to_airfoil_points_xy(
+            sdf_np[i], spec=spec, level=0.0, min_points=10, upsample_factor=8
+        )
+        recon_xy.append(pts)
+
+    return sdf_np.astype(np.float32), recon_xy
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Plotting
 # ──────────────────────────────────────────────────────────────────────────────
@@ -493,6 +527,14 @@ def plot_ae_comparison(
                       interpolation="nearest")
             # draw channel labels (ch0..ch3) centred in each quadrant
             _draw_channel_labels(ax, C, min(C, 2), H, W, 2)
+        elif latent_type == "raw_sdf":
+            # Single-channel SDF: signed distance → diverging colormap centred at 0
+            sdf2d = np.asarray(z, dtype=np.float32)
+            if sdf2d.ndim == 3 and sdf2d.shape[0] == 1:
+                sdf2d = sdf2d[0]
+            vlim = float(np.percentile(np.abs(sdf2d), 98)) or 1.0
+            ax.imshow(sdf2d, aspect="auto", cmap="RdBu_r",
+                      vmin=-vlim, vmax=vlim, interpolation="nearest")
         elif latent_type == "bezier" or z.ndim == 2:
             img, vmin, vmax = _bezier_latent_img(z)
             ax.imshow(img, aspect="auto", cmap="plasma", vmin=vmin, vmax=vmax,
@@ -593,6 +635,7 @@ def main() -> None:
     parser.add_argument("--model-a-dir", type=Path, default=MODEL_A_DIR)
     parser.add_argument("--sdf-bestae-dir", type=Path, default=SDF_BESTAE_DIR)
     parser.add_argument("--sdf-channelwise-dir", type=Path, default=SDF_CHANNELWISE_DIR)
+    parser.add_argument("--model-a-sdf-dir", type=Path, default=MODEL_A_SDF_DIR)
     parser.add_argument(
         "--bezier-checkpoint",
         type=Path,
@@ -692,6 +735,23 @@ def main() -> None:
         plot_dir / "sdf_channelwise_ae_comparison.png",
         n_plot=args.n_plot,
         latent_type="sdf",
+    )
+
+    # ── 4. Model_A_SDF (no AE — raw SDF is the latent) ───────────────────────
+    print("\n[model_a_sdf] evaluating …")
+    z_sdf, recon_sdf_direct = evaluate_direct_sdf(
+        args.model_a_sdf_dir, xy, xy,
+    )
+    s = summarize("model_a_sdf", xy, recon_sdf_direct)
+    results["models"]["model_a_sdf"] = s
+    per_model_mses["model_a_sdf"] = [xy_mse(xy[i], recon_sdf_direct[i]) for i in range(len(xy))]
+    print(f"  mse_mean={s['mse_mean']}  valid={s['valid_rate']:.3f}")
+    plot_ae_comparison(
+        "model_a_sdf  (Model_A_SDF — raw SDF, no AE)",
+        xy, z_sdf, recon_sdf_direct, meta,
+        plot_dir / "model_a_sdf_ae_comparison.png",
+        n_plot=args.n_plot,
+        latent_type="raw_sdf",
     )
 
     # ── metrics ───────────────────────────────────────────────────────────────
