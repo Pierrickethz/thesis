@@ -1,0 +1,15 @@
+[
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir150_early075_n100",
+    "status": "ok",
+    "rollout_clip": 4.2627436183855545e-05,
+    "rollout_unclip": 5.972274552082776e-05,
+    "one_step": 6.113618237377891e-05,
+    "sw_xy_mse": null,
+    "sw_resid": null,
+    "mag_ratio": null,
+    "cos_norm": null,
+    "oracle_bottleneck": "direction",
+    "dir": "outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n100"
+  }
+]
