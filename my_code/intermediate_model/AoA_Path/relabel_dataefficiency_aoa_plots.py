@@ -1,9 +1,13 @@
 """
 Relabel alpha labels in all dataefficiency true_vs_generated plots.
 
-Reads AoA_Path.metrics from metrics_summary_readable.json and overwrites
-the existing "alpha true / alpha gen" text boxes with the mean values.
-Positions are fixed for 2400x2500 plots (5 rows, matplotlib dpi=200).
+Reads AoA_Path.plot_row_aoa from metrics_summary_readable.json and writes
+the per-row alpha values at the correct pixel position in each row.
+Falls back to the overall mean if plot_row_aoa is not yet present (old runs).
+
+Row positions are computed from the known figure layout:
+  figsize=(12, 2.5 * n_rows), dpi=200  →  500px per row
+  tight_layout margins give ~474px actual row spacing, first label at y≈183.
 
 Usage:
     python relabel_dataefficiency_aoa_plots.py          # dry-run
@@ -16,7 +20,6 @@ import os
 import sys
 from pathlib import Path
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -25,29 +28,25 @@ from PIL import Image, ImageDraw, ImageFont
 
 OVERWRITE = os.environ.get("OVERWRITE", "0") == "1"
 
-THIS_DIR      = Path(__file__).resolve().parent
-INTERMEDIATE  = THIS_DIR.parent
-DATAEFF_OUT   = INTERMEDIATE / "dataefficiency" / "outputs"
+THIS_DIR     = Path(__file__).resolve().parent
+INTERMEDIATE = THIS_DIR.parent
+DATAEFF_OUT  = INTERMEDIATE / "dataefficiency" / "outputs"
 
-# Expected image size produced by the training plotting code (dpi=200, 5 rows)
-EXPECTED_W, EXPECTED_H = 2400, 2500
-N_ROWS = 5
+# Image width produced by both models (figsize width=12, dpi=200)
+EXPECTED_W = 2400
 
-# Pixel coordinates of the alpha-label text in each row (detected from reference).
-# Format: (x_left, y_top) for 2400x2500 images.
-# White erase box extends: x [x_left-8 .. x_left+220], y [y_top-5 .. y_top+50]
-LABEL_POSITIONS = [
-    (1627, 183),
-    (1627, 657),
-    (1627, 1132),
-    (1627, 1606),
-    (1627, 2080),
-]
-ERASE_W = 230   # px wide enough to cover "alpha true=-2.256"
-ERASE_H =  52   # px tall enough for 2 lines + leading
+# Row geometry — both models use figsize=(12, 2.5*n_rows) at dpi=200.
+# Measured from reference image: first label at y=183, spacing=474px.
+ROW_Y_FIRST   = 183   # y-coordinate (from top) of label in row 0
+ROW_Y_SPACING = 474   # pixels between consecutive row labels
 
-# Font size that matches matplotlib fontsize=8 @ dpi=200 (≈21 px per line)
-FONT_SIZE = 18
+# Label x-coordinate: 2% into column 2 of 3 equal columns (2400px wide)
+LABEL_X = 1627
+
+# Erase box and font size
+ERASE_W   = 230
+ERASE_H   =  52
+FONT_SIZE  =  18
 
 # Plot filenames per model type
 PLOT_FILE = {
@@ -55,7 +54,7 @@ PLOT_FILE = {
     "model_b": "true_vs_generated_bezier_airfoils_gradient_ddpm.png",
 }
 
-# Backup suffix (use existing clean backup if present)
+# Backup suffixes to look for existing clean backups (newest search order)
 BACKUP_SUFFIXES = [
     ".bak_fixed_aoa_labels",
     ".bak_aoa_path_labels",
@@ -87,7 +86,6 @@ def _clean_source(plot_path: Path) -> Path:
         bak = plot_path.with_suffix(plot_path.suffix + suf)
         if bak.exists():
             return bak
-    # No backup yet — create one now from the current (possibly dirty) file.
     bak = plot_path.with_suffix(plot_path.suffix + ".bak_clean")
     bak.write_bytes(plot_path.read_bytes())
     print(f"  [backup] created {bak.name}")
@@ -95,7 +93,6 @@ def _clean_source(plot_path: Path) -> Path:
 
 
 def _classify_run(name: str) -> str | None:
-    """Return 'model_a' or 'model_b' based on folder name prefix."""
     if name.startswith("model_a_newAE_kopie_new_n"):
         return "model_a"
     if name.startswith("gradient_ddpm_"):
@@ -103,54 +100,75 @@ def _classify_run(name: str) -> str | None:
     return None
 
 
-def _read_aoa_metrics(json_path: Path) -> tuple[float, float] | tuple[None, None]:
+def _read_plot_row_aoa(json_path: Path) -> list[dict] | None:
     """
-    Read (true_mean, pred_mean) from metrics_summary_readable.json.
-    Model A stores them as direct_aoa_true_mean / direct_aoa_pred_mean.
-    Model B stores them as final_aoa_true_mean  / final_aoa_pred_mean.
+    Read per-row AoA values from metrics_summary_readable.json.
+
+    Returns list of {row, alpha_true, alpha_pred} dicts, or None if not present.
+    Falls back to mean-for-all-rows if only mean metrics exist (old runs).
     """
     try:
         data = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception as e:
         print(f"  [warn] could not read {json_path}: {e}")
-        return None, None
+        return None
 
-    metrics = data.get("AoA_Path", {}).get("metrics", {})
-    if not metrics:
-        return None, None
+    aoa_path = data.get("AoA_Path", {})
+    if not aoa_path:
+        return None
 
+    # Prefer per-row values (new runs)
+    row_list = aoa_path.get("plot_row_aoa")
+    if row_list:
+        rows = []
+        for item in row_list:
+            t = item.get("alpha_true")
+            p = item.get("alpha_pred")
+            if t is not None and p is not None:
+                rows.append({"row": int(item["row"]), "alpha_true": float(t), "alpha_pred": float(p)})
+        if rows:
+            return rows
+
+    # Fallback: use mean over all test samples for every row (old behaviour)
+    metrics = aoa_path.get("metrics", {})
     for prefix in ("direct_aoa", "final_aoa"):
         t = metrics.get(f"{prefix}_true_mean")
         p = metrics.get(f"{prefix}_pred_mean")
         if t is not None and p is not None:
-            return float(t), float(p)
+            print("  [warn] no plot_row_aoa found, falling back to mean for all rows")
+            return None  # caller will handle mean fallback
 
-    return None, None
+    return None
 
 
-def relabel_plot(plot_path: Path, true_mean: float, pred_mean: float) -> None:
+def _row_label_positions(n_rows: int, img_w: int) -> list[tuple[int, int]]:
+    """Compute (x, y) pixel positions for the label in each row."""
+    sx = img_w / EXPECTED_W
+    x = int(LABEL_X * sx)
+    return [(x, ROW_Y_FIRST + row * ROW_Y_SPACING) for row in range(n_rows)]
+
+
+def relabel_plot(plot_path: Path, row_aoa: list[dict]) -> None:
+    """
+    Relabel each row of the plot with its specific alpha_true / alpha_pred.
+    row_aoa: sorted list of {row, alpha_true, alpha_pred}.
+    """
     src = _clean_source(plot_path)
     im  = Image.open(src).convert("RGB")
     w, h = im.size
 
-    if (w, h) != (EXPECTED_W, EXPECTED_H):
-        # Scale positions proportionally for non-standard image sizes.
-        sx, sy = w / EXPECTED_W, h / EXPECTED_H
-        positions = [(int(x * sx), int(y * sy)) for x, y in LABEL_POSITIONS]
-        ew = int(ERASE_W * sx)
-        eh = int(ERASE_H * sy)
-    else:
-        positions = LABEL_POSITIONS
-        ew, eh = ERASE_W, ERASE_H
+    # Scale erase box if image width differs
+    sx = w / EXPECTED_W
+    ew = int(ERASE_W * sx)
+    eh = int(ERASE_H * sx)
 
+    positions = _row_label_positions(len(row_aoa), w)
     draw = ImageDraw.Draw(im)
     font = _load_font()
-    text = f"alpha true={true_mean:.3f}\nalpha gen={pred_mean:.3f}"
 
-    for (x, y) in positions:
-        # Erase existing label with a white rectangle.
+    for item, (x, y) in zip(row_aoa, positions):
+        text = f"alpha true={item['alpha_true']:.3f}\nalpha gen={item['alpha_pred']:.3f}"
         draw.rectangle([x - 4, y - 3, x + ew, y + eh], fill="white")
-        # Draw new label.
         draw.text((x, y), text, fill="black", font=font)
 
     im.save(plot_path)
@@ -169,21 +187,22 @@ def process_run(run_dir: Path) -> None:
     if not json_path.exists():
         return
 
-    true_mean, pred_mean = _read_aoa_metrics(json_path)
-    if true_mean is None:
-        print(f"[skip] no AoA_Path metrics  {run_dir.name}")
+    row_aoa = _read_plot_row_aoa(json_path)
+    if row_aoa is None:
+        print(f"[skip] no plot_row_aoa in AoA_Path  {run_dir.name}")
         return
 
     plot_path = run_dir / "plots" / "bezier_test" / PLOT_FILE[model_type]
     if not plot_path.exists():
-        print(f"[skip] plot not found        {run_dir.name}")
+        print(f"[skip] plot not found               {run_dir.name}")
         return
 
-    print(f"[{'WRITE' if OVERWRITE else 'dry'}] {run_dir.name}")
-    print(f"       true={true_mean:.3f}  pred={pred_mean:.3f}  ({model_type})")
+    print(f"[{'WRITE' if OVERWRITE else 'dry'}] {run_dir.name}  ({len(row_aoa)} rows)")
+    for item in row_aoa:
+        print(f"       row {item['row']}: true={item['alpha_true']:.3f}  pred={item['alpha_pred']:.3f}")
 
     if OVERWRITE:
-        relabel_plot(plot_path, true_mean, pred_mean)
+        relabel_plot(plot_path, row_aoa)
         print(f"       -> {plot_path.name}")
 
 

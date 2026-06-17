@@ -15,6 +15,13 @@ INTERMEDIATE_DIR = THIS_DIR.parent
 MODEL_A_DIR = INTERMEDIATE_DIR / "model_a_newAE_kopie_new"
 GRADIENT_STEP5_DIR = INTERMEDIATE_DIR / "gradient_diffusion_model_step5"
 
+# Hardcoded plot selections from the training scripts — these determine which
+# test samples appear in which row of the "true_vs_generated" plots.
+# model_a: selected_indices=[108, 67, 52, 119, 42] (test-array indices)
+MODEL_A_PLOT_INDICES = [108, 67, 52, 119, 42]
+# model_b: selected_case_indices=[108, 67, 52] (indices into sorted unique case_nums)
+MODEL_B_PLOT_CASE_INDICES = [108, 67, 52]
+
 for path in (MODEL_A_DIR, GRADIENT_STEP5_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
@@ -294,6 +301,17 @@ def run_model_a(args):
                 "aoa_pred_final": float(pred_v),
             })
 
+    # Per-row AoA values for the exact test samples shown in the plot
+    plot_row_aoa = []
+    for row, idx in enumerate(MODEL_A_PLOT_INDICES):
+        if idx < len(pred_final):
+            plot_row_aoa.append({
+                "row": row,
+                "test_idx": idx,
+                "alpha_true": float(true_final[idx]),
+                "alpha_pred": float(pred_final[idx]),
+            })
+
     summary = {
         "model": "model_a_newAE_kopie_new",
         "path_definition": "initial -> final",
@@ -307,6 +325,7 @@ def run_model_a(args):
         "target": "alpha_final",
         "output": "direct alpha_final prediction",
         "metrics": metrics,
+        "plot_row_aoa": plot_row_aoa,
         "predictions_csv": str(csv_path),
         "prediction_preview": prediction_preview(pred_rows),
     }
@@ -398,6 +417,29 @@ def run_model_b(args):
                 "aoa_pred_final": float(pred_v),
             })
 
+    # Per-row AoA values for the exact test cases shown in the plot.
+    # model_b uses selected_case_indices=[108,67,52] = indices into sorted unique case_nums.
+    test_case_nums_all = np.asarray(test_pairs["case_nums_np"]).reshape(-1)
+    unique_plot_cases = np.sort(np.unique(test_case_nums_all))
+    final_case_nums_ckpt = np.asarray(ckpt["test_case_nums_final"])
+    final_pred_ckpt = np.asarray(ckpt["test_pred_final"])
+    final_true_ckpt = np.asarray(ckpt["test_true_final"])
+    plot_row_aoa = []
+    for row, case_idx in enumerate(MODEL_B_PLOT_CASE_INDICES):
+        if case_idx >= len(unique_plot_cases):
+            continue
+        target_case = int(unique_plot_cases[case_idx])
+        pos = np.where(final_case_nums_ckpt == target_case)[0]
+        if pos.size == 0:
+            continue
+        p = int(pos[0])
+        plot_row_aoa.append({
+            "row": row,
+            "case_num": target_case,
+            "alpha_true": float(final_true_ckpt[p]),
+            "alpha_pred": float(final_pred_ckpt[p]),
+        })
+
     summary = {
         "model": "gradient_diffusion_model_step5",
         "arm_reference": "x0_progress_logmag_bwd2grad_wavy_dir150_early075",
@@ -413,6 +455,7 @@ def run_model_b(args):
         "output": "direct alpha_next prediction per Step5 pair; final AoA is the last predicted alpha_next per test case",
         "pairing": {"stepcompression": 5, "gradient_mode": "bwd2"},
         "metrics": metrics,
+        "plot_row_aoa": plot_row_aoa,
         "predictions_csv": str(csv_path),
         "prediction_preview": prediction_preview(pred_rows),
     }
