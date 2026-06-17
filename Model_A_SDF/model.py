@@ -1,0 +1,829 @@
+from __future__ import annotations
+
+import json
+import platform
+import random
+import socket
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset, Subset
+
+if __package__:
+    from .components import SDF, sampler2D_a, unet2D_a
+    from .metrics import evaluate_block_a, test_evaluation
+    from .build_metric_summary import write_summary as write_metric_summary
+    from .diagnose_conditioning_response import run_conditioning_response_diagnostic
+    from .plotting.plotting_a import (
+        plot_forward_diffusion_a,
+        plot_reverse_diffusion_a,
+        plot_sdf_chain_direct_a,
+        plot_training_chain_direct_a,
+        plot_training_curves,
+        plot_true_vs_generated_airfoils_a,
+    )
+else:
+    _THIS_DIR = Path(__file__).resolve().parent
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from components import SDF, sampler2D_a, unet2D_a
+    from metrics import evaluate_block_a, test_evaluation
+    from build_metric_summary import write_summary as write_metric_summary
+    from diagnose_conditioning_response import run_conditioning_response_diagnostic
+    from plotting.plotting_a import (
+        plot_forward_diffusion_a,
+        plot_reverse_diffusion_a,
+        plot_sdf_chain_direct_a,
+        plot_training_chain_direct_a,
+        plot_training_curves,
+        plot_true_vs_generated_airfoils_a,
+    )
+
+
+class Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for stream in self.streams:
+            stream.write(data)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except Exception:
+        pass
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_json(obj, path: Path) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
+
+def load_json(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_torch_payload(obj, path: Path) -> None:
+    torch.save(obj, path)
+
+
+def collect_rng_state(device: str) -> dict:
+    state = {
+        "python_random_state": random.getstate(),
+        "numpy_random_state": np.random.get_state(),
+        "torch_rng_state": torch.get_rng_state(),
+    }
+    if device == "cuda" and torch.cuda.is_available():
+        state["torch_cuda_rng_state_all"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def build_repro_metadata(device: str) -> dict:
+    meta = {
+        "torch_version": torch.__version__,
+        "numpy_version": np.__version__,
+        "pandas_version": pd.__version__,
+        "device": device,
+        "seed": SEED,
+        "python_version": sys.version,
+        "python_executable": sys.executable,
+        "torch_module_path": str(Path(torch.__file__).resolve()),
+        "platform": platform.platform(),
+        "hostname": socket.gethostname(),
+    }
+    if device == "cuda" and torch.cuda.is_available():
+        meta["cuda_device_name"] = torch.cuda.get_device_name(0)
+        meta["cuda_version"] = torch.version.cuda
+    return meta
+
+
+DATA_DIR = None
+OUTPUT_DIR = None
+CHECKPOINT_DIR = None
+CACHE_DIR = None
+DEVICE = "auto"
+
+TRAIN_FRACTION = 100.0
+SEED = 42
+BATCH_SIZE = 32
+EPOCHS = 300
+LR = 5e-4
+H = 64
+W = 64
+T = 100
+CLAMP = 0.10
+PAD_X_FRAC = 0.05
+PAD_Y_FRAC = 0.10
+FORWARD_PLOT_IDX = 222
+FORCE_TRAIN = True
+SAVE_TRAINING_PLOTS = False
+SAVE_DIFFUSION_PLOTS = True
+SAVE_DIFFUSION_CHECKPOINT = True
+
+CONDITIONING_MODE = "no_alpha_anywhere"
+# With CONDITIONING_MODE = "no_alpha_anywhere" the U-Net sees alpha_in=0 and c[:,3]=0,
+# so the alpha_head can never recover alpha_noise from its inputs. Keeping alpha_loss
+# active under that mode just adds an untrainable noise term to the gradient. Set both
+# weights to 0 when alpha is fully suppressed; raise them again if you switch to a
+# conditioning mode that lets alpha information into the network.
+ALPHA_LOSS_WEIGHT = 0.0
+ALPHA_LOSS_TYPE = "mse"
+ALPHA_PENALTY_WEIGHT = 0.0
+DELTA_RECON_LOSS_WEIGHT = 1.0
+DIRECTION_LOSS_WEIGHT = 1.0
+RUN_TAG = "direct_sdf_film_x0pred_no_alpha_anywhere_mse_aw0_ap0_dr1_dir1_T100_endx0p1_lr0p0005_ep500_r0"
+MODEL_A_NEW_CHECKPOINT_TAG = RUN_TAG
+A_NEW_START_X = 1e-4
+A_NEW_END_X = 1e-1
+A_NEW_START_ALPHA = 1e-5
+A_NEW_END_ALPHA = 1.5e-3
+A_NEW_NOISE_STD_X = 0.1
+A_NEW_NOISE_STD_ALPHA = 0.1
+DELTA_CLAMP = 2.0 * CLAMP
+
+SDF_CHANNELS = 1
+
+
+def resolve_data_dir(repo_root: Path, data_dir_arg):
+    if data_dir_arg is not None:
+        return resolve_path_arg(data_dir_arg, repo_root)
+    return (repo_root / "data" / "biased_data").resolve()
+
+
+def resolve_path_arg(path_arg, base_dir: Path) -> Path:
+    path = Path(path_arg).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
+
+
+class AirfoilPairConditionSDFDataset(Dataset):
+    def __init__(
+        self,
+        init_airfoils_np: np.ndarray,
+        target_airfoils_np: np.ndarray,
+        conditions_np: np.ndarray,
+        init_sdf_cache_path: Path,
+        target_sdf_cache_path: Path,
+    ):
+        self.init_airfoils_np = np.asarray(init_airfoils_np, dtype=np.float32)
+        self.target_airfoils_np = np.asarray(target_airfoils_np, dtype=np.float32)
+        self.conditions_np = np.asarray(conditions_np, dtype=np.float32)
+        self.init_sdf_cache_path = Path(init_sdf_cache_path)
+        self.target_sdf_cache_path = Path(target_sdf_cache_path)
+        self._init_sdf_np = None
+        self._target_sdf_np = None
+
+    def _ensure_sdf_open(self):
+        if self._init_sdf_np is None:
+            self._init_sdf_np = np.load(self.init_sdf_cache_path, mmap_mode="r")
+        if self._target_sdf_np is None:
+            self._target_sdf_np = np.load(self.target_sdf_cache_path, mmap_mode="r")
+
+    def __len__(self):
+        return int(self.conditions_np.shape[0])
+
+    def __getitem__(self, idx: int):
+        self._ensure_sdf_open()
+        x_init = torch.from_numpy(self.init_airfoils_np[idx].copy())
+        x_target = torch.from_numpy(self.target_airfoils_np[idx].copy())
+        c = torch.from_numpy(self.conditions_np[idx].copy())
+        init_sdf = torch.from_numpy(np.asarray(self._init_sdf_np[idx], dtype=np.float32).copy())
+        target_sdf = torch.from_numpy(np.asarray(self._target_sdf_np[idx], dtype=np.float32).copy())
+        return x_init, x_target, c, init_sdf, target_sdf
+
+
+class ConditioningModeWrapper(nn.Module):
+    def __init__(self, base_unet: nn.Module, conditioning_mode: str):
+        super().__init__()
+        self.base_unet = base_unet
+        self.conditioning_mode = conditioning_mode
+
+    def _transform(self, alpha, c):
+        alpha_in = alpha
+        c_in = c
+
+        if self.conditioning_mode in {"zero_alpha_in_c", "no_alpha_anywhere"} and c.shape[1] >= 4:
+            c_in = c.clone()
+            c_in[:, 3] = 0.0
+
+        if self.conditioning_mode in {"no_alpha_input", "no_alpha_anywhere"}:
+            alpha_in = torch.zeros_like(alpha)
+
+        return alpha_in, c_in
+
+    def forward(self, x, alpha, c, x0, t):
+        alpha_in, c_in = self._transform(alpha, c)
+        return self.base_unet(x, alpha_in, c_in, x0, t)
+
+
+def compute_alpha_loss(pred: torch.Tensor, target: torch.Tensor, loss_type: str) -> torch.Tensor:
+    if loss_type == "huber":
+        return F.huber_loss(pred, target, delta=0.25)
+    return F.mse_loss(pred, target)
+
+
+def clamp_raw_sdf_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(x, -CLAMP, CLAMP)
+
+
+def clamp_delta_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(x, -DELTA_CLAMP, DELTA_CLAMP)
+
+
+def normalize_delta01(x: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x / delta_clamp, -1.0, 1.0)
+
+
+def denormalize_delta01(x_norm: torch.Tensor, delta_clamp: float) -> torch.Tensor:
+    return torch.clamp(x_norm, -1.0, 1.0) * delta_clamp
+
+
+def reconstruct_x0_from_noise(x_t: torch.Tensor, noise_pred: torch.Tensor, alpha_bars_t: torch.Tensor) -> torch.Tensor:
+    return (x_t - torch.sqrt(1.0 - alpha_bars_t) * noise_pred) / torch.sqrt(torch.clamp(alpha_bars_t, min=1e-8))
+
+
+def cosine_direction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    pred_flat = pred.view(pred.shape[0], -1)
+    target_flat = target.view(target.shape[0], -1)
+    cosine = F.cosine_similarity(pred_flat, target_flat, dim=1, eps=1e-8)
+    return torch.mean(1.0 - cosine)
+
+
+def train_ddm_config(wrapper_unet, sampler, train_loader, val_loader, device: str):
+    history = {
+        "train_total": [],
+        "train_latent": [],
+        "train_alpha": [],
+        "train_delta_recon": [],
+        "train_direction": [],
+        "val_total": [],
+        "val_latent": [],
+        "val_alpha": [],
+        "val_delta_recon": [],
+        "val_direction": [],
+    }
+    opt = torch.optim.Adam(wrapper_unet.parameters(), lr=LR)
+    checkpoint_root = ensure_dir(Path(CHECKPOINT_DIR))
+    latest_resume_path = checkpoint_root / "resume_checkpoint_latest.pt"
+    best_resume_path = checkpoint_root / "resume_checkpoint_best_val.pt"
+    best_val_total = float("inf")
+
+    for epoch in range(1, EPOCHS + 1):
+        if epoch == 1:
+            print(epoch, end="")
+        else:
+            print(f",{epoch}", end="")
+        sys.stdout.flush()
+        wrapper_unet.train()
+
+        train_total = 0.0
+        train_x = 0.0
+        train_alpha = 0.0
+        train_delta_recon = 0.0
+        train_direction = 0.0
+        n_train = 0
+
+        for _, _, c_batch, init_sdf_batch, target_sdf_batch in train_loader:
+            c_batch = c_batch.to(device).float()
+            init_sdf_batch = init_sdf_batch.to(device).float()
+            target_sdf_batch = target_sdf_batch.to(device).float()
+            x0_cond = init_sdf_batch
+            x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch), DELTA_CLAMP)
+            alpha_0 = c_batch[:, 3:4]
+
+            bs = c_batch.shape[0]
+            t = torch.randint(0, T, (bs,), device=device).long()
+            x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
+            alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+            alpha_noisy = alpha_noisy.view(bs, 1)
+            alpha_noise = alpha_noise.view(bs, 1)
+
+            # x_0-prediction parameterization: the UNet's latent head outputs x_0_pred directly
+            # (rather than eps_pred). The alpha branch is unchanged and still predicts alpha noise.
+            x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+            loss_x = F.mse_loss(x0_pred, x_0)
+            x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
+            loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+            loss_direction = cosine_direction_loss(
+                denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
+                denormalize_delta01(x_0, DELTA_CLAMP),
+            )
+            loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
+            alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+            total_loss = (
+                loss_x
+                + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
+                + DIRECTION_LOSS_WEIGHT * loss_direction
+                + ALPHA_LOSS_WEIGHT * loss_alpha
+                + ALPHA_PENALTY_WEIGHT * alpha_penalty
+            )
+
+            opt.zero_grad()
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(wrapper_unet.parameters(), 1.0)
+            opt.step()
+
+            train_total += total_loss.item() * bs
+            train_x += loss_x.item() * bs
+            train_alpha += loss_alpha.item() * bs
+            train_delta_recon += loss_delta_recon.item() * bs
+            train_direction += loss_direction.item() * bs
+            n_train += bs
+
+        history["train_total"].append(train_total / n_train)
+        history["train_latent"].append(train_x / n_train)
+        history["train_alpha"].append(train_alpha / n_train)
+        history["train_delta_recon"].append(train_delta_recon / n_train)
+        history["train_direction"].append(train_direction / n_train)
+
+        wrapper_unet.eval()
+        val_total = 0.0
+        val_x = 0.0
+        val_alpha = 0.0
+        val_delta_recon = 0.0
+        val_direction = 0.0
+        n_val = 0
+
+        with torch.no_grad():
+            for _, _, c_batch, init_sdf_batch, target_sdf_batch in val_loader:
+                c_batch = c_batch.to(device).float()
+                init_sdf_batch = init_sdf_batch.to(device).float()
+                target_sdf_batch = target_sdf_batch.to(device).float()
+                x0_cond = init_sdf_batch
+                x_0 = normalize_delta01(clamp_delta_tensor(target_sdf_batch - init_sdf_batch), DELTA_CLAMP)
+                alpha_0 = c_batch[:, 3:4]
+
+                bs = c_batch.shape[0]
+                t = torch.randint(0, T, (bs,), device=device).long()
+                x_noisy, x_noise = sampler.schedule_x.forward_diffusion_sample(x_0, t)
+                alpha_noisy, alpha_noise = sampler.schedule_alpha.forward_diffusion_sample(alpha_0, t)
+                alpha_noisy = alpha_noisy.view(bs, 1)
+                alpha_noise = alpha_noise.view(bs, 1)
+
+                x0_pred, alpha_noise_pred = wrapper_unet(x_noisy, alpha_noisy, c_batch, x0_cond, t)
+                loss_x = F.mse_loss(x0_pred, x_0)
+                x0_pred_clamped = torch.clamp(x0_pred, -1.0, 1.0)
+                loss_delta_recon = F.mse_loss(x0_pred_clamped, x_0)
+                loss_direction = cosine_direction_loss(
+                    denormalize_delta01(x0_pred_clamped, DELTA_CLAMP),
+                    denormalize_delta01(x_0, DELTA_CLAMP),
+                )
+                loss_alpha = compute_alpha_loss(alpha_noise_pred, alpha_noise, ALPHA_LOSS_TYPE)
+                alpha_penalty = torch.mean(alpha_noise_pred ** 2)
+                total_loss = (
+                    loss_x
+                    + DELTA_RECON_LOSS_WEIGHT * loss_delta_recon
+                    + DIRECTION_LOSS_WEIGHT * loss_direction
+                    + ALPHA_LOSS_WEIGHT * loss_alpha
+                    + ALPHA_PENALTY_WEIGHT * alpha_penalty
+                )
+
+                val_total += total_loss.item() * bs
+                val_x += loss_x.item() * bs
+                val_alpha += loss_alpha.item() * bs
+                val_delta_recon += loss_delta_recon.item() * bs
+                val_direction += loss_direction.item() * bs
+                n_val += bs
+
+        history["val_total"].append(val_total / n_val)
+        history["val_latent"].append(val_x / n_val)
+        history["val_alpha"].append(val_alpha / n_val)
+        history["val_delta_recon"].append(val_delta_recon / n_val)
+        history["val_direction"].append(val_direction / n_val)
+
+        resume_payload = {
+            "epoch": epoch,
+            "model_state_dict": wrapper_unet.state_dict(),
+            "optimizer_state_dict": opt.state_dict(),
+            "config": {
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_type": ALPHA_LOSS_TYPE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                "T": T,
+                "end_x": A_NEW_END_X,
+                "lr": LR,
+                "epochs": EPOCHS,
+                "repeat_index": 1,
+                "run_tag": RUN_TAG,
+                "fraction": TRAIN_FRACTION,
+                "device": device,
+            },
+            "history": history,
+            "rng_state": collect_rng_state(device),
+        }
+        save_torch_payload(resume_payload, latest_resume_path)
+
+        current_val_total = history["val_total"][-1]
+        if current_val_total < best_val_total:
+            best_val_total = current_val_total
+            save_torch_payload(resume_payload, best_resume_path)
+
+    print()
+    return history, opt
+
+
+def main(prepared):
+    script_path = Path(__file__).resolve()
+    repo_root = script_path.parents[3]
+    data_dir = resolve_data_dir(repo_root, DATA_DIR)
+    output_dir = ensure_dir(resolve_path_arg(OUTPUT_DIR, repo_root) if OUTPUT_DIR else repo_root / "outputs" / "Model_A_SDF")
+    checkpoint_dir = ensure_dir(resolve_path_arg(CHECKPOINT_DIR, repo_root) if CHECKPOINT_DIR else repo_root / "my_code" / "checkpoints" / "Model_A_SDF")
+    cache_dir = ensure_dir(resolve_path_arg(CACHE_DIR, repo_root) if CACHE_DIR else repo_root / "my_code" / "cache" / "Model_A_SDF")
+    plot_dir = ensure_dir(output_dir / "plots")
+    sdf_test_plot_dir = ensure_dir(plot_dir / "sdf_test")
+    metrics_dir = ensure_dir(output_dir / "metrics")
+    log_path = output_dir / "run.log"
+    log_file = open(log_path, "w", encoding="utf-8")
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    sys.stdout = Tee(sys.__stdout__, log_file)
+    sys.stderr = Tee(sys.__stderr__, log_file)
+
+    try:
+        set_seed(SEED)
+        if DEVICE == "cpu":
+            device = "cpu"
+        elif DEVICE == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("Requested cuda for Model_A_SDF, but CUDA is not available.")
+            device = "cuda"
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        sdf_to_airfoil_points_xy = SDF.sdf_to_airfoil_points_xy
+
+        init_airfoils_train_np = prepared["init_airfoils_train_np"]
+        target_airfoils_train_np = prepared["target_airfoils_train_np"]
+        init_airfoils_val_np = prepared["init_airfoils_val_np"]
+        target_airfoils_val_np = prepared["target_airfoils_val_np"]
+        init_airfoils_test_np = prepared["init_airfoils_test_np"]
+        target_airfoils_test_np = prepared["target_airfoils_test_np"]
+        c_train_np = prepared["c_train_np"]
+        c_val_np = prepared["c_val_np"]
+        c_test_np = prepared["c_test_np"]
+        spec = prepared["spec"]
+        spec_dict = prepared["spec_dict"]
+        cache_init_train = prepared["cache_init_train"]
+        cache_target_train = prepared["cache_target_train"]
+        cache_init_val = prepared["cache_init_val"]
+        cache_target_val = prepared["cache_target_val"]
+        cache_init_test = prepared["cache_init_test"]
+        cache_target_test = prepared["cache_target_test"]
+        pair_counts = prepared.get("pair_counts", {})
+        delta_norm_stats = prepared["delta_norm_stats"]
+        global DELTA_CLAMP
+        DELTA_CLAMP = float(delta_norm_stats["clip_abs"])
+
+        print(
+            "Model_A_SDF delta normalization: "
+            f"clip_abs={DELTA_CLAMP:.6e}, "
+            f"min={delta_norm_stats['min']:.6e}, "
+            f"max={delta_norm_stats['max']:.6e}, "
+            f"abs_p99.5={delta_norm_stats['abs_p995']:.6e}"
+        )
+
+        save_json(spec_dict, metrics_dir / "sdf_spec_direct_sdf.json")
+        save_json(delta_norm_stats, metrics_dir / "delta_norm_stats_direct_sdf.json")
+        condition_norm_stats = prepared.get("condition_norm_stats")
+        if condition_norm_stats is not None:
+            save_json(condition_norm_stats, metrics_dir / "condition_norm_stats_direct_sdf.json")
+            print(
+                "Model_A_SDF conditioning z-score: "
+                f"names={condition_norm_stats['names']}, "
+                f"mean={[f'{x:.4e}' for x in condition_norm_stats['mean']]}, "
+                f"std={[f'{x:.4e}' for x in condition_norm_stats['std']]}, "
+                f"constant_channel_mask={condition_norm_stats['constant_channel_mask']}"
+            )
+
+        train_dataset = AirfoilPairConditionSDFDataset(
+            init_airfoils_train_np,
+            target_airfoils_train_np,
+            c_train_np,
+            cache_init_train,
+            cache_target_train,
+        )
+        val_dataset = AirfoilPairConditionSDFDataset(
+            init_airfoils_val_np,
+            target_airfoils_val_np,
+            c_val_np,
+            cache_init_val,
+            cache_target_val,
+        )
+        test_dataset = AirfoilPairConditionSDFDataset(
+            init_airfoils_test_np,
+            target_airfoils_test_np,
+            c_test_np,
+            cache_init_test,
+            cache_target_test,
+        )
+
+        n_train_total = len(train_dataset)
+        n_train_fraction = int(round(n_train_total * TRAIN_FRACTION / 100.0))
+        n_train_fraction = max(1, min(n_train_total, n_train_fraction))
+        train_idx = np.random.RandomState(SEED).permutation(n_train_total)[:n_train_fraction].tolist()
+        train_subset = Subset(train_dataset, train_idx)
+
+        loader_generator = torch.Generator()
+        loader_generator.manual_seed(SEED)
+        train_loader = DataLoader(
+            train_subset,
+            batch_size=BATCH_SIZE,
+            shuffle=True,
+            drop_last=len(train_subset) >= BATCH_SIZE,
+            generator=loader_generator,
+        )
+        val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, drop_last=False)
+
+        base_unet = unet2D_a.SpatialLatentUNetAoAInit_a_new(
+            latent_channels=SDF_CHANNELS,
+            c_dim=4,
+            hid_dim=64,
+            time_dim=64,
+            cond_dim=32,
+        ).to(device)
+        unet = ConditioningModeWrapper(base_unet, CONDITIONING_MODE).to(device)
+
+        sampler = sampler2D_a.SpatialSampler_AoA_a_new(
+            T=T,
+            start_x=A_NEW_START_X,
+            end_x=A_NEW_END_X,
+            start_alpha=A_NEW_START_ALPHA,
+            end_alpha=A_NEW_END_ALPHA,
+            noise_std_x=A_NEW_NOISE_STD_X,
+            noise_std_alpha=A_NEW_NOISE_STD_ALPHA,
+            device=device,
+        )
+
+        checkpoint_path = checkpoint_dir / f"model_a_unet_{MODEL_A_NEW_CHECKPOINT_TAG}.pt"
+        history_path = checkpoint_dir / f"model_a_unet_history_{MODEL_A_NEW_CHECKPOINT_TAG}.json"
+
+        if checkpoint_path.exists() and history_path.exists() and not FORCE_TRAIN:
+            print(f"Loading local DDM checkpoint: {checkpoint_path}")
+            state_dict = torch.load(checkpoint_path, map_location=device)
+            unet.load_state_dict(state_dict)
+            history = load_json(history_path) if history_path.exists() else {
+                "train_total": [],
+                "train_latent": [],
+                "train_alpha": [],
+                "val_total": [],
+                "val_latent": [],
+                "val_alpha": [],
+            }
+            optimizer = None
+            if SAVE_DIFFUSION_CHECKPOINT and not checkpoint_path.exists():
+                torch.save(unet.state_dict(), checkpoint_path)
+                save_json(history, history_path)
+        else:
+            history, optimizer = train_ddm_config(unet, sampler, train_loader, val_loader, device)
+            if SAVE_DIFFUSION_CHECKPOINT:
+                torch.save(unet.state_dict(), checkpoint_path)
+                save_json(history, history_path)
+                save_torch_payload(
+                    {
+                        "epoch": EPOCHS,
+                        "model_state_dict": unet.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "config": {
+                            "conditioning_mode": CONDITIONING_MODE,
+                            "alpha_loss_type": ALPHA_LOSS_TYPE,
+                            "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                            "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                            "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                            "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                            "T": T,
+                            "end_x": A_NEW_END_X,
+                            "lr": LR,
+                            "epochs": EPOCHS,
+                            "repeat_index": 1,
+                            "run_tag": RUN_TAG,
+                            "fraction": TRAIN_FRACTION,
+                            "device": device,
+                        },
+                        "history": history,
+                        "rng_state": collect_rng_state(device),
+                    },
+                    checkpoint_dir / f"resume_checkpoint_final_{MODEL_A_NEW_CHECKPOINT_TAG}.pt",
+                )
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(history).to_csv(metrics_dir / "training_history_direct_sdf.csv", index=False)
+        save_json(history, metrics_dir / "training_history_direct_sdf.json")
+
+        test_metrics = test_evaluation(
+            unet,
+            sampler,
+            test_loader,
+            device,
+            T,
+            delta_clamp=DELTA_CLAMP,
+            sdf_clamp=CLAMP,
+        )
+        save_json(test_metrics, metrics_dir / "test_noise_metrics_direct_sdf.json")
+
+        if SAVE_TRAINING_PLOTS:
+            history_for_plot = {"train_total": history["train_total"], "val_total": history["val_total"]}
+            plot_training_curves(history_for_plot, test_metrics["test_total_loss"], plot_dir, filename="train_val_test_log_direct_sdf.png")
+
+        block_a_metrics, airfoil_stats_df = evaluate_block_a(
+            unet=unet,
+            sampler=sampler,
+            test_loader=test_loader,
+            device=device,
+            spec=spec,
+            sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+            delta_clamp=DELTA_CLAMP,
+        )
+        save_json(block_a_metrics, metrics_dir / "block_a_reconstruction_shape_metrics_direct_sdf.json")
+        save_json(block_a_metrics, metrics_dir / "generation_metrics_direct_sdf.json")
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        airfoil_stats_df.to_csv(metrics_dir / "block_a_airfoil_statistics_per_sample_direct_sdf.csv", index=False)
+        save_json(build_repro_metadata(device), output_dir / "reproducibility.json")
+        save_torch_payload(collect_rng_state(device), output_dir / "rng_state_final.pt")
+
+        if SAVE_DIFFUSION_PLOTS:
+            init_sdf_val_for_plot = np.load(cache_init_val, mmap_mode="r")
+            target_sdf_val_for_plot = np.load(cache_target_val, mmap_mode="r")
+            target_sdf_test_for_plot = np.load(cache_target_test, mmap_mode="r")
+            init_sdf_test_for_plot = np.load(cache_init_test, mmap_mode="r")
+            init_sdf_train_for_plot = np.load(cache_init_train, mmap_mode="r")
+            target_sdf_train_for_plot = np.load(cache_target_train, mmap_mode="r")
+
+            plot_forward_diffusion_a(
+                init_sdf_val=init_sdf_val_for_plot,
+                target_sdf_val=target_sdf_val_for_plot,
+                sampler=sampler,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=sdf_test_plot_dir,
+                device=device,
+                filename="forward_diffusion_sdf_direct.png",
+                delta_clamp=DELTA_CLAMP,
+                idx=FORWARD_PLOT_IDX,
+            )
+            plot_true_vs_generated_airfoils_a(
+                init_sdf_test=init_sdf_test_for_plot,
+                target_sdf_test=target_sdf_test_for_plot,
+                c_test=c_test_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=sdf_test_plot_dir,
+                device=device,
+                filename="true_vs_generated_airfoils_direct_sdf.png",
+                delta_clamp=DELTA_CLAMP,
+                seed=SEED,
+                n_samples=5,
+            )
+            plot_sdf_chain_direct_a(
+                init_sdf=init_sdf_test_for_plot,
+                target_sdf=target_sdf_test_for_plot,
+                c_test=c_test_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=sdf_test_plot_dir,
+                device=device,
+                filename="sdf_chain_direct_a.png",
+                delta_clamp=DELTA_CLAMP,
+                idx=min(FORWARD_PLOT_IDX, len(init_sdf_test_for_plot) - 1),
+                seed=SEED,
+            )
+            plot_training_chain_direct_a(
+                init_sdf_train=init_sdf_train_for_plot,
+                target_sdf_train=target_sdf_train_for_plot,
+                c_train=c_train_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                plot_dir=sdf_test_plot_dir,
+                device=device,
+                filename="training_chain_direct_a.png",
+                delta_clamp=DELTA_CLAMP,
+                idx=min(FORWARD_PLOT_IDX, len(init_sdf_train_for_plot) - 1),
+                seed=SEED,
+            )
+            plot_reverse_diffusion_a(
+                init_sdf_val=init_sdf_val_for_plot,
+                target_sdf_val=target_sdf_val_for_plot,
+                c_val=c_val_np,
+                sampler=sampler,
+                unet=unet,
+                spec=spec,
+                sdf_to_airfoil_points_xy=sdf_to_airfoil_points_xy,
+                plot_dir=sdf_test_plot_dir,
+                device=device,
+                filename="reverse_diffusion_sdf_direct.png",
+                delta_clamp=DELTA_CLAMP,
+                idx=FORWARD_PLOT_IDX,
+            )
+
+        save_json(
+            {
+                "data_dir": str(data_dir),
+                "train_fraction": TRAIN_FRACTION,
+                "n_train_fraction": n_train_fraction,
+                "checkpoint_path": str(checkpoint_path),
+                "cache_init_train": str(cache_init_train),
+                "cache_target_train": str(cache_target_train),
+                "cache_init_val": str(cache_init_val),
+                "cache_target_val": str(cache_target_val),
+                "cache_init_test": str(cache_init_test),
+                "cache_target_test": str(cache_target_test),
+                "pair_counts": pair_counts,
+                "seed": SEED,
+                "checkpoint_tag": MODEL_A_NEW_CHECKPOINT_TAG,
+                "representation": "direct_sdf_64x64",
+                "training_target": "delta_sdf_final_minus_initial",
+                "input_shape": [SDF_CHANNELS, H, W],
+                "start_x": A_NEW_START_X,
+                "end_x": A_NEW_END_X,
+                "start_alpha": A_NEW_START_ALPHA,
+                "end_alpha": A_NEW_END_ALPHA,
+                "noise_std_x": A_NEW_NOISE_STD_X,
+                "noise_std_alpha": A_NEW_NOISE_STD_ALPHA,
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_type": ALPHA_LOSS_TYPE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                "delta_clamp": DELTA_CLAMP,
+                "delta_normalization": "[-1,1] with train-set global clip",
+                "sdf_normalization": "raw sdf in [-CLAMP, CLAMP]",
+                "delta_norm_stats_path": str(metrics_dir / "delta_norm_stats_direct_sdf.json"),
+            },
+            output_dir / "run_metadata.json",
+        )
+        save_json(
+            {
+                "conditioning_mode": CONDITIONING_MODE,
+                "alpha_loss_type": ALPHA_LOSS_TYPE,
+                "alpha_loss_weight": ALPHA_LOSS_WEIGHT,
+                "alpha_penalty_weight": ALPHA_PENALTY_WEIGHT,
+                "delta_recon_loss_weight": DELTA_RECON_LOSS_WEIGHT,
+                "direction_loss_weight": DIRECTION_LOSS_WEIGHT,
+                "T": T,
+                "end_x": A_NEW_END_X,
+                "noise_std_x": A_NEW_NOISE_STD_X,
+                "noise_std_alpha": A_NEW_NOISE_STD_ALPHA,
+                "lr": LR,
+                "epochs": EPOCHS,
+                "run_tag": RUN_TAG,
+                "delta_clamp": DELTA_CLAMP,
+            },
+            output_dir / "ddm_run_config.json",
+        )
+
+        try:
+            run_conditioning_response_diagnostic(
+                unet=unet,
+                sampler=sampler,
+                test_loader=test_loader,
+                device=device,
+                output_dir=Path(output_dir),
+                n_samples=8,
+                seed=SEED,
+            )
+        except Exception as exc:
+            print(f"WARNING: failed to run conditioning response diagnostic: {exc}")
+
+        try:
+            summary_path = write_metric_summary(Path(output_dir))
+            print(f"Wrote metric summary: {summary_path}")
+        except Exception as exc:
+            print(f"WARNING: failed to write metric summary: {exc}")
+    finally:
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+        log_file.close()

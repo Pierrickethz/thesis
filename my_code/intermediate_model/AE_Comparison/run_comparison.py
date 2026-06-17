@@ -66,6 +66,8 @@ SDF_CHANNELWISE_DIR = _first_existing(
     INTERMEDIATE_DIR / "other" / "sdf_trains" / "model_kandidat1_1_channelwise_ddm_new",
 )
 MODEL_A_SDF_DIR = _first_existing(
+    Path("/cluster/home/pdeboer/thesis/my_code/intermediate_model/Model_A_SDF"),
+    REPO_ROOT / "Model_A_SDF",
     Path("/cluster/home/pdeboer/thesis/my_code/intermediate_model/other/Model_A_SDF"),
     INTERMEDIATE_DIR / "other" / "Model_A_SDF",
 )
@@ -530,21 +532,22 @@ def plot_ae_comparison(
             # draw channel labels (ch0..ch3) centred in each quadrant
             _draw_channel_labels(ax, C, min(C, 2), H, W, 2)
         elif latent_type == "raw_sdf":
-            # Single-channel SDF with physical extent for correct aspect ratio.
-            # Full min/max range so the far-outside region stays fully yellow.
+            # Single-channel SDF with the same image layout as Model_A_SDF chain plots.
             sdf2d = np.asarray(z, dtype=np.float32)
             if sdf2d.ndim == 3 and sdf2d.shape[0] == 1:
                 sdf2d = sdf2d[0]
-            vmin = float(sdf2d.min())
-            vmax = float(sdf2d.max())
+            if sdf_extent is not None and len(sdf_extent) >= 5:
+                vmin = -float(sdf_extent[4])
+                vmax = float(sdf_extent[4])
+            else:
+                vmin = float(sdf2d.min())
+                vmax = float(sdf2d.max())
             if sdf_extent is not None:
-                x_min, x_max, y_min, y_max = sdf_extent
+                x_min, x_max, y_min, y_max = sdf_extent[:4]
                 ax.imshow(sdf2d, cmap="plasma", vmin=vmin, vmax=vmax,
                           interpolation="nearest", origin="lower",
-                          extent=[x_min, x_max, y_min, y_max])
-                ax.set_xlim(*AIRFOIL_XLIM)
-                ax.set_ylim(*AIRFOIL_YLIM)
-                ax.set_aspect("equal")
+                          extent=[x_min, x_max, y_min, y_max],
+                          aspect="auto")
             else:
                 ax.imshow(sdf2d, aspect="auto", cmap="plasma",
                           vmin=vmin, vmax=vmax, interpolation="nearest")
@@ -752,8 +755,10 @@ def main() -> None:
 
     # ── 4. Model_A_SDF (no AE — raw SDF is the latent) ───────────────────────
     print("\n[model_a_sdf] evaluating …")
+    train_xy, val_xy, test_xy = load_all_airfoils_split(args.data_dir)
+    xy_for_model_a_sdf_spec = np.concatenate([train_xy, val_xy, test_xy], axis=0)
     z_sdf, recon_sdf_direct, sdf_spec = evaluate_direct_sdf(
-        args.model_a_sdf_dir, xy, xy,
+        args.model_a_sdf_dir, xy, xy_for_model_a_sdf_spec,
     )
     s = summarize("model_a_sdf", xy, recon_sdf_direct)
     results["models"]["model_a_sdf"] = s
@@ -765,7 +770,7 @@ def main() -> None:
         plot_dir / "model_a_sdf_ae_comparison.png",
         n_plot=args.n_plot,
         latent_type="raw_sdf",
-        sdf_extent=(sdf_spec.x_min, sdf_spec.x_max, sdf_spec.y_min, sdf_spec.y_max),
+        sdf_extent=(sdf_spec.x_min, sdf_spec.x_max, sdf_spec.y_min, sdf_spec.y_max, sdf_spec.clamp),
     )
 
     # ── metrics ───────────────────────────────────────────────────────────────
