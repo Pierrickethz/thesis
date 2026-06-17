@@ -19,8 +19,8 @@ GRADIENT_STEP5_DIR = INTERMEDIATE_DIR / "gradient_diffusion_model_step5"
 # test samples appear in which row of the "true_vs_generated" plots.
 # model_a: selected_indices=[108, 67, 52, 119, 42] (test-array indices)
 MODEL_A_PLOT_INDICES = [108, 67, 52, 119, 42]
-# model_b: selected_case_indices=[108, 67, 52] (indices into sorted unique case_nums)
-MODEL_B_PLOT_CASE_INDICES = [108, 67, 52]
+# model_b: selected_case_indices=[108, 67, 52, 119, 42] (indices into sorted unique case_nums)
+MODEL_B_PLOT_CASE_INDICES = [108, 67, 52, 119, 42]
 
 for path in (MODEL_A_DIR, GRADIENT_STEP5_DIR):
     if str(path) not in sys.path:
