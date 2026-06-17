@@ -70,6 +70,9 @@ LOADING_DDM = False
 USE_SHARED_MODEL_B_AE = False
 
 TRAIN_FRACTION = 100.0
+# data-ablation: absolute number of training optimization RUNS (cases). When set,
+# it takes precedence over TRAIN_FRACTION. None = use all data or the fraction.
+TRAIN_N_CASES = None
 SEED = 123
 GENERATION_METRIC_SEED = 42
 BATCH_SIZE = 32
@@ -738,6 +741,10 @@ def build_repro_metadata(device: str) -> dict:
         "python_executable": sys.executable,
         "platform": platform.platform(),
         "hostname": socket.gethostname(),
+        "data_selection": {
+            "train_n_cases": int(TRAIN_N_CASES) if TRAIN_N_CASES is not None else None,
+            "train_fraction": float(TRAIN_FRACTION),
+        },
         "ae_config": {
             "n_control_points": AE_N_CONTROL_POINTS,
             "n_data_points": AE_N_DATA_POINTS,
@@ -773,12 +780,17 @@ def build_repro_metadata(device: str) -> dict:
         meta["cuda_version"] = torch.version.cuda
     return meta
 
-#returns only the fraction of the training data
+#returns only a subset of the training data. Arrays are 1 row per case (init->final), ordered by
+#case_num, so [:n_keep] keeps the first n_keep optimization RUNS -- matching the gradient model rule.
 def subset_fraction(*arrays):
-    if TRAIN_FRACTION >= 100.0:
-        return arrays
     n_total = len(arrays[0])
-    n_keep = max(1, int(round(n_total * (TRAIN_FRACTION / 100.0))))
+    if TRAIN_N_CASES is not None:
+        n_keep = max(1, min(int(TRAIN_N_CASES), n_total))
+    elif TRAIN_FRACTION >= 100.0:
+        return arrays
+    else:
+        n_keep = max(1, int(round(n_total * (TRAIN_FRACTION / 100.0))))
+    print(f"[data_ablation] model_a: keep {n_keep}/{n_total} training cases (runs)")
     return tuple(arr[:n_keep] for arr in arrays)
 
 
@@ -1609,6 +1621,8 @@ def main(prepared):
                 "ae_loaded_from_checkpoint": ae_loaded_from_checkpoint,
                 "ddm_loaded_from_checkpoint": ddm_loaded_from_checkpoint,
                 "data_root": str(DATA_DIR) if DATA_DIR else None,
+                "train_n_cases": int(TRAIN_N_CASES) if TRAIN_N_CASES is not None else None,
+                "train_fraction": float(TRAIN_FRACTION),
                 "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
                 "min_area_definition": "area_target * area_initial",
                 "aoa_target_column": "alpha",
