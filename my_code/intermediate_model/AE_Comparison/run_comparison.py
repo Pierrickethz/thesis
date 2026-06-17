@@ -79,6 +79,17 @@ SDF_CLAMP = 0.10
 SDF_PAD_X = 0.05
 SDF_PAD_Y = 0.10
 
+# SDF AE training hyperparameters — match model_kandidat1_1_bestae/model.py exactly
+SDF_AE_EPOCHS    = 120
+SDF_AE_BS        = 64
+SDF_AE_LR        = 1e-3
+SDF_AE_GRAD_CLIP = 1.0
+SDF_AE_NZ_THRESH = 0.010
+SDF_AE_NZ_WEIGHT = 0.0   # "basemse" variant: no near-zero penalty
+
+# Shared trained checkpoint — written by train_sdf_ae(), found by _resolve_sdf_checkpoint()
+SDF_AE_SHARED_CKPT = THIS_DIR / "outputs" / "shared_ae" / f"sdf_ae_{SDF_AE_TAG}.pt"
+
 AIRFOIL_XLIM = (-0.02, 1.02)
 AIRFOIL_YLIM = (-0.18, 0.18)
 
@@ -141,6 +152,60 @@ def build_sdf_spec(SDF_mod, airfoils: np.ndarray):
         y_min=ymin - py, y_max=ymax + py,
         clamp=SDF_CLAMP,
     )
+
+
+def load_all_airfoils_split(data_dir: Path):
+    """Return (train_xy, val_xy, test_xy) arrays for SDF AE training."""
+    train_af, val_af, test_af = pd.read_pickle(data_dir / "train_test_val_airfoils.pkl")
+    return (
+        np.asarray(train_af, dtype=np.float32),
+        np.asarray(val_af,   dtype=np.float32),
+        np.asarray(test_af,  dtype=np.float32),
+    )
+
+
+def train_sdf_ae(data_dir: Path, SDF_mod, out_ckpt: Path, device: str) -> Path:
+    """
+    Train a SpatialSDFAutoencoder from scratch on the full dataset and save the
+    checkpoint to out_ckpt.  Returns out_ckpt.
+    """
+    print("[sdf_ae_train] loading all airfoil splits …")
+    train_xy, val_xy, test_xy = load_all_airfoils_split(data_dir)
+
+    all_xy = np.concatenate([train_xy, val_xy, test_xy], axis=0)
+    spec = build_sdf_spec(SDF_mod, all_xy)
+
+    print(f"[sdf_ae_train] converting {len(train_xy)} train + {len(val_xy)} val airfoils to SDF …")
+    train_sdf = SDF_mod.batch_airfoils_to_sdf(train_xy, spec, verbose=True)
+    val_sdf   = SDF_mod.batch_airfoils_to_sdf(val_xy,   spec, verbose=False)
+
+    model = SDF_mod.SpatialSDFAutoencoder(
+        H=SDF_H, W=SDF_W,
+        latent_channels=SDF_LATENT_C,
+        latent_h=SDF_LATENT_H,
+        latent_w=SDF_LATENT_W,
+        channels=SDF_CHANNELS,
+    ).to(device)
+
+    print(f"[sdf_ae_train] training {SDF_AE_EPOCHS} epochs …")
+    model, _, _ = SDF_mod.SpatialSDFAutoencoder.train_model(
+        model=model,
+        sdf_train_np=train_sdf,
+        sdf_val_np=val_sdf,
+        epochs=SDF_AE_EPOCHS,
+        batch_size=SDF_AE_BS,
+        lr=SDF_AE_LR,
+        device=device,
+        grad_clip=SDF_AE_GRAD_CLIP,
+        verbose_every=10,
+        near_zero_threshold=SDF_AE_NZ_THRESH,
+        near_zero_weight=SDF_AE_NZ_WEIGHT,
+    )
+
+    out_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), out_ckpt)
+    print(f"[sdf_ae_train] saved → {out_ckpt}")
+    return out_ckpt
 
 
 def resample_curve(xy: np.ndarray, n: int = 256) -> np.ndarray | None:
@@ -225,16 +290,20 @@ def evaluate_bezier(
 
 def _resolve_sdf_checkpoint(sdf_dir: Path, source_sweep_name: str | None) -> Path | None:
     """
-    Replicate the model's own resolve_source_shared_ae_path logic:
-      1. <model_dir>/checkpoints/shared_ae/sdf_ae_TAG.pt
-      2. <cluster_root or repo_root>/outputs/model_a/ddm_sweeps/<sweep>/shared_ae/sdf_ae_TAG.pt
+    Search order:
+      1. shared checkpoint trained by this script (AE_Comparison/outputs/shared_ae/)
+      2. <model_dir>/checkpoints/shared_ae/sdf_ae_TAG.pt
+      3. <cluster_root or repo_root>/outputs/model_a/ddm_sweeps/<sweep>/shared_ae/
     """
     fname = f"sdf_ae_{SDF_AE_TAG}.pt"
-    # 1. local model checkpoints
+    # 1. shared trained checkpoint from this script
+    if SDF_AE_SHARED_CKPT.exists():
+        return SDF_AE_SHARED_CKPT
+    # 2. local model checkpoints
     local = sdf_dir / "checkpoints" / "shared_ae" / fname
     if local.exists():
         return local
-    # 2. sweep outputs (same search order as model code)
+    # 3. sweep outputs (same search order as model code)
     if source_sweep_name:
         for root in [Path("/cluster/home/pdeboer/thesis"), REPO_ROOT]:
             candidate = root / "outputs" / "model_a" / "ddm_sweeps" / source_sweep_name / "shared_ae" / fname
@@ -250,6 +319,7 @@ def evaluate_sdf(
     xy_for_spec: np.ndarray,
     device: str,
     batch_size: int,
+    data_dir: Path = DATA_DIR,
     ckpt_path: Path | None = None,
     source_sweep_name: str | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray | None]]:
@@ -280,13 +350,8 @@ def evaluate_sdf(
         if resolved is not None:
             ckpt_path = resolved
         else:
-            searched = sdf_dir / "checkpoints" / "shared_ae" / f"sdf_ae_{SDF_AE_TAG}.pt"
-            raise FileNotFoundError(
-                f"SDF AE checkpoint not found for {model_name}.\n"
-                f"Looked in: {ckpt_path or searched}\n"
-                f"  and sweep: {source_sweep_name!r} under <cluster_root>/outputs/model_a/ddm_sweeps/\n"
-                f"Run {sdf_dir.name} first, or pass the correct path via --sdf-bestae-checkpoint / --sdf-channelwise-checkpoint."
-            )
+            print(f"[{model_name}] no checkpoint found — training SDF AE from scratch …")
+            ckpt_path = train_sdf_ae(data_dir, SDF_mod, SDF_AE_SHARED_CKPT, device)
     print(f"[{model_name}] loading SDF AE checkpoint: {ckpt_path}")
     state = torch.load(ckpt_path, map_location=device, weights_only=False)
     if isinstance(state, dict) and "model_state_dict" in state:
@@ -593,6 +658,7 @@ def main() -> None:
     print("\n[sdf_bestae] evaluating …")
     z_best, recon_best = evaluate_sdf(
         "sdf_bestae", args.sdf_bestae_dir, xy, xy, device, args.batch_size,
+        data_dir=args.data_dir,
         ckpt_path=args.sdf_bestae_checkpoint,
         source_sweep_name=SDF_BESTAE_SWEEP,
     )
@@ -612,6 +678,7 @@ def main() -> None:
     print("\n[sdf_channelwise] evaluating …")
     z_cw, recon_cw = evaluate_sdf(
         "sdf_channelwise", args.sdf_channelwise_dir, xy, xy, device, args.batch_size,
+        data_dir=args.data_dir,
         ckpt_path=args.sdf_channelwise_checkpoint,
         source_sweep_name=SDF_CHANNELWISE_SWEEP,
     )
