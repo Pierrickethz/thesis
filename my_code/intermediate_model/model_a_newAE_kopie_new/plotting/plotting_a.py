@@ -497,6 +497,7 @@ def plot_true_vs_generated_airfoils_a_new(
                 if alpha_generated_test is not None
                 else float(alpha_pred[0])
             )
+            alpha_label_name = "alpha gen" if alpha_generated_test is not None else "alpha fixed"
 
             _plot_airfoil(ax[row, 0], np.asarray(init_airfoils_xy[idx], dtype=np.float32), color="black")
             ax[row, 0].set_title("initial")
@@ -507,7 +508,7 @@ def plot_true_vs_generated_airfoils_a_new(
             ax[row, 2].text(
                 0.02,
                 0.95,
-                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={alpha_label:.3f}",
+                f"alpha true={float(alpha_true_test[idx]):.3f}\n{alpha_label_name}={alpha_label:.3f}",
                 transform=ax[row, 2].transAxes,
                 ha="left",
                 va="top",
@@ -595,6 +596,7 @@ def plot_tip_diagnostic_airfoils_a_new(
                 if alpha_generated_test is not None
                 else float(alpha_pred[0])
             )
+            alpha_label_name = "alpha gen" if alpha_generated_test is not None else "alpha fixed"
 
             target_np = renorm_airfoil(np.asarray(target_airfoils_xy[idx], dtype=np.float32))
             ae_np = renorm_airfoil(ae_recon_xy[0].detach().cpu().numpy())
@@ -621,7 +623,7 @@ def plot_tip_diagnostic_airfoils_a_new(
             ax[row, 2].text(
                 0.02,
                 0.95,
-                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={alpha_label:.3f}",
+                f"alpha true={float(alpha_true_test[idx]):.3f}\n{alpha_label_name}={alpha_label:.3f}",
                 transform=ax[row, 2].transAxes,
                 ha="left",
                 va="top",
