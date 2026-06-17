@@ -82,8 +82,8 @@ def _env_float_tuple(name: str, default) -> tuple[float, ...]:
 
 AE_N_CONTROL_POINTS = 96
 AE_N_DATA_POINTS = 192
-AE_CP_LAYERS = [64, 32]
-AE_W_LAYERS = [64, 32]
+AE_CP_LAYERS = [384, 384, 256]
+AE_W_LAYERS = [384, 256]
 AE_BATCH_SIZE = 64
 AE_EPOCHS = 500
 AE_REG_FAC = 0.0002
@@ -1423,19 +1423,12 @@ def build_ae(device: str):
         try:
             ae.load_state_dict(state_dict)
         except RuntimeError as exc:
-            if MODEL_A_AE_STATE_PATH.exists() and AE_STATE_PATH != MODEL_A_AE_STATE_PATH:
-                print(
-                    "Local AE checkpoint is incompatible with the newAE architecture; "
-                    f"overwriting it from shared newAE location: {MODEL_A_AE_STATE_PATH}"
-                )
-                shutil.copy2(MODEL_A_AE_STATE_PATH, AE_STATE_PATH)
-                if MODEL_A_AE_STATS_PATH.exists():
-                    shutil.copy2(MODEL_A_AE_STATS_PATH, AE_STATS_PATH)
-                checkpoint = torch.load(AE_STATE_PATH, map_location=device)
-                state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-                ae.load_state_dict(state_dict)
-            else:
-                raise exc
+            raise RuntimeError(
+                f"Failed to load {MODEL_ALIAS} AE checkpoint {load_path}. "
+                f"Check that AE_N_CONTROL_POINTS={AE_N_CONTROL_POINTS}, "
+                f"AE_CP_LAYERS={AE_CP_LAYERS}, and AE_W_LAYERS={AE_W_LAYERS} "
+                "match the saved wavy_ae checkpoint."
+            ) from exc
     ae.eval()
     return ae
 
