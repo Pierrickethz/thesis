@@ -501,10 +501,16 @@ def plot_true_vs_generated_airfoils_a_new(
 
             _plot_airfoil(ax[row, 0], np.asarray(init_airfoils_xy[idx], dtype=np.float32), color="black")
             ax[row, 0].set_title("initial")
-            _plot_airfoil(ax[row, 1], np.asarray(target_airfoils_xy[idx], dtype=np.float32), color="black")
+            target_np = renorm_airfoil(np.asarray(target_airfoils_xy[idx], dtype=np.float32))
+            _plot_airfoil(ax[row, 1], target_np, color="black")
             ax[row, 1].set_title("target final")
-            _plot_airfoil(ax[row, 2], renorm_airfoil(gen_xy[0].detach().cpu().numpy()), color="#9467bd")
-            ax[row, 2].set_title("generated final")
+            gen_np = renorm_airfoil(gen_xy[0].detach().cpu().numpy())
+            _plot_airfoil(ax[row, 2], gen_np, color="#9467bd")
+            if gen_np is not None and target_np is not None and gen_np.shape == target_np.shape:
+                xy_mse = float(np.mean((gen_np - target_np) ** 2))
+                ax[row, 2].set_title(f"generated final\nmse={xy_mse:.1e}")
+            else:
+                ax[row, 2].set_title("generated final")
             ax[row, 2].text(
                 0.02,
                 0.95,
