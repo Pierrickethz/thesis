@@ -1,0 +1,40 @@
+[
+  {
+    "arm": "x0_progress_logmag_bwd2grad_n50",
+    "status": "ok",
+    "rollout_clip": 6.494817095829474e-05,
+    "rollout_unclip": 0.00010840245700559795,
+    "one_step": 6.900065540247778e-05,
+    "sw_xy_mse": 8.381970110349357e-05,
+    "sw_resid": 5.688177770934999e-05,
+    "mag_ratio": 1.2345161437988281,
+    "cos_norm": 0.3090188205242157,
+    "oracle_bottleneck": "direction",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir005_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir005_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir010_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir010_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir020_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir020_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir050_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir050_n50"
+  },
+  {
+    "arm": "x0_progress_logmag_bwd2grad_wavy_dir100_n50",
+    "status": "not_trained",
+    "dir": "/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir100_n50"
+  }
+]
