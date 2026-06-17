@@ -8,7 +8,9 @@ SEED="${SEED:-42}"
 DEVICE="${DEVICE:-auto}"
 export MPLCONFIGDIR="${MPLCONFIGDIR:-/tmp/matplotlib}"
 
-python run_comparison.py \
+source ~/myenv/bin/activate
+
+python3 run_comparison.py \
   --n-plot    "${N_PLOT}" \
   --seed      "${SEED}" \
   --device    "${DEVICE}"

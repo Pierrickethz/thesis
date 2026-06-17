@@ -388,13 +388,14 @@ def evaluate_direct_sdf(
     model_a_sdf_dir: Path,
     xy: np.ndarray,
     xy_for_spec: np.ndarray,
-) -> tuple[np.ndarray, list[np.ndarray | None]]:
+) -> tuple[np.ndarray, list[np.ndarray | None], Any]:
     """
     Model_A_SDF has NO autoencoder — the raw SDF field IS the latent.
 
     Returns:
         latents  – (N, 1, 64, 64) raw SDF grids
         recon_xy – contour extraction of each SDF (roundtrip xy)
+        spec     – SDF domain spec (has .x_min, .x_max, .y_min, .y_max)
     """
     sdf_py = model_a_sdf_dir / "components" / "SDF.py"
     SDF_mod = import_module("ae_cmp_sdf_model_a_sdf", sdf_py, extra_sys_path=sdf_py.parent.parent)
@@ -411,7 +412,7 @@ def evaluate_direct_sdf(
         )
         recon_xy.append(pts)
 
-    return sdf_np.astype(np.float32), recon_xy
+    return sdf_np.astype(np.float32), recon_xy, spec
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -486,7 +487,8 @@ def plot_ae_comparison(
     out_path: Path,
     n_plot: int,
     cp_xy: list[np.ndarray | None] | None = None,
-    latent_type: str = "generic",   # "sdf" | "bezier" | "generic"
+    latent_type: str = "generic",   # "sdf" | "bezier" | "raw_sdf" | "generic"
+    sdf_extent: tuple | None = None,  # (x_min, x_max, y_min, y_max) for raw_sdf physical coords
 ) -> None:
     """
     One PNG: n_plot rows × 3 columns.
@@ -528,13 +530,23 @@ def plot_ae_comparison(
             # draw channel labels (ch0..ch3) centred in each quadrant
             _draw_channel_labels(ax, C, min(C, 2), H, W, 2)
         elif latent_type == "raw_sdf":
-            # Single-channel SDF: signed distance → diverging colormap centred at 0
+            # Single-channel SDF: signed distance → diverging colormap centred at 0.
+            # Use physical extent so the airfoil shape has correct proportions.
             sdf2d = np.asarray(z, dtype=np.float32)
             if sdf2d.ndim == 3 and sdf2d.shape[0] == 1:
                 sdf2d = sdf2d[0]
             vlim = float(np.percentile(np.abs(sdf2d), 98)) or 1.0
-            ax.imshow(sdf2d, aspect="auto", cmap="RdBu_r",
-                      vmin=-vlim, vmax=vlim, interpolation="nearest")
+            if sdf_extent is not None:
+                x_min, x_max, y_min, y_max = sdf_extent
+                ax.imshow(sdf2d, cmap="RdBu_r", vmin=-vlim, vmax=vlim,
+                          interpolation="nearest", origin="lower",
+                          extent=[x_min, x_max, y_min, y_max])
+                ax.set_xlim(*AIRFOIL_XLIM)
+                ax.set_ylim(*AIRFOIL_YLIM)
+                ax.set_aspect("equal")
+            else:
+                ax.imshow(sdf2d, aspect="auto", cmap="RdBu_r",
+                          vmin=-vlim, vmax=vlim, interpolation="nearest")
         elif latent_type == "bezier" or z.ndim == 2:
             img, vmin, vmax = _bezier_latent_img(z)
             ax.imshow(img, aspect="auto", cmap="plasma", vmin=vmin, vmax=vmax,
@@ -739,7 +751,7 @@ def main() -> None:
 
     # ── 4. Model_A_SDF (no AE — raw SDF is the latent) ───────────────────────
     print("\n[model_a_sdf] evaluating …")
-    z_sdf, recon_sdf_direct = evaluate_direct_sdf(
+    z_sdf, recon_sdf_direct, sdf_spec = evaluate_direct_sdf(
         args.model_a_sdf_dir, xy, xy,
     )
     s = summarize("model_a_sdf", xy, recon_sdf_direct)
@@ -752,6 +764,7 @@ def main() -> None:
         plot_dir / "model_a_sdf_ae_comparison.png",
         n_plot=args.n_plot,
         latent_type="raw_sdf",
+        sdf_extent=(sdf_spec.x_min, sdf_spec.x_max, sdf_spec.y_min, sdf_spec.y_max),
     )
 
     # ── metrics ───────────────────────────────────────────────────────────────

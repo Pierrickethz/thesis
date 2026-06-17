@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-python}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 DEVICE="${DEVICE:-cuda}"
 OVERWRITE="${OVERWRITE:-0}"
 export MPLCONFIGDIR="${MPLCONFIGDIR:-/tmp/matplotlib}"
@@ -19,6 +19,8 @@ DATAEFF_OUTPUTS="${DATAEFF_OUTPUTS:-${ROOT}/../dataefficiency/outputs}"
 echo "[replot] root=${ROOT}"
 echo "[replot] dataeff_outputs=${DATAEFF_OUTPUTS}"
 echo "[replot] device=${DEVICE}  overwrite=${OVERWRITE}"
+
+source ~/myenv/bin/activate
 
 cd "${ROOT}"
 
