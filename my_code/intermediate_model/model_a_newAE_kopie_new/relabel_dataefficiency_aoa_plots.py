@@ -115,10 +115,10 @@ def relabel_png(src_png: Path, out_png: Path, alpha_true: np.ndarray, alpha_sep:
 
     # Match the original matplotlib text location: generated-axis x=0.02, y=0.95.
     # The figure is normally 2400x2500; scale ratios keep this stable if dpi changes.
-    x = int(w * 0.678)
+    x = int(w * 0.692)
     row_ys = [int(h * y) for y in [0.073, 0.263, 0.453, 0.643, 0.833]]
-    rect_x0 = int(w * 0.668)
-    rect_x1 = int(w * 0.770)
+    rect_x0 = int(w * 0.682)
+    rect_x1 = int(w * 0.785)
     rect_h = int(h * 0.026)
     for idx, y in zip(SELECTED_INDICES, row_ys):
         if idx >= len(alpha_sep):
