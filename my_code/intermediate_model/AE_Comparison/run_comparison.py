@@ -68,6 +68,10 @@ SDF_CHANNELWISE_DIR = _first_existing(
 
 # SDF AE hyperparameters – must match the values used during training
 SDF_AE_TAG = "64x64_spatial16x16x4_v1_basemse_copy"
+
+# SOURCE_SWEEP_NAME from each model's model.py — where the shared AE checkpoint lives
+SDF_BESTAE_SWEEP      = "ddm_model_a_refine_best_night"
+SDF_CHANNELWISE_SWEEP = "ddm_model_a_alpha_study_200"
 SDF_H, SDF_W = 64, 64
 SDF_LATENT_C, SDF_LATENT_H, SDF_LATENT_W = 4, 16, 16
 SDF_CHANNELS = (16, 32, 64)
@@ -219,6 +223,26 @@ def evaluate_bezier(
 # SDF AE evaluation
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _resolve_sdf_checkpoint(sdf_dir: Path, source_sweep_name: str | None) -> Path | None:
+    """
+    Replicate the model's own resolve_source_shared_ae_path logic:
+      1. <model_dir>/checkpoints/shared_ae/sdf_ae_TAG.pt
+      2. <cluster_root or repo_root>/outputs/model_a/ddm_sweeps/<sweep>/shared_ae/sdf_ae_TAG.pt
+    """
+    fname = f"sdf_ae_{SDF_AE_TAG}.pt"
+    # 1. local model checkpoints
+    local = sdf_dir / "checkpoints" / "shared_ae" / fname
+    if local.exists():
+        return local
+    # 2. sweep outputs (same search order as model code)
+    if source_sweep_name:
+        for root in [Path("/cluster/home/pdeboer/thesis"), REPO_ROOT]:
+            candidate = root / "outputs" / "model_a" / "ddm_sweeps" / source_sweep_name / "shared_ae" / fname
+            if candidate.exists():
+                return candidate
+    return None
+
+
 def evaluate_sdf(
     model_name: str,
     sdf_dir: Path,
@@ -227,6 +251,7 @@ def evaluate_sdf(
     device: str,
     batch_size: int,
     ckpt_path: Path | None = None,
+    source_sweep_name: str | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray | None]]:
     """
     Load existing SDF AE checkpoint and encode/decode xy.
@@ -250,13 +275,18 @@ def evaluate_sdf(
         channels=SDF_CHANNELS,
     ).to(device)
 
-    if ckpt_path is None:
-        ckpt_path = sdf_dir / "checkpoints" / "shared_ae" / f"sdf_ae_{SDF_AE_TAG}.pt"
-    if not ckpt_path.exists():
-        raise FileNotFoundError(
-            f"SDF AE checkpoint not found: {ckpt_path}\n"
-            f"Run {sdf_dir.name} first to generate the AE checkpoint."
-        )
+    if ckpt_path is None or not ckpt_path.exists():
+        resolved = _resolve_sdf_checkpoint(sdf_dir, source_sweep_name)
+        if resolved is not None:
+            ckpt_path = resolved
+        else:
+            searched = sdf_dir / "checkpoints" / "shared_ae" / f"sdf_ae_{SDF_AE_TAG}.pt"
+            raise FileNotFoundError(
+                f"SDF AE checkpoint not found for {model_name}.\n"
+                f"Looked in: {ckpt_path or searched}\n"
+                f"  and sweep: {source_sweep_name!r} under <cluster_root>/outputs/model_a/ddm_sweeps/\n"
+                f"Run {sdf_dir.name} first, or pass the correct path via --sdf-bestae-checkpoint / --sdf-channelwise-checkpoint."
+            )
     print(f"[{model_name}] loading SDF AE checkpoint: {ckpt_path}")
     state = torch.load(ckpt_path, map_location=device, weights_only=False)
     if isinstance(state, dict) and "model_state_dict" in state:
@@ -508,6 +538,14 @@ def main() -> None:
         default=SDF_AE_TAG,
         help="Tag used in the SDF AE checkpoint filename",
     )
+    parser.add_argument(
+        "--sdf-bestae-checkpoint", type=Path, default=None,
+        help="Explicit path to sdf_bestae checkpoint (auto-resolved if not given)",
+    )
+    parser.add_argument(
+        "--sdf-channelwise-checkpoint", type=Path, default=None,
+        help="Explicit path to sdf_channelwise checkpoint (auto-resolved if not given)",
+    )
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -553,13 +591,10 @@ def main() -> None:
 
     # ── 2. SDF bestae ─────────────────────────────────────────────────────────
     print("\n[sdf_bestae] evaluating …")
-    sdf_bestae_ckpt = (
-        args.sdf_bestae_dir / "checkpoints" / "shared_ae"
-        / f"sdf_ae_{args.sdf_checkpoint_tag}.pt"
-    )
     z_best, recon_best = evaluate_sdf(
         "sdf_bestae", args.sdf_bestae_dir, xy, xy, device, args.batch_size,
-        ckpt_path=sdf_bestae_ckpt,
+        ckpt_path=args.sdf_bestae_checkpoint,
+        source_sweep_name=SDF_BESTAE_SWEEP,
     )
     s = summarize("sdf_bestae", xy, recon_best)
     results["models"]["sdf_bestae"] = s
@@ -575,13 +610,10 @@ def main() -> None:
 
     # ── 3. SDF channelwise ────────────────────────────────────────────────────
     print("\n[sdf_channelwise] evaluating …")
-    sdf_cw_ckpt = (
-        args.sdf_channelwise_dir / "checkpoints" / "shared_ae"
-        / f"sdf_ae_{args.sdf_checkpoint_tag}.pt"
-    )
     z_cw, recon_cw = evaluate_sdf(
         "sdf_channelwise", args.sdf_channelwise_dir, xy, xy, device, args.batch_size,
-        ckpt_path=sdf_cw_ckpt,
+        ckpt_path=args.sdf_channelwise_checkpoint,
+        source_sweep_name=SDF_CHANNELWISE_SWEEP,
     )
     s = summarize("sdf_channelwise", xy, recon_cw)
     results["models"]["sdf_channelwise"] = s
