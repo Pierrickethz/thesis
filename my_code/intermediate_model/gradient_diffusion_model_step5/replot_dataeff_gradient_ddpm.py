@@ -72,12 +72,12 @@ def replot_run(run_dir: Path) -> None:
         str(ckpt), DEVICE,
     )
 
-    # back up the existing plot so the relabeling script can still find a clean copy
+    # back up the OLD plot (3-row) exactly once, before we touch anything
     if plot_path.exists():
-        bak = plot_path.with_suffix(plot_path.suffix + ".bak_before_5row_replot")
-        if not bak.exists():
-            bak.write_bytes(plot_path.read_bytes())
-            print(f"  [backup] {bak.name}")
+        bak_orig = plot_path.with_suffix(plot_path.suffix + ".bak_before_5row_replot")
+        if not bak_orig.exists():
+            bak_orig.write_bytes(plot_path.read_bytes())
+            print(f"  [backup-orig] {bak_orig.name}")
 
     plot_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"  plotting {len(CASE_INDICES)} rows …")
@@ -91,6 +91,17 @@ def replot_run(run_dir: Path) -> None:
         seed=cfg.seed,
     )
     print(f"  -> {plot_path}")
+
+    # Refresh ALL relabeling-script backups with the new 5-row plot.
+    # Without this, an existing .bak_clean from a pre-replot labeling run would
+    # still hold the old 3-row (current/next) content and the relabeling step
+    # would write that stale content back over the new plot.
+    for suf in (".bak_clean", ".bak_fixed_aoa_labels",
+                ".bak_aoa_path_labels", ".bak_fixed_alpha_labels"):
+        bak = plot_path.with_suffix(plot_path.suffix + suf)
+        if bak.exists():
+            bak.write_bytes(plot_path.read_bytes())
+            print(f"  [backup-refresh] {bak.name}")
 
 
 def main() -> None:
