@@ -195,7 +195,7 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
             case_num = int(case_nums[idx])
             if case_num not in order:
                 continue
-            latents, true_final = rollout_case(
+            latents, _ = rollout_case(
                 ae, unet, ddpm, order[case_num], pairs, ds, stats, cfg, device,
                 ddim_steps=int(rollout_ddim_steps), delta_clip=float(rollout_delta_clip),
             )
@@ -204,7 +204,7 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
             rows.append({
                 "case_num": case_num,
                 "initial_xy": np.asarray(pairs["initial_airfoils_np"][first_idx], dtype=np.float32),
-                "target_xy": np.asarray(true_final, dtype=np.float32),
+                "target_xy": np.asarray(pairs["next_airfoils_np"][last_idx], dtype=np.float32),
                 "generated_xy": renorm_airfoil(_decode_z(ae, latents[-1], cfg)[0]),
                 "slice_start": int(np.asarray(pairs["slice_curr_np"])[first_idx]),
                 "slice_final": int(np.asarray(pairs["slice_next_np"])[last_idx]),
@@ -241,12 +241,18 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
         _plot_airfoil(ax[row, 0], item["initial_xy"], color="black")
         ax[row, 0].set_title(f"initial\ncase {item['case_num']}")
         _plot_airfoil(ax[row, 1], item["target_xy"], color="black")
-        ax[row, 1].set_title("target final")
+        ax[row, 1].set_title(f"target final\ns{item['slice_final']}")
         _plot_airfoil(ax[row, 2], item["generated_xy"], color=COLOR_REVERSE)
-        ax[row, 2].set_title("generated rollout" if use_rollout_final else "generated final")
+        ax[row, 2].set_title(f"generated rollout\ns{item['slice_final']}" if use_rollout_final else "generated final")
     plt.tight_layout()
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
+    if use_rollout_final:
+        msg = ", ".join(
+            f"case {r['case_num']}: s{r['slice_start']}->s{r['slice_final']}"
+            for r in rows
+        )
+        print(f"[plot] true_vs_generated rollout endpoints: {msg}")
 
 @torch.no_grad()
 def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
@@ -408,12 +414,15 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
 
         _, snaps = _reverse_chain_with_snapshots(
             ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, rev_req, device)
+        generated_abs = _abs_z(snaps[0])
         for t in rev_req:
             snap = snaps.get(t)
             if snap is None:
                 continue
             lbl = f"rev start t={t}" if t == rev_req[0] else f"rev t={t}"
-            cols.append(_col(lbl, snap, COLOR_REVERSE))
+            alpha_bar = ddpm.alpha_bars[t].view(1, 1, 1)
+            z_display = torch.sqrt(alpha_bar) * generated_abs + torch.sqrt(1.0 - alpha_bar) * torch.randn_like(generated_abs)
+            cols.append(_col(lbl, snap, COLOR_REVERSE, z_display=z_display))
 
         cols.append(_col("generated", snaps[0], COLOR_REVERSE))
         cols.append((f"target\ns{sn}", renorm_airfoil(_decode_z(ae, z_next, cfg)[0]), COLOR_INITIAL,
