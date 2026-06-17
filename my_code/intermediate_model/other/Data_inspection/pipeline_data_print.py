@@ -98,7 +98,7 @@ def choose_case_nums(df: pd.DataFrame, requested_case: int | None, n_paths: int)
     return [int(c) for c in counts.head(max(1, n_paths)).index]
 
 
-def selected_plot_rows(rows: pd.DataFrame) -> list[tuple[str, pd.Series | None]]:
+def selected_plot_rows(rows: pd.DataFrame, up_to_slice: int | None = None) -> list[tuple[str, pd.Series | None]]:
     if rows.empty:
         return []
 
@@ -106,6 +106,20 @@ def selected_plot_rows(rows: pd.DataFrame) -> list[tuple[str, pd.Series | None]]
     final_mask = pd.to_numeric(rows.get('final', 0), errors='coerce').fillna(0).astype(int) == 1
     initial = rows.loc[initial_mask].iloc[0] if initial_mask.any() else rows.iloc[0]
     final = rows.loc[final_mask].iloc[-1] if final_mask.any() else rows.iloc[-1]
+
+    if up_to_slice is not None:
+        limited = rows.loc[pd.to_numeric(rows['slice_num'], errors='coerce') <= int(up_to_slice)]
+        selected = []
+        for _, row in limited.iterrows():
+            slice_num = int(row['slice_num'])
+            if int(row['_row_idx']) == int(initial['_row_idx']):
+                label = 'initial'
+            elif int(row['_row_idx']) == int(final['_row_idx']):
+                label = 'final'
+            else:
+                label = f'slice {slice_num}'
+            selected.append((label, row))
+        return selected
 
     middle = rows.loc[
         (rows['_row_idx'] != int(initial['_row_idx']))
@@ -133,15 +147,16 @@ def plot_airfoil_path(
     airfoils: np.ndarray,
     case_num: int,
     out_dir: Path,
+    up_to_slice: int | None = None,
 ) -> Path | None:
     rows = case_rows(df, airfoils, case_num)
     if rows.empty:
         print(f'[plot] case_num={case_num} not found in {split_name}')
         return None
 
-    selected = selected_plot_rows(rows)
+    selected = selected_plot_rows(rows, up_to_slice=up_to_slice)
     n_cols = len(selected)
-    fig, axes = plt.subplots(1, n_cols, figsize=(2.4 * n_cols, 2.2), squeeze=False)
+    fig, axes = plt.subplots(1, n_cols, figsize=(2.2 * n_cols, 2.2), squeeze=False)
     axes = axes[0]
 
     for ax, (label, row) in zip(axes, selected):
@@ -164,7 +179,8 @@ def plot_airfoil_path(
     )
     fig.tight_layout(rect=[0, 0, 1, 0.88])
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f'airfoil_path_{split_name}_case{case_num}.png'
+    suffix = f'_to_slice{int(up_to_slice)}' if up_to_slice is not None else ''
+    out_path = out_dir / f'airfoil_path_{split_name}_case{case_num}{suffix}.png'
     fig.savefig(out_path, dpi=220)
     plt.close(fig)
     print(f'[plot] saved {out_path}')
@@ -177,13 +193,14 @@ def plot_selected_paths(
     requested_case: int | None,
     n_paths: int,
     out_dir: Path,
+    up_to_slice: int | None = None,
 ) -> list[Path]:
     split_names = list(splits.keys()) if split_name == 'all' else [split_name]
     out_paths: list[Path] = []
     for name in split_names:
         df, airfoils = splits[name]
         for case_num in choose_case_nums(df, requested_case, n_paths):
-            out_path = plot_airfoil_path(name, df, airfoils, case_num, out_dir)
+            out_path = plot_airfoil_path(name, df, airfoils, case_num, out_dir, up_to_slice=up_to_slice)
             if out_path is not None:
                 out_paths.append(out_path)
     return out_paths
@@ -195,6 +212,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--path-split', choices=['train', 'val', 'test', 'all'], default='test')
     parser.add_argument('--path-case', type=int, default=None, help='Specific case_num to plot.')
     parser.add_argument('--n-paths', type=int, default=1, help='Number of longest cases to plot when --path-case is omitted.')
+    parser.add_argument('--up-to-slice', type=int, default=None, help='Plot every available slice from initial up to this slice_num.')
     parser.add_argument('--plot-dir', type=Path, default=Path(__file__).resolve().parent / 'outputs')
     return parser.parse_args()
 
@@ -207,7 +225,9 @@ def main() -> None:
 
     splits = load_splits(data_dir)
     print_dataset_stats(splits)
-    out_paths = plot_selected_paths(splits, args.path_split, args.path_case, args.n_paths, args.plot_dir)
+    out_paths = plot_selected_paths(
+        splits, args.path_split, args.path_case, args.n_paths, args.plot_dir, up_to_slice=args.up_to_slice
+    )
 
     print_header('plot outputs')
     if out_paths:
