@@ -158,6 +158,115 @@ AoA-Diagnose auf `x0_progress`: Der AE-Latent ist nicht die gute Informationsque
 
 Interpretation: AoA ist hier nicht "im AE versteckt und wird nur schlecht ausgelesen". Im Gegenteil: die AE-/Latent-Features verschlechtern einfache Probes. AoA scheint stark durch Bedingungen und aktuellen AoA-Zustand erklaerbar zu sein. Der separate Diffusion-Head ist fuer AoA aktuell der falsche oder zu instabile Kopf, besonders wegen Delta-AoA-Akkumulation. Der naechste sinnvolle AoA-Hebel ist daher ein einfacher deterministischer Kopf oder direkter `alpha_next`-/final-AoA-Kopf auf `conditions + alpha_current`, nicht ein weiterer high-dimensionaler Latent-Diffusion-Head.
 
+## AoA Path
+
+In [`aoa_head.py` (line 39)](/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/model_a_newAE_kopie_new/aoa_head.py:39):
+
+- `AoADiffusionHead`, MLP + sinusoidal timestep
+- `ScalarDDPM(T=100)`
+- Input features: `z_init + c + alpha_init`
+- Target: `alpha_final`
+- Final prediction: direct `alpha_final`
+
+Fuer den sauberen Vergleich werden Model A und Model B als separate Scalar-Diffusion-AoA-Pfade behandelt. Die Geometry-DDMs bleiben unveraendert; fuer Data-Efficiency kann der AoA-Pfad separat nachtrainiert/abgespielt werden.
+
+Gemeinsame Regeln:
+
+- Beide sind separate Scalar Diffusion Models.
+- Beide nutzen `T = 100`.
+- Beide nutzen `AoADiffusionHead` mit sinusoidal timestep embedding.
+- Beide nutzen dieselbe Epochenzahl wie Model A (`3000`, early stop wie im Head).
+
+Model A AoA-Pfad:
+
+- Datenpfad: `initial -> final`
+- Conditions `c`: Mach number, Reynolds number, CL target, Min area
+- Features: `z_initial + c + alpha_init`
+- Target: `alpha_final`
+- Output: direct `AoA_final`
+
+Model B AoA-Pfad fuer den Step5-Winner `x0_progress_logmag_bwd2grad_wavy_dir150_early075`:
+
+- Datenpfad: dieselben Step5-Pairs wie `gradient_diffusion_model_step5`, also `{x_i, x_{i+5}}`
+- Conditions `c`: Mach number, Reynolds number, CL target, Min area, Progress
+- Features: `z_initial + c + progress + alpha_current`
+- Target: `alpha_next`
+- Output: direct `alpha_next`; finaler Rollout-Wert ist der letzte predicted `alpha_next` pro Test-Case
+
+Damit ist der Vergleich nicht Geometry-DDM gegen Geometry-DDM, sondern AoA-Head gegen AoA-Head:
+
+- Model A: final-AoA direkt aus `initial -> final`
+- Model B: stepwise `alpha_next`, final-AoA als letzter predicted `alpha_next` pro Test-Case
+
+Vergleichstabelle der separaten AoA-Heads:
+
+| Komponente | Model A AoA Path | Model B AoA Path |
+|---|---|---|
+| Code-Runner | `AoA_Path/run_aoa_path.py --model a` | `AoA_Path/run_aoa_path.py --model b` |
+| Geometry-DDM beteiligt? | Nein, Geometry-DDM bleibt unveraendert | Nein, Geometry-DDM bleibt unveraendert |
+| Geometry-Checkpoint noetig? | Nur AE zum Encoden von `z_initial`; DDM nicht noetig | Nur AE zum Encoden von Step5-Pairs; DDM nicht noetig |
+| AE | `model_a_newAE_kopie_new` Bezier/Wavy AE | `wavy_ae/outputs/wavy_ae_cp128/wavy_ae_best.pt` |
+| AoA-Modell | `AoADiffusionHead` | `AoADiffusionHead` |
+| AoA-UNet/Netztyp | MLP, kein 1D-UNet | MLP, kein 1D-UNet |
+| Time embedding | Sinusoidal timestep embedding | Sinusoidal timestep embedding |
+| Scalar sampler | `ScalarDDPM` | `ScalarDDPM` |
+| Diffusion timesteps | `T = 100` | `T = 100` |
+| Inference sampler | DDIM-artiger Scalar-Sampler, `ddim_steps = 20`, `n_avg = 8` | DDIM-artiger Scalar-Sampler, `ddim_steps = 20`, `n_avg = 8` |
+| Hidden size | `256` | `256` |
+| Optimizer | `AdamW`, lr `1e-3` | `AdamW`, lr `1e-3` |
+| Epochen | `3000`, early stop patience `400` | `3000`, early stop patience `400` |
+| Batch size | `512` | `512` |
+| Training cases | `n_cases` initial/final cases | `n_cases` train runs, danach Step5-Pairs |
+| Datenpfad | `initial -> final` | `{x_i -> x_{i+5}}` |
+| Conditions | Mach, Reynolds, CL target, Min area | Mach, Reynolds, CL target, Min area, Progress |
+| Latent feature | `z_initial` | `z_initial` |
+| Alpha feature | `alpha_init` | `alpha_current` |
+| Full input | `z_initial + c + alpha_init` | `z_initial + c + progress + alpha_current` |
+| Target | `alpha_final` | `alpha_next` |
+| Prediction output | direct `alpha_final` | direct per-step `alpha_next` |
+| Final AoA metric | Direkt gegen `alpha_final` | Letzter predicted `alpha_next` pro Test-Case gegen final AoA |
+| Vergleichszweck | Separater final-AoA Head fuer Model A | Separater stepwise-AoA Head fuer Gradient/Model B |
+| Output-Ordner | `dataefficiency/outputs/aoa_path/AoA_n*_model_a_newAE_new*` | `dataefficiency/outputs/aoa_path/AoA_n*_gradient_diffusion_model_step5*` |
+
+Implementierung:
+
+```bash
+cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/AoA_Path
+
+# Model A N50
+./run_AoA_n50_model_a_newAE_new.sh
+
+# Model B Step5 N50
+./run_AoA_n50_gradient_diffusion_model_step5.sh
+
+# Beide Modelle fuer seeds 42, 43, 44
+./run_AoA_n50_all_seeds.sh
+
+# Data-Efficiency: n=50,100,200,300,500,700,748 fuer seeds 42,43,44
+./run_AoA_dataeff_all_seeds.sh
+```
+
+Outputs:
+
+```text
+/cluster/home/pdeboer/thesis/my_code/intermediate_model/dataefficiency/outputs/aoa_path/
+  AoA_n50_model_a_newAE_new/
+  AoA_n50_model_a_newAE_new_s43/
+  AoA_n50_model_a_newAE_new_s44/
+  AoA_n50_gradient_diffusion_model_step5/
+  AoA_n50_gradient_diffusion_model_step5_s43/
+  AoA_n50_gradient_diffusion_model_step5_s44/
+```
+
+Jeder AoA-Run schreibt zusaetzlich einen `AoA_Path`-Dict in den passenden bestehenden Data-Efficiency-Run:
+
+```text
+.../metrics/metrics_summary.json
+.../metrics/metrics_summary_readable.json
+```
+
+Ausserdem wird der `true_vs_generated` Plot aus einem Backup relabelt, so dass im generated-Feld `alpha gen=<direct AoA prediction>` steht.
+
 ## Bottleneck Gradient Diffusion Model
 
 Aktueller bester Geometry-Run:
