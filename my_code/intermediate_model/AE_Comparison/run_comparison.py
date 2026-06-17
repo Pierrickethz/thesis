@@ -530,23 +530,24 @@ def plot_ae_comparison(
             # draw channel labels (ch0..ch3) centred in each quadrant
             _draw_channel_labels(ax, C, min(C, 2), H, W, 2)
         elif latent_type == "raw_sdf":
-            # Single-channel SDF: signed distance → diverging colormap centred at 0.
-            # Use physical extent so the airfoil shape has correct proportions.
+            # Single-channel SDF with physical extent for correct aspect ratio.
+            # Use plasma (matching SDF AE panels) with percentile-clipped range.
             sdf2d = np.asarray(z, dtype=np.float32)
             if sdf2d.ndim == 3 and sdf2d.shape[0] == 1:
                 sdf2d = sdf2d[0]
-            vlim = float(np.percentile(np.abs(sdf2d), 98)) or 1.0
+            vmin = float(np.percentile(sdf2d, 2))
+            vmax = float(np.percentile(sdf2d, 98))
             if sdf_extent is not None:
                 x_min, x_max, y_min, y_max = sdf_extent
-                ax.imshow(sdf2d, cmap="RdBu_r", vmin=-vlim, vmax=vlim,
+                ax.imshow(sdf2d, cmap="plasma", vmin=vmin, vmax=vmax,
                           interpolation="nearest", origin="lower",
                           extent=[x_min, x_max, y_min, y_max])
                 ax.set_xlim(*AIRFOIL_XLIM)
                 ax.set_ylim(*AIRFOIL_YLIM)
                 ax.set_aspect("equal")
             else:
-                ax.imshow(sdf2d, aspect="auto", cmap="RdBu_r",
-                          vmin=-vlim, vmax=vlim, interpolation="nearest")
+                ax.imshow(sdf2d, aspect="auto", cmap="plasma",
+                          vmin=vmin, vmax=vmax, interpolation="nearest")
         elif latent_type == "bezier" or z.ndim == 2:
             img, vmin, vmax = _bezier_latent_img(z)
             ax.imshow(img, aspect="auto", cmap="plasma", vmin=vmin, vmax=vmax,
