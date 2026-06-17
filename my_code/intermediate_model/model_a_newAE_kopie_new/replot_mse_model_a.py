@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+import matplotlib.font_manager as _fm
 
 THIS_DIR = Path(__file__).resolve().parent
 
@@ -49,21 +50,30 @@ TITLE_Y_STARTS = [127, 601, 1076, 1550, 2025]
 # Clearance zone within col-2 panel (absolute x).
 # Stays right of x=1820 to avoid the 'alpha true' annotation on the left.
 CLEAR_X1 = 1820
-CLEAR_X2 = 2195
+CLEAR_X2 = 2220
 
-# Font — use matplotlib's own DejaVuSans so the text matches the original title.
-_FONT_CANDIDATES = [
-    "/opt/anaconda3/lib/python3.11/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf",
-    "/opt/anaconda3/lib/python3.11/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-]
-_TITLE_FONT_SIZE = 30   # px — matches matplotlib axes.titlesize='large' at 200 dpi
+# Font — resolve via matplotlib's font_manager so it works on any cluster.
+# Falls back to static paths if font_manager is unavailable.
+_TITLE_FONT_SIZE = 32   # px — matches matplotlib axes.titlesize='large' at 200 dpi
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for path in _FONT_CANDIDATES:
+    # Primary: let matplotlib find DejaVuSans (works in any venv with matplotlib)
+    try:
+        path = _fm.findfont(_fm.FontProperties(family="DejaVu Sans"))
+        if path and Path(path).exists():
+            return ImageFont.truetype(path, size)
+    except Exception:
+        pass
+    # Fallbacks
+    for path in [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    ]:
         if Path(path).exists():
             return ImageFont.truetype(path, size)
+    print("[font] WARNING: no TrueType font found — falling back to PIL bitmap font (will look small)")
     return ImageFont.load_default()
 
 
