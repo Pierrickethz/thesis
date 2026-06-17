@@ -271,7 +271,10 @@ def run_model_a(args):
         "model_a",
     )
 
-    out = args.output_root / f"AoA_n{n_keep}_model_a_newAE_new{seed_tag(args.seed)}"
+    run_dir = args.attach_run_dir
+    if run_dir is None:
+        run_dir = INTERMEDIATE_DIR / "dataefficiency" / "outputs" / f"model_a_newAE_kopie_new_n{n_keep}{seed_tag(args.seed)}"
+    out = run_dir / "metrics"
     out.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, out / "aoa_head.pt")
     pred_final = np.asarray(ckpt["test_pred"], dtype=np.float32).reshape(-1)
@@ -307,10 +310,6 @@ def run_model_a(args):
         "predictions_csv": str(csv_path),
         "prediction_preview": prediction_preview(pred_rows),
     }
-    save_json(out / "metrics_summary.json", summary)
-    run_dir = args.attach_run_dir
-    if run_dir is None:
-        run_dir = INTERMEDIATE_DIR / "dataefficiency" / "outputs" / f"model_a_newAE_kopie_new_n{n_keep}{seed_tag(args.seed)}"
     attach_summary_to_run(run_dir, summary)
     plot_indices = parse_int_list(args.plot_sample_indices)
     labels = []
@@ -382,7 +381,7 @@ def run_model_b(args):
     cfg.batch_size = 32
 
     ae = load_ae(cfg, args.device)
-    tr_df, tr_af, va_df, va_af, te_df, te_af = load_raw_splits(cfg.data_dir)
+    (tr_df, tr_af), (va_df, va_af), (te_df, te_af) = load_raw_splits(cfg.data_dir)
     tr_df, tr_af = subset_train_cases(tr_df, tr_af, n_train_cases=args.n_cases, data_fraction=100.0)
     train_pairs = prepare_split(tr_df, tr_af, ae, cfg, args.device)
     val_pairs = prepare_split(va_df, va_af, ae, cfg, args.device)
@@ -390,7 +389,10 @@ def run_model_b(args):
 
     ckpt, metrics = train_b_scalar_head(train_pairs, val_pairs, test_pairs, args)
     n_tag = int(args.n_cases) if args.n_cases is not None else int(tr_df["case_num"].nunique())
-    out = args.output_root / f"AoA_n{n_tag}_gradient_diffusion_model_step5{seed_tag(args.seed)}"
+    run_dir = args.attach_run_dir
+    if run_dir is None:
+        run_dir = INTERMEDIATE_DIR / "dataefficiency" / "outputs" / f"gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n{n_tag}{seed_tag(args.seed)}"
+    out = run_dir / "metrics"
     out.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, out / "aoa_head.pt")
 
@@ -424,10 +426,6 @@ def run_model_b(args):
         "predictions_csv": str(csv_path),
         "prediction_preview": prediction_preview(pred_rows),
     }
-    save_json(out / "metrics_summary.json", summary)
-    run_dir = args.attach_run_dir
-    if run_dir is None:
-        run_dir = INTERMEDIATE_DIR / "dataefficiency" / "outputs" / f"gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n{n_tag}{seed_tag(args.seed)}"
     attach_summary_to_run(run_dir, summary)
     by_case = {int(row["case_num"]): row for row in pred_rows}
     labels = []
@@ -451,7 +449,6 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--epochs", type=int, default=3000)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--output_root", type=Path, default=INTERMEDIATE_DIR / "dataefficiency" / "outputs" / "aoa_path")
     ap.add_argument("--attach_run_dir", type=Path, default=None, help="Existing dataefficiency run dir whose metrics_summary*.json should receive an AoA_Path dict.")
     ap.add_argument("--plot_sample_indices", default="108,67,52", help="Model A sample indices shown in true_vs_generated plot.")
     ap.add_argument("--plot_case_nums", default="1081,663,508", help="Model B case numbers shown in true_vs_generated plot.")
