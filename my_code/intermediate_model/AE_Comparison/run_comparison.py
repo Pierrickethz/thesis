@@ -289,17 +289,63 @@ def evaluate_sdf(
 # Plotting
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _latent_to_img(z: np.ndarray) -> np.ndarray:
-    """Convert any latent shape to a 2D array for imshow."""
+def _sdf_latent_grid(z: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """
+    Build a 2×2 composite image from a (4, H, W) SDF latent.
+
+    All channels are normalised together (2nd–98th percentile) so the colours
+    are directly comparable across channels and match the real model's output.
+    A 2-pixel neutral separator is placed between channel panels.
+
+    Returns (composite_img, vmin, vmax).
+    """
+    z = np.asarray(z, dtype=np.float32)   # (4, H, W)
+    C, H, W = z.shape
+    sep = 2
+    vmin = float(np.percentile(z, 2))
+    vmax = float(np.percentile(z, 98))
+    if abs(vmax - vmin) < 1e-8:
+        vmin, vmax = float(z.min()), float(z.max()) + 1e-8
+
+    # Fill separator with midpoint so it appears neutral
+    mid = 0.5 * (vmin + vmax)
+    n_cols = min(C, 2)
+    n_rows = (C + n_cols - 1) // n_cols
+    grid = np.full((n_rows * H + (n_rows - 1) * sep,
+                    n_cols * W + (n_cols - 1) * sep), mid, dtype=np.float32)
+    for ch in range(C):
+        r, c = divmod(ch, n_cols)
+        r0, c0 = r * (H + sep), c * (W + sep)
+        grid[r0 : r0 + H, c0 : c0 + W] = z[ch]
+    return grid, vmin, vmax
+
+
+def _bezier_latent_img(z: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Convert (3, 128) Bezier latent to 2D image with symmetric normalisation."""
     z = np.asarray(z, dtype=np.float32)
-    if z.ndim == 1:
-        return z[None, :]
-    if z.ndim == 2:
-        return z
-    if z.ndim == 3:
-        C, H, W = z.shape
-        return z.reshape(C * H, W)
-    return z.reshape(1, -1)
+    if z.ndim == 3 and z.shape[0] == 1:
+        z = z[0]
+    elif z.ndim == 1:
+        z = z[None, :]
+    vmax = float(np.percentile(np.abs(z), 98)) if z.size else 1.0
+    if vmax < 1e-8:
+        vmax = 1.0
+    return z, -vmax, vmax
+
+
+def _draw_channel_labels(ax, n_channels: int, n_cols: int, H: int, W: int, sep: int) -> None:
+    """Overlay channel index labels on the 2×2 SDF latent composite."""
+    total_h = n_channels // n_cols * (H + sep) - sep + H * (n_channels % n_cols > 0)
+    total_w = n_cols * (W + sep) - sep
+    for ch in range(n_channels):
+        r, c = divmod(ch, n_cols)
+        # Centre of each cell in image-fraction coordinates
+        cy = (r * (H + sep) + H * 0.5) / (total_h + 1e-6)
+        cx = (c * (W + sep) + W * 0.5) / (total_w + 1e-6)
+        ax.text(cx, cy, f"ch{ch}", transform=ax.transAxes,
+                ha="center", va="center", fontsize=7, color="white",
+                fontweight="bold",
+                bbox=dict(facecolor="black", alpha=0.35, pad=1, linewidth=0))
 
 
 def plot_ae_comparison(
@@ -311,11 +357,14 @@ def plot_ae_comparison(
     out_path: Path,
     n_plot: int,
     cp_xy: list[np.ndarray | None] | None = None,
+    latent_type: str = "generic",   # "sdf" | "bezier" | "generic"
 ) -> None:
     """
     One PNG: n_plot rows × 3 columns.
       col 0: input airfoil xy
       col 1: latent heatmap
+              – sdf:    4 channels shown as 2×2 grid with shared colour scale
+              – bezier: (3, 128) heatmap with symmetric normalisation
       col 2: reconstructed xy  (+ control-point polygon if cp_xy given)
     """
     n = min(n_plot, len(xy))
@@ -340,15 +389,30 @@ def plot_ae_comparison(
 
         # col 1: latent heatmap
         ax = axes[row, 1]
-        img = _latent_to_img(latents[row])
-        vmax = float(np.max(np.abs(img))) if img.size > 0 else 1.0
-        if vmax < 1e-8:
-            vmax = 1.0
-        ax.imshow(img, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax)
+        z = latents[row]
+
+        if latent_type == "sdf" and z.ndim == 3:
+            C, H, W = z.shape
+            img, vmin, vmax = _sdf_latent_grid(z)
+            ax.imshow(img, aspect="auto", cmap="plasma", vmin=vmin, vmax=vmax,
+                      interpolation="nearest")
+            # draw channel labels (ch0..ch3) centred in each quadrant
+            _draw_channel_labels(ax, C, min(C, 2), H, W, 2)
+        elif latent_type == "bezier" or z.ndim == 2:
+            img, vmin, vmax = _bezier_latent_img(z)
+            ax.imshow(img, aspect="auto", cmap="plasma", vmin=vmin, vmax=vmax,
+                      interpolation="nearest")
+        else:
+            # Fallback for any other shape
+            arr = np.asarray(z, dtype=np.float32).reshape(-1, 1) if z.ndim == 1 else np.asarray(z)
+            vmax = float(np.max(np.abs(arr))) or 1.0
+            ax.imshow(arr, aspect="auto", cmap="plasma", vmin=-vmax, vmax=vmax,
+                      interpolation="nearest")
+
         ax.set_xticks([])
         ax.set_yticks([])
         if row == 0:
-            shape_str = "×".join(str(d) for d in latents[row].shape)
+            shape_str = "×".join(str(d) for d in z.shape)
             ax.set_title(f"latent  ({shape_str})", fontsize=11)
 
         # col 2: reconstruction (+ control points for Bezier)
@@ -425,7 +489,7 @@ def write_csv(path: Path, meta: list[dict], per_model_mses: dict[str, list[float
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AE comparison: xy | latent | xy reconstruction.")
-    parser.add_argument("--n-plot", type=int, default=5, help="Airfoils to visualise per model")
+    parser.add_argument("--n-plot", type=int, default=3, help="Airfoils to visualise per model")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch-size", type=int, default=64)
@@ -484,6 +548,7 @@ def main() -> None:
         plot_dir / "bezier_cp128_ae_comparison.png",
         n_plot=args.n_plot,
         cp_xy=cp_bez,
+        latent_type="bezier",
     )
 
     # ── 2. SDF bestae ─────────────────────────────────────────────────────────
@@ -505,6 +570,7 @@ def main() -> None:
         xy, z_best, recon_best, meta,
         plot_dir / "sdf_bestae_ae_comparison.png",
         n_plot=args.n_plot,
+        latent_type="sdf",
     )
 
     # ── 3. SDF channelwise ────────────────────────────────────────────────────
@@ -526,6 +592,7 @@ def main() -> None:
         xy, z_cw, recon_cw, meta,
         plot_dir / "sdf_channelwise_ae_comparison.png",
         n_plot=args.n_plot,
+        latent_type="sdf",
     )
 
     # ── metrics ───────────────────────────────────────────────────────────────
