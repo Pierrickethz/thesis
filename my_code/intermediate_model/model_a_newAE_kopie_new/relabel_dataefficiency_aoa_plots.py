@@ -113,14 +113,15 @@ def relabel_png(src_png: Path, out_png: Path, alpha_true: np.ndarray, alpha_sep:
     w, h = im.size
     font = font_for_plot((w, h))
 
-    x = int(w * 0.635)
+    x = int(w * 0.690)
     row_ys = [int(h * y) for y in [0.086, 0.286, 0.486, 0.686, 0.886]]
-    rect_w = int(w * 0.18)
+    rect_x0 = int(w * 0.620)
+    rect_x1 = int(w * 0.835)
     rect_h = int(h * 0.048)
     for idx, y in zip(SELECTED_INDICES, row_ys):
         if idx >= len(alpha_sep):
             continue
-        draw.rectangle([x - 8, y - 8, x + rect_w, y + rect_h], fill="white")
+        draw.rectangle([rect_x0, y - 12, rect_x1, y + rect_h], fill="white")
         text = f"alpha true={float(alpha_true[idx]):.3f}\nalpha sep={float(alpha_sep[idx]):.3f}"
         draw.text((x, y), text, fill="black", font=font)
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -159,12 +160,19 @@ def main():
 
         if args.overwrite:
             backup = src_png.with_suffix(".png.bak_fixed_aoa_labels")
-            if not backup.exists():
+            legacy_backup = src_png.with_suffix(".png.bak_fixed_alpha_labels")
+            if legacy_backup.exists():
+                clean_src_png = legacy_backup
+            elif backup.exists():
+                clean_src_png = backup
+            else:
                 shutil.copy2(src_png, backup)
+                clean_src_png = backup
             out_png = src_png
         else:
             out_png = src_png.with_name("true_vs_generated_bezier_airfoils_a_new_aoa_sep.png")
-        relabel_png(src_png, out_png, alpha_true, alpha_sep)
+            clean_src_png = src_png
+        relabel_png(clean_src_png, out_png, alpha_true, alpha_sep)
         print(f"[aoa-relabel] wrote {out_png}")
 
 
