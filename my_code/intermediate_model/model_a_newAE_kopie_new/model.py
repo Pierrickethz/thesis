@@ -353,7 +353,6 @@ def evaluate_generation(
     alpha_true_np,
     device: str,
     case_nums_np=None,
-    alpha_pred_override_np=None,
     latent_mean_std=None,
 ):
     c_scaled = normalize_with_stats(c_np, PARAMS_MEAN_STD)
@@ -401,8 +400,6 @@ def evaluate_generation(
     gen_latent_np = gen_latent.detach().cpu().numpy().astype(np.float32)
     target_latent_np = target_latent.detach().cpu().numpy().astype(np.float32)
     alpha_pred_np = alpha_pred.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
-    if alpha_pred_override_np is not None:
-        alpha_pred_np = np.asarray(alpha_pred_override_np, dtype=np.float32).reshape(-1, 1)
     alpha_true_arr = np.asarray(alpha_true_np, dtype=np.float32).reshape(-1, 1)
 
     # --- Model_Diagnose export: per-case RAW-AE latents (shared space, normalize_output=False)
@@ -1470,10 +1467,6 @@ def main(prepared):
         )
         ensure_dir(DDM_CHECKPOINT_DIR)
         torch.save(aoa_ckpt, AOA_HEAD_PATH)
-        aoa_test_pred_final_np = np.asarray(
-            aoa_ckpt.get("test_pred_final", alpha_test_np.reshape(-1)),
-            dtype=np.float32,
-        ).reshape(-1, 1)
         print(f"[aoa-head] final alpha mae={aoa_head_metrics['final_aoa_mae']:.3f} "
               f"rmse={aoa_head_metrics['final_aoa_rmse']:.3f} "
               f"bias={aoa_head_metrics['final_aoa_bias']:+.3f} "
@@ -1617,7 +1610,6 @@ def main(prepared):
             alpha_true_np=alpha_test_np[generation_case_indices],
             device=device,
             case_nums_np=generation_case_nums,
-            alpha_pred_override_np=aoa_test_pred_final_np[generation_case_indices],
             latent_mean_std=latent_mean_std,
         )
         block_a_metrics["sample_source"] = generation_sample_source
@@ -1792,8 +1784,7 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
-                selected_indices=[108, 67, 52],
-                alpha_generated_test=aoa_test_pred_final_np.reshape(-1),
+                selected_indices=[108, 67, 52, 119, 42],
                 latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
             plot_tip_diagnostic_airfoils_a_new(
@@ -1810,7 +1801,6 @@ def main(prepared):
                 filename="tip_diagnostic_bezier_airfoils_a_new.png",
                 seed=SEED,
                 selected_indices=[108, 67, 52, 119, 42],
-                alpha_generated_test=aoa_test_pred_final_np.reshape(-1),
                 latent_mean_std=latent_mean_std_from_ddm_stats(ddm_stats),
             )
             plot_bezier_chain_comparison_a_new(
