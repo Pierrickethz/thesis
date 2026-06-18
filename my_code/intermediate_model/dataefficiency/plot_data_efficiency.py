@@ -23,12 +23,12 @@ GRADIENT_OUTPUT_DIRS = [
 MODEL_LABELS = {
     "model_a": "Model A (Direct)",
     "model_b": "Model B (Trajectory)",
-    "gradient_diffusion_model": "Gradient Diffusion (winner)",
+    "gradient_diffusion_model": "Gradient Diffusion",
 }
 MODEL_STYLES = {
     "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle
     "model_b": {"color": "#1f77b4", "marker": "s"},   # blue   / square
-    "gradient_diffusion_model": {"color": "#1f77b4", "marker": "s"},
+    "gradient_diffusion_model": {"color": "#9467bd", "marker": "s"},
 }
 
 GRADIENT_DDM_VARIANTS = (
@@ -267,11 +267,7 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
                 "n_train_case_nums": int(parsed["n_train_case_nums"]),
                 "seed": int(parsed["seed"]),
                 "model": model_key,
-                "model_label": (
-                    "Gradient Diffusion (winner)"
-                    if model_key == "gradient_diffusion_model" and parsed.get("variant") == PREFERRED_GRADIENT_DDM_VARIANT
-                    else MODEL_LABELS.get(model_key, model_key)
-                ),
+                "model_label": MODEL_LABELS.get(model_key, model_key),
                 "run_variant": str(parsed.get("variant") or ""),
                 "xy_mse": "" if xy_mse is None else xy_mse,
                 "aoa_mae": "" if aoa_mae is None else aoa_mae,
@@ -559,7 +555,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-gradient-fallback",
         action="store_true",
-        help="Fill missing Gradient Diffusion winner regimes with older gradient variants. Default: strict winner only.",
+        help="Fill missing Gradient Diffusion regimes with older gradient variants. Default: strict preferred variant only.",
     )
     args = parser.parse_args()
 
