@@ -59,9 +59,11 @@ def main():
                       "aoa_one_step_corr", "aoa_n_pairs", "aoa_basis"):
                 if k in am:
                     gen_metrics[k] = am[k]
-            gen_metrics["aoa_note"] = "decoupled AoA head (separate net; x0_progress geometry unchanged)"
-            print(f"[eval] AoA head: FINAL AoA over {am.get('aoa_n_cases')} cases mae={am['aoa_mae']:.3f} "
-                  f"corr={am['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680)")
+            gen_metrics["aoa_mode"] = anet.get("mode", "diffusion")
+            gen_metrics["aoa_note"] = am.get("aoa_basis", "decoupled AoA head; geometry unchanged.")
+            print(f"[eval] AoA head: one-step delta mae={am.get('aoa_one_step_mae', float('nan')):.3f} "
+                  f"-> rollout FINAL AoA over {am.get('aoa_n_cases')} cases mae={am['aoa_mae']:.3f} "
+                  f"corr={am['aoa_corr']:.3f}")
         except Exception as e:
             print(f"[eval] AoA head skipped ({type(e).__name__}: {e})")
 

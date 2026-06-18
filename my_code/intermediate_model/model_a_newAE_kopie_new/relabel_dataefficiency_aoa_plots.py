@@ -124,7 +124,7 @@ def relabel_png(src_png: Path, out_png: Path, alpha_true: np.ndarray, alpha_sep:
         if idx >= len(alpha_sep):
             continue
         draw.rectangle([rect_x0, y - 12, rect_x1, y + rect_h], fill="white")
-        text = f"alpha true={float(alpha_true[idx]):.3f}\nalpha sep={float(alpha_sep[idx]):.3f}"
+        text = f"AoA true={float(alpha_true[idx]):.3f}\nAoA gen={float(alpha_sep[idx]):.3f}"
         draw.text((x, y), text, fill="black", font=font)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     im.save(out_png)

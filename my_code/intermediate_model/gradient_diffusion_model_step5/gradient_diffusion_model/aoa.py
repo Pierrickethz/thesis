@@ -19,31 +19,15 @@ from .metrics import save_json
 from .unet import SinusoidalTimeEmbedding
 
 def _raw_features(pairs):
-    case = np.asarray(pairs["case_nums_np"])
-    slc = np.asarray(pairs["slice_curr_np"])
-    z_initial = np.asarray(pairs["z_initial"], dtype=np.float32)
-    c_all = np.asarray(pairs["conditions_np"], dtype=np.float32)
-    a_initial_all = np.asarray(
-        pairs.get("alpha_initial_np", pairs["alpha_current_np"]),
-        dtype=np.float32,
-    )
-    a_final_all = np.asarray(pairs["alpha_np"], dtype=np.float32).reshape(-1)
-
-    rows = []
-    y = []
-    for cn in np.unique(case):
-        idx = np.where(case == cn)[0]
-        idx = idx[np.argsort(slc[idx])]
-        first = int(idx[0])
-        last = int(idx[-1])
-        rows.append(np.concatenate([
-            z_initial[first].reshape(-1),
-            c_all[first].reshape(-1),
-            a_initial_all[first].reshape(-1),
-        ]))
-        y.append(float(a_final_all[last]))
-    X = np.asarray(rows, dtype=np.float32)
-    y = np.asarray(y, dtype=np.float32)
+    z_current = np.asarray(pairs["z_current"], dtype=np.float32).reshape(len(pairs["alpha_np"]), -1)
+    grad = np.asarray(pairs["grad_z"], dtype=np.float32).reshape(len(pairs["alpha_np"]), -1)
+    c = np.asarray(pairs["conditions_np"], dtype=np.float32).reshape(len(pairs["alpha_np"]), -1)
+    a_current = np.asarray(pairs["alpha_current_np"], dtype=np.float32).reshape(len(pairs["alpha_np"]), 1)
+    progress = np.asarray(pairs.get("progress_np", np.zeros((len(pairs["alpha_np"]), 1), dtype=np.float32)),
+                          dtype=np.float32).reshape(len(pairs["alpha_np"]), 1)
+    a_next = np.asarray(pairs["alpha_np"], dtype=np.float32).reshape(-1)
+    X = np.concatenate([z_current, grad, c, a_current, progress], axis=1).astype(np.float32)
+    y = (a_next - a_current.reshape(-1)).astype(np.float32)
     return X, y
 
 def _aoa_metrics_from_pred(pred, y):
@@ -58,14 +42,39 @@ def _aoa_metrics_from_pred(pred, y):
         "n_test_pairs": int(len(y)),
     }
 
-def _eval_aoa(pred_final, pairs):
-    _, y_final = _raw_features(pairs)
-    out = _aoa_metrics_from_pred(pred_final, y_final)
+def _eval_aoa(pred_delta, pairs):
+    _, y_delta = _raw_features(pairs)
+    one = _aoa_metrics_from_pred(pred_delta, y_delta)
+
+    case = np.asarray(pairs["case_nums_np"])
+    slc = np.asarray(pairs["slice_curr_np"])
+    a_current = np.asarray(pairs["alpha_current_np"], dtype=np.float64).reshape(-1)
+    a_next = np.asarray(pairs["alpha_np"], dtype=np.float64).reshape(-1)
+    pred_final = []
+    true_final = []
+    for cn in np.unique(case):
+        idx = np.where(case == cn)[0]
+        idx = idx[np.argsort(slc[idx])]
+        if idx.size == 0:
+            continue
+        first = int(idx[0])
+        last = int(idx[-1])
+        pred_final.append(float(a_current[first] + np.sum(pred_delta[idx])))
+        true_final.append(float(a_next[last]))
+
+    out = _aoa_metrics_from_pred(np.asarray(pred_final, dtype=np.float32),
+                                 np.asarray(true_final, dtype=np.float32))
     out["aoa_n_cases"] = int(out.pop("n_test_pairs"))
+    out["aoa_one_step_mae"] = one["aoa_mae"]
+    out["aoa_one_step_rmse"] = one["aoa_rmse"]
+    out["aoa_one_step_bias"] = one["aoa_bias"]
+    out["aoa_one_step_corr"] = one["aoa_corr"]
+    out["aoa_n_pairs"] = int(one["n_test_pairs"])
     out["aoa_basis"] = (
-        "PRIMARY aoa_* = FINAL AoA over test cases. The AoA head is a separate "
-        "conditional scalar DDPM trained on case-level features "
-        "[z_initial, conditions, alpha_initial] -> alpha_final."
+        "PRIMARY aoa_* = FINAL AoA after per-case rollout accumulation. "
+        "The AoA head is a separate conditional scalar DDPM trained on 5-step "
+        "trajectory pairs: [z_current, grad_z, conditions, alpha_current, progress] "
+        "-> delta_alpha = alpha_next - alpha_current."
     )
     return out
 
@@ -82,7 +91,7 @@ class AoADiffusionHead(nn.Module):
         return self.net(torch.cat([feat, x_t.view(-1, 1), te], dim=1)).squeeze(-1)
 
 class _ScalarDDPM:
-    """Tiny DDPM on a scalar final AoA, eps-prediction, DDIM sampling."""
+    """Tiny DDPM on scalar 5-step delta_AoA, eps-prediction, DDIM sampling."""
     def __init__(self, T=100, device="cpu"):
         self.T = int(T)
         self.betas = torch.linspace(1e-4, 2e-2, self.T, device=device)
@@ -138,7 +147,7 @@ def train_aoa_head(train_pairs, val_pairs, test_pairs, device, mode="diffusion",
     n = Xtr_t.shape[0]
     if verbose:
         print(f"[aoa-{mode}] in_dim={Xtr.shape[1]} train={n} val={Xva_t.shape[0]} test={Xte_t.shape[0]} "
-              f"| alpha_final mean={st['y_mean']:.3f} std={st['y_std']:.3f} deg")
+              f"| delta_alpha mean={st['y_mean']:.3f} std={st['y_std']:.3f} deg")
     best, best_state, bad = float("inf"), None, 0
     for ep in range(1, epochs + 1):
         net.train(); perm = torch.randperm(n, device=device)
@@ -172,15 +181,15 @@ def train_aoa_head(train_pairs, val_pairs, test_pairs, device, mode="diffusion",
     pred = pn * st["y_std"] + st["y_mean"]
     metrics = _eval_aoa(pred, test_pairs)
     metrics["mode"] = "diffusion"
-    metrics["target"] = "final AoA = alpha_final, generated directly from pure scalar noise"
+    metrics["target"] = "5-step delta_alpha = alpha_next - alpha_current; final AoA from rollout accumulation"
     metrics["note"] = (
-        "decoupled AoA head (separate network); features are z_initial + conditions + "
-        "alpha_initial; geometry model unchanged."
+        "decoupled AoA head (separate network); pair features are z_current + grad_z + "
+        "conditions + alpha_current + progress; geometry model unchanged."
     )
     ckpt = {"state_dict": net.state_dict(), "stats": st, "in_dim": int(Xtr.shape[1]),
             "hidden": int(hidden), "mode": "diffusion", "T": int(T), "ddim_steps": int(ddim_steps),
-            "n_avg": int(n_avg), "feature_set": "z_initial_conditions_alpha_initial",
-            "target": "alpha_final"}
+            "n_avg": int(n_avg), "feature_set": "z_current_grad_conditions_alpha_current_progress",
+            "target": "delta_alpha_5step"}
     return ckpt, metrics
 
 def load_aoa_head(path, device):
@@ -199,7 +208,7 @@ def aoa_metrics_for_pairs(head, st, pairs, device):
         raise ValueError(
             f"AoA head feature dimension mismatch: checkpoint expects {len(st['x_mean'])}, "
             f"current code produced {X.shape[1]}. Retrain aoa_head.pt with the current "
-            "z_initial + conditions + alpha_initial feature set."
+            "z_current + grad_z + conditions + alpha_current + progress feature set."
         )
     Xn = torch.tensor((X - st["x_mean"]) / st["x_std"], dtype=torch.float32, device=device)
     ck = head["ck"]; acc = None
@@ -227,11 +236,12 @@ def main():
     p.add_argument("--data_dir", required=True)
     p.add_argument("--out", default="outputs/aoa_head")
     p.add_argument("--epochs", type=int, default=3000)
+    p.add_argument("--step", type=int, default=5)
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
 
     device = pick_device(args.device)
-    cfg = Config(ae_checkpoint=args.ae_checkpoint, data_dir=args.data_dir, device=str(device))
+    cfg = Config(ae_checkpoint=args.ae_checkpoint, data_dir=args.data_dir, step=int(args.step), device=str(device))
     ae = load_ae(cfg, device)
     (df_tr, af_tr), (df_va, af_va), (df_te, af_te) = load_raw_splits(cfg.data_dir)
     tr = _prepare(df_tr, af_tr, ae, cfg, device)
@@ -241,9 +251,9 @@ def main():
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, out / "aoa_head.pt")
     save_json(metrics, out / "aoa_metrics.json")
-    print(f"[aoa] diffusion FINAL AoA over {metrics['aoa_n_cases']} test cases: "
+    print(f"[aoa] diffusion delta-AoA rollout over {metrics['aoa_n_cases']} test cases: "
           f"mae={metrics['aoa_mae']:.3f} rmse={metrics['aoa_rmse']:.3f} bias={metrics['aoa_bias']:+.3f} "
-          f"corr={metrics['aoa_corr']:.3f}  (vs model_a 0.31 / model_b rollout 0.680)")
+          f"corr={metrics['aoa_corr']:.3f} one-step_mae={metrics['aoa_one_step_mae']:.3f}")
     print(f"[aoa] saved -> {out}")
 
 if __name__ == "__main__":

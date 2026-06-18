@@ -351,13 +351,15 @@ def train(cfg: Config):
             aoa_ckpt, aoa_m = _train_aoa(train_pairs, val_pairs, test_pairs, device, verbose=False)
             torch.save(aoa_ckpt, out / "aoa_head.pt")
             for k in ("aoa_mae", "aoa_rmse", "aoa_bias", "aoa_true_mean", "aoa_true_std",
-                      "aoa_pred_mean", "aoa_pred_std", "aoa_corr"):
+                      "aoa_pred_mean", "aoa_pred_std", "aoa_corr", "aoa_n_cases",
+                      "aoa_one_step_mae", "aoa_one_step_rmse", "aoa_one_step_bias",
+                      "aoa_one_step_corr", "aoa_n_pairs", "aoa_basis"):
                 gen_metrics[k] = aoa_m[k]
             gen_metrics["aoa_mode"] = aoa_m["mode"]
             gen_metrics["aoa_note"] = aoa_m["note"]
-            print(f"[aoa] decoupled {aoa_m['mode']} head: FINAL AoA over {aoa_m['aoa_n_cases']} cases "
-                  f"mae={aoa_m['aoa_mae']:.3f} corr={aoa_m['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680) "
-                  f"-> aoa_head.pt + AoA metrics filled")
+            print(f"[aoa] decoupled {aoa_m['mode']} delta head: one-step mae={aoa_m['aoa_one_step_mae']:.3f} "
+                  f"-> rollout FINAL AoA over {aoa_m['aoa_n_cases']} cases mae={aoa_m['aoa_mae']:.3f} "
+                  f"corr={aoa_m['aoa_corr']:.3f} -> aoa_head.pt + AoA metrics filled")
         except Exception as e:
             print(f"[aoa] head skipped ({type(e).__name__}: {e})")
 
