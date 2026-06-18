@@ -4,7 +4,7 @@ import pickle
 import numpy as np
 import torch
 
-from .config import Config
+from .config import Config, config_from_checkpoint_dict
 from .utils import pick_device
 from .bezier_autoencoder import BezierAutoencoder
 from .dataset import load_raw_splits, build_trajectory_pairs, encode_airfoils, GradientTrajectoryDataset
@@ -25,7 +25,7 @@ def main():
     device = pick_device(args.device)
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     cfg_dict = ckpt.get("config", {})
-    cfg = Config(**{**Config().__dict__, **cfg_dict})
+    cfg = config_from_checkpoint_dict(cfg_dict)
     cfg.data_dir = args.data_dir
     cfg.ae_checkpoint = args.ae_checkpoint or cfg.ae_checkpoint
     cfg.device = args.device

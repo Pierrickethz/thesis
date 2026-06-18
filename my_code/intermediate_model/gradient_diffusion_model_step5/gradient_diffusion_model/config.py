@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 @dataclass
@@ -86,3 +86,10 @@ class Config:
     @property
     def output_path(self) -> Path:
         return Path(self.output_dir)
+
+
+def config_from_checkpoint_dict(saved_config: dict | None = None) -> Config:
+    """Build Config from an older checkpoint while ignoring removed keys."""
+    valid = {f.name for f in fields(Config)}
+    merged = {**Config().__dict__, **(saved_config or {})}
+    return Config(**{k: v for k, v in merged.items() if k in valid})

@@ -16,7 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     __package__ = "gradient_diffusion_model"
 
-from .config import Config
+from .config import Config, config_from_checkpoint_dict
 from .dataset import load_raw_splits
 from .metrics import save_json
 from .train import load_ae, prepare_split
@@ -25,7 +25,7 @@ from .utils import pick_device
 
 def load_cfg_from_checkpoint(checkpoint, device, data_dir=None):
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
-    cfg = Config(**{**Config().__dict__, **ckpt.get("config", {})})
+    cfg = config_from_checkpoint_dict(ckpt.get("config", {}))
     if data_dir:
         cfg.data_dir = data_dir
     cfg.device = str(device)

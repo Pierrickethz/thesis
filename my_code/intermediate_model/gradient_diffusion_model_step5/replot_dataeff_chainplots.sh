@@ -18,6 +18,7 @@ DEVICE="${DEVICE:-cuda}"
 OVERWRITE="${OVERWRITE:-1}"
 BACKUP="${BACKUP:-1}"
 N_STEPS="${N_STEPS:-3}"
+PLOT="${PLOT:-both}"
 IDX="${IDX:-108}"
 DDIM_CASE_NUM="${DDIM_CASE_NUM:-1081}"
 DDIM_SLICE_CURR="${DDIM_SLICE_CURR:-}"
@@ -45,7 +46,7 @@ echo "[chainplot-replot] outputs=${DATAEFF_OUTPUTS}"
 echo "[chainplot-replot] arm=${ARM}"
 echo "[chainplot-replot] n_cases=${N_CASES_LIST}"
 echo "[chainplot-replot] seeds=${SEEDS}"
-echo "[chainplot-replot] device=${DEVICE} overwrite=${OVERWRITE} backup=${BACKUP} idx=${IDX} ddim_case=${DDIM_CASE_NUM} ddim_slice=${DDIM_SLICE_CURR:-middle}"
+echo "[chainplot-replot] device=${DEVICE} overwrite=${OVERWRITE} backup=${BACKUP} plot=${PLOT} idx=${IDX} ddim_case=${DDIM_CASE_NUM} ddim_slice=${DDIM_SLICE_CURR:-middle}"
 
 if [[ -f "${HOME}/myenv/bin/activate" ]]; then
   # shellcheck source=/dev/null
@@ -80,6 +81,7 @@ for n_cases in ${N_CASES_LIST}; do
       args=(replot_dataeff_chainplots.py
         --run_dir "${run_dir}"
         --device "${DEVICE}"
+        --plot "${PLOT}"
         --n_steps "${N_STEPS}"
         --idx "${IDX}")
       if [[ -n "${DDIM_CASE_NUM}" ]]; then
