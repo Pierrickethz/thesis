@@ -45,6 +45,14 @@ class DDM:
         punish_tail_crossing: bool = False,
         geom_reg_weight: float = 0.0,
         lower_surface_weight: float = 1.0,
+        decoded_thickness_weight: float = 0.0,
+        decoded_thickness_le_weight: float = 1.0,
+        decoded_thickness_le_x: float = 0.35,
+        decoded_upper_curvature_weight: float = 0.0,
+        decoded_upper_curvature_x: float = 0.6,
+        decoded_front_contour_weight: float = 0.0,
+        decoded_front_contour_x: float = 0.30,
+        decoded_front_contour_lower_weight: float = 1.0,
         loss_type: str = "mse",
         huber_delta: float = 1.0,
         opt_lr: float = 1e-3,
@@ -70,6 +78,14 @@ class DDM:
         self.punish_tail_crossing = punish_tail_crossing
         self.geom_reg_weight = geom_reg_weight
         self.lower_surface_weight = lower_surface_weight
+        self.decoded_thickness_weight = decoded_thickness_weight
+        self.decoded_thickness_le_weight = decoded_thickness_le_weight
+        self.decoded_thickness_le_x = decoded_thickness_le_x
+        self.decoded_upper_curvature_weight = decoded_upper_curvature_weight
+        self.decoded_upper_curvature_x = decoded_upper_curvature_x
+        self.decoded_front_contour_weight = decoded_front_contour_weight
+        self.decoded_front_contour_x = decoded_front_contour_x
+        self.decoded_front_contour_lower_weight = decoded_front_contour_lower_weight
         self.loss_type = loss_type
         self.huber_delta = huber_delta
         self.elapsed_time = 0.0
@@ -183,8 +199,14 @@ class DDM:
 
         return decoded, target_decoded
 
-    def _compute_reg_term(self, x_noisy, x_noise_pred, t, x_target):
-        need_decode = self.apply_reg or self.punish_tail_crossing or self.geom_reg_weight > 0
+    def _compute_reg_term(self, x_noisy, x_noise_pred, t, x_target, sample_weight=None):
+        need_decode = (
+            self.apply_reg
+            or self.punish_tail_crossing
+            or self.geom_reg_weight > 0
+            or self.decoded_thickness_weight > 0
+            or self.decoded_front_contour_weight > 0
+        )
         if not need_decode:
             return torch.tensor(0.0, device=x_noisy.device)
 
@@ -221,6 +243,67 @@ class DDM:
             geom_denom = torch.clamp(geom_active.sum(), min=1.0)
             geom_term = (geom_per_sample.sum() / geom_denom)
             reg_term = reg_term + self.geom_reg_weight * geom_term
+
+        if self.decoded_thickness_weight > 0 and target_decoded is not None:
+            y_pred = x_decoded[:, 1, :]
+            y_true = target_decoded[:, 1, :]
+            thickness_pred = y_pred - torch.flip(y_pred, dims=[1])
+            thickness_true = y_true - torch.flip(y_true, dims=[1])
+
+            x_pred = 0.5 * (x_decoded[:, 0, :] + torch.flip(x_decoded[:, 0, :], dims=[1]))
+            lead_mask = (x_pred <= self.decoded_thickness_le_x).float()
+            point_weights = 1.0 + (self.decoded_thickness_le_weight - 1.0) * lead_mask
+
+            geom_mask = (t < 0.15 * self.sampler.T).float()
+            if self.loss_type == "huber":
+                thickness_diff = F.huber_loss(
+                    thickness_pred,
+                    thickness_true,
+                    delta=0.01,
+                    reduction="none",
+                )
+            else:
+                thickness_diff = F.mse_loss(thickness_pred, thickness_true, reduction="none")
+            thickness_per_sample = (thickness_diff * point_weights).mean(dim=1)
+            if sample_weight is not None:
+                weight_norm = torch.clamp(sample_weight.mean(), min=1e-8)
+                thickness_per_sample = thickness_per_sample * sample_weight / weight_norm
+            thickness_active = torch.clamp(geom_mask.sum(), min=1.0)
+            thickness_term = (thickness_per_sample * geom_mask).sum() / thickness_active
+            reg_term = reg_term + self.decoded_thickness_weight * thickness_term
+
+        if self.decoded_upper_curvature_weight > 0 and target_decoded is not None:
+            x_mid = 0.5 * (x_decoded[:, 0, :] + torch.flip(x_decoded[:, 0, :], dims=[1]))
+            upper_y = x_decoded[:, 1, :]
+            upper_d2 = upper_y[:, 2:] - 2.0 * upper_y[:, 1:-1] + upper_y[:, :-2]
+            upper_x_mid = x_mid[:, 1:-1]
+            upper_mask = (upper_x_mid <= self.decoded_upper_curvature_x).float()
+            upper_per_sample = ((upper_d2 ** 2) * upper_mask).sum(dim=1) / torch.clamp(upper_mask.sum(dim=1), min=1.0)
+            geom_mask = (t < 0.15 * self.sampler.T).float()
+            if sample_weight is not None:
+                weight_norm = torch.clamp(sample_weight.mean(), min=1e-8)
+                upper_per_sample = upper_per_sample * sample_weight / weight_norm
+            upper_active = torch.clamp(geom_mask.sum(), min=1.0)
+            upper_term = (upper_per_sample * geom_mask).sum() / upper_active
+            reg_term = reg_term + self.decoded_upper_curvature_weight * upper_term
+
+        if self.decoded_front_contour_weight > 0 and target_decoded is not None:
+            x_mid = 0.5 * (x_decoded[:, 0, :] + torch.flip(x_decoded[:, 0, :], dims=[1]))
+            front_mask = (x_mid <= self.decoded_front_contour_x).float()
+            contour_weights = 1.0 + (self.decoded_front_contour_lower_weight - 1.0) * (x_decoded[:, 1, :] <= 0.0).float()
+            if self.loss_type == "huber":
+                front_diff = F.huber_loss(x_decoded, target_decoded, delta=0.01, reduction="none")
+            else:
+                front_diff = F.mse_loss(x_decoded, target_decoded, reduction="none")
+            front_point_weights = (front_mask * contour_weights).unsqueeze(1)
+            front_per_sample = (front_diff * front_point_weights).sum(dim=(1, 2)) / torch.clamp(front_point_weights.sum(dim=(1, 2)), min=1.0)
+            geom_mask = (t < 0.15 * self.sampler.T).float()
+            if sample_weight is not None:
+                weight_norm = torch.clamp(sample_weight.mean(), min=1e-8)
+                front_per_sample = front_per_sample * sample_weight / weight_norm
+            front_active = torch.clamp(geom_mask.sum(), min=1.0)
+            front_term = (front_per_sample * geom_mask).sum() / front_active
+            reg_term = reg_term + self.decoded_front_contour_weight * front_term
 
         if self.punish_tail_crossing:
             lead_slice = int(x_decoded.shape[2] / 8)
@@ -372,7 +455,7 @@ class DDM:
                     weight_norm = torch.clamp(sample_weight.mean(), min=1e-8)
                     loss_x = (self._base_loss_per_sample(x_noise_pred, x_noise) * sample_weight).mean() / weight_norm
                     loss_aoa = (self._base_loss_per_sample(alpha_noise_pred, alpha_noise) * sample_weight).mean() / weight_norm
-                reg_core = self._compute_reg_term(x_noisy, x_noise_pred, t, x_target)
+                reg_core = self._compute_reg_term(x_noisy, x_noise_pred, t, x_target, sample_weight=sample_weight)
                 reg_loss = self.reg_factor * reg_core
                 total_loss = self.weights[0] * loss_x + self.weights[1] * loss_aoa + reg_loss
 

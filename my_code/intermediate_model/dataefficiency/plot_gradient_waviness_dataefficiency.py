@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+INTERMEDIATE_DIR = SCRIPT_DIR.parent
+STEP5_DIR = INTERMEDIATE_DIR / "gradient_diffusion_model_step5"
+if str(STEP5_DIR) not in sys.path:
+    sys.path.insert(0, str(STEP5_DIR))
+
+from gradient_diffusion_model.dataset import waviness_scores
+from gradient_diffusion_model.diag_analyse import load_from_checkpoint
+
+
+PREFERRED_ARM = "x0_progress_logmag_bwd2grad_wavy_dir150_early075"
+DEFAULT_PATTERN = f"gradient_ddpm_cp128_{PREFERRED_ARM}_n*"
+BIN_NAMES = ("smooth third", "middle third", "wavy third")
+
+
+def infer_n_seed(run_name: str) -> tuple[int | None, int]:
+    m = re.search(r"_n(?P<n>\d+)(?:_s(?P<seed>\d+))?$", run_name)
+    if not m:
+        return None, 42
+    return int(m.group("n")), int(m.group("seed") or 42)
+
+
+def read_csv(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def write_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def finite_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def tercile_labels(values: np.ndarray) -> np.ndarray:
+    order = np.argsort(values)
+    labels = np.empty(len(values), dtype=object)
+    for label, idx in zip(BIN_NAMES, np.array_split(order, 3)):
+        labels[idx] = label
+    return labels
+
+
+def summarize(values: list[float]) -> dict[str, float | int]:
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {"n": 0, "mean": float("nan"), "median": float("nan"), "std": float("nan")}
+    return {
+        "n": int(arr.size),
+        "mean": float(np.mean(arr)),
+        "median": float(np.median(arr)),
+        "std": float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0,
+    }
+
+
+def analyze_run(run_dir: Path, device: str) -> list[dict[str, Any]]:
+    n_cases, seed = infer_n_seed(run_dir.name)
+    checkpoint = run_dir / "best.pt"
+    stats_csv = run_dir / "csv" / "gradient_ddpm_airfoil_statistics_per_sample.csv"
+    if not checkpoint.exists() or not stats_csv.exists():
+        print(f"[waviness-dataeff] skip missing checkpoint/csv: {run_dir.name}")
+        return []
+
+    _cfg, _ae, _net, _ddpm, _stats, _test_ds, test_pairs = load_from_checkpoint(str(checkpoint), device)
+    rows = read_csv(stats_csv)
+    n = min(len(rows), len(test_pairs["next_airfoils_np"]))
+    if n == 0:
+        return []
+
+    target_waviness = waviness_scores(test_pairs["next_airfoils_np"][:n])
+    labels = tercile_labels(target_waviness)
+    grouped = {name: [] for name in BIN_NAMES}
+    wav_grouped = {name: [] for name in BIN_NAMES}
+
+    for i, row in enumerate(rows[:n]):
+        xy_mse = finite_float(row.get("xy_mse"))
+        if xy_mse is None:
+            continue
+        label = str(labels[i])
+        grouped[label].append(xy_mse)
+        wav_grouped[label].append(float(target_waviness[i]))
+
+    out = []
+    for label in BIN_NAMES:
+        err = summarize(grouped[label])
+        wav = summarize(wav_grouped[label])
+        out.append({
+            "run_name": run_dir.name,
+            "n_train_cases": n_cases,
+            "seed": seed,
+            "waviness_bin": label,
+            "sample_count": err["n"],
+            "xy_mse_mean": err["mean"],
+            "xy_mse_median": err["median"],
+            "xy_mse_std": err["std"],
+            "target_waviness_mean": wav["mean"],
+            "target_waviness_median": wav["median"],
+            "run_dir": str(run_dir),
+        })
+    return out
+
+
+def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("n_train_cases") is None:
+            continue
+        grouped.setdefault((int(row["n_train_cases"]), str(row["waviness_bin"])), []).append(row)
+
+    out = []
+    for (n_cases, bin_name), items in sorted(grouped.items()):
+        seed_means = [finite_float(r.get("xy_mse_mean")) for r in items]
+        seed_means = [v for v in seed_means if v is not None]
+        seed_medians = [finite_float(r.get("xy_mse_median")) for r in items]
+        seed_medians = [v for v in seed_medians if v is not None]
+        mean_summary = summarize(seed_means)
+        median_summary = summarize(seed_medians)
+        out.append({
+            "n_train_cases": n_cases,
+            "waviness_bin": bin_name,
+            "n_seeds": mean_summary["n"],
+            "xy_mse_mean_over_seeds": mean_summary["mean"],
+            "xy_mse_std_over_seeds": mean_summary["std"],
+            "xy_mse_median_over_seeds": median_summary["mean"],
+            "sample_count_total": int(sum(int(r.get("sample_count", 0)) for r in items)),
+        })
+    return out
+
+
+def plot_aggregate(rows: list[dict[str, Any]], out_png: Path) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    colors = {
+        "smooth third": "#2ca02c",
+        "middle third": "#7f7f7f",
+        "wavy third": "#9467bd",
+    }
+    fig, ax = plt.subplots(figsize=(8.0, 5.2))
+    for bin_name in BIN_NAMES:
+        items = sorted([r for r in rows if r["waviness_bin"] == bin_name], key=lambda r: int(r["n_train_cases"]))
+        if not items:
+            continue
+        x = np.asarray([int(r["n_train_cases"]) for r in items], dtype=np.float64)
+        y = np.asarray([float(r["xy_mse_mean_over_seeds"]) for r in items], dtype=np.float64)
+        yerr = np.asarray([float(r["xy_mse_std_over_seeds"]) for r in items], dtype=np.float64)
+        good = np.isfinite(x) & np.isfinite(y) & np.isfinite(yerr)
+        x, y, yerr = x[good], y[good], yerr[good]
+        if not len(x):
+            continue
+        ax.plot(x, y, marker="o", linewidth=2.0, markersize=6, color=colors[bin_name], label=bin_name)
+        ax.fill_between(x, np.maximum(y - yerr, np.finfo(float).tiny), y + yerr,
+                        color=colors[bin_name], alpha=0.16, linewidth=0)
+
+    ax.set_yscale("log")
+    ax.set_xlabel("Dataset Size (training optimization runs)")
+    ax.set_ylabel("Single-step XY MSE")
+    ax.set_title("Gradient Diffusion Single-Step Error by Target Waviness")
+    ax.set_facecolor("#e8e8e8")
+    ax.grid(True, which="both", color="white", linewidth=1.0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="best")
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[waviness-dataeff] wrote {out_png}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Aggregate Step5 single-step XY-MSE by smooth/mid/wavy target thirds over data-efficiency runs."
+    )
+    parser.add_argument("--outputs_root", type=Path, default=SCRIPT_DIR / "outputs")
+    parser.add_argument("--pattern", default=DEFAULT_PATTERN)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--out_dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    out_dir = args.out_dir or args.outputs_root
+    run_dirs = sorted(p for p in args.outputs_root.glob(args.pattern) if p.is_dir())
+    print(f"[waviness-dataeff] found {len(run_dirs)} runs under {args.outputs_root}")
+
+    per_run: list[dict[str, Any]] = []
+    for run_dir in run_dirs:
+        print(f"[waviness-dataeff] {run_dir.name}")
+        per_run.extend(analyze_run(run_dir, args.device))
+
+    aggregate_rows = aggregate(per_run)
+    write_csv(
+        out_dir / "data_efficiency_gradient_waviness_per_run.csv",
+        per_run,
+        [
+            "run_name", "n_train_cases", "seed", "waviness_bin", "sample_count",
+            "xy_mse_mean", "xy_mse_median", "xy_mse_std",
+            "target_waviness_mean", "target_waviness_median", "run_dir",
+        ],
+    )
+    write_csv(
+        out_dir / "data_efficiency_gradient_waviness_aggregate.csv",
+        aggregate_rows,
+        [
+            "n_train_cases", "waviness_bin", "n_seeds",
+            "xy_mse_mean_over_seeds", "xy_mse_std_over_seeds",
+            "xy_mse_median_over_seeds", "sample_count_total",
+        ],
+    )
+    plot_aggregate(aggregate_rows, out_dir / "data_efficiency_gradient_waviness_single_step.png")
+
+
+if __name__ == "__main__":
+    main()

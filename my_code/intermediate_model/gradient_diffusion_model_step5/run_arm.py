@@ -16,6 +16,8 @@ Usage (one process per arm, run them in parallel on the cluster):
 """
 import argparse
 import hashlib
+import json
+import time
 from pathlib import Path
 
 from gradient_diffusion_model.config import Config
@@ -654,6 +656,11 @@ def _file_md5(path: Path) -> str:
         return "<missing>"
     return hashlib.md5(p.read_bytes()).hexdigest()
 
+def _save_json(obj, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("arm", choices=list(ARMS), help="which experiment arm to train")
@@ -703,7 +710,22 @@ def main():
     if not Path(WAVY_AE_CHECKPOINT).exists():
         print("  WARNING: wavy 128-CP AE checkpoint not found -> run wavy_ae cp128 first.")
     print("=" * 70)
+    t0 = time.time()
     train(cfg)
+    elapsed = time.time() - t0
+    _save_json(
+        {
+            "training_time_seconds": round(elapsed, 1),
+            "model": "gradient_diffusion_model_step5",
+            "arm": args.arm,
+            "n_train_cases": int(args.n_cases) if args.n_cases is not None else None,
+            "data_fraction": float(args.frac),
+            "seed": int(args.seed),
+            "step": int(step),
+        },
+        Path(cfg.output_dir) / "training_time.json",
+    )
+    print(f"[arm] training_time={elapsed / 60:.2f} min -> {Path(cfg.output_dir) / 'training_time.json'}")
 
 if __name__ == "__main__":
     main()

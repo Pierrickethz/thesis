@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import time
 
 if __package__:
     from . import model, pipeline
@@ -58,10 +59,23 @@ def main():
         model.LOADING_DDM = _env_flag("MODEL_A_LOAD_DDM", False)
         model.SEED = _seed
         model.BATCH_SIZE = pipeline.batch_size
+        t0 = time.time()
         model.main(prepared_a)
+        elapsed = time.time() - t0
         output_dir = Path(model.OUTPUT_DIR)
+        model.save_json(
+            {
+                "training_time_seconds": round(elapsed, 1),
+                "model": "model_a_newAE_kopie_new",
+                "n_train_cases": int(val) if kind == "n" else None,
+                "train_fraction": float(val) if kind == "frac" else 100.0,
+                "seed": int(_seed),
+            },
+            output_dir / "training_time.json",
+        )
         bezier_plot_dir = output_dir / "plots" / "bezier_test"
         print(f"model_a_newAE_kopie_new output: {output_dir}")
+        print(f"model_a_newAE_kopie_new training_time: {elapsed / 60:.2f} min")
         print(f"model_a_newAE_kopie_new bezier plots: {bezier_plot_dir}")
         print(
             "model_a_newAE key plots:\n"

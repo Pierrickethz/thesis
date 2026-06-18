@@ -192,7 +192,9 @@ class DDPM:
         x0, z_current, grad = self._augment_state(batch, x0) #get delta, z_current, grad
         b = x0.shape[0]
         t = torch.randint(0, self.timesteps, (b,), device=x0.device).long() #randomly sample t
-        x_t, noise = self.q_sample(x0, t) #creates x_t by directly adding noise at t using the formula torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise
+        x_t, noise = self.q_sample(x0, t) #DDPM: creates x_t by directly adding noise at t using the formula torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise
+        
+        #conditioning input for unet
         z_initial = batch.get("z_initial")
         z_from_initial = batch.get("z_from_initial")
         self_cond = self._self_condition_input(
@@ -220,7 +222,7 @@ class DDPM:
             z_from_initial=z_from_initial,
         )
 
-        #predict delta instead of noise
+        #predict delta z instead of noise
         target = x0 if self.prediction_type == "x0" else noise
 
         #calculate the loss
@@ -305,4 +307,4 @@ class DDPM:
                      + sigma * torch.randn_like(x))
             else:
                 x = torch.sqrt(a_bar_prev) * x0 + torch.sqrt(torch.clamp(1.0 - a_bar_prev, min=0.0)) * eps
-        return x #return clean predicted delta
+        return x #return final predicted delta

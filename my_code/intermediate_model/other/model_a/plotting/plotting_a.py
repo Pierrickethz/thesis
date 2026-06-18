@@ -108,6 +108,22 @@ def _plot_latent_heatmap(ax, latent, title="latent map"):
     return im
 
 
+def _plot_latent_overlay(ax, target_latent, ae_latent, gen_latent, title="latent reconstruction"):
+    target_arr = _latent_to_2d(target_latent).reshape(-1)
+    ae_arr = _latent_to_2d(ae_latent).reshape(-1)
+    gen_arr = _latent_to_2d(gen_latent).reshape(-1)
+    x = np.arange(target_arr.size, dtype=np.int32)
+
+    ax.plot(x, target_arr, color="black", linewidth=1.3, label="target latent")
+    ax.plot(x, ae_arr, color="#1f77b4", linewidth=1.1, alpha=0.9, label="AE roundtrip")
+    ax.plot(x, gen_arr, color="#9467bd", linewidth=1.1, alpha=0.9, label="generated latent")
+    ax.set_title(title)
+    ax.grid(True, alpha=0.2)
+    ax.tick_params(axis="both", labelsize=7)
+    ax.set_xlabel("latent index", fontsize=8)
+    ax.set_ylabel("value", fontsize=8)
+
+
 def train_test_loss_plot(
     train_csv_path,
     test_csv_path,
@@ -316,6 +332,73 @@ def plot_bezier_target_control_points(
     plt.close(fig)
 
 
+def plot_bezier_control_points_only(
+    x_batch,
+    bae_model,
+    plot_dir,
+    device: str,
+    filename: str,
+    seed: int = 42,
+    n_samples: int = 5,
+    selected_indices=None,
+):
+    if selected_indices is None:
+        rng = np.random.default_rng(seed)
+        n = min(n_samples, len(x_batch))
+        if n <= 0:
+            return
+        selected_indices = rng.choice(len(x_batch), size=n, replace=False).tolist()
+    selected_indices = [int(i) for i in selected_indices if 0 <= int(i) < len(x_batch)]
+    if not selected_indices:
+        return
+
+    x_np = np.asarray(x_batch[selected_indices], dtype=np.float32)
+    x_tensor = torch.from_numpy(x_np.copy()).to(device)
+    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        _, _, _, cp, w = bae_model.forward(x_tensor)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+
+    cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    w_np = w.detach().cpu().numpy().astype(np.float32)
+
+    fig, ax = plt.subplots(len(selected_indices), 2, figsize=(9, 2.8 * len(selected_indices)))
+    if len(selected_indices) == 1:
+        ax = np.asarray([ax])
+
+    for row, idx in enumerate(selected_indices):
+        true_xy = np.asarray(x_batch[idx], dtype=np.float32)
+        learned_cp = cp_np[row].copy()
+        learned_cp[0, :] = learned_cp[0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+        learned_cp[1, :] = learned_cp[1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+
+        _plot_airfoil(ax[row, 0], true_xy, color="black")
+        ax[row, 0].set_title(f"target xy {int(idx)}")
+
+        ax[row, 1].plot(learned_cp[0], learned_cp[1], color="#ff7f0e", linewidth=1.0, alpha=0.85)
+        sc = ax[row, 1].scatter(learned_cp[0], learned_cp[1], c=w_np[row, 0, :], cmap="YlOrRd", s=20, zorder=3)
+        ax[row, 1].set_xlim(*AIRFOIL_XLIM)
+        ax[row, 1].set_ylim(*AIRFOIL_YLIM)
+        ax[row, 1].set_aspect("equal")
+        ax[row, 1].axis("off")
+        ax[row, 1].set_title("learned control polygon")
+
+    fig.colorbar(sc, ax=ax[:, 1], fraction=0.025, pad=0.02, label="control point weight")
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
 def plot_bezier_test_samples(
     x_batch,
     plot_dir,
@@ -393,6 +476,130 @@ def plot_true_vs_generated_airfoils_a_new(
                 va="top",
                 fontsize=8,
             )
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_tip_diagnostic_airfoils_a_new(
+    init_airfoils_xy,
+    target_airfoils_xy,
+    c_scaled_test,
+    alpha_true_test,
+    bae_model,
+    sampler,
+    unet,
+    alpha_stats,
+    plot_dir,
+    device: str,
+    filename: str,
+    seed: int = 42,
+    selected_indices=None,
+):
+    if selected_indices is None:
+        rng = np.random.default_rng(seed)
+        n = min(5, len(target_airfoils_xy))
+        selected_indices = rng.choice(len(target_airfoils_xy), size=n, replace=False).tolist()
+    selected_indices = [int(i) for i in selected_indices if 0 <= int(i) < len(target_airfoils_xy)]
+    if not selected_indices:
+        return
+
+    fig, ax = plt.subplots(len(selected_indices), 5, figsize=(20, 2.7 * len(selected_indices)))
+    if len(selected_indices) == 1:
+        ax = np.asarray([ax])
+
+    with torch.no_grad():
+        for row, idx in enumerate(selected_indices):
+            init_xy = torch.from_numpy(np.asarray(init_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
+            target_xy = torch.from_numpy(np.asarray(target_airfoils_xy[idx:idx + 1], dtype=np.float32)).to(device)
+            c_scaled = torch.from_numpy(np.asarray(c_scaled_test[idx:idx + 1], dtype=np.float32)).to(device)
+
+            target_latent = bae_model.encode(target_xy, z_ae_mode=True, scale_input=True)
+            ae_recon_xy, _, _ = bae_model.decode_z(
+                target_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False
+            )
+            ae_roundtrip_latent = bae_model.encode(ae_recon_xy, z_ae_mode=True, scale_input=True)
+
+            init_latent = bae_model.encode(init_xy, z_ae_mode=True, scale_input=True)
+            noise_x = torch.randn_like(init_latent)
+            noise_alpha = torch.randn(1, 1, device=device)
+            gen_latent, alpha_scaled = sampler.sample_airfoil(unet, noise_x, noise_alpha, c_scaled, init_latent, T=sampler.T)
+            gen_xy, _, _ = bae_model.decode_z(gen_latent, z_ae_mode=True, denormalize_output=True, normalized_data=False)
+
+            alpha_mean, alpha_std = alpha_stats
+            alpha_pred = (alpha_scaled * alpha_std + alpha_mean).detach().cpu().numpy()
+
+            target_np = renorm_airfoil(np.asarray(target_airfoils_xy[idx], dtype=np.float32))
+            ae_np = renorm_airfoil(ae_recon_xy[0].detach().cpu().numpy())
+            gen_np = renorm_airfoil(gen_xy[0].detach().cpu().numpy())
+
+            _plot_airfoil(ax[row, 0], target_np, color="black")
+            ax[row, 0].set_title("target final")
+
+            _plot_airfoil(ax[row, 1], ae_np, color="#1f77b4")
+            if target_np is not None and ae_np is not None and target_np.shape == ae_np.shape:
+                tip_idx = int(np.argmin(target_np[0]))
+                ae_tip_l2 = float(np.linalg.norm(ae_np[:, tip_idx] - target_np[:, tip_idx]))
+            else:
+                ae_tip_l2 = float("nan")
+            ax[row, 1].set_title(f"AE recon final\ntip l2={ae_tip_l2:.4f}" if np.isfinite(ae_tip_l2) else "AE recon final")
+
+            _plot_airfoil(ax[row, 2], gen_np, color="#9467bd")
+            if target_np is not None and gen_np is not None and target_np.shape == gen_np.shape:
+                tip_idx = int(np.argmin(target_np[0]))
+                gen_tip_l2 = float(np.linalg.norm(gen_np[:, tip_idx] - target_np[:, tip_idx]))
+            else:
+                gen_tip_l2 = float("nan")
+            ax[row, 2].set_title(f"generated final\ntip l2={gen_tip_l2:.4f}" if np.isfinite(gen_tip_l2) else "generated final")
+            ax[row, 2].text(
+                0.02,
+                0.95,
+                f"alpha true={float(alpha_true_test[idx]):.3f}\nalpha gen={float(alpha_pred[0]):.3f}",
+                transform=ax[row, 2].transAxes,
+                ha="left",
+                va="top",
+                fontsize=8,
+            )
+
+            ae_latent_mse = float(np.mean((target_latent[0].detach().cpu().numpy() - ae_roundtrip_latent[0].detach().cpu().numpy()) ** 2))
+            gen_latent_mse = float(np.mean((target_latent[0].detach().cpu().numpy() - gen_latent[0].detach().cpu().numpy()) ** 2))
+            latent_ax = ax[row, 3]
+            _plot_latent_overlay(
+                latent_ax,
+                target_latent[0].detach().cpu().numpy(),
+                ae_roundtrip_latent[0].detach().cpu().numpy(),
+                gen_latent[0].detach().cpu().numpy(),
+                title=f"latent reconstruction\nae mse={ae_latent_mse:.4e}, gen mse={gen_latent_mse:.4e}",
+            )
+            if row == 0:
+                latent_ax.legend(loc="upper right", fontsize=7)
+
+            zoom_ax = ax[row, 4]
+            if target_np is not None:
+                zoom_ax.plot(target_np[0], target_np[1], color="black", linewidth=1.6, label="target")
+            if ae_np is not None:
+                zoom_ax.plot(ae_np[0], ae_np[1], color="#1f77b4", linewidth=1.4, label="AE recon")
+            if gen_np is not None:
+                zoom_ax.plot(gen_np[0], gen_np[1], color="#9467bd", linewidth=1.4, label="generated")
+            zoom_ax.set_title("tip zoom")
+            zoom_ax.grid(True, alpha=0.2)
+            zoom_ax.set_aspect("equal")
+
+            valid_curves = [curve for curve in (target_np, ae_np, gen_np) if curve is not None]
+            if valid_curves:
+                x_all = np.concatenate([curve[0] for curve in valid_curves], axis=0)
+                y_all = np.concatenate([curve[1] for curve in valid_curves], axis=0)
+                tip_x = float(np.min(x_all))
+                x_mask = x_all <= tip_x + 0.10
+                y_mask = y_all[x_mask] if np.any(x_mask) else y_all
+                y_min = float(np.min(y_mask))
+                y_max = float(np.max(y_mask))
+                y_pad = max(0.006, 0.10 * (y_max - y_min + 1e-6))
+                zoom_ax.set_xlim(max(-0.005, tip_x - 0.002), min(0.12, tip_x + 0.10))
+                zoom_ax.set_ylim(y_min - y_pad, y_max + y_pad)
+            if row == 0:
+                zoom_ax.legend(loc="upper right", fontsize=8)
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=200)

@@ -1,3 +1,11 @@
+"""Standalone AE-comparison analysis script.
+
+NOT part of the training pipeline. This script reads model_a checkpoints
+and compares them to the local AE. Run separately if you need the cross-folder AE comparison.
+
+The main training pipeline (model.py, pipeline.py, run_pipeline.py) is fully self-contained
+and does NOT depend on model_a.
+"""
 from __future__ import annotations
 
 import importlib.util
@@ -65,9 +73,7 @@ except Exception:
 FRACTION = 100
 AE_TEST_DIRNAME = "AE_test"
 CASE_SLICE_PLOT_SPECS = [
-    {"split_name": "test", "case_index": 3, "slices": [1, 3, 4, 5, 6]},
-    {"split_name": "test", "case_index": 8, "slices": [1, 2, 3, 4, 5]},
-    {"split_name": "test", "case_index": 12, "slices": [1, 3, 5, 7, 9]},
+    {"split_name": "train", "case_num": 52, "slices": None, "n_slices": 3},
 ]
 
 
@@ -81,8 +87,8 @@ def save_json(obj, path: Path) -> None:
         json.dump(obj, f, indent=2)
 
 
-def _case_plot_prefix(split_name: str, case_index: int) -> str:
-    return f"bezier_model_b_ae_{split_name}_caseidx{int(case_index):03d}"
+def _case_plot_prefix(split_name: str, case_num: int) -> str:
+    return f"bezier_model_b_onestep_ae_{split_name}_case{int(case_num):03d}"
 
 
 def _serialize_stats(stats):
@@ -150,7 +156,144 @@ def _plot_airfoil(ax, xy, color="black", linewidth=1.4):
     ax.axis("off")
 
 
-def load_case_slice_airfoils(split_name: str, case_index: int, slices: list[int]) -> tuple[np.ndarray, list[int], int]:
+def _select_middle_slices(case_df: pd.DataFrame, n_slices: int) -> list[int]:
+    candidates = case_df.loc[(case_df["initial"] != 1) & (case_df["final"] != 1)]
+    if candidates.empty:
+        candidates = case_df
+    slices = candidates["slice_num"].astype(int).to_numpy()
+    if len(slices) <= int(n_slices):
+        return [int(s) for s in slices]
+    pick_positions = np.linspace(0, len(slices) - 1, int(n_slices), dtype=int)
+    return [int(slices[pos]) for pos in pick_positions]
+
+
+def _decode_reconstruction(bae_model, x_np: np.ndarray, device: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_tensor = torch.from_numpy(np.asarray(x_np, dtype=np.float32).copy()).to(device)
+    x_tensor[:, 0, :] = (x_tensor[:, 0, :] - float(bae_model.x_scaler[0])) * float(bae_model.x_scaler[1])
+    x_tensor[:, 1, :] = (x_tensor[:, 1, :] - float(bae_model.y_scaler[0])) * float(bae_model.y_scaler[1])
+    with torch.no_grad():
+        old_auto_batch = getattr(bae_model, "auto_batch", False)
+        try:
+            bae_model.change_auto_batch(True)
+        except Exception:
+            pass
+        recon_xy, _, _, cp, w = bae_model.forward(x_tensor)
+        try:
+            bae_model.change_auto_batch(old_auto_batch)
+        except Exception:
+            pass
+    recon_np = recon_xy.detach().cpu().numpy().astype(np.float32)
+    cp_np = cp.detach().cpu().numpy().astype(np.float32)
+    recon_np[:, 0, :] = recon_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    recon_np[:, 1, :] = recon_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    cp_np[:, 0, :] = cp_np[:, 0, :] / float(bae_model.x_scaler[1]) + float(bae_model.x_scaler[0])
+    cp_np[:, 1, :] = cp_np[:, 1, :] / float(bae_model.y_scaler[1]) + float(bae_model.y_scaler[0])
+    return recon_np, cp_np, w.detach().cpu().numpy().astype(np.float32)
+
+
+def _safe_float(value) -> float:
+    value = float(value)
+    return value if np.isfinite(value) else float("nan")
+
+
+def evaluate_case_slice_reconstructions(
+    x_np: np.ndarray,
+    slices: list[int],
+    case_num: int,
+    bae_model,
+    device: str,
+) -> tuple[list[dict], dict]:
+    recon_np, _, _ = _decode_reconstruction(bae_model, x_np, device)
+    records = []
+    for idx, slice_num in enumerate(slices):
+        true_xy = np.asarray(x_np[idx], dtype=np.float32)
+        recon_xy = np.asarray(recon_np[idx], dtype=np.float32)
+        diff = recon_xy - true_xy
+        point_l2 = np.linalg.norm(diff, axis=0)
+        x_ref = true_xy[0]
+        x_min = float(np.min(x_ref))
+        x_max = float(np.max(x_ref))
+        x_chord = (x_ref - x_min) / max(x_max - x_min, 1e-8)
+        middle_mask = (x_chord >= 0.15) & (x_chord <= 0.85)
+        le_mask = x_chord <= 0.20
+        te_mask = x_chord >= 0.85
+
+        true_slope = np.diff(true_xy, axis=1)
+        recon_slope = np.diff(recon_xy, axis=1)
+        slope_l2 = np.linalg.norm(recon_slope - true_slope, axis=0)
+        slope_x = 0.5 * (x_chord[1:] + x_chord[:-1])
+        mid_slope = slope_l2[(slope_x >= 0.15) & (slope_x <= 0.85)]
+
+        true_curv = true_xy[:, 2:] - 2.0 * true_xy[:, 1:-1] + true_xy[:, :-2]
+        recon_curv = recon_xy[:, 2:] - 2.0 * recon_xy[:, 1:-1] + recon_xy[:, :-2]
+        curv_l2 = np.linalg.norm(recon_curv - true_curv, axis=0)
+        curv_x = x_chord[1:-1]
+        mid_curv = curv_l2[(curv_x >= 0.15) & (curv_x <= 0.85)]
+
+        true_y_waviness = np.abs(np.diff(true_xy[1], n=2))
+        recon_y_waviness = np.abs(np.diff(recon_xy[1], n=2))
+        waviness_abs_error = np.abs(recon_y_waviness - true_y_waviness)
+        mid_waviness = waviness_abs_error[(curv_x >= 0.15) & (curv_x <= 0.85)]
+
+        tip_idx = int(np.argmin(x_ref))
+        worst_idx = int(np.argmax(point_l2))
+        records.append(
+            {
+                "case_num": int(case_num),
+                "slice_num": int(slice_num),
+                "xy_recon_mse": _safe_float(np.mean(diff**2)),
+                "xy_recon_mae": _safe_float(np.mean(np.abs(diff))),
+                "xy_recon_rmse": _safe_float(np.sqrt(np.mean(diff**2))),
+                "point_error_mean_l2": _safe_float(np.mean(point_l2)),
+                "point_error_p95_l2": _safe_float(np.percentile(point_l2, 95)),
+                "point_error_max_l2": _safe_float(np.max(point_l2)),
+                "worst_point_index": worst_idx,
+                "worst_point_x": _safe_float(true_xy[0, worst_idx]),
+                "worst_point_y": _safe_float(true_xy[1, worst_idx]),
+                "middle_band_point_error_mean_l2": _safe_float(np.mean(point_l2[middle_mask])) if np.any(middle_mask) else float("nan"),
+                "middle_band_point_error_p95_l2": _safe_float(np.percentile(point_l2[middle_mask], 95)) if np.any(middle_mask) else float("nan"),
+                "leading_edge_point_error_mean_l2": _safe_float(np.mean(point_l2[le_mask])) if np.any(le_mask) else float("nan"),
+                "trailing_edge_point_error_mean_l2": _safe_float(np.mean(point_l2[te_mask])) if np.any(te_mask) else float("nan"),
+                "tip_error_l2": _safe_float(point_l2[tip_idx]),
+                "tip_index": tip_idx,
+                "middle_band_slope_error_mean_l2": _safe_float(np.mean(mid_slope)) if mid_slope.size else float("nan"),
+                "middle_band_curvature_error_mean_l2": _safe_float(np.mean(mid_curv)) if mid_curv.size else float("nan"),
+                "y_waviness_true_mean_abs_second_diff": _safe_float(np.mean(true_y_waviness)),
+                "y_waviness_recon_mean_abs_second_diff": _safe_float(np.mean(recon_y_waviness)),
+                "y_waviness_abs_error_mean": _safe_float(np.mean(waviness_abs_error)),
+                "middle_band_y_waviness_abs_error_mean": _safe_float(np.mean(mid_waviness)) if mid_waviness.size else float("nan"),
+            }
+        )
+
+    def _mean(key: str) -> float:
+        vals = np.asarray([row[key] for row in records], dtype=np.float64)
+        vals = vals[np.isfinite(vals)]
+        return _safe_float(np.mean(vals)) if vals.size else float("nan")
+
+    summary = {
+        "case_num": int(case_num),
+        "slices": [int(s) for s in slices],
+        "n_slices": int(len(records)),
+        "xy_recon_mse_mean": _mean("xy_recon_mse"),
+        "xy_recon_rmse_mean": _mean("xy_recon_rmse"),
+        "point_error_mean_l2_mean": _mean("point_error_mean_l2"),
+        "point_error_p95_l2_mean": _mean("point_error_p95_l2"),
+        "point_error_max_l2_max": _safe_float(np.max([row["point_error_max_l2"] for row in records])) if records else float("nan"),
+        "middle_band_point_error_mean_l2_mean": _mean("middle_band_point_error_mean_l2"),
+        "middle_band_curvature_error_mean_l2_mean": _mean("middle_band_curvature_error_mean_l2"),
+        "middle_band_y_waviness_abs_error_mean": _mean("middle_band_y_waviness_abs_error_mean"),
+        "tip_error_l2_mean": _mean("tip_error_l2"),
+    }
+    return records, summary
+
+
+def load_case_slice_airfoils(
+    split_name: str,
+    slices: list[int] | None,
+    case_num: int | None = None,
+    case_index: int | None = None,
+    n_slices: int = 3,
+) -> tuple[np.ndarray, list[int], int]:
     df_train, df_test, df_val = pd.read_pickle(data_pipeline.data_dir_b / "train_test_val.pkl")
     airfoils_train, airfoils_test, airfoils_val = pd.read_pickle(data_pipeline.data_dir_b / "train_test_val_airfoils.pkl")
     split_map = {
@@ -165,15 +308,23 @@ def load_case_slice_airfoils(split_name: str, case_index: int, slices: list[int]
     df_split = df_split.reset_index(drop=True).copy()
     df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
     case_nums_sorted = sorted(df_split["case_num"].unique().tolist())
-    if case_index < 0 or case_index >= len(case_nums_sorted):
-        raise IndexError(f"case_index={case_index} out of range for split '{split_name}' with {len(case_nums_sorted)} cases")
-    case_num = int(case_nums_sorted[case_index])
+    if case_num is None:
+        if case_index is None:
+            raise ValueError("Either case_num or case_index must be provided.")
+        if case_index < 0 or case_index >= len(case_nums_sorted):
+            raise IndexError(f"case_index={case_index} out of range for split '{split_name}' with {len(case_nums_sorted)} cases")
+        case_num = int(case_nums_sorted[case_index])
+    elif int(case_num) not in case_nums_sorted:
+        raise ValueError(f"case_num={case_num} not found in split '{split_name}'")
+    case_num = int(case_num)
 
     case_df = df_split.loc[df_split["case_num"] == case_num].sort_values("slice_num")
+    if slices is None:
+        slices = _select_middle_slices(case_df, n_slices=n_slices)
     selected_rows = case_df.loc[case_df["slice_num"].isin([int(s) for s in slices])]
     available_slices = selected_rows["slice_num"].astype(int).tolist()
     if selected_rows.empty:
-        raise RuntimeError(f"No requested slices {slices} found for case_index={case_index} (case_num={case_num}) in split '{split_name}'")
+        raise RuntimeError(f"No requested slices {slices} found for case_num={case_num} in split '{split_name}'")
 
     row_indices = selected_rows["_row_idx"].to_numpy(dtype=np.int64)
     return np.asarray(airfoils_split, dtype=np.float32)[row_indices], available_slices, case_num
@@ -215,6 +366,78 @@ def plot_case_slice_reconstructions(
         ax[row, 0].set_title(f"case {case_num} slice {int(slice_num)}")
         _plot_airfoil(ax[row, 1], recon_np[row], color="#9467bd")
         ax[row, 1].set_title("xy -> AE -> xy")
+
+    plt.tight_layout()
+    plt.savefig(plot_dir / filename, dpi=220)
+    plt.close(fig)
+
+
+def plot_case_slice_triptych(
+    x_np: np.ndarray,
+    slices: list[int],
+    case_num: int,
+    bae_model,
+    device: str,
+    plot_dir: Path,
+    filename: str,
+) -> None:
+    if len(x_np) == 0:
+        return
+
+    recon_np, cp_np, w_np = _decode_reconstruction(bae_model, x_np, device)
+
+    fig, ax = plt.subplots(len(x_np), 3, figsize=(12.8, 2.75 * len(x_np)))
+    if len(x_np) == 1:
+        ax = np.asarray([ax])
+
+    w_min = float(np.min(w_np))
+    w_max = float(np.max(w_np))
+    if abs(w_max - w_min) < 1e-8:
+        w_max = w_min + 1e-8
+    point_scatter = None
+
+    for row, slice_num in enumerate(slices):
+        true_xy = np.asarray(x_np[row], dtype=np.float32)
+        recon_xy_row = recon_np[row]
+        cp_row = cp_np[row]
+        w_row = w_np[row, 0]
+
+        _plot_airfoil(ax[row, 0], true_xy, color="black")
+        ax[row, 0].set_title(f"xy Airfoil\ncase {case_num}, slice {int(slice_num)}")
+
+        ax[row, 1].plot(recon_xy_row[0], recon_xy_row[1], color="#9467bd", linewidth=1.4)
+        ax[row, 1].plot(cp_row[0], cp_row[1], color="#ff7f0e", linewidth=0.9, alpha=0.8)
+        point_scatter = ax[row, 1].scatter(
+            cp_row[0],
+            cp_row[1],
+            c=w_row,
+            cmap="YlOrRd",
+            vmin=w_min,
+            vmax=w_max,
+            s=14,
+            edgecolors="none",
+            zorder=3,
+        )
+        ax[row, 1].set_xlim(-0.02, 1.02)
+        ax[row, 1].set_ylim(-0.18, 0.18)
+        ax[row, 1].set_aspect("equal")
+        ax[row, 1].axis("off")
+        ax[row, 1].set_title("bezier airfoil")
+
+        ax[row, 2].plot(true_xy[0], true_xy[1], color="black", linewidth=1.2, label="xy")
+        ax[row, 2].plot(recon_xy_row[0], recon_xy_row[1], color="#9467bd", linewidth=1.2, label="reconstruction")
+        ax[row, 2].set_xlim(-0.02, 1.02)
+        ax[row, 2].set_ylim(-0.18, 0.18)
+        ax[row, 2].set_aspect("equal")
+        ax[row, 2].axis("off")
+        ax[row, 2].set_title("xy reconstructions")
+        if row == 0:
+            ax[row, 2].legend(loc="lower left", fontsize=8, frameon=True)
+
+    if point_scatter is not None:
+        cbar = fig.colorbar(point_scatter, ax=ax[:, 1], fraction=0.035, pad=0.015)
+        cbar.set_label("Bezier weight", fontsize=8)
+        cbar.ax.tick_params(labelsize=8)
 
     plt.tight_layout()
     plt.savefig(plot_dir / filename, dpi=220)
@@ -475,20 +698,23 @@ def train_or_load_ae_for_analysis(bae_model, prepared: dict, device: str, output
         except RuntimeError as exc:
             print("AE_test checkpoint is incompatible with the current AE architecture.")
             print(f"Reason: {exc}")
-            print("Retraining a fresh Bezier Model B AE for analysis and overwriting the stale AE_test checkpoint.")
+            print("Retraining a fresh Model B Onestep AE for analysis and overwriting the stale AE_test checkpoint.")
     elif ae_test_state_path.exists():
         print(f"Ignoring existing AE_test checkpoint because LOADING_AE=False: {ae_test_state_path}")
 
-    print("No AE_test checkpoint found. Training a fresh Bezier Model B AE for analysis without writing to model_data.")
+    print("No AE_test checkpoint found. Training a fresh Model B Onestep AE for analysis.")
     ae_stats = model.train_ae(
         bae_model,
         np.asarray(prepared["airfoils_train_np"], dtype=np.float32),
         np.asarray(prepared["airfoils_val_np"], dtype=np.float32),
         device=device,
-        save_autoencoder=False,
-        bezier_save_name="ae_test_unused",
-        bae_stats_save_name="ae_test_unused_stats",
     )
+    if ae_stats is None:
+        internal_stats_path = Path("model_data") / "model_checkpoints" / "model_b_bezier_autoencoder_stats"
+        if internal_stats_path.exists():
+            ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False)
+        else:
+            ae_stats = {}
     torch.save(bae_model.state_dict(), ae_test_state_path)
     save_json(_serialize_stats(ae_stats), ae_test_stats_path)
     for param in bae_model.parameters():
@@ -536,14 +762,14 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
             csv_dir / "train_loss_ae.csv",
             csv_dir / "test_loss_ae.csv",
             metrics_dir / "train_test_loss_plot_ae.png",
-            title="Model B AE Train vs Val Loss",
+            title="Model B Onestep AE Train vs Val Loss",
             y_max=y_max,
         )
         smooth_train_test_loss_plot(
             csv_dir / "train_loss_ae.csv",
             csv_dir / "test_loss_ae.csv",
             metrics_dir / "train_test_loss_plot_ae_smooth.png",
-            title="Model B AE Smoothed Train vs Val Loss",
+            title="Model B Onestep AE Smoothed Train vs Val Loss",
             y_max=y_max,
             window=200,
         )
@@ -561,7 +787,7 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         bae_model=bae_model,
         plot_dir=plot_dir,
         device=device,
-        filename="bezier_model_b_ae_reconstructions.png",
+        filename="bezier_model_b_onestep_ae_reconstructions.png",
         seed=model.SEED,
     )
     plot_bezier_test_samples(
@@ -569,14 +795,14 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         plot_dir=plot_dir,
         n_samples=5,
         seed=model.SEED,
-        prefix="bezier_model_b_test_samples",
+        prefix="bezier_model_b_onestep_test_samples",
     )
     plot_bezier_target_control_points(
         x_batch=splits["test_np"],
         bae_model=bae_model,
         plot_dir=plot_dir,
         device=device,
-        filename="bezier_model_b_target_control_points.png",
+        filename="bezier_model_b_onestep_target_control_points.png",
         seed=model.SEED,
         selected_indices=selected_indices,
     )
@@ -587,10 +813,10 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
         requested_slices = [int(s) for s in spec["slices"]]
         case_xy_np, case_slices, case_num = load_case_slice_airfoils(
             split_name=split_name,
-            case_index=case_index,
             slices=requested_slices,
+            case_index=case_index,
         )
-        prefix = _case_plot_prefix(split_name, case_index)
+        prefix = _case_plot_prefix(split_name, case_num)
         plot_case_slice_reconstructions(
             x_np=case_xy_np,
             slices=case_slices,
@@ -625,9 +851,9 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
                 "case_num": int(case_num),
                 "requested_slices": requested_slices,
                 "available_slices": [int(s) for s in case_slices],
-                "selected_slices_plot_file": f"metrics/{prefix}_selected_slices.png",
-                "control_point_plot_file": f"metrics/{prefix}_control_points_only.png",
-                "control_point_overlay_plot_file": f"metrics/{prefix}_control_point_overlay.png",
+                "selected_slices_plot_file": f"plots/{prefix}_selected_slices.png",
+                "control_point_plot_file": f"plots/{prefix}_control_points_only.png",
+                "control_point_overlay_plot_file": f"plots/{prefix}_control_point_overlay.png",
             }
         )
 
@@ -660,20 +886,84 @@ def run_ae_analysis(prepared: dict, fraction: int = FRACTION) -> Path:
     }
 
     save_json(summary, metrics_dir / "metrics_summary.json")
-    print(f"Bezier Model B AE analysis: {metrics_dir / 'metrics_summary.json'}")
+    print(f"Model B Onestep AE analysis: {metrics_dir / 'metrics_summary.json'}")
     return output_dir
 
 
+def run_intermediate_slice_plot_only(
+    split_name: str = "train",
+    case_num: int = 52,
+    n_slices: int = 3,
+) -> Path:
+    model.set_seed(data_pipeline.seed)
+    device = model.resolve_device()
+    output_dir = ensure_dir(Path(model.OUTPUT_DIR) if model.OUTPUT_DIR else (data_pipeline.local_root / AE_TEST_DIRNAME))
+    plot_dir = ensure_dir(output_dir / "plots")
+    metrics_dir = ensure_dir(output_dir / "metrics")
+
+    bae_model = model.build_ae(device)
+    if model.AE_STATE_PATH.exists():
+        checkpoint = torch.load(model.AE_STATE_PATH, map_location=device, weights_only=False)
+        state_dict = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+        bae_model.load_state_dict(state_dict)
+    bae_model.eval()
+
+    case_xy_np, case_slices, resolved_case_num = load_case_slice_airfoils(
+        split_name=split_name,
+        slices=None,
+        case_num=case_num,
+        n_slices=n_slices,
+    )
+    prefix = _case_plot_prefix(split_name, resolved_case_num)
+    filename = f"{prefix}_oldAE_intermediate_slice_triptych.png"
+    plot_case_slice_triptych(
+        x_np=case_xy_np,
+        slices=case_slices,
+        case_num=resolved_case_num,
+        bae_model=bae_model,
+        device=device,
+        plot_dir=plot_dir,
+        filename=filename,
+    )
+    slice_metric_records, slice_metric_summary = evaluate_case_slice_reconstructions(
+        x_np=case_xy_np,
+        slices=case_slices,
+        case_num=resolved_case_num,
+        bae_model=bae_model,
+        device=device,
+    )
+    metrics_csv_path = metrics_dir / "oldAE_intermediate_slice_reconstruction_metrics.csv"
+    pd.DataFrame(slice_metric_records).to_csv(metrics_csv_path, index=False)
+    summary = {
+        "split_name": split_name,
+        "case_num": int(resolved_case_num),
+        "selected_slices": [int(s) for s in case_slices],
+        "selection_rule": "exclude initial=1 and final=1, then pick evenly over remaining slices",
+        "plot_file": f"plots/{filename}",
+        "checkpoint": str(model.AE_STATE_PATH),
+        "metrics_csv": f"metrics/{metrics_csv_path.name}",
+        "slice_metric_summary": slice_metric_summary,
+        "slice_metrics": slice_metric_records,
+    }
+    save_json(summary, metrics_dir / "oldAE_intermediate_slice_triptych_summary.json")
+    print(f"Old AE intermediate slice triptych: {plot_dir / filename}")
+    print(f"Old AE intermediate slice summary: {metrics_dir / 'oldAE_intermediate_slice_triptych_summary.json'}")
+    return plot_dir / filename
+
+
 def main(fraction: int = FRACTION) -> None:
-    prepared_b = data_pipeline.prepare_data_b()
     model.DATA_DIR = str(data_pipeline.data_dir_b)
     model.TRAIN_FRACTION = fraction
     model.OUTPUT_DIR = str(data_pipeline.local_root / AE_TEST_DIRNAME)
     model.SEED = data_pipeline.seed
     model.BATCH_SIZE = data_pipeline.batch_size
-    model.LOADING_AE = False
-    output_dir = run_ae_analysis(prepared_b, fraction=fraction)
-    print(f"model_b ae_analysis output: {output_dir}")
+    model.LOADING_AE = True
+    if "--full" in sys.argv:
+        prepared_b = data_pipeline.prepare_data_b()
+        output_dir = run_ae_analysis(prepared_b, fraction=fraction)
+        print(f"model_b_onestep ae_analysis output: {output_dir}")
+    else:
+        run_intermediate_slice_plot_only(split_name="train", case_num=52, n_slices=3)
 
 
 if __name__ == "__main__":

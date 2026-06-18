@@ -22,6 +22,7 @@ try:
         from .metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
         from .plotting.plotting_a import (
             plot_bezier_autoencoder_reconstructions,
+            plot_bezier_control_points_only,
             plot_bezier_target_control_points,
             plot_bezier_chain_comparison_a_new,
             plot_bezier_test_samples,
@@ -29,6 +30,7 @@ try:
             train_loss_plot,
             train_test_loss_plot,
             plot_true_vs_generated_airfoils_a_new,
+            plot_tip_diagnostic_airfoils_a_new,
         )
     else:
         raise ImportError
@@ -36,13 +38,17 @@ except Exception:
     _THIS_DIR = Path(__file__).resolve().parent
     if str(_THIS_DIR) not in sys.path:
         sys.path.insert(0, str(_THIS_DIR))
-    from bezier_ae import BAE
-    from ddm.ddms import DDM
-    from ddm.samplers import BaselineSampler_AoA
-    from ddm.unets import UNET
-    from metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
-    from plotting.plotting_a import (
+    _PARENT = _THIS_DIR.parent
+    if str(_PARENT) not in sys.path:
+        sys.path.insert(0, str(_PARENT))
+    from model_a.bezier_ae import BAE
+    from model_a.ddm.ddms import DDM
+    from model_a.ddm.samplers import BaselineSampler_AoA
+    from model_a.ddm.unets import UNET
+    from model_a.metrics import airfoil_statistics, canonicalize_airfoil_loop, mean_stat, renorm_airfoil, shape_distance, test_evaluation_latent_new
+    from model_a.plotting.plotting_a import (
         plot_bezier_autoencoder_reconstructions,
+        plot_bezier_control_points_only,
         plot_bezier_target_control_points,
         plot_bezier_chain_comparison_a_new,
         plot_bezier_test_samples,
@@ -50,6 +56,7 @@ except Exception:
         train_loss_plot,
         train_test_loss_plot,
         plot_true_vs_generated_airfoils_a_new,
+        plot_tip_diagnostic_airfoils_a_new,
     )
 
 
@@ -59,6 +66,7 @@ CHECKPOINT_DIR = None
 DEVICE = "auto"
 LOADING_AE = False
 LOADING_DDM = False
+USE_SHARED_MODEL_B_AE = False
 
 TRAIN_FRACTION = 100.0
 SEED = 123
@@ -68,20 +76,81 @@ FORWARD_PLOT_IDX = 222
 SAVE_DIFFUSION_PLOTS = True
 
 #AE hyperparameters
-AE_N_CONTROL_POINTS = 36 #baseline setting
-AE_N_DATA_POINTS = 192 #amount points in airfoils (true data)
+AE_N_CONTROL_POINTS = 80
+AE_N_DATA_POINTS = 192
 AE_CP_LAYERS = [384, 384, 384]
 AE_W_LAYERS = [384, 384, 384]
 AE_BATCH_SIZE = 8192
-AE_EPOCHS = 2000 #training epochs
-AE_REG_FAC = 0.0015 #baseline AE regularization; gave better end-to-end generation in current experiments
-AE_LR_INIT = 1e-3 #initial learning rate for AE training
+AE_EPOCHS = 2000
+AE_REG_FAC = 0.0001
+AE_LR_INIT = 1e-3
 AE_USE_SCHEDULER = True
-AE_SCHED_T_MAX = 1000
+AE_SCHED_T_MAX = 2000
 AE_STAT_INTERVAL = 1
 AE_MODEL_SAVE_INTERVAL = 100
-AE_W_MIN = 0.10 #minimum weight
-AE_W_MULTIPLIER = 2.0 
+AE_W_MIN = 0.10
+AE_W_MULTIPLIER = 2.0
+AE_FREE_W_MULTIPLIER = 3.0
+AE_UNRESTRICTED = False
+AE_DECODER_MODE = "global"
+AE_HARD_TIP_FREE_SHOULDERS = False
+AE_HARD_TIP_DUPLICATE_TIP = True
+AE_HARD_TIP_USE_NEIGHBOR_GUIDES = False
+AE_HARD_TIP_NOSE_CAP = False
+AE_HARD_TIP_FIXED_NOSE_ARC = False
+AE_RESTRICTED_FREE_CP = 3
+AE_LOSS_CONFIG = {
+    "point_weight": 1.0,
+    "front_point_weight": 0.35,
+    "front_x_max": 0.15,
+    "front_upper_curvature_weight": 0.0,
+    "front_upper_curvature_x_max": 0.20,
+    "front_curvature_weight": 1.20,
+    "front_curvature_x_max": 0.45,
+    "back_curvature_weight": 0.30,
+    "back_curvature_x_min": 0.55,
+    "back_upper_curvature_weight": 0.45,
+    "back_upper_curvature_x_min": 0.55,
+    "tail_point_weight": 0.35,
+    "tail_x_min": 0.88,
+    "diff1_weight": 0.25,
+    "diff2_weight": 0.3,
+    "tip_x_alignment_weight": 0.12,
+    "tip_y_symmetry_weight": 0.12,
+    "tip_sharpness_weight": 0.0,
+    "tip_point_enforce_weight": 0.0,
+    "tip_side_point_enforce_weight": 0.0,
+    "tip_weight_boost_weight": 0.0,
+    "tip_weight_symmetry_weight": 0.0,
+    "tip_weight_order_weight": 0.0,
+    "tip_roundness_curvature_weight": 0.0,
+    "tip_roundness_symmetry_weight": 0.0,
+    "tip_exit_min_angle_weight": 0.0,
+    "tip_exit_min_angle_deg": 28.0,
+    "tip_curve_curvature_weight": 0.0,
+    "tip_curve_curvature_window": 2,
+    "tip_min_radius_weight": 0.0,
+    "tip_min_radius": 0.01,
+    "tip_local_convexity_weight": 0.0,
+    "tip_local_convexity_margin": 5e-4,
+    "tip_local_cp_laplacian_weight": 0.0,
+    "tip_local_min_spacing_weight": 0.0,
+    "tip_local_min_spacing": 0.012,
+    "tip_local_outlier_weight": 0.0,
+    "tip_local_outlier_radius": 0.02,
+    "tip_first_point_symmetry_weight": 0.0,
+    "tip_first_point_radius_weight": 0.0,
+    "tip_first_point_radius_target": 0.010,
+    "tip_first_point_tangent_weight": 0.0,
+    "tip_curvature_symmetry_weight": 0.12,
+    "tip_duplicate_point": AE_HARD_TIP_DUPLICATE_TIP,
+    "tip_weight_target": 1.6,
+    "tip_weight_targets_hard": None,
+    "middle_weight_boost_weight": 0.0,
+    "middle_weight_target": 2.2,
+    "middle_weight_x_start": 0.2,
+    "middle_weight_x_end": 0.8,
+}
 AE_X_SCALER = [0.25, 1.0]
 AE_Y_SCALER = [0.0, 5.0]
 
@@ -105,22 +174,30 @@ DDM_RLROP_FACTOR = 0.5
 DDM_RLROP_PATIENCE = 600
 DDM_TRAIN_EPOCHS = 4500
 DDM_STATS_INTERVAL = 1
-DDM_BATCH_TRAIN = "full"
-DDM_BATCH_TEST = "full"
+DDM_BATCH_TRAIN = 64
+DDM_BATCH_TEST = 64
 DDM_USE_THICKNESS_SAMPLE_WEIGHTING = True
-DDM_THICKNESS_WEIGHT_POWER = 1.0
+DDM_THICKNESS_WEIGHT_POWER = 2.2
 DDM_THICKNESS_WEIGHT_MIN = 1.0
-DDM_THICKNESS_WEIGHT_MAX = 3.0
-DDM_XMAX_WEIGHT_BLEND = 0.5
+DDM_THICKNESS_WEIGHT_MAX = 6.0
+DDM_XMAX_WEIGHT_BLEND = 0.25
 DDM_XMAX_WEIGHT_POWER = 1.0
+DDM_DECODED_THICKNESS_WEIGHT = 0.08
+DDM_DECODED_THICKNESS_LE_WEIGHT = 2.2
+DDM_DECODED_THICKNESS_LE_X = 0.35
+DDM_DECODED_UPPER_CURVATURE_WEIGHT = 0.20
+DDM_DECODED_UPPER_CURVATURE_X = 0.75
+DDM_DECODED_FRONT_CONTOUR_WEIGHT = 0.08
+DDM_DECODED_FRONT_CONTOUR_X = 0.30
+DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT = 1.2
 
 #UNET hyperparameters
 UNET_CFG = {
-    "N_dim": AE_N_CONTROL_POINTS - 2,
+    "N_dim": AE_N_CONTROL_POINTS if AE_UNRESTRICTED else AE_N_CONTROL_POINTS - AE_RESTRICTED_FREE_CP,
     "latent_channels": 4,
-    "down_channels": [32, 64, 128],
-    "middle_channel": 128,
-    "up_channels": [128, 64, 32],
+    "down_channels": [32, 64],
+    "middle_channel": 64,
+    "up_channels": [64, 32],
     "time_emb_dim": 64,
     "upsampling_factor": 2,
     "kernel_size": 3,
@@ -162,6 +239,11 @@ AE_STATE_PATH = AE_CHECKPOINT_DIR / "ae_state_dict.pt"
 AE_STATS_PATH = AE_CHECKPOINT_DIR / "ae_stats.pt"
 DDM_STATE_PATH = DDM_CHECKPOINT_DIR / "ddm_unet_state_dict.pt"
 DDM_STATS_PATH = DDM_CHECKPOINT_DIR / "ddm_stats.pt"
+MODEL_B_ROOT = LOCAL_ROOT.parent / "model_b"
+MODEL_B_AE_TEST_STATE_PATH = MODEL_B_ROOT / "AE_test" / "checkpoint_ae" / "ae_state_dict.pt"
+MODEL_B_AE_TEST_STATS_PATH = MODEL_B_ROOT / "AE_test" / "checkpoint_ae" / "ae_stats.json"
+MODEL_B_AE_STATE_PATH = MODEL_B_ROOT / "checkpoint_ae" / "ae_state_dict.pt"
+MODEL_B_AE_STATS_PATH = MODEL_B_ROOT / "checkpoint_ae" / "ae_stats.pt"
 
 class Tee:
     def __init__(self, *streams):
@@ -187,6 +269,59 @@ def denormalize_tensor_with_stats(x: torch.Tensor, mean_std) -> torch.Tensor:
     mean_t = torch.as_tensor(mean, dtype=torch.float32, device=x.device)
     std_t = torch.as_tensor(std, dtype=torch.float32, device=x.device)
     return x * std_t + mean_t
+
+
+def _prepared_get(prepared: dict, *keys):
+    for key in keys:
+        if key in prepared:
+            return prepared[key]
+    available = ", ".join(sorted(prepared.keys()))
+    raise KeyError(f"None of the keys {keys} found in prepared data. Available keys: {available}")
+
+
+def _build_alpha_pairs_from_df(df_split: pd.DataFrame) -> np.ndarray:
+    df_split = df_split.reset_index(drop=True).copy()
+    df_split["_row_idx"] = np.arange(len(df_split), dtype=np.int64)
+    init_rows = (
+        df_split.loc[df_split["initial"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+    final_rows = (
+        df_split.loc[df_split["final"] == 1]
+        .sort_values(["case_num", "slice_num"])
+        .drop_duplicates(subset=["case_num"], keep="first")
+    )
+    pair_rows = init_rows[["case_num", "_row_idx"]].merge(
+        final_rows[["case_num", "_row_idx"]],
+        on="case_num",
+        how="inner",
+        suffixes=("_init", "_final"),
+    ).sort_values("case_num")
+    final_idx = pair_rows["_row_idx_final"].to_numpy(dtype=np.int64)
+    return df_split.loc[final_idx, ["alpha"]].to_numpy(dtype=np.float32)
+
+
+def _recover_alpha_arrays_from_data_dir():
+    if DATA_DIR is None:
+        raise KeyError("alpha_* arrays are missing and DATA_DIR is not set, so AoA values cannot be recovered.")
+    data_dir = Path(DATA_DIR)
+    df_train, df_test, df_val = pd.read_pickle(data_dir / "train_test_val.pkl")
+    return {
+        "alpha_train_np": _build_alpha_pairs_from_df(df_train),
+        "alpha_val_np": _build_alpha_pairs_from_df(df_val),
+        "alpha_test_np": _build_alpha_pairs_from_df(df_test),
+    }
+
+
+def _load_ae_stats_file(path: Path):
+    if not path.exists():
+        return {}
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except Exception:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
 
 
 def get_model_b_test_case_nums():
@@ -271,6 +406,33 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
     diff = gen_xy_r - target_xy_r
     sample_xy_mse = np.mean(diff ** 2, axis=(1, 2))
     sample_xy_mae = np.mean(np.abs(diff), axis=(1, 2))
+    tip_l2_vals = []
+    tip_upper_1_l2_vals = []
+    tip_lower_1_l2_vals = []
+
+    def _nearest_side_point_error(gen_xy_i: np.ndarray, target_xy_i: np.ndarray, side: str) -> float:
+        tip_idx_i = int(np.argmin(target_xy_i[0]))
+        tip_x_i = float(target_xy_i[0, tip_idx_i])
+        tip_y_i = float(target_xy_i[1, tip_idx_i])
+        front_mask = target_xy_i[0] <= (tip_x_i + 0.12)
+        if side == "upper":
+            side_mask = front_mask & (target_xy_i[1] >= tip_y_i)
+        else:
+            side_mask = front_mask & (target_xy_i[1] <= tip_y_i)
+        candidate_idx = np.where(side_mask)[0]
+        if candidate_idx.size == 0:
+            return float("nan")
+        candidate_idx = candidate_idx[np.argsort(target_xy_i[0, candidate_idx])]
+        shoulder_idx = int(candidate_idx[min(1, len(candidate_idx) - 1)])
+        target_point = target_xy_i[:, shoulder_idx]
+        gen_points = np.transpose(gen_xy_i, (1, 0))
+        return float(np.min(np.linalg.norm(gen_points - target_point[None, :], axis=1)))
+
+    for gen_xy_i, target_xy_i in zip(gen_xy_r, target_xy_r):
+        tip_idx_i = int(np.argmin(target_xy_i[0]))
+        tip_l2_vals.append(float(np.linalg.norm(gen_xy_i[:, tip_idx_i] - target_xy_i[:, tip_idx_i])))
+        tip_upper_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="upper"))
+        tip_lower_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="lower"))
 
     geom_gen_list = []
     geom_true_list = []
@@ -337,6 +499,9 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         "xy_worst_case_num": int(case_nums_valid[worst_xy_idx]) if case_nums_valid is not None and worst_xy_idx is not None else None,
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
+        "tip_error_l2": float(np.nanmean(np.asarray(tip_l2_vals, dtype=np.float32))) if tip_l2_vals else float("nan"),
+        "tip_upper_1_error_l2": float(np.nanmean(np.asarray(tip_upper_1_l2_vals, dtype=np.float32))) if tip_upper_1_l2_vals else float("nan"),
+        "tip_lower_1_error_l2": float(np.nanmean(np.asarray(tip_lower_1_l2_vals, dtype=np.float32))) if tip_lower_1_l2_vals else float("nan"),
         "latent_mse": float(np.mean((gen_latent_valid - target_latent_valid) ** 2)),
         "aoa_mae": float(np.mean(np.abs(alpha_err))),
         "aoa_rmse": float(np.sqrt(np.mean(alpha_err ** 2))),
@@ -348,24 +513,12 @@ def evaluate_generation(bae_model,unet,sampler,init_xy_np,target_xy_np,c_np,alph
         "aoa_corr": float(np.corrcoef(alpha_true_valid.reshape(-1), alpha_pred_valid.reshape(-1))[0, 1]) if len(alpha_true_valid) > 1 else float("nan"),
         "contour_extraction_success_rate": float(contour_ok / len(gen_xy_r)) if len(gen_xy_r) else float("nan"),
         "airfoil_statistics_generated_vs_true": {
-            "max_thickness_generated": mean_stat(geom_gen_list, "max_thickness"),
-            "max_thickness_true": mean_stat(geom_true_list, "max_thickness"),
-            "mean_thickness_generated": mean_stat(geom_gen_list, "mean_thickness"),
-            "mean_thickness_true": mean_stat(geom_true_list, "mean_thickness"),
-            "x_max_thickness_generated": mean_stat(geom_gen_list, "x_max_thickness"),
-            "x_max_thickness_true": mean_stat(geom_true_list, "x_max_thickness"),
-            "max_camber_abs_generated": mean_stat(geom_gen_list, "max_camber_abs"),
-            "max_camber_abs_true": mean_stat(geom_true_list, "max_camber_abs"),
-            "mean_camber_generated": mean_stat(geom_gen_list, "mean_camber"),
-            "mean_camber_true": mean_stat(geom_true_list, "mean_camber"),
-            "x_max_camber_abs_generated": mean_stat(geom_gen_list, "x_max_camber_abs"),
-            "x_max_camber_abs_true": mean_stat(geom_true_list, "x_max_camber_abs"),
-            "le_thickness_mean_generated": mean_stat(geom_gen_list, "le_thickness_mean"),
-            "le_thickness_mean_true": mean_stat(geom_true_list, "le_thickness_mean"),
-            "le_thickness_max_generated": mean_stat(geom_gen_list, "le_thickness_max"),
-            "le_thickness_max_true": mean_stat(geom_true_list, "le_thickness_max"),
-            "le_camber_mean_generated": mean_stat(geom_gen_list, "le_camber_mean"),
-            "le_camber_mean_true": mean_stat(geom_true_list, "le_camber_mean"),
+            k + "_error": float(mean_stat(geom_gen_list, k) - mean_stat(geom_true_list, k))
+            for k in [
+                "max_thickness", "mean_thickness", "x_max_thickness",
+                "max_camber_abs", "mean_camber", "x_max_camber_abs",
+                "le_thickness_mean", "le_thickness_max", "le_camber_mean",
+            ]
         },
     }
     if dropped_indices:
@@ -607,17 +760,13 @@ def build_ae() -> BAE:
         n_data_points=AE_N_DATA_POINTS,
         cp_layers=AE_CP_LAYERS,
         w_layers=AE_W_LAYERS,
-        batch_size=1,
-        auto_batch=False,
+        batch_size=AE_BATCH_SIZE,
+        auto_batch=True,
         w_multiplier=AE_W_MULTIPLIER,
+        free_w_multiplier=AE_FREE_W_MULTIPLIER,
         w_min=AE_W_MIN,
-        unrestricted=False,
-        activation=nn.GELU(),
-        activation_cp=nn.GELU(),
-        activation_w=nn.GELU(),
-        learn_weights=True,
-        n_channels=2,
-        no_activ=False,
+        unrestricted=AE_UNRESTRICTED,
+        decoder_mode=AE_DECODER_MODE,
         x_scaler=AE_X_SCALER,
         y_scaler=AE_Y_SCALER,
     )
@@ -680,19 +829,37 @@ def train_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: 
         bezier_save_name="main_bezier_autoencoder",
         bae_stats_save_name="main_bezier_autoencoder_stats",
         use_fourier_features=False,
+        loss_config=AE_LOSS_CONFIG,
     )
     bae_model.eval()
 
 #train / load AE 
 def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, device: str):
     ensure_dir(AE_CHECKPOINT_DIR)
+    if LOADING_AE and USE_SHARED_MODEL_B_AE:
+        source_state_path = None
+        source_stats_path = None
+        if MODEL_B_AE_TEST_STATE_PATH.exists():
+            source_state_path = MODEL_B_AE_TEST_STATE_PATH
+            source_stats_path = MODEL_B_AE_TEST_STATS_PATH if MODEL_B_AE_TEST_STATS_PATH.exists() else None
+        elif MODEL_B_AE_STATE_PATH.exists():
+            source_state_path = MODEL_B_AE_STATE_PATH
+            source_stats_path = MODEL_B_AE_STATS_PATH if MODEL_B_AE_STATS_PATH.exists() else None
+        if source_state_path is not None:
+            print(f"Copying shared AE checkpoint from model_b: {source_state_path}")
+            import shutil
+            shutil.copy2(source_state_path, AE_STATE_PATH)
+            if source_stats_path is not None:
+                shutil.copy2(source_stats_path, AE_STATS_PATH)
+    if LOADING_AE and AE_STATE_PATH.exists() and not AE_STATS_PATH.exists():
+        print("AE state exists but stats are missing; proceeding with checkpoint load and empty stats.")
     #take checkpoint if exist
-    if LOADING_AE and AE_STATE_PATH.exists() and AE_STATS_PATH.exists():
+    if LOADING_AE and AE_STATE_PATH.exists():
         print(f"Loading AE checkpoint: {AE_STATE_PATH}")
         bae_model.load_state_dict(torch.load(AE_STATE_PATH, map_location=device, weights_only=False))
         bae_model.to(device)
         bae_model.eval()
-        ae_stats = torch.load(AE_STATS_PATH, map_location="cpu", weights_only=False)
+        ae_stats = _load_ae_stats_file(AE_STATS_PATH)
         return bae_model, ae_stats, True
     
     #or train fresh
@@ -701,7 +868,7 @@ def train_or_load_ae(bae_model: BAE, train_np: np.ndarray, test_np: np.ndarray, 
     torch.save(bae_model.state_dict(), AE_STATE_PATH)
     internal_stats_path = Path("model_data") / "model_checkpoints" / "main_bezier_autoencoder_stats"
     if internal_stats_path.exists():
-        ae_stats = torch.load(internal_stats_path, map_location="cpu", weights_only=False)
+        ae_stats = _load_ae_stats_file(internal_stats_path)
     else:
         ae_stats = {"train_loss": [], "test_loss": [], "test_loss_mse": []}
     torch.save(ae_stats, AE_STATS_PATH)
@@ -766,6 +933,14 @@ def train_ddm(
         punish_tail_crossing=DDM_PUNISH_TAIL_CROSSING,
         geom_reg_weight=DDM_GEOM_REG_WEIGHT,
         lower_surface_weight=DDM_LOWER_SURFACE_WEIGHT,
+        decoded_thickness_weight=DDM_DECODED_THICKNESS_WEIGHT,
+        decoded_thickness_le_weight=DDM_DECODED_THICKNESS_LE_WEIGHT,
+        decoded_thickness_le_x=DDM_DECODED_THICKNESS_LE_X,
+        decoded_upper_curvature_weight=DDM_DECODED_UPPER_CURVATURE_WEIGHT,
+        decoded_upper_curvature_x=DDM_DECODED_UPPER_CURVATURE_X,
+        decoded_front_contour_weight=DDM_DECODED_FRONT_CONTOUR_WEIGHT,
+        decoded_front_contour_x=DDM_DECODED_FRONT_CONTOUR_X,
+        decoded_front_contour_lower_weight=DDM_DECODED_FRONT_CONTOUR_LOWER_WEIGHT,
         loss_type=DDM_LOSS_TYPE,
         huber_delta=DDM_HUBER_DELTA,
         opt_lr=DDM_OPT_LR,
@@ -1032,26 +1207,32 @@ def main(prepared):
         else:
             device = "cuda" if torch.cuda.is_available() else "cpu"
 
+        recovered_alpha = None
+        if "alpha_train_np" not in prepared and "aoa_train_np" not in prepared:
+            recovered_alpha = _recover_alpha_arrays_from_data_dir()
+
         #only train with the fraction (100, 75, 50, 25)%
         init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np = subset_fraction(
-            prepared["init_airfoils_train_np"],
-            prepared["target_airfoils_train_np"],
-            prepared["c_train_np"],
-            prepared["alpha_train_np"],
+            _prepared_get(prepared, "init_airfoils_train_np"),
+            _prepared_get(prepared, "target_airfoils_train_np"),
+            _prepared_get(prepared, "c_train_np"),
+            _prepared_get(recovered_alpha or prepared, "alpha_train_np", "aoa_train_np"),
         )
+        all_airfoils_train_np = _prepared_get(prepared, "all_airfoils_train_np")
+        all_airfoils_test_np = _prepared_get(prepared, "all_airfoils_test_np")
 
         #use the full test set for evaluation
-        init_airfoils_test_np = prepared["init_airfoils_test_np"]
-        target_airfoils_test_np = prepared["target_airfoils_test_np"]
-        c_test_np = prepared["c_test_np"]
-        alpha_test_np = prepared["alpha_test_np"]
+        init_airfoils_test_np = _prepared_get(prepared, "init_airfoils_test_np")
+        target_airfoils_test_np = _prepared_get(prepared, "target_airfoils_test_np")
+        c_test_np = _prepared_get(prepared, "c_test_np")
+        alpha_test_np = _prepared_get(recovered_alpha or prepared, "alpha_test_np", "aoa_test_np")
 
         #autoencoder gets trained or loaded
         bae_model = build_ae()
         bae_model, ae_stats, ae_loaded_from_checkpoint = train_or_load_ae(
             bae_model,
-            target_airfoils_train_np,
-            target_airfoils_test_np,
+            all_airfoils_train_np,
+            all_airfoils_test_np,
             device=device,
         )
 
@@ -1076,7 +1257,7 @@ def main(prepared):
         alpha_test_true_np = np.asarray(alpha_test_np, dtype=np.float32)
 
         #test the AE reconstructions and save metrics and plots
-        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, target_airfoils_test_np, device=device)
+        ae_test_metrics = evaluate_bezier_autoencoder(bae_model, all_airfoils_test_np, device=device)
         ae_train_loss = as_list(ae_stats.get("train_loss", []))
         ae_test_loss = as_list(ae_stats.get("test_loss", []))
         ae_test_epochs = list(range(len(ae_test_loss)))
@@ -1302,6 +1483,15 @@ def main(prepared):
                 seed=SEED,
                 prefix="target_bezier_test_a_new",
             )
+            plot_bezier_control_points_only(
+                x_batch=target_airfoils_test_np,
+                bae_model=bae_model,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="target_xy_control_points_only_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 119, 42, 12],
+            )
             plot_bezier_target_control_points(
                 x_batch=target_airfoils_test_np,
                 bae_model=bae_model,
@@ -1311,6 +1501,10 @@ def main(prepared):
                 seed=SEED,
                 selected_indices=[108, 67, 119, 42, 12],
             )
+            _common_sel = np.random.default_rng(42).choice(
+                len(generation_case_indices), size=min(5, len(generation_case_indices)), replace=False
+            ).tolist()
+            _plot_indices = [int(generation_case_indices[i]) for i in _common_sel]
             plot_true_vs_generated_airfoils_a_new(
                 init_airfoils_xy=init_airfoils_test_np,
                 target_airfoils_xy=target_airfoils_test_np,
@@ -1324,7 +1518,22 @@ def main(prepared):
                 device=device,
                 filename="true_vs_generated_bezier_airfoils_a_new.png",
                 seed=SEED,
-                selected_indices=[108, 67, 139, 119, 42],
+                selected_indices=_plot_indices,
+            )
+            plot_tip_diagnostic_airfoils_a_new(
+                init_airfoils_xy=init_airfoils_test_np,
+                target_airfoils_xy=target_airfoils_test_np,
+                c_scaled_test=c_test_scaled_np,
+                alpha_true_test=alpha_test_true_np.reshape(-1),
+                bae_model=bae_model,
+                sampler=sampler,
+                unet=unet,
+                alpha_stats=AOAS_MEAN_STD,
+                plot_dir=bezier_test_plot_dir,
+                device=device,
+                filename="tip_diagnostic_bezier_airfoils_a_new.png",
+                seed=SEED,
+                selected_indices=[108, 67, 52, 119, 42],
             )
             plot_bezier_chain_comparison_a_new(
                 init_airfoils_xy=init_airfoils_test_np,

@@ -79,7 +79,6 @@ def _eval_aoa(pred_delta, pairs):
     return out
 
 class AoADiffusionHead(nn.Module):
-    """Conditional scalar eps-predictor (mode='diffusion', model_b-like)."""
     def __init__(self, feat_dim, hidden=256, time_dim=32):
         super().__init__()
         self.time = SinusoidalTimeEmbedding(time_dim)
@@ -91,7 +90,6 @@ class AoADiffusionHead(nn.Module):
         return self.net(torch.cat([feat, x_t.view(-1, 1), te], dim=1)).squeeze(-1)
 
 class _ScalarDDPM:
-    """Tiny DDPM on scalar 5-step delta_AoA, eps-prediction, DDIM sampling."""
     def __init__(self, T=100, device="cpu"):
         self.T = int(T)
         self.betas = torch.linspace(1e-4, 2e-2, self.T, device=device)

@@ -44,6 +44,7 @@ class DiffusionSchedule:
         self.posterior_variance = self.betas * (1.0 - self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
 
     def forward_diffusion_sample(self, x_0, t, device="cpu", noise_std=1.0):
+        #take random noise and add it to x_0 according to the diffusion schedule at step t
         noise = torch.randn_like(x_0).to(device) * float(noise_std)
         sqrt_alphas_cumprod_t = get_index_from_list(self.sqrt_alphas_cumprod, t, x_0.shape)
         sqrt_one_minus_alphas_cumprod_t = get_index_from_list(self.sqrt_one_minus_alphas_cumprod, t, x_0.shape)

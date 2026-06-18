@@ -259,8 +259,8 @@ def train(cfg: Config):
         net.train()
         train_losses = []
         for batch in train_loader:
-            batch = {k: v.to(device) for k, v in batch.items()}#take batch of 32 pairs
-            loss = ddpm.loss(net, batch) #using q_sample to get x_t (by formula torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise )and noise, then passing through unet to get predicted delta, then calculating loss
+            batch = {k: v.to(device) for k, v in batch.items()} # take batch of 32 pairs
+            loss = ddpm.loss(net, batch) # using q_sample to get x_t (by formula torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise )and noise, then passing through unet to get predicted delta, then calculating loss
             opt.zero_grad(set_to_none=True)
             loss.backward() #adjust the weights
             opt.step()

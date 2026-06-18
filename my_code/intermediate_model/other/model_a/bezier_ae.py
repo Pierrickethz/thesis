@@ -56,11 +56,6 @@ class BAE(nn.Module):
         cpy_bound=[-0.75, 0.75],
         unrestricted=False,
         tip_structure="soft",
-        hard_tip_free_shoulders=False,
-        hard_tip_duplicate_tip=True,
-        hard_tip_use_neighbor_guides=False,
-        hard_tip_nose_cap=False,
-        hard_tip_fixed_nose_arc=False,
         decoder_mode="global",
         activation=nn.Tanh(),
         activation_cp=nn.GELU(),
@@ -68,8 +63,8 @@ class BAE(nn.Module):
         learn_weights=True,
         n_channels=2,
         no_activ=False,
-        x_scaler=[0.0, 1.0],
-        y_scaler=[0.0, 1.0],
+        x_scaler=[0.25, 1.0],
+        y_scaler=[0.0, 5.0],
     ):
         super().__init__()
         self.n_control_points = n_control_points
@@ -80,11 +75,6 @@ class BAE(nn.Module):
         self.batch_size = batch_size
         self.unrestricted = unrestricted
         self.tip_structure = tip_structure
-        self.hard_tip_free_shoulders = hard_tip_free_shoulders
-        self.hard_tip_duplicate_tip = hard_tip_duplicate_tip
-        self.hard_tip_use_neighbor_guides = hard_tip_use_neighbor_guides
-        self.hard_tip_nose_cap = hard_tip_nose_cap
-        self.hard_tip_fixed_nose_arc = hard_tip_fixed_nose_arc
         self.decoder_mode = decoder_mode
 
         self.cpx_bound = cpx_bound
@@ -113,11 +103,7 @@ class BAE(nn.Module):
         self.tip_shoulder_dy1_max = max(self.tip_shoulder_dy_min, 0.0040 * scale_y)
         self.tip_shoulder_dy2_max = max(self.tip_shoulder_dy1_max + self.tip_shoulder_dy_gap, 0.0135 * scale_y)
         self.tip_shoulder_dy3_max = max(self.tip_shoulder_dy2_max + self.tip_shoulder_dy_gap, 0.0210 * scale_y)
-        self.tip_cap_dx_min = max(1e-4, 0.0012 * scale_x)
-        self.tip_cap_dx_gap = max(1e-4, 0.0018 * scale_x)
-        self.tip_cap_dy_min = max(1e-4, 0.0010 * scale_y)
-        self.tip_cap_dy_gap = max(1e-4, 0.0016 * scale_y)
-        self.tip_landmark_offsets = (9, 6, 3, 1)
+        self.tip_landmark_offsets = (9, 6, 3)
         self.hard_tip_weight_profile = (0.55, 1.30, 2.00, 2.00, 1.30, 0.55)
         self.hard_edge_weight = 1.0
 
@@ -134,17 +120,8 @@ class BAE(nn.Module):
             self.register_buffer("cp_loop_point_batch", loop_point, persistent=False)
             self.register_buffer("cp_tip_point", tip_point, persistent=False)
             self.register_buffer("cp_tip_point_batch", tip_point, persistent=False)
-            if self.tip_structure == "hard":
-                if self.hard_tip_duplicate_tip:
-                    self.restricted_free_cp = 4 if self.hard_tip_free_shoulders else 6
-                else:
-                    self.restricted_free_cp = 3 if self.hard_tip_free_shoulders else 5
-            else:
-                self.restricted_free_cp = 3
-            if self.tip_structure == "hard":
-                self.restricted_free_w = 4 if self.hard_tip_duplicate_tip else 3
-            else:
-                self.restricted_free_w = 3
+            self.restricted_free_cp = 6 if self.tip_structure == "hard" else 3
+            self.restricted_free_w = 4 if self.tip_structure == "hard" else 3
         else:
             self.restricted_free_cp = 0
             self.restricted_free_w = 0
@@ -251,9 +228,7 @@ class BAE(nn.Module):
             "tail_point": tail_point,
             "tip_point": tip_point,
             "upper_point_1": upper_points[:, :, 2:3],
-            "lower_point_1": lower_points[:, :, 1:2],
-            "upper_point_0": upper_points[:, :, 3:4],
-            "lower_point_0": lower_points[:, :, 0:1],
+            "lower_point_1": lower_points[:, :, 0:1],
         }
 
     def _augment_restricted_cp(self, cp, x_ref=None):
@@ -265,254 +240,62 @@ class BAE(nn.Module):
             cp_tip_point_b = self.cp_tip_point_batch
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - (6 if self.hard_tip_duplicate_tip else 5)) // 2
-            if self.hard_tip_free_shoulders:
-                cp_before_tip = cp[:, :, :n_before_tip]
-                cp_tip_upper_raw = cp[:, :, n_before_tip : n_before_tip + 1]
-                cp_tip_lower_raw = cp[:, :, n_before_tip + 1 : n_before_tip + 2]
-                cp_after_tip = cp[:, :, n_before_tip + 2 :]
-                if self.hard_tip_nose_cap and cp_before_tip.shape[2] > 0 and cp_after_tip.shape[2] > 0:
-                    cp_tip_upper_0_raw = cp_before_tip[:, :, -1:]
-                    cp_tip_lower_0_raw = cp_after_tip[:, :, :1]
-                    cp_before_tip = cp_before_tip[:, :, :-1]
-                    cp_after_tip = cp_after_tip[:, :, 1:]
-                else:
-                    cp_tip_upper_0_raw = None
-                    cp_tip_lower_0_raw = None
-            else:
-                cp_before_tip = cp[:, :, :n_before_tip]
-                cp_after_tip = cp[:, :, n_before_tip:]
+            n_before_tip = (self.n_control_points - 6) // 2
+            cp_before_tip = cp[:, :, :n_before_tip]
+            cp_after_tip = cp[:, :, n_before_tip:]
             if x_ref is not None:
                 landmarks = self._build_hard_contour_landmarks(x_ref)
                 cp_loop_point_b = landmarks["tail_point"]
                 cp_tip_point_b = landmarks["tip_point"]
-                if self.hard_tip_free_shoulders:
-                    tip_x = cp_tip_point_b[:, 0:1, :]
-                    tip_y = cp_tip_point_b[:, 1:2, :]
-                    upper_dx = torch.clamp(
-                        torch.abs(cp_tip_upper_raw[:, 0:1, :] - tip_x),
-                        min=self.tip_shoulder_dx_min,
-                        max=self.tip_shoulder_dx3_max,
-                    )
-                    lower_dx = torch.clamp(
-                        torch.abs(cp_tip_lower_raw[:, 0:1, :] - tip_x),
-                        min=self.tip_shoulder_dx_min,
-                        max=self.tip_shoulder_dx3_max,
-                    )
-                    upper_dy = torch.clamp(
-                        torch.abs(cp_tip_upper_raw[:, 1:2, :] - tip_y),
-                        min=self.tip_shoulder_dy_min,
-                        max=self.tip_shoulder_dy3_max,
-                    )
-                    lower_dy = torch.clamp(
-                        torch.abs(cp_tip_lower_raw[:, 1:2, :] - tip_y),
-                        min=self.tip_shoulder_dy_min,
-                        max=self.tip_shoulder_dy3_max,
-                    )
-                    cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
-                    cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
-                    if self.hard_tip_nose_cap and cp_tip_upper_0_raw is not None and cp_tip_lower_0_raw is not None:
-                        if self.hard_tip_fixed_nose_arc:
-                            cp_tip_upper_0 = landmarks["upper_point_0"]
-                            cp_tip_lower_0 = landmarks["lower_point_0"]
-                        else:
-                            upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                            lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                            upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                            lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                            upper0_dx = torch.clamp(
-                                torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
-                                min=self.tip_cap_dx_min,
-                            )
-                            upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
-                            lower0_dx = torch.clamp(
-                                torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
-                                min=self.tip_cap_dx_min,
-                            )
-                            lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
-                            upper0_dy = torch.clamp(
-                                torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
-                                min=self.tip_cap_dy_min,
-                            )
-                            upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
-                            lower0_dy = torch.clamp(
-                                torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
-                                min=self.tip_cap_dy_min,
-                            )
-                            lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
-                            cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
-                            cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
-                else:
-                    cp_tip_upper_1 = landmarks["upper_point_1"]
-                    cp_tip_lower_1 = landmarks["lower_point_1"]
+                cp_tip_upper_1 = landmarks["upper_point_1"]
+                cp_tip_lower_1 = landmarks["lower_point_1"]
             else:
                 tip_x = cp_tip_point_b[:, 0:1, :]
                 tip_y = cp_tip_point_b[:, 1:2, :]
-                if self.hard_tip_free_shoulders:
-                    upper_dx = torch.clamp(
-                        torch.abs(cp_tip_upper_raw[:, 0:1, :] - tip_x),
-                        min=self.tip_shoulder_dx_min,
-                        max=self.tip_shoulder_dx3_max,
-                    )
-                    lower_dx = torch.clamp(
-                        torch.abs(cp_tip_lower_raw[:, 0:1, :] - tip_x),
-                        min=self.tip_shoulder_dx_min,
-                        max=self.tip_shoulder_dx3_max,
-                    )
-                    upper_dy = torch.clamp(
-                        torch.abs(cp_tip_upper_raw[:, 1:2, :] - tip_y),
-                        min=self.tip_shoulder_dy_min,
-                        max=self.tip_shoulder_dy3_max,
-                    )
-                    lower_dy = torch.clamp(
-                        torch.abs(cp_tip_lower_raw[:, 1:2, :] - tip_y),
-                        min=self.tip_shoulder_dy_min,
-                        max=self.tip_shoulder_dy3_max,
-                    )
-                    cp_tip_upper_1 = torch.cat((tip_x + upper_dx, tip_y + upper_dy), dim=1)
-                    cp_tip_lower_1 = torch.cat((tip_x + lower_dx, tip_y - lower_dy), dim=1)
-                    if self.hard_tip_nose_cap and cp_tip_upper_0_raw is not None and cp_tip_lower_0_raw is not None:
-                        if self.hard_tip_fixed_nose_arc:
-                            upper0_dx = torch.clamp(0.4 * upper_dx, min=self.tip_cap_dx_min)
-                            lower0_dx = torch.clamp(0.4 * lower_dx, min=self.tip_cap_dx_min)
-                            upper0_dy = torch.clamp(0.4 * upper_dy, min=self.tip_cap_dy_min)
-                            lower0_dy = torch.clamp(0.4 * lower_dy, min=self.tip_cap_dy_min)
-                            cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
-                            cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
-                        else:
-                            upper0_dx_max = torch.clamp(upper_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                            lower0_dx_max = torch.clamp(lower_dx - self.tip_cap_dx_gap, min=self.tip_cap_dx_min)
-                            upper0_dy_max = torch.clamp(upper_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                            lower0_dy_max = torch.clamp(lower_dy - self.tip_cap_dy_gap, min=self.tip_cap_dy_min)
-                            upper0_dx = torch.clamp(
-                                torch.abs(cp_tip_upper_0_raw[:, 0:1, :] - tip_x),
-                                min=self.tip_cap_dx_min,
-                            )
-                            upper0_dx = torch.minimum(upper0_dx, upper0_dx_max)
-                            lower0_dx = torch.clamp(
-                                torch.abs(cp_tip_lower_0_raw[:, 0:1, :] - tip_x),
-                                min=self.tip_cap_dx_min,
-                            )
-                            lower0_dx = torch.minimum(lower0_dx, lower0_dx_max)
-                            upper0_dy = torch.clamp(
-                                torch.abs(cp_tip_upper_0_raw[:, 1:2, :] - tip_y),
-                                min=self.tip_cap_dy_min,
-                            )
-                            upper0_dy = torch.minimum(upper0_dy, upper0_dy_max)
-                            lower0_dy = torch.clamp(
-                                torch.abs(cp_tip_lower_0_raw[:, 1:2, :] - tip_y),
-                                min=self.tip_cap_dy_min,
-                            )
-                            lower0_dy = torch.minimum(lower0_dy, lower0_dy_max)
-                            cp_tip_upper_0 = torch.cat((tip_x + upper0_dx, tip_y + upper0_dy), dim=1)
-                            cp_tip_lower_0 = torch.cat((tip_x + lower0_dx, tip_y - lower0_dy), dim=1)
-                else:
-                    cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
-                    cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
-                    cp_tip_upper_0 = None
-                    cp_tip_lower_0 = None
-
-            if self.hard_tip_free_shoulders and self.hard_tip_use_neighbor_guides:
-                if cp_before_tip.shape[2] > 0:
-                    upper2_raw = cp_before_tip[:, :, -1:]
-                    upper1_dx = cp_tip_upper_1[:, 0:1, :] - tip_x
-                    upper1_dy = cp_tip_upper_1[:, 1:2, :] - tip_y
-                    upper2_dx_min = torch.clamp(upper1_dx + self.tip_shoulder_dx_gap, max=self.tip_shoulder_dx2_max)
-                    upper2_dy_min = torch.clamp(upper1_dy + self.tip_shoulder_dy_gap, max=self.tip_shoulder_dy2_max)
-                    upper2_dx = torch.maximum(
-                        torch.abs(upper2_raw[:, 0:1, :] - tip_x),
-                        upper2_dx_min,
-                    )
-                    upper2_dx = torch.clamp(upper2_dx, max=self.tip_shoulder_dx3_max)
-                    upper2_dy = torch.maximum(
-                        torch.abs(upper2_raw[:, 1:2, :] - tip_y),
-                        upper2_dy_min,
-                    )
-                    upper2_dy = torch.clamp(upper2_dy, max=self.tip_shoulder_dy3_max)
-                    cp_before_tip = torch.cat(
-                        (
-                            cp_before_tip[:, :, :-1],
-                            torch.cat((tip_x + upper2_dx, tip_y + upper2_dy), dim=1),
-                        ),
-                        dim=2,
-                    )
-                if cp_after_tip.shape[2] > 0:
-                    lower2_raw = cp_after_tip[:, :, :1]
-                    lower1_dx = cp_tip_lower_1[:, 0:1, :] - tip_x
-                    lower1_dy = tip_y - cp_tip_lower_1[:, 1:2, :]
-                    lower2_dx_min = torch.clamp(lower1_dx + self.tip_shoulder_dx_gap, max=self.tip_shoulder_dx2_max)
-                    lower2_dy_min = torch.clamp(lower1_dy + self.tip_shoulder_dy_gap, max=self.tip_shoulder_dy2_max)
-                    lower2_dx = torch.maximum(
-                        torch.abs(lower2_raw[:, 0:1, :] - tip_x),
-                        lower2_dx_min,
-                    )
-                    lower2_dx = torch.clamp(lower2_dx, max=self.tip_shoulder_dx3_max)
-                    lower2_dy = torch.maximum(
-                        torch.abs(lower2_raw[:, 1:2, :] - tip_y),
-                        lower2_dy_min,
-                    )
-                    lower2_dy = torch.clamp(lower2_dy, max=self.tip_shoulder_dy3_max)
-                    cp_after_tip = torch.cat(
-                        (
-                            torch.cat((tip_x + lower2_dx, tip_y - lower2_dy), dim=1),
-                            cp_after_tip[:, :, 1:],
-                        ),
-                        dim=2,
-                    )
+                cp_tip_upper_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y + self.tip_shoulder_dy1_max), dim=1)
+                cp_tip_lower_1 = torch.cat((tip_x + self.tip_shoulder_dx1_max, tip_y - self.tip_shoulder_dy1_max), dim=1)
         else:
-            n_before_tip = self.n_control_points // 2 - 3
+            n_before_tip = self.n_control_points // 2 - 4
             cp_before_tip = cp[:, :, :n_before_tip]
-            cp_tip_upper = cp[:, :, n_before_tip : n_before_tip + 1]
-            cp_tip_lower = cp[:, :, n_before_tip + 1 : n_before_tip + 2]
-            cp_after_tip = cp[:, :, n_before_tip + 2 :]
+            cp_tip_upper_2 = cp[:, :, n_before_tip : n_before_tip + 1]
+            cp_tip_upper_1 = cp[:, :, n_before_tip + 1 : n_before_tip + 2]
+            cp_tip_lower_1 = cp[:, :, n_before_tip + 2 : n_before_tip + 3]
+            cp_tip_lower_2 = cp[:, :, n_before_tip + 3 : n_before_tip + 4]
+            cp_after_tip = cp[:, :, n_before_tip + 4 :]
 
             tip_x = cp_tip_point_b[:, 0:1, :]
-            cp_tip_upper_x = tip_x + torch.clamp(
-                torch.abs(cp_tip_upper[:, 0:1, :] - tip_x),
+            cp_tip_upper_1_x = tip_x + torch.clamp(
+                torch.abs(cp_tip_upper_1[:, 0:1, :] - tip_x),
                 min=self.tip_shoulder_dx_min,
+                max=self.tip_shoulder_dx1_max,
             )
-            cp_tip_lower_x = tip_x + torch.clamp(
-                torch.abs(cp_tip_lower[:, 0:1, :] - tip_x),
+            cp_tip_lower_1_x = tip_x + torch.clamp(
+                torch.abs(cp_tip_lower_1[:, 0:1, :] - tip_x),
                 min=self.tip_shoulder_dx_min,
+                max=self.tip_shoulder_dx1_max,
             )
-            cp_tip_upper = torch.cat((cp_tip_upper_x, cp_tip_upper[:, 1:2, :]), dim=1)
-            cp_tip_lower = torch.cat((cp_tip_lower_x, cp_tip_lower[:, 1:2, :]), dim=1)
+            cp_tip_upper_2_x = tip_x + torch.clamp(
+                torch.abs(cp_tip_upper_2[:, 0:1, :] - tip_x),
+                min=self.tip_shoulder_dx1_max + self.tip_shoulder_dx_gap,
+                max=self.tip_shoulder_dx2_max,
+            )
+            cp_tip_lower_2_x = tip_x + torch.clamp(
+                torch.abs(cp_tip_lower_2[:, 0:1, :] - tip_x),
+                min=self.tip_shoulder_dx1_max + self.tip_shoulder_dx_gap,
+                max=self.tip_shoulder_dx2_max,
+            )
+            cp_tip_upper_1 = torch.cat((cp_tip_upper_1_x, cp_tip_upper_1[:, 1:2, :]), dim=1)
+            cp_tip_lower_1 = torch.cat((cp_tip_lower_1_x, cp_tip_lower_1[:, 1:2, :]), dim=1)
+            cp_tip_upper_2 = torch.cat((cp_tip_upper_2_x, cp_tip_upper_2[:, 1:2, :]), dim=1)
+            cp_tip_lower_2 = torch.cat((cp_tip_lower_2_x, cp_tip_lower_2[:, 1:2, :]), dim=1)
 
         if self.tip_structure == "hard":
-            if self.hard_tip_duplicate_tip:
-                return torch.cat(
-                    (
-                        cp_loop_point_b,
-                        cp_before_tip,
-                        cp_tip_upper_1,
-                        cp_tip_point_b,
-                        cp_tip_point_b,
-                        cp_tip_lower_1,
-                        cp_after_tip,
-                        cp_loop_point_b,
-                    ),
-                    dim=2,
-                )
-            if self.hard_tip_nose_cap and self.hard_tip_free_shoulders:
-                return torch.cat(
-                    (
-                        cp_loop_point_b,
-                        cp_before_tip,
-                        cp_tip_upper_1,
-                        cp_tip_upper_0,
-                        cp_tip_point_b,
-                        cp_tip_lower_0,
-                        cp_tip_lower_1,
-                        cp_after_tip,
-                        cp_loop_point_b,
-                    ),
-                    dim=2,
-                )
             return torch.cat(
                 (
                     cp_loop_point_b,
                     cp_before_tip,
                     cp_tip_upper_1,
+                    cp_tip_point_b,
                     cp_tip_point_b,
                     cp_tip_lower_1,
                     cp_after_tip,
@@ -522,7 +305,17 @@ class BAE(nn.Module):
             )
 
         return torch.cat(
-            (cp_loop_point_b, cp_before_tip, cp_tip_upper, cp_tip_point_b, cp_tip_lower, cp_after_tip, cp_loop_point_b),
+            (
+                cp_loop_point_b,
+                cp_before_tip,
+                cp_tip_upper_2,
+                cp_tip_upper_1,
+                cp_tip_point_b,
+                cp_tip_lower_1,
+                cp_tip_lower_2,
+                cp_after_tip,
+                cp_loop_point_b,
+            ),
             dim=2,
         )
 
@@ -531,52 +324,19 @@ class BAE(nn.Module):
         edge_weight = torch.ones((w.shape[0], 1, 1), device=w.device, dtype=w.dtype)
 
         if self.tip_structure == "hard":
-            n_before_tip = (self.n_control_points - (6 if self.hard_tip_duplicate_tip else 5)) // 2
+            n_before_tip = (self.n_control_points - 6) // 2
             w_before_tip = w[:, :, :n_before_tip]
             w_tip_front = w[:, :, n_before_tip : n_before_tip + 2]
             w_after_tip = w[:, :, n_before_tip + 2 :]
             w_tip_upper_1 = w_tip_front[:, :, 0:1]
             w_tip_lower_1 = w_tip_front[:, :, 1:2]
-            if self.hard_tip_nose_cap and not self.hard_tip_duplicate_tip and w_before_tip.shape[2] > 0 and w_after_tip.shape[2] > 0:
-                w_tip_upper_0 = w_before_tip[:, :, -1:]
-                w_tip_lower_0 = w_after_tip[:, :, :1]
-                w_before_tip = w_before_tip[:, :, :-1]
-                w_after_tip = w_after_tip[:, :, 1:]
             edge_weight = torch.full((w.shape[0], 1, 1), self.hard_edge_weight, device=w.device, dtype=w.dtype)
-            if self.hard_tip_duplicate_tip:
-                return torch.cat(
-                    (
-                        edge_weight,
-                        w_before_tip,
-                        w_tip_upper_1,
-                        tip_weight,
-                        tip_weight,
-                        w_tip_lower_1,
-                        w_after_tip,
-                        edge_weight,
-                    ),
-                    dim=2,
-                )
-            if self.hard_tip_nose_cap:
-                return torch.cat(
-                    (
-                        edge_weight,
-                        w_before_tip,
-                        w_tip_upper_1,
-                        w_tip_upper_0,
-                        tip_weight,
-                        w_tip_lower_0,
-                        w_tip_lower_1,
-                        w_after_tip,
-                        edge_weight,
-                    ),
-                    dim=2,
-                )
             return torch.cat(
                 (
                     edge_weight,
                     w_before_tip,
                     w_tip_upper_1,
+                    tip_weight,
                     tip_weight,
                     w_tip_lower_1,
                     w_after_tip,
@@ -585,12 +345,27 @@ class BAE(nn.Module):
                 dim=2,
             )
 
-        n_before_tip = self.n_control_points // 2 - 3
+        n_before_tip = self.n_control_points // 2 - 4
         w_before_tip = w[:, :, :n_before_tip]
-        w_tip_upper = w[:, :, n_before_tip : n_before_tip + 1]
-        w_tip_lower = w[:, :, n_before_tip + 1 : n_before_tip + 2]
-        w_after_tip = w[:, :, n_before_tip + 2 :]
-        return torch.cat((edge_weight, w_before_tip, w_tip_upper, tip_weight, w_tip_lower, w_after_tip, edge_weight), dim=2)
+        w_tip_upper_2 = w[:, :, n_before_tip : n_before_tip + 1]
+        w_tip_upper_1 = w[:, :, n_before_tip + 1 : n_before_tip + 2]
+        w_tip_lower_1 = w[:, :, n_before_tip + 2 : n_before_tip + 3]
+        w_tip_lower_2 = w[:, :, n_before_tip + 3 : n_before_tip + 4]
+        w_after_tip = w[:, :, n_before_tip + 4 :]
+        return torch.cat(
+            (
+                edge_weight,
+                w_before_tip,
+                w_tip_upper_2,
+                w_tip_upper_1,
+                tip_weight,
+                w_tip_lower_1,
+                w_tip_lower_2,
+                w_after_tip,
+                edge_weight,
+            ),
+            dim=2,
+        )
 
     def forward(self, x):
         cp, w = self.encode(x)
@@ -625,19 +400,12 @@ class BAE(nn.Module):
 
     def decode(self, cp, w):
         if self.decoder_mode == "piecewise" and not self.unrestricted:
-            if self.tip_structure == "hard" and not self.hard_tip_duplicate_tip:
-                tip_idx = cp.shape[2] // 2 - 1
-                cp_upper = cp[:, :, : tip_idx + 1]
-                w_upper = w[:, :, : tip_idx + 1]
-                cp_lower = cp[:, :, tip_idx:]
-                w_lower = w[:, :, tip_idx:]
-            else:
-                tip_left_idx = cp.shape[2] // 2 - 1
-                tip_right_idx = cp.shape[2] // 2
-                cp_upper = cp[:, :, : tip_left_idx + 1]
-                w_upper = w[:, :, : tip_left_idx + 1]
-                cp_lower = cp[:, :, tip_right_idx:]
-                w_lower = w[:, :, tip_right_idx:]
+            tip_left_idx = cp.shape[2] // 2 - 1
+            tip_right_idx = cp.shape[2] // 2
+            cp_upper = cp[:, :, : tip_left_idx + 1]
+            w_upper = w[:, :, : tip_left_idx + 1]
+            cp_lower = cp[:, :, tip_right_idx:]
+            w_lower = w[:, :, tip_right_idx:]
 
             n_upper_points = self.n_data_points // 2 + 1
             n_lower_points = self.n_data_points - n_upper_points + 1
@@ -956,6 +724,18 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         loss_config = {}
 
     point_weight = float(loss_config.get("point_weight", 1.0))
+    front_point_weight = float(loss_config.get("front_point_weight", 0.0))
+    front_x_max = float(loss_config.get("front_x_max", 0.15))
+    front_upper_curvature_weight = float(loss_config.get("front_upper_curvature_weight", 0.0))
+    front_upper_curvature_x_max = float(loss_config.get("front_upper_curvature_x_max", 0.20))
+    front_curvature_weight = float(loss_config.get("front_curvature_weight", 0.0))
+    front_curvature_x_max = float(loss_config.get("front_curvature_x_max", 0.45))
+    back_curvature_weight = float(loss_config.get("back_curvature_weight", 0.0))
+    back_curvature_x_min = float(loss_config.get("back_curvature_x_min", 0.55))
+    back_upper_curvature_weight = float(loss_config.get("back_upper_curvature_weight", 0.0))
+    back_upper_curvature_x_min = float(loss_config.get("back_upper_curvature_x_min", 0.55))
+    tail_point_weight = float(loss_config.get("tail_point_weight", 0.0))
+    tail_x_min = float(loss_config.get("tail_x_min", 0.88))
     diff1_weight = float(loss_config.get("diff1_weight", 0.0))
     diff2_weight = float(loss_config.get("diff2_weight", 0.0))
     tip_structure = str(loss_config.get("tip_structure", "soft"))
@@ -973,45 +753,120 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_side_point_enforce_weight = float(loss_config.get("tip_side_point_enforce_weight", 0.0))
     tip_weight_symmetry_weight = float(loss_config.get("tip_weight_symmetry_weight", 0.0))
     tip_weight_order_weight = float(loss_config.get("tip_weight_order_weight", 0.0))
-    tip_roundness_curvature_weight = float(loss_config.get("tip_roundness_curvature_weight", 0.0))
-    tip_roundness_symmetry_weight = float(loss_config.get("tip_roundness_symmetry_weight", 0.0))
-    tip_duplicate_point = bool(loss_config.get("tip_duplicate_point", True))
-    tip_exit_min_angle_weight = float(loss_config.get("tip_exit_min_angle_weight", 0.0))
-    tip_exit_min_angle_deg = float(loss_config.get("tip_exit_min_angle_deg", 25.0))
-    tip_curve_curvature_weight = float(loss_config.get("tip_curve_curvature_weight", 0.0))
-    tip_curve_curvature_window = int(loss_config.get("tip_curve_curvature_window", 2))
-    tip_min_radius_weight = float(loss_config.get("tip_min_radius_weight", 0.0))
-    tip_min_radius = float(loss_config.get("tip_min_radius", 0.01))
-    tip_local_convexity_weight = float(loss_config.get("tip_local_convexity_weight", 0.0))
-    tip_local_convexity_margin = float(loss_config.get("tip_local_convexity_margin", 0.0))
-    tip_local_cp_laplacian_weight = float(loss_config.get("tip_local_cp_laplacian_weight", 0.0))
-    tip_local_min_spacing_weight = float(loss_config.get("tip_local_min_spacing_weight", 0.0))
-    tip_local_min_spacing = float(loss_config.get("tip_local_min_spacing", 0.0))
-    tip_local_outlier_weight = float(loss_config.get("tip_local_outlier_weight", 0.0))
-    tip_local_outlier_radius = float(loss_config.get("tip_local_outlier_radius", 0.0))
-    tip_first_point_symmetry_weight = float(loss_config.get("tip_first_point_symmetry_weight", 0.0))
-    tip_first_point_radius_weight = float(loss_config.get("tip_first_point_radius_weight", 0.0))
-    tip_first_point_radius_target = float(loss_config.get("tip_first_point_radius_target", 0.0))
-    tip_first_point_tangent_weight = float(loss_config.get("tip_first_point_tangent_weight", 0.0))
+    tip_polygon_tangent_weight = float(loss_config.get("tip_polygon_tangent_weight", 0.0))
+    tip_polygon_curvature_weight = float(loss_config.get("tip_polygon_curvature_weight", 0.0))
+    tip_curvature_symmetry_weight = float(loss_config.get("tip_curvature_symmetry_weight", 0.0))
 
     point_loss = F.mse_loss(y, x)
+    if front_point_weight > 0.0:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        front_mask = (x_norm <= front_x_max).unsqueeze(1).to(y.dtype)
+        if torch.count_nonzero(front_mask) > 0:
+            front_sq_error = ((y - x) ** 2) * front_mask
+            front_point_loss = front_sq_error.sum() / torch.clamp(front_mask.sum() * y.shape[1], min=1.0)
+        else:
+            front_point_loss = torch.zeros((), device=y.device)
+    else:
+        front_point_loss = torch.zeros((), device=y.device)
+    if tail_point_weight > 0.0:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        tail_mask = (x_norm >= tail_x_min).unsqueeze(1).to(y.dtype)
+        if torch.count_nonzero(tail_mask) > 0:
+            tail_sq_error = ((y - x) ** 2) * tail_mask
+            tail_point_loss = tail_sq_error.sum() / torch.clamp(tail_mask.sum() * y.shape[1], min=1.0)
+        else:
+            tail_point_loss = torch.zeros((), device=y.device)
+    else:
+        tail_point_loss = torch.zeros((), device=y.device)
+    if front_upper_curvature_weight > 0.0 and y.shape[2] >= 3:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        tip_idx = torch.argmin(x_coord, dim=1, keepdim=True)
+        center_idx = torch.arange(1, y.shape[2] - 1, device=y.device).view(1, -1)
+        upper_front_mask = (center_idx < tip_idx) & (x_norm[:, 1:-1] <= front_upper_curvature_x_max)
+        if upper_front_mask.any():
+            y_second = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+            x_second = x[:, :, 2:] - 2.0 * x[:, :, 1:-1] + x[:, :, :-2]
+            curv_sq_error = ((y_second - x_second) ** 2) * upper_front_mask.unsqueeze(1).to(y.dtype)
+            front_upper_curvature_loss = curv_sq_error.sum() / torch.clamp(
+                upper_front_mask.sum() * y.shape[1], min=1
+            ).to(y.dtype)
+        else:
+            front_upper_curvature_loss = torch.zeros((), device=y.device)
+    else:
+        front_upper_curvature_loss = torch.zeros((), device=y.device)
+    if front_curvature_weight > 0.0 and y.shape[2] >= 3:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        front_center_mask = (x_norm[:, 1:-1] <= front_curvature_x_max)
+        if front_center_mask.any():
+            y_second = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+            x_second = x[:, :, 2:] - 2.0 * x[:, :, 1:-1] + x[:, :, :-2]
+            front_curv_sq_error = ((y_second - x_second) ** 2) * front_center_mask.unsqueeze(1).to(y.dtype)
+            front_curvature_loss = front_curv_sq_error.sum() / torch.clamp(
+                front_center_mask.sum() * y.shape[1], min=1
+            ).to(y.dtype)
+        else:
+            front_curvature_loss = torch.zeros((), device=y.device)
+    else:
+        front_curvature_loss = torch.zeros((), device=y.device)
+    if back_curvature_weight > 0.0 and y.shape[2] >= 3:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        back_center_mask = (x_norm[:, 1:-1] >= back_curvature_x_min)
+        if back_center_mask.any():
+            y_second = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+            x_second = x[:, :, 2:] - 2.0 * x[:, :, 1:-1] + x[:, :, :-2]
+            back_curv_sq_error = ((y_second - x_second) ** 2) * back_center_mask.unsqueeze(1).to(y.dtype)
+            back_curvature_loss = back_curv_sq_error.sum() / torch.clamp(
+                back_center_mask.sum() * y.shape[1], min=1
+            ).to(y.dtype)
+        else:
+            back_curvature_loss = torch.zeros((), device=y.device)
+    else:
+        back_curvature_loss = torch.zeros((), device=y.device)
+    if back_upper_curvature_weight > 0.0 and y.shape[2] >= 3:
+        x_coord = x[:, 0, :]
+        x_min = x_coord.min(dim=1, keepdim=True).values
+        x_max = x_coord.max(dim=1, keepdim=True).values
+        x_norm = (x_coord - x_min) / torch.clamp(x_max - x_min, min=1e-8)
+        tip_idx = torch.argmin(x_coord, dim=1, keepdim=True)
+        center_idx = torch.arange(1, y.shape[2] - 1, device=y.device).view(1, -1)
+        back_upper_mask = (center_idx < tip_idx) & (x_norm[:, 1:-1] >= back_upper_curvature_x_min)
+        if back_upper_mask.any():
+            y_second = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
+            x_second = x[:, :, 2:] - 2.0 * x[:, :, 1:-1] + x[:, :, :-2]
+            back_upper_sq_error = ((y_second - x_second) ** 2) * back_upper_mask.unsqueeze(1).to(y.dtype)
+            back_upper_curvature_loss = back_upper_sq_error.sum() / torch.clamp(
+                back_upper_mask.sum() * y.shape[1], min=1
+            ).to(y.dtype)
+        else:
+            back_upper_curvature_loss = torch.zeros((), device=y.device)
+    else:
+        back_upper_curvature_loss = torch.zeros((), device=y.device)
     diff1_loss = _sequence_diff_loss(y, x, order=1) if diff1_weight > 0.0 else torch.zeros((), device=y.device)
     diff2_loss = _sequence_diff_loss(y, x, order=2) if diff2_weight > 0.0 else torch.zeros((), device=y.device)
     mean_reg = torch.norm(cp[:, :, 1:] - cp[:, :, :-1], dim=1).mean()
 
     if tip_structure == "hard":
-        if tip_duplicate_point:
-            tip_left_idx = cp.shape[2] // 2 - 1
-            tip_right_idx = cp.shape[2] // 2
-            tip_x = 0.5 * (cp[:, 0, tip_left_idx] + cp[:, 0, tip_right_idx])
-            tip_y = 0.5 * (cp[:, 1, tip_left_idx] + cp[:, 1, tip_right_idx])
-        else:
-            tip_left_idx = cp.shape[2] // 2 - 1
-            tip_right_idx = tip_left_idx
-            tip_x = cp[:, 0, tip_left_idx]
-            tip_y = cp[:, 1, tip_left_idx]
+        tip_left_idx = cp.shape[2] // 2 - 1
+        tip_right_idx = cp.shape[2] // 2
         tip_upper_idx = tip_left_idx - 1
         tip_lower_idx = tip_right_idx + 1
+        tip_x = 0.5 * (cp[:, 0, tip_left_idx] + cp[:, 0, tip_right_idx])
+        tip_y = 0.5 * (cp[:, 1, tip_left_idx] + cp[:, 1, tip_right_idx])
         tip_zone_weight_idxs = [tip_upper_idx, tip_lower_idx]
     else:
         tip_idx = cp.shape[2] // 2 - 1
@@ -1033,43 +888,17 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
     tip_sharpness_loss = (
         ((tip_upper_x - tip_x).pow(2) + (tip_lower_x - tip_x).pow(2)).mean() if tip_sharpness_weight > 0.0 else torch.zeros((), device=y.device)
     )
-    tip_first_upper_dx = tip_upper_x - tip_x
-    tip_first_lower_dx = tip_lower_x - tip_x
-    tip_first_upper_dy = tip_upper_y - tip_y
-    tip_first_lower_dy = tip_lower_y - tip_y
-    if tip_first_point_symmetry_weight > 0.0:
-        tip_first_point_symmetry_loss = 0.5 * (
-            F.mse_loss(tip_first_upper_dx, tip_first_lower_dx)
-            + F.mse_loss(tip_first_upper_dy, -tip_first_lower_dy)
-        )
-    else:
-        tip_first_point_symmetry_loss = torch.zeros((), device=y.device)
-
-    if tip_first_point_radius_weight > 0.0:
-        target_r = torch.tensor(tip_first_point_radius_target, device=y.device, dtype=y.dtype)
-        upper_r = torch.sqrt(tip_first_upper_dx.pow(2) + tip_first_upper_dy.pow(2) + 1e-12)
-        lower_r = torch.sqrt(tip_first_lower_dx.pow(2) + tip_first_lower_dy.pow(2) + 1e-12)
-        tip_first_point_radius_loss = 0.5 * (
-            F.mse_loss(upper_r, torch.full_like(upper_r, target_r))
-            + F.mse_loss(lower_r, torch.full_like(lower_r, target_r))
-        )
-    else:
-        tip_first_point_radius_loss = torch.zeros((), device=y.device)
-
-    if tip_first_point_tangent_weight > 0.0 and tip_upper_idx - 1 >= 0 and tip_lower_idx + 1 < cp.shape[2]:
+    if tip_curvature_symmetry_weight > 0.0 and tip_upper_idx - 1 >= 0 and tip_lower_idx + 1 < cp.shape[2]:
+        tip_point = torch.stack((tip_x, tip_y), dim=1)
+        upper1 = cp[:, :, tip_upper_idx]
         upper2 = cp[:, :, tip_upper_idx - 1]
+        lower1 = cp[:, :, tip_lower_idx]
         lower2 = cp[:, :, tip_lower_idx + 1]
-        upper_first = cp[:, :, tip_upper_idx]
-        lower_first = cp[:, :, tip_lower_idx]
-        upper_edge_1 = upper_first - torch.stack((tip_x, tip_y), dim=1)
-        upper_edge_2 = upper2 - upper_first
-        lower_edge_1 = lower2 - lower_first
-        lower_edge_2 = lower_first - torch.stack((tip_x, tip_y), dim=1)
-        upper_turn = upper_edge_1[:, 0] * upper_edge_2[:, 1] - upper_edge_1[:, 1] * upper_edge_2[:, 0]
-        lower_turn = lower_edge_1[:, 0] * lower_edge_2[:, 1] - lower_edge_1[:, 1] * lower_edge_2[:, 0]
-        tip_first_point_tangent_loss = 0.5 * (upper_turn.pow(2).mean() + lower_turn.pow(2).mean())
+        upper_curv = torch.norm(upper2 - 2.0 * upper1 + tip_point, dim=1)
+        lower_curv = torch.norm(tip_point - 2.0 * lower1 + lower2, dim=1)
+        tip_curvature_symmetry_loss = F.mse_loss(upper_curv, lower_curv)
     else:
-        tip_first_point_tangent_loss = torch.zeros((), device=y.device)
+        tip_curvature_symmetry_loss = torch.zeros((), device=y.device)
     if tip_point_enforce_weight > 0.0:
         x_tip_idx = torch.argmin(x[:, 0, :], dim=1)
         x_tip = x[torch.arange(x.shape[0], device=x.device), :, x_tip_idx]
@@ -1120,141 +949,32 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
         tip_weight_symmetry_loss = torch.zeros((), device=y.device)
         tip_weight_order_loss = torch.zeros((), device=y.device)
 
-    if tip_structure == "hard" and (tip_roundness_curvature_weight > 0.0 or tip_roundness_symmetry_weight > 0.0):
-        tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
-        upper_vec = cp[:, :, tip_upper_idx] - tip_point
-        lower_vec = cp[:, :, tip_lower_idx] - tip_point
-        upper_len = torch.norm(upper_vec, dim=1)
-        lower_len = torch.norm(lower_vec, dim=1)
-        bridge_vec = cp[:, :, tip_lower_idx] - cp[:, :, tip_upper_idx]
-        bridge_len = torch.norm(bridge_vec, dim=1)
+    if tip_structure == "hard" and tip_polygon_tangent_weight > 0.0:
+        upper_prev_idx = max(0, tip_upper_idx - 1)
+        lower_next_idx = min(cp.shape[2] - 1, tip_lower_idx + 1)
 
-        twice_area = torch.abs(
-            upper_vec[:, 0] * lower_vec[:, 1]
-            - upper_vec[:, 1] * lower_vec[:, 0]
-        )
-        discrete_curvature = (2.0 * twice_area) / torch.clamp(upper_len * lower_len * bridge_len, min=1e-8)
-        tip_roundness_curvature_loss = discrete_curvature.pow(2).mean()
+        upper_in = cp[:, :, tip_upper_idx] - cp[:, :, upper_prev_idx]
+        upper_out = cp[:, :, tip_left_idx] - cp[:, :, tip_upper_idx]
+        lower_in = cp[:, :, tip_lower_idx] - cp[:, :, tip_right_idx]
+        lower_out = cp[:, :, lower_next_idx] - cp[:, :, tip_lower_idx]
 
-        tip_roundness_symmetry_loss = (
-            F.mse_loss(upper_vec[:, 0], lower_vec[:, 0])
-            + F.mse_loss(upper_vec[:, 1], -lower_vec[:, 1])
-            + F.mse_loss(upper_len, lower_len)
-        ) / 3.0
-    else:
-        tip_roundness_curvature_loss = torch.zeros((), device=y.device)
-        tip_roundness_symmetry_loss = torch.zeros((), device=y.device)
-
-    if tip_structure == "hard" and tip_exit_min_angle_weight > 0.0:
-        if "tip_point" not in locals():
-            tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
-            upper_vec = cp[:, :, tip_upper_idx] - tip_point
-            lower_vec = cp[:, :, tip_lower_idx] - tip_point
-        upper_dx = torch.clamp(upper_vec[:, 0], min=1e-8)
-        upper_dy = torch.clamp(upper_vec[:, 1], min=0.0)
-        lower_dx = torch.clamp(lower_vec[:, 0], min=1e-8)
-        lower_dy = torch.clamp(-lower_vec[:, 1], min=0.0)
-        upper_angle = torch.atan2(upper_dy, upper_dx)
-        lower_angle = torch.atan2(lower_dy, lower_dx)
-        min_angle = torch.tensor(
-            np.deg2rad(tip_exit_min_angle_deg),
-            device=y.device,
-            dtype=y.dtype,
-        )
-        tip_exit_min_angle_loss = 0.5 * (
-            torch.relu(min_angle - upper_angle).pow(2).mean()
-            + torch.relu(min_angle - lower_angle).pow(2).mean()
+        tip_polygon_tangent_loss = 0.5 * (
+            F.mse_loss(upper_in, upper_out) + F.mse_loss(lower_in, lower_out)
         )
     else:
-        tip_exit_min_angle_loss = torch.zeros((), device=y.device)
+        tip_polygon_tangent_loss = torch.zeros((), device=y.device)
 
-    if tip_curve_curvature_weight > 0.0 and y.shape[2] >= 3:
-        x_tip_idx_curve = torch.argmin(x[:, 0, :], dim=1)
-        d2_curve = y[:, :, 2:] - 2.0 * y[:, :, 1:-1] + y[:, :, :-2]
-        d2_center_idx = torch.clamp(x_tip_idx_curve - 1, min=0, max=d2_curve.shape[2] - 1)
-        offsets = torch.arange(
-            -tip_curve_curvature_window,
-            tip_curve_curvature_window + 1,
-            device=y.device,
-            dtype=d2_center_idx.dtype,
-        ).view(1, -1)
-        gather_idx = torch.clamp(
-            d2_center_idx.unsqueeze(1) + offsets,
-            min=0,
-            max=d2_curve.shape[2] - 1,
+    if tip_structure == "hard" and tip_polygon_curvature_weight > 0.0:
+        upper_prev_idx = max(0, tip_upper_idx - 1)
+        lower_next_idx = min(cp.shape[2] - 1, tip_lower_idx + 1)
+
+        upper_second_diff = cp[:, :, upper_prev_idx] - 2.0 * cp[:, :, tip_upper_idx] + cp[:, :, tip_left_idx]
+        lower_second_diff = cp[:, :, tip_right_idx] - 2.0 * cp[:, :, tip_lower_idx] + cp[:, :, lower_next_idx]
+        tip_polygon_curvature_loss = 0.5 * (
+            upper_second_diff.pow(2).mean() + lower_second_diff.pow(2).mean()
         )
-        gather_idx = gather_idx.unsqueeze(1).expand(-1, d2_curve.shape[1], -1)
-        d2_tip = torch.gather(d2_curve, 2, gather_idx)
-        tip_curve_curvature_loss = d2_tip.pow(2).mean()
     else:
-        tip_curve_curvature_loss = torch.zeros((), device=y.device)
-
-    if tip_structure == "hard" and tip_min_radius_weight > 0.0:
-        if "tip_point" not in locals():
-            tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
-        upper_radius = torch.norm(cp[:, :, tip_upper_idx] - tip_point, dim=1)
-        lower_radius = torch.norm(cp[:, :, tip_lower_idx] - tip_point, dim=1)
-        min_radius_t = torch.tensor(tip_min_radius, device=y.device, dtype=y.dtype)
-        tip_min_radius_loss = (
-            torch.relu(min_radius_t - upper_radius).pow(2).mean()
-            + torch.relu(min_radius_t - lower_radius).pow(2).mean()
-        ) * 0.5
-    else:
-        tip_min_radius_loss = torch.zeros((), device=y.device)
-
-    if (
-        tip_structure == "hard"
-        and (tip_local_convexity_weight > 0.0 or tip_local_cp_laplacian_weight > 0.0 or tip_local_min_spacing_weight > 0.0)
-        and tip_upper_idx - 1 >= 0
-        and tip_lower_idx + 1 < cp.shape[2]
-    ):
-        if "tip_point" not in locals():
-            tip_point = 0.5 * (cp[:, :, tip_left_idx] + cp[:, :, tip_right_idx])
-        upper2_idx = tip_upper_idx - 1
-        lower2_idx = tip_lower_idx + 1
-        local_cp = torch.stack(
-            (
-                cp[:, :, upper2_idx],
-                cp[:, :, tip_upper_idx],
-                tip_point,
-                cp[:, :, tip_lower_idx],
-                cp[:, :, lower2_idx],
-            ),
-            dim=1,
-        )
-
-        local_edges = local_cp[:, 1:, :] - local_cp[:, :-1, :]
-        local_turns = (
-            local_edges[:, :-1, 0] * local_edges[:, 1:, 1]
-            - local_edges[:, :-1, 1] * local_edges[:, 1:, 0]
-        )
-
-        sign_consistency = (
-            torch.relu(-(local_turns[:, 0] * local_turns[:, 1]))
-            + torch.relu(-(local_turns[:, 1] * local_turns[:, 2]))
-            + torch.relu(-(local_turns[:, 0] * local_turns[:, 2]))
-        ) / 3.0
-        if tip_local_convexity_margin > 0.0:
-            margin_t = torch.tensor(tip_local_convexity_margin, device=y.device, dtype=y.dtype)
-            magnitude_term = torch.relu(margin_t - torch.abs(local_turns)).pow(2).mean(dim=1)
-        else:
-            magnitude_term = torch.zeros_like(sign_consistency)
-        tip_local_convexity_loss = (sign_consistency + magnitude_term).mean()
-
-        local_d2 = local_cp[:, 2:, :] - 2.0 * local_cp[:, 1:-1, :] + local_cp[:, :-2, :]
-        tip_local_cp_laplacian_loss = local_d2.pow(2).mean()
-        local_d2_norm = torch.norm(local_d2, dim=2)
-        outlier_radius_t = torch.tensor(tip_local_outlier_radius, device=y.device, dtype=y.dtype)
-        tip_local_outlier_loss = torch.relu(local_d2_norm - outlier_radius_t).pow(2).mean()
-
-        local_seg_lengths = torch.norm(local_edges, dim=2)
-        min_spacing_t = torch.tensor(tip_local_min_spacing, device=y.device, dtype=y.dtype)
-        tip_local_min_spacing_loss = torch.relu(min_spacing_t - local_seg_lengths).pow(2).mean()
-    else:
-        tip_local_convexity_loss = torch.zeros((), device=y.device)
-        tip_local_cp_laplacian_loss = torch.zeros((), device=y.device)
-        tip_local_min_spacing_loss = torch.zeros((), device=y.device)
-        tip_local_outlier_loss = torch.zeros((), device=y.device)
+        tip_polygon_curvature_loss = torch.zeros((), device=y.device)
 
     if middle_weight_boost_weight > 0.0:
         cp_x = cp[:, 0, :]
@@ -1274,29 +994,26 @@ def loss_reg_fn(y, x, cp, w, reg_fac=0.001, loss_config=None):
 
     return (
         point_weight * point_loss
+        + front_point_weight * front_point_loss
+        + tail_point_weight * tail_point_loss
+        + front_upper_curvature_weight * front_upper_curvature_loss
+        + front_curvature_weight * front_curvature_loss
+        + back_curvature_weight * back_curvature_loss
+        + back_upper_curvature_weight * back_upper_curvature_loss
         + diff1_weight * diff1_loss
         + diff2_weight * diff2_loss
         + reg_fac * mean_reg
         + tip_x_alignment_weight * tip_x_alignment_loss
         + tip_y_symmetry_weight * tip_y_symmetry_loss
+        + tip_curvature_symmetry_weight * tip_curvature_symmetry_loss
         + tip_sharpness_weight * tip_sharpness_loss
-        + tip_first_point_symmetry_weight * tip_first_point_symmetry_loss
-        + tip_first_point_radius_weight * tip_first_point_radius_loss
-        + tip_first_point_tangent_weight * tip_first_point_tangent_loss
         + tip_point_enforce_weight * tip_point_enforce_loss
         + tip_side_point_enforce_weight * tip_side_point_enforce_loss
         + tip_weight_boost_weight * tip_weight_boost_loss
         + tip_weight_symmetry_weight * tip_weight_symmetry_loss
         + tip_weight_order_weight * tip_weight_order_loss
-        + tip_roundness_curvature_weight * tip_roundness_curvature_loss
-        + tip_roundness_symmetry_weight * tip_roundness_symmetry_loss
-        + tip_exit_min_angle_weight * tip_exit_min_angle_loss
-        + tip_curve_curvature_weight * tip_curve_curvature_loss
-        + tip_min_radius_weight * tip_min_radius_loss
-        + tip_local_convexity_weight * tip_local_convexity_loss
-        + tip_local_cp_laplacian_weight * tip_local_cp_laplacian_loss
-        + tip_local_min_spacing_weight * tip_local_min_spacing_loss
-        + tip_local_outlier_weight * tip_local_outlier_loss
+        + tip_polygon_tangent_weight * tip_polygon_tangent_loss
+        + tip_polygon_curvature_weight * tip_polygon_curvature_loss
         + middle_weight_boost_weight * middle_weight_boost_loss
     )
 
