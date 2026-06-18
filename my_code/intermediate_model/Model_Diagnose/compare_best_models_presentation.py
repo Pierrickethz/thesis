@@ -280,73 +280,85 @@ def plot_geometry(a: dict[str, Any], b: dict[str, Any], out_png: Path) -> None:
     plt.close(fig)
 
 
+def _wrap_text(text: str, max_chars: int) -> str:
+    words = str(text).split()
+    lines: list[str] = []
+    cur: list[str] = []
+    for word in words:
+        candidate = " ".join(cur + [word])
+        if cur and len(candidate) > max_chars:
+            lines.append(" ".join(cur))
+            cur = [word]
+        else:
+            cur.append(word)
+    if cur:
+        lines.append(" ".join(cur))
+    return "\n".join(lines)
+
+
 def plot_component_table(out_png: Path) -> None:
     rows = [
-        ["Data", r"$\{z_{initial}, z_{final}\}$", r"$\{z_i, z_{i+5}\}$"],
-        ["Training Data", "1 pair per optimization case", "2221"],
-        ["Prediction Target", "Final airfoil geometry", r"$\Delta z = z_{i+5} - z_i$"],
-        ["AE Architecture", "Shared Bezier Autoencoder", ""],
-        ["Latent Space", "cp-layers=(384,384,256), w-layers=(384,256), latent_channels=3", ""],
-        ["Conditioning", "Mach, Reynolds, $C_L$ target, minimum\narea, AoA", "Mach, Reynolds, $C_L$ target, minimum\narea, AoA, progress"],
-        ["Diffusion Target", r"Noise prediction ($\epsilon$)", r"Delta prediction ($x_0$ parameterization)"],
-        ["Diffusion Schedule", r"1000 diffusion steps, linear $\beta$: $10^{-4} \rightarrow 0.02$", ""],
-        ["Additional Losses", "Geometry MSE", "Direction loss (w = 0.15), log-\nmagnitude loss (w = 0.005)"],
-        ["Rollout", "Not required", r"Autoregressive rollout with $\Delta$ clipping\n(0.075)"],
-        ["Optimizer", "Adam, batch size 32, max. 4500 epochs with early stopping", ""],
+        ("Data", r"$\{z_{initial}, z_{final}\}$", r"$\{z_i, z_{i+5}\}$", False),
+        ("Training Data", "1 pair per optimization case", "2221", False),
+        ("Prediction Target", "Final airfoil geometry", r"$\Delta z = z_{i+5} - z_i$", False),
+        ("AE Architecture", "Shared Bezier Autoencoder", "", True),
+        ("Latent Space", "cp-layers=(384,384,256), w-layers=(384,256), latent_channels=3", "", True),
+        ("Conditioning", "Mach, Reynolds, $C_L$ target, minimum area, AoA", "Mach, Reynolds, $C_L$ target, minimum area, AoA, progress", False),
+        ("Diffusion Target", r"Noise prediction ($\epsilon$)", r"Delta prediction ($x_0$ parameterization)", False),
+        ("Diffusion Schedule", r"1000 diffusion steps, linear $\beta$: $10^{-4} \rightarrow 0.02$", "", True),
+        ("Additional Losses", "Geometry MSE", "Direction loss (w = 0.15), log-magnitude loss (w = 0.005)", False),
+        ("Rollout", "Not required", r"Autoregressive rollout with $\Delta$ clipping (0.075)", False),
+        ("Optimizer", "Adam, batch size 32, max. 4500 epochs with early stopping", "", True),
     ]
 
-    fig, ax = plt.subplots(figsize=(12.8, 5.1))
+    fig, ax = plt.subplots(figsize=(13.0, 5.25))
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
     ax.axis("off")
-    table = ax.table(
-        cellText=rows,
-        colLabels=["Component", "Model A", "Model B"],
-        cellLoc="left",
-        colLoc="left",
-        loc="center",
-        colWidths=[0.24, 0.37, 0.39],
-    )
-    table.auto_set_font_size(False)
-    table.set_fontsize(13)
-    table.scale(1.0, 1.5)
 
-    nrows = len(rows) + 1
-    ncols = 3
-    for (row, col), cell in table.get_celld().items():
-        cell.set_facecolor("white")
-        cell.set_edgecolor("black")
-        cell.set_linewidth(0.0)
-        cell.visible_edges = ""
-        cell.PAD = 0.05
-        txt = cell.get_text()
-        txt.set_fontfamily("serif")
-        txt.set_va("center")
-        if row == 0:
-            txt.set_fontweight("bold")
-            txt.set_color("white")
-            cell.set_facecolor("#d97706")
-            cell.visible_edges = "TB"
-            cell.set_linewidth(1.1)
-        elif row == nrows - 1:
-            cell.visible_edges = "B"
-            cell.set_linewidth(1.1)
-        txt.set_ha("center")
+    orange = "#d97706"
+    line = "#222222"
+    x_edges = [0.00, 0.22, 0.61, 1.00]
+    x_centers = [(x_edges[i] + x_edges[i + 1]) / 2 for i in range(3)]
+    header_top = 0.965
+    header_bottom = 0.885
+    bottom = 0.045
+    row_h = (header_bottom - bottom) / len(rows)
 
-    # Visually merge Model A/B columns for shared components.
-    merged_rows = [4, 5, 8, 11]  # table row indices incl. header
-    for r in merged_rows:
-        left = table[(r, 1)]
-        right = table[(r, 2)]
-        left.set_width(left.get_width() + right.get_width())
-        right.set_width(0.0)
-        right.get_text().set_text("")
-        left.get_text().set_ha("center")
+    # Header band.
+    ax.add_patch(plt.Rectangle((0, header_bottom), 1, header_top - header_bottom, color=orange, zorder=0))
+    for xc, label in zip(x_centers, ["Component", "Model A", "Model B"]):
+        ax.text(xc, (header_top + header_bottom) / 2, label, ha="center", va="center",
+                color="white", fontsize=14, fontweight="bold", family="serif")
 
-    # Give wrapped rows a little more vertical room, matching the paper-style layout.
-    for r in [6, 9, 10]:
-        for c in range(ncols):
-            table[(r, c)].set_height(table[(r, c)].get_height() * 1.35)
+    # Paper-style horizontal rules and subtle column separators.
+    ax.plot([0, 1], [header_top, header_top], color=line, lw=1.4)
+    ax.plot([0, 1], [header_bottom, header_bottom], color=line, lw=1.0)
+    ax.plot([0, 1], [bottom, bottom], color=line, lw=1.4)
+    for x in x_edges[1:-1]:
+        ax.plot([x, x], [bottom, header_top], color="#dddddd", lw=0.8, zorder=0)
 
-    fig.tight_layout(pad=0.35)
+    for i, (component, model_a, model_b, merged) in enumerate(rows):
+        y_top = header_bottom - i * row_h
+        y_bottom = y_top - row_h
+        yc = (y_top + y_bottom) / 2
+        ax.text(x_centers[0], yc, component, ha="center", va="center", fontsize=13.2, family="serif")
+
+        if merged:
+            # White over the inner separator, then centered text across Model A+B.
+            ax.add_patch(plt.Rectangle((x_edges[1] + 0.002, y_bottom + 0.002),
+                                       x_edges[3] - x_edges[1] - 0.004,
+                                       row_h - 0.004, color="white", zorder=1))
+            text_value = _wrap_text(model_a, 72)
+            ax.text((x_edges[1] + x_edges[3]) / 2, yc, text_value,
+                    ha="center", va="center", fontsize=13.2, family="serif", zorder=2)
+        else:
+            ax.text(x_centers[1], yc, _wrap_text(model_a, 36),
+                    ha="center", va="center", fontsize=13.2, family="serif")
+            ax.text(x_centers[2], yc, _wrap_text(model_b, 36),
+                    ha="center", va="center", fontsize=13.2, family="serif")
+
+    fig.tight_layout(pad=0.2)
     fig.savefig(out_png, dpi=240, bbox_inches="tight")
     plt.close(fig)
 
