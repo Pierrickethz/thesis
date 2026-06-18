@@ -304,7 +304,7 @@ def plot_component_table(out_png: Path) -> None:
         ("AE Architecture", "Shared Bezier Autoencoder", "", True),
         ("Latent Space", "cp-layers=(384,384,256), w-layers=(384,256), latent_channels=3", "", True),
         ("Conditioning", "Mach, Reynolds, $C_L$ target, minimum area, AoA", "Mach, Reynolds, $C_L$ target, minimum area, AoA, progress", False),
-        ("Diffusion Target", r"Noise prediction ($\epsilon$)", r"Delta prediction ($x_0$ parameterization)", False),
+        ("Diffusion Target", r"Noise prediction ($\epsilon$)", r"Delta prediction ($x_0$)", False),
         ("Diffusion Schedule", r"1000 diffusion steps, linear $\beta$: $10^{-4} \rightarrow 0.02$", "", True),
         ("Additional Losses", "Geometry MSE", "Direction loss (w = 0.15), log-magnitude loss (w = 0.005)", False),
         ("Rollout", "Not required", r"Autoregressive rollout with $\Delta$ clipping (0.075)", False),
@@ -316,7 +316,7 @@ def plot_component_table(out_png: Path) -> None:
     ax.set_ylim(0, 1)
     ax.axis("off")
 
-    orange = "#d97706"
+    orange = "#3b0764"
     line = "#222222"
     x_edges = [0.00, 0.22, 0.61, 1.00]
     x_centers = [(x_edges[i] + x_edges[i + 1]) / 2 for i in range(3)]
@@ -335,9 +335,6 @@ def plot_component_table(out_png: Path) -> None:
     ax.plot([0, 1], [header_top, header_top], color=line, lw=1.4)
     ax.plot([0, 1], [header_bottom, header_bottom], color=line, lw=1.0)
     ax.plot([0, 1], [bottom, bottom], color=line, lw=1.4)
-    for x in x_edges[1:-1]:
-        ax.plot([x, x], [bottom, header_top], color="#dddddd", lw=0.8, zorder=0)
-
     for i, (component, model_a, model_b, merged) in enumerate(rows):
         y_top = header_bottom - i * row_h
         y_bottom = y_top - row_h
