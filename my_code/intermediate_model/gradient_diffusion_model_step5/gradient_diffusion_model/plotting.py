@@ -380,7 +380,7 @@ def plot_ddim_delta_sampler_chain(ae, unet, ddpm, ds, pairs, stats, cfg, device,
 
     x = torch.randn((1, z_channels, n_points), device=device)
     columns = [("initial (current)\nairfoil", current_xy, COLOR_INITIAL,
-                torch.zeros((z_channels, n_points), dtype=np.float32))]
+                np.zeros((z_channels, n_points), dtype=np.float32))]
 
     x0_pred = None
     for pos, t in enumerate(seq[:-1]):
