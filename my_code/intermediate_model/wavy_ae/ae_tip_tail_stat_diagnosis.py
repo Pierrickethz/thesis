@@ -52,6 +52,14 @@ STAT_LABELS = {
     "le_thickness_max": "LE max thickness",
     "le_camber_mean": "LE mean camber",
 }
+PLOT_MSE_ITEMS = [
+    ("tip_mse_x0_0p1", "tip error"),
+    ("tail_mse_x0p9_1", "tail error"),
+    ("max_thickness", "max thickness"),
+    ("x_max_thickness", "x @ max thickness"),
+    ("max_camber_abs", "max |camber|"),
+    ("x_max_camber_abs", "x @ max |camber|"),
+]
 
 
 def airfoil_statistics(points_xy, le_x_threshold=0.10):
@@ -221,15 +229,22 @@ def make_plot(targets, recons, rows, out_png: Path, selected_original_indices: l
 
     ax = fig.add_subplot(gs[1, :])
     mse_values = []
-    for key in STAT_KEYS:
+    labels = []
+    for key, label in PLOT_MSE_ITEMS:
         vals = []
         for row in selected_rows:
+            if key in {"tip_mse_x0_0p1", "tail_mse_x0p9_1"}:
+                err_sq = row.get(key, float("nan"))
+                if np.isfinite(err_sq):
+                    vals.append(float(err_sq))
+                continue
             err = row.get(f"{key}_error", float("nan"))
             if np.isfinite(err):
                 vals.append(float(err) ** 2)
         mse_values.append(float(np.mean(vals)) if vals else float("nan"))
+        labels.append(label)
 
-    x = np.arange(len(STAT_KEYS))
+    x = np.arange(len(labels))
     bars = ax.bar(x, mse_values, color="#9467bd", alpha=0.86, width=0.64)
     for bar, val in zip(bars, mse_values):
         if np.isfinite(val):
@@ -243,9 +258,9 @@ def make_plot(targets, recons, rows, out_png: Path, selected_original_indices: l
                 rotation=90,
             )
     ax.set_xticks(x)
-    ax.set_xticklabels([STAT_LABELS[k] for k in STAT_KEYS], rotation=25, ha="right")
-    ax.set_ylabel("mean squared statistic error")
-    ax.set_title("Average MSE over selected AE reconstructions")
+    ax.set_xticklabels(labels, rotation=20, ha="right")
+    ax.set_ylabel("average MSE")
+    ax.set_title("Average reconstruction errors over selected AE cases")
     ax.grid(axis="y", alpha=0.25)
     ax.margins(y=0.24)
 
