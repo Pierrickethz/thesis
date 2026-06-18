@@ -8,12 +8,14 @@ SEEDS="${SEEDS:-42 43 44}"
 MODELS="${MODELS:-a step5}"
 DEVICE="${DEVICE:-cuda}"
 ARM="${ARM:-x0_progress_logmag_bwd2grad_wavy_dir150_early075}"
+TRAIN_WAVINESS_FILTERS="${TRAIN_WAVINESS_FILTERS:-all}"
 
 echo "[dataeff-new] root=${ROOT}"
 echo "[dataeff-new] output_root=${OUTPUT_ROOT}"
 echo "[dataeff-new] n_cases=${N_CASES_LIST}"
 echo "[dataeff-new] seeds=${SEEDS}"
 echo "[dataeff-new] models=${MODELS}"
+echo "[dataeff-new] train_waviness_filters=${TRAIN_WAVINESS_FILTERS}"
 mkdir -p "${OUTPUT_ROOT}"
 
 run_model_a() {
@@ -33,14 +35,17 @@ run_model_a() {
 run_step5() {
   local n="$1"
   local seed="$2"
-  echo
-  echo "[dataeff-new:step5] n=${n} seed=${seed} arm=${ARM}"
-  cd "${ROOT}/gradient_diffusion_model_step5"
-  python run_arm.py "${ARM}" \
-    --n_cases "${n}" \
-    --seed "${seed}" \
-    --device "${DEVICE}" \
-    --output_root "${OUTPUT_ROOT}"
+  for wav_filter in ${TRAIN_WAVINESS_FILTERS}; do
+    echo
+    echo "[dataeff-new:step5] n=${n} seed=${seed} arm=${ARM} train_waviness_filter=${wav_filter}"
+    cd "${ROOT}/gradient_diffusion_model_step5"
+    python run_arm.py "${ARM}" \
+      --n_cases "${n}" \
+      --seed "${seed}" \
+      --device "${DEVICE}" \
+      --output_root "${OUTPUT_ROOT}" \
+      --train_waviness_filter "${wav_filter}"
+  done
 }
 
 for n in ${N_CASES_LIST}; do

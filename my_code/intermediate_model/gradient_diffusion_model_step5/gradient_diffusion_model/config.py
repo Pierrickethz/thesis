@@ -9,6 +9,7 @@ class Config:
 
     n_train_cases: int | None = None
     data_fraction: float = 100.0
+    train_waviness_filter: str = "all"
 
     seed: int = 42
     batch_size: int = 32

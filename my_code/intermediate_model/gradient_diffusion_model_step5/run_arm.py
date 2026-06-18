@@ -674,6 +674,8 @@ def main():
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--output_root", type=str, default=None,
                     help="optional root for run outputs; default is this script's outputs/ directory")
+    ap.add_argument("--train_waviness_filter", choices=["all", "smooth", "middle", "wavy"], default="all",
+                    help="optional training-pair filter by target waviness third, applied after n_cases and before training")
     args = ap.parse_args()
 
     overrides = dict(ARMS[args.arm])
@@ -687,9 +689,10 @@ def main():
     beta_end = float(overrides.pop("beta_end", 0.02))
     step = int(overrides.pop("step", 5))
     output_root = Path(args.output_root) if args.output_root else local_root / "outputs"
+    wav_tag = "" if args.train_waviness_filter == "all" else f"_trainwav{args.train_waviness_filter}"
     cfg = Config(
         data_dir=str(data_dir),
-        output_dir=str(output_root / f"gradient_ddpm_cp128_{args.arm}_{abl_tag}{seed_tag}"),
+        output_dir=str(output_root / f"gradient_ddpm_cp128_{args.arm}{wav_tag}_{abl_tag}{seed_tag}"),
         ae_checkpoint=str(WAVY_AE_CHECKPOINT),
         batch_size=32,
         epochs=args.epochs,
@@ -700,6 +703,7 @@ def main():
         seed=args.seed,
         n_train_cases=args.n_cases,
         data_fraction=args.frac,
+        train_waviness_filter=args.train_waviness_filter,
         device=args.device,
         **overrides,
     )
@@ -720,6 +724,7 @@ def main():
             "arm": args.arm,
             "n_train_cases": int(args.n_cases) if args.n_cases is not None else None,
             "data_fraction": float(args.frac),
+            "train_waviness_filter": args.train_waviness_filter,
             "seed": int(args.seed),
             "step": int(step),
         },

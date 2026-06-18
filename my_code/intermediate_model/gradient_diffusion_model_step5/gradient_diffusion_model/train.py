@@ -10,7 +10,7 @@ import pandas as pd
 from .config import Config
 from .utils import set_seed, pick_device
 from .bezier_autoencoder import BezierAutoencoder
-from .dataset import load_raw_splits, build_trajectory_pairs, encode_airfoils, GradientTrajectoryDataset
+from .dataset import load_raw_splits, build_trajectory_pairs, encode_airfoils, GradientTrajectoryDataset, waviness_scores
 from .unet import SimpleGradientUNet1D
 from .diffusion import DDPM
 from .metrics import (
@@ -127,6 +127,44 @@ def subset_train_cases(df_train, airfoils_train, n_train_cases=None, data_fracti
           f"(amplification {mask.sum() / max(1, n_keep):.1f} pairs/run)")
     return df_sub, af_sub
 
+def filter_pairs_by_target_waviness(pairs: dict, mode: str = "all") -> dict:
+    """Keep only smooth/middle/wavy target-waviness third in the training pairs."""
+    mode = str(mode or "all").strip().lower()
+    if mode in {"all", "none", ""}:
+        return pairs
+    aliases = {"mid": "middle", "medium": "middle"}
+    mode = aliases.get(mode, mode)
+    if mode not in {"smooth", "middle", "wavy"}:
+        raise ValueError("train_waviness_filter must be one of: all, smooth, middle, wavy")
+    if "next_airfoils_np" not in pairs:
+        raise KeyError("next_airfoils_np is required for train_waviness_filter")
+
+    wav = waviness_scores(pairs["next_airfoils_np"]).reshape(-1)
+    order = np.argsort(wav)
+    thirds = {
+        "smooth": np.array_split(order, 3)[0],
+        "middle": np.array_split(order, 3)[1],
+        "wavy": np.array_split(order, 3)[2],
+    }
+    keep_idx = np.sort(thirds[mode].astype(np.int64))
+    if keep_idx.size == 0:
+        raise RuntimeError(f"train_waviness_filter={mode!r} produced zero pairs")
+
+    n_before = len(wav)
+    out = {}
+    for key, value in pairs.items():
+        arr = np.asarray(value)
+        if len(arr) == n_before:
+            out[key] = arr[keep_idx]
+        else:
+            out[key] = value
+    print(
+        f"[data_ablation] train_waviness_filter={mode}: keep {len(keep_idx)}/{n_before} "
+        f"training pairs | waviness mean={float(np.mean(wav[keep_idx])):.4e} "
+        f"range=[{float(np.min(wav[keep_idx])):.4e}, {float(np.max(wav[keep_idx])):.4e}]"
+    )
+    return out
+
 def train(cfg: Config):
     set_seed(cfg.seed)
     device = pick_device(cfg.device)
@@ -140,6 +178,7 @@ def train(cfg: Config):
     (df_train, af_train), (df_val, af_val), (df_test, af_test) = load_raw_splits(cfg.data_dir)
     df_train, af_train = subset_train_cases(df_train, af_train, cfg.n_train_cases, cfg.data_fraction)
     train_pairs = prepare_split(df_train, af_train, ae, cfg, device)
+    train_pairs = filter_pairs_by_target_waviness(train_pairs, getattr(cfg, "train_waviness_filter", "all"))
     val_pairs = prepare_split(df_val, af_val, ae, cfg, device)
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
 
@@ -222,6 +261,7 @@ def train(cfg: Config):
     print(f"[arm] progress conditioning = {cfg.use_progress_condition}  -> cond_dim={cfg.cond_dim}"
           f"{'  (progress appended to c)' if cfg.use_progress_condition else ''}")
     print(f"[arm] stepcompression = {cfg.step}  gradient_mode = {cfg.gradient_mode}")
+    print(f"[arm] train_waviness_filter = {getattr(cfg, 'train_waviness_filter', 'all')}")
     print(f"[arm] waviness reweighting power = {cfg.waviness_weight_power}"
           + (f"  (median={ddpm.waviness_median:.4f}, clip={tuple(cfg.waviness_weight_clip)}, "
              f"upweights wavy targets)" if cfg.waviness_weight_power > 0 else ""))
@@ -392,7 +432,7 @@ def train(cfg: Config):
                 "cond_dim": cfg.cond_dim,
                 "gradient_mode": cfg.gradient_mode,
             },
-            "pairing": {"stepcompression": int(cfg.step), "n_train_cases": (int(cfg.n_train_cases) if cfg.n_train_cases is not None else None), "data_fraction": float(cfg.data_fraction), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
+            "pairing": {"stepcompression": int(cfg.step), "n_train_cases": (int(cfg.n_train_cases) if cfg.n_train_cases is not None else None), "data_fraction": float(cfg.data_fraction), "train_waviness_filter": getattr(cfg, "train_waviness_filter", "all"), "train_pairs": len(train_ds), "val_pairs": len(val_ds), "test_pairs": len(test_ds)},
             "gradient_condition": f"deployable latent proxy gradient_mode={cfg.gradient_mode}; replace with real SLSQP gradient when saved",
             "test_noise_metrics": test_metrics,
             "generation_metrics": gen_metrics,
@@ -415,6 +455,7 @@ def train(cfg: Config):
         "conditioning_columns": ["mach", "reynolds", "cl_target", "min_area"],
         "target": "delta_z = z_{i+k} - z_i",
         "stepcompression": int(cfg.step),
+        "train_waviness_filter": getattr(cfg, "train_waviness_filter", "all"),
         "prediction_mode": f"{cfg.prediction_type} prediction for delta_z diffusion",
         "note": "No alpha prediction head is used; alpha is only a conditioning scalar.",
     }, out / "run_summary.json")
