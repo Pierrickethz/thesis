@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import re
 import sys
@@ -43,6 +44,23 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> 
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def save_json(obj: Any, path: Path) -> None:
+    def default(value: Any) -> Any:
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, (np.integer,)):
+            return int(value)
+        if isinstance(value, (np.floating,)):
+            return float(value)
+        if isinstance(value, Path):
+            return str(value)
+        return str(value)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, default=default)
 
 
 def finite_float(value: Any) -> float | None:
@@ -155,8 +173,8 @@ def plot_aggregate(rows: list[dict[str, Any]], out_png: Path) -> None:
 
     colors = {
         "smooth third": "#2ca02c",
-        "middle third": "#7f7f7f",
-        "wavy third": "#9467bd",
+        "middle third": "#ff7f0e",
+        "wavy third": "#d62728",
     }
     fig, ax = plt.subplots(figsize=(8.0, 5.2))
     for bin_name in BIN_NAMES:
@@ -176,13 +194,14 @@ def plot_aggregate(rows: list[dict[str, Any]], out_png: Path) -> None:
 
     ax.set_yscale("log")
     ax.set_xlabel("Dataset Size (training optimization runs)")
-    ax.set_ylabel("Single-step XY MSE")
-    ax.set_title("Gradient Diffusion Single-Step Error by Target Waviness")
+    ax.set_ylabel("Average MSE")
+    ax.set_title("Average Single-Step MSE by Target Waviness")
     ax.set_facecolor("#e8e8e8")
     ax.grid(True, which="both", color="white", linewidth=1.0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(loc="best")
+    if ax.has_data():
+        ax.legend(loc="best")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
@@ -203,6 +222,11 @@ def main() -> None:
     out_dir = args.out_dir or args.outputs_root
     run_dirs = sorted(p for p in args.outputs_root.glob(args.pattern) if p.is_dir())
     print(f"[waviness-dataeff] found {len(run_dirs)} runs under {args.outputs_root}")
+    if not run_dirs:
+        raise RuntimeError(
+            f"No runs matched pattern {args.pattern!r} under {args.outputs_root}. "
+            "Use --outputs_root .../outputs for the existing saved runs."
+        )
 
     per_run: list[dict[str, Any]] = []
     for run_dir in run_dirs:
@@ -210,6 +234,22 @@ def main() -> None:
         per_run.extend(analyze_run(run_dir, args.device))
 
     aggregate_rows = aggregate(per_run)
+    result = {
+        "description": "Gradient Diffusion Step5 single-step XY-MSE split into target-waviness thirds.",
+        "outputs_root": str(args.outputs_root),
+        "pattern": args.pattern,
+        "n_runs_found": len(run_dirs),
+        "waviness_bins": list(BIN_NAMES),
+        "colors": {
+            "smooth third": "green #2ca02c",
+            "middle third": "orange #ff7f0e",
+            "wavy third": "red #d62728",
+        },
+        "metric": "average xy_mse from csv/gradient_ddpm_airfoil_statistics_per_sample.csv",
+        "x_axis": "n_train_cases / dataset size",
+        "per_run": per_run,
+        "aggregate": aggregate_rows,
+    }
     write_csv(
         out_dir / "data_efficiency_gradient_waviness_per_run.csv",
         per_run,
@@ -228,6 +268,7 @@ def main() -> None:
             "xy_mse_median_over_seeds", "sample_count_total",
         ],
     )
+    save_json(result, out_dir / "data_efficiency_gradient_waviness_summary.json")
     plot_aggregate(aggregate_rows, out_dir / "data_efficiency_gradient_waviness_single_step.png")
 
 
