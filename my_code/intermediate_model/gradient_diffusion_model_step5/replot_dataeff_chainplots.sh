@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Overwrite chainplot_inference.png for all finished dataefficiency runs of the
-# best early075 arm, across n50..n748 and seeds 42/43/44.
+# Overwrite the renamed explanatory chain plots for all finished dataefficiency
+# runs of the best early075 arm, across n50..n748 and seeds 42/43/44.
 #
 # Cluster usage:
 #   cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5
@@ -18,6 +18,7 @@ DEVICE="${DEVICE:-cuda}"
 OVERWRITE="${OVERWRITE:-1}"
 BACKUP="${BACKUP:-1}"
 N_STEPS="${N_STEPS:-3}"
+IDX="${IDX:-108}"
 N_CASES_LIST="${N_CASES_LIST:-50 100 200 300 500 700 748}"
 SEEDS="${SEEDS:-42 43 44}"
 ARM="${ARM:-x0_progress_logmag_bwd2grad_wavy_dir150_early075}"
@@ -42,7 +43,7 @@ echo "[chainplot-replot] outputs=${DATAEFF_OUTPUTS}"
 echo "[chainplot-replot] arm=${ARM}"
 echo "[chainplot-replot] n_cases=${N_CASES_LIST}"
 echo "[chainplot-replot] seeds=${SEEDS}"
-echo "[chainplot-replot] device=${DEVICE} overwrite=${OVERWRITE} backup=${BACKUP}"
+echo "[chainplot-replot] device=${DEVICE} overwrite=${OVERWRITE} backup=${BACKUP} idx=${IDX}"
 
 if [[ -f "${HOME}/myenv/bin/activate" ]]; then
   # shellcheck source=/dev/null
@@ -77,7 +78,8 @@ for n_cases in ${N_CASES_LIST}; do
       args=(replot_dataeff_chainplots.py
         --run_dir "${run_dir}"
         --device "${DEVICE}"
-        --n_steps "${N_STEPS}")
+        --n_steps "${N_STEPS}"
+        --idx "${IDX}")
       if [[ -n "${DATA_DIR}" ]]; then
         args+=(--data_dir "${DATA_DIR}")
       fi

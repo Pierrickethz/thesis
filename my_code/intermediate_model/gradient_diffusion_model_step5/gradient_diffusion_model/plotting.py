@@ -339,6 +339,94 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
     plt.close(fig)
 
 @torch.no_grad()
+def plot_ddim_delta_sampler_chain(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
+                                  idx=0, sampler_steps=(999, 500, 350, 5), seed=42):
+    n_total = len(ds)
+    if n_total == 0:
+        return
+    idx = max(0, min(int(idx), n_total - 1))
+    torch.manual_seed(int(seed))
+
+    item = ds[idx]
+    grad = item["grad"][None].to(device)
+    z_current = item["z_current"][None].to(device)
+    c = item["c"][None].to(device)
+    alpha = item["alpha"][None].to(device)
+    delta0_norm = item["delta"][None].to(device)
+    z_channels, n_points = ds.delta_norm.shape[1], ds.delta_norm.shape[2]
+    z_initial = item.get("z_initial")
+    z_from_initial = item.get("z_from_initial")
+    if z_initial is not None:
+        z_initial = z_initial[None].to(device)
+    if z_from_initial is not None:
+        z_from_initial = z_from_initial[None].to(device)
+
+    d_mean = _stat_tensor(stats, "d_mean", z_current)
+    d_std = _stat_tensor(stats, "d_std", z_current)
+
+    def _decode_delta(delta_norm_step):
+        z = z_current + delta_norm_step * d_std + d_mean
+        return renorm_airfoil(_decode_z(ae, z, cfg)[0])
+
+    current_xy = renorm_airfoil(np.asarray(pairs["current_airfoils_np"][idx], dtype=np.float32))
+    next_xy = renorm_airfoil(np.asarray(pairs["next_airfoils_np"][idx], dtype=np.float32))
+
+    seq = [min(max(int(s), 0), ddpm.timesteps - 1) for s in sampler_steps]
+    seq = sorted(set(seq), reverse=True)
+    if not seq or seq[0] != ddpm.timesteps - 1:
+        seq = [ddpm.timesteps - 1] + seq
+    if seq[-1] != 0:
+        seq = seq + [0]
+
+    x = torch.randn((1, z_channels, n_points), device=device)
+    columns = [("initial (current)\nairfoil", current_xy, COLOR_INITIAL,
+                torch.zeros((z_channels, n_points), dtype=np.float32))]
+
+    x0_pred = None
+    for pos, t in enumerate(seq[:-1]):
+        columns.append((f"t={t}", _decode_delta(x), COLOR_REVERSE, x[0].detach().cpu().numpy()))
+
+        t_prev = int(seq[pos + 1])
+        tt = torch.full((1,), int(t), device=device, dtype=torch.long)
+        self_cond = ddpm._self_condition_input(
+            unet, x, grad, z_current, c, alpha, tt,
+            z_initial=z_initial, z_from_initial=z_from_initial,
+        )
+        out = ddpm._model(
+            unet, x, grad, z_current, c, alpha, tt,
+            self_cond=self_cond,
+            z_initial=z_initial,
+            z_from_initial=z_from_initial,
+        )
+        a_bar = ddpm.alpha_bars[int(t)]
+        a_bar_prev = ddpm.alpha_bars[t_prev]
+        x0_pred = ddpm._x0_from_out(out, x, a_bar)
+        eps = ddpm._eps_from_out(out, x, a_bar)
+        x = torch.sqrt(a_bar_prev) * x0_pred + torch.sqrt(
+            torch.clamp(1.0 - a_bar_prev, min=0.0)
+        ) * eps
+
+    if x0_pred is None:
+        x0_pred = x
+    columns.append(("initial +\n$x_0$ pred", _decode_delta(x0_pred), COLOR_REVERSE,
+                    x0_pred[0].detach().cpu().numpy()))
+    columns.append(("target (next)", next_xy, COLOR_INITIAL,
+                    delta0_norm[0].detach().cpu().numpy()))
+
+    fig, ax = plt.subplots(2, len(columns), figsize=(2.45 * len(columns), 5.4))
+    ax = np.asarray(ax).reshape(2, len(columns))
+    for j, (title, xy, color, latent) in enumerate(columns):
+        _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)
+        ax[0, j].set_title(title, fontsize=9)
+        heat_title = "zero delta" if j == 0 else ("true delta_z" if j == len(columns) - 1 else "delta sample")
+        _plot_latent_heatmap(ax[1, j], latent, title=heat_title)
+    fig.suptitle("Generating delta with DDIM sampler", fontsize=11)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    plt.savefig(out_png, dpi=200)
+    plt.close(fig)
+    print(f"[plot] {out_png}")
+
+@torch.no_grad()
 def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
                              case_num=None, n_steps=3, forward_steps=(0, 5, 350, 999),
                              n_reverse=3, seed=42, slice_range=None):

@@ -1,11 +1,11 @@
 """
-Regenerate chainplot_inference.png for one finished gradient-DDPM dataefficiency run.
+Regenerate renamed chain plots for one finished gradient-DDPM dataefficiency run.
 
-This only rewrites:
-    <run_dir>/plots/bezier_test/chainplot_inference.png
+This rewrites:
+    <run_dir>/plots/bezier_test/train_with_q_sample.png
+    <run_dir>/plots/bezier_test/generating_delta_sampler_ddim.png
 
-It loads <run_dir>/best.pt, rebuilds the checkpoint state, and calls
-plot_chainplot_inference with the checkpoint seed and existing sample selection.
+It loads <run_dir>/best.pt and rebuilds the checkpoint state without retraining.
 """
 from __future__ import annotations
 
@@ -23,7 +23,10 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from gradient_diffusion_model.diag_analyse import load_from_checkpoint
-from gradient_diffusion_model.plotting import plot_chainplot_inference
+from gradient_diffusion_model.plotting import (
+    plot_chainplot_inference,
+    plot_ddim_delta_sampler_chain,
+)
 from gradient_diffusion_model.utils import pick_device
 
 
@@ -35,6 +38,7 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--data_dir", default=None)
     parser.add_argument("--n_steps", type=int, default=3)
+    parser.add_argument("--idx", type=int, default=108)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--backup", action="store_true")
     args = parser.parse_args()
@@ -43,13 +47,19 @@ def main() -> None:
 
     run_dir = args.run_dir.resolve()
     ckpt = run_dir / "best.pt"
-    plot_path = run_dir / "plots" / "bezier_test" / "chainplot_inference.png"
+    plot_dir = run_dir / "plots" / "bezier_test"
+    train_plot = plot_dir / "train_with_q_sample.png"
+    ddim_plot = plot_dir / "generating_delta_sampler_ddim.png"
+    plot_paths = [train_plot, ddim_plot]
 
     if not ckpt.exists():
         print(f"[skip] missing checkpoint: {ckpt}")
         return
-    if plot_path.exists() and not args.overwrite:
-        print(f"[skip] exists, use --overwrite: {plot_path}")
+    if not args.overwrite:
+        print("[dry-run] would write:")
+        for path in plot_paths:
+            status = "overwrite" if path.exists() else "create"
+            print(f"  [{status}] {path}")
         return
 
     device = pick_device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -58,18 +68,25 @@ def main() -> None:
         str(ckpt), device, args.data_dir
     )
 
-    plot_path.parent.mkdir(parents=True, exist_ok=True)
-    if args.backup and plot_path.exists():
-        backup = plot_path.with_suffix(plot_path.suffix + ".bak_before_chainplot_replot")
-        if not backup.exists():
-            backup.write_bytes(plot_path.read_bytes())
-            print(f"[chainplot] backup -> {backup}")
+    plot_dir.mkdir(parents=True, exist_ok=True)
+    if args.backup:
+        for plot_path in plot_paths:
+            if plot_path.exists():
+                backup = plot_path.with_suffix(plot_path.suffix + ".bak_before_chainplot_replot")
+                if not backup.exists():
+                    backup.write_bytes(plot_path.read_bytes())
+                    print(f"[chainplot] backup -> {backup}")
 
     plot_chainplot_inference(
         ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
-        plot_path, n_steps=args.n_steps, seed=cfg.seed,
+        train_plot, n_steps=args.n_steps, seed=cfg.seed,
     )
-    print(f"[chainplot] wrote {plot_path}")
+    plot_ddim_delta_sampler_chain(
+        ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+        ddim_plot, idx=min(int(args.idx), len(test_ds) - 1), seed=cfg.seed,
+    )
+    print(f"[chainplot] wrote {train_plot}")
+    print(f"[chainplot] wrote {ddim_plot}")
 
 
 if __name__ == "__main__":
