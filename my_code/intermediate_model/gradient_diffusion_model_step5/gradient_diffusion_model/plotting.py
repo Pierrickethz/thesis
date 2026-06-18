@@ -379,8 +379,17 @@ def plot_ddim_delta_sampler_chain(ae, unet, ddpm, ds, pairs, stats, cfg, device,
     d_mean = _stat_tensor(stats, "d_mean", z_current)
     d_std = _stat_tensor(stats, "d_std", z_current)
 
-    def _decode_delta(delta_norm_step):
-        z = z_current + delta_norm_step * d_std + d_mean
+    raw_decode_max_t = 5
+
+    def _decode_delta(delta_norm_step, t_step=None):
+        # Low-t/final panels should show the real generated airfoil:
+        # z_current + denormalized delta_z. High-t panels are diagnostic: decode
+        # the model-space noisy delta directly, analogous to Model A's chain plot,
+        # so the visible airfoil reflects how noisy the sampler state still is.
+        if t_step is not None and int(t_step) > raw_decode_max_t:
+            z = z_current + delta_norm_step
+        else:
+            z = z_current + delta_norm_step * d_std + d_mean
         return renorm_airfoil(_decode_z(ae, z, cfg)[0])
 
     current_xy = renorm_airfoil(np.asarray(pairs["current_airfoils_np"][idx], dtype=np.float32))
@@ -399,7 +408,7 @@ def plot_ddim_delta_sampler_chain(ae, unet, ddpm, ds, pairs, stats, cfg, device,
 
     x0_pred = None
     for pos, t in enumerate(seq[:-1]):
-        columns.append((f"t={t}", _decode_delta(x), COLOR_REVERSE, x[0].detach().cpu().numpy()))
+        columns.append((f"t={t}", _decode_delta(x, t_step=t), COLOR_REVERSE, x[0].detach().cpu().numpy()))
 
         t_prev = int(seq[pos + 1])
         tt = torch.full((1,), int(t), device=device, dtype=torch.long)

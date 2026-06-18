@@ -41,6 +41,7 @@ def main() -> None:
     parser.add_argument("--idx", type=int, default=108)
     parser.add_argument("--ddim_case_num", type=int, default=None)
     parser.add_argument("--ddim_slice_curr", type=int, default=None)
+    parser.add_argument("--plot", choices=("both", "train", "ddim"), default="both")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--backup", action="store_true")
     args = parser.parse_args()
@@ -52,7 +53,12 @@ def main() -> None:
     plot_dir = run_dir / "plots" / "bezier_test"
     train_plot = plot_dir / "train_with_q_sample.png"
     ddim_plot = plot_dir / "generating_delta_sampler_ddim.png"
-    plot_paths = [train_plot, ddim_plot]
+    if args.plot == "train":
+        plot_paths = [train_plot]
+    elif args.plot == "ddim":
+        plot_paths = [ddim_plot]
+    else:
+        plot_paths = [train_plot, ddim_plot]
 
     if not ckpt.exists():
         print(f"[skip] missing checkpoint: {ckpt}")
@@ -79,20 +85,22 @@ def main() -> None:
                     backup.write_bytes(plot_path.read_bytes())
                     print(f"[chainplot] backup -> {backup}")
 
-    plot_chainplot_inference(
-        ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
-        train_plot, n_steps=args.n_steps, seed=cfg.seed,
-    )
-    plot_ddim_delta_sampler_chain(
-        ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
-        ddim_plot,
-        idx=min(int(args.idx), len(test_ds) - 1),
-        case_num=args.ddim_case_num,
-        slice_curr_value=args.ddim_slice_curr,
-        seed=cfg.seed,
-    )
-    print(f"[chainplot] wrote {train_plot}")
-    print(f"[chainplot] wrote {ddim_plot}")
+    if args.plot in ("both", "train"):
+        plot_chainplot_inference(
+            ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+            train_plot, n_steps=args.n_steps, seed=cfg.seed,
+        )
+        print(f"[chainplot] wrote {train_plot}")
+    if args.plot in ("both", "ddim"):
+        plot_ddim_delta_sampler_chain(
+            ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
+            ddim_plot,
+            idx=min(int(args.idx), len(test_ds) - 1),
+            case_num=args.ddim_case_num,
+            slice_curr_value=args.ddim_slice_curr,
+            seed=cfg.seed,
+        )
+        print(f"[chainplot] wrote {ddim_plot}")
 
 
 if __name__ == "__main__":
