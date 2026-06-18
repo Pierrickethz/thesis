@@ -1,8 +1,9 @@
-"""Presentation comparison for the selected best Model A and best rollout Model B.
+"""Presentation comparison for the selected best Model A and best Model B.
 
 Creates:
 - outputs/best_models/presentation_table.png
 - outputs/best_models/geometry_bar_chart.png
+- outputs/best_models/model_component_table.png
 - outputs/best_models/average_values.csv
 - outputs/best_models/geometry_values.csv
 - outputs/best_models/summary.json
@@ -46,11 +47,6 @@ TABLE_SPECS = [
     ("direct_aoa_rmse", "direct_aoa_RMSE", "lower"),
     ("aoa_mae", "AoA MAE", "lower"),
     ("aoa_bias_abs", "|AoA bias|", "lower"),
-    ("aoa_corr", "AoA corr", "higher"),
-    ("shape_mse", "Shape MSE", "lower"),
-    ("shape_mae", "Shape MAE", "lower"),
-    ("geometry_rel_error_mean", "Mean geometry rel. error", "lower"),
-    ("contour_success", "Contour success", "higher"),
 ]
 
 
@@ -172,7 +168,7 @@ def extract_model_b(run_dir: Path) -> dict[str, Any]:
     geom, geom_mean = geom_errors(gen)
     aoa_bias = first(gen.get("aoa_bias"))
     return {
-        "name": "Model B rollout",
+        "name": "Model B",
         "run_dir": str(run_dir),
         "xy_mse": first(roll.get("rollout_final_xy_mse_mean"), gen.get("rollout_clip_0_075_xy_mse")),
         "xy_mse_median": first(roll.get("rollout_final_xy_mse_median"), gen.get("rollout_clip_0_075_xy_mse_median")),
@@ -188,7 +184,7 @@ def extract_model_b(run_dir: Path) -> dict[str, Any]:
         "geometry_rel_error_mean": geom_mean,
         "geometry": geom,
         "one_step_xy_mse": first(gen.get("xy_mse")),
-        "source_note": "clipped rollout metrics for XY; generation metrics for AoA/shape/geometry",
+        "source_note": "Model B uses clipped rollout metrics for XY; generation metrics for AoA/shape/geometry",
     }
 
 
@@ -216,35 +212,35 @@ def table_rows(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]:
 
 def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["metric", "model_a", "model_b", "winner"])
+        w = csv.DictWriter(f, fieldnames=["metric", "model_a", "model_b"])
         w.writeheader()
         for r in rows:
-            w.writerow({"metric": r["metric"], "model_a": fmt(r["model_a"]), "model_b": fmt(r["model_b"]), "winner": r["winner"]})
+            w.writerow({"metric": r["metric"], "model_a": fmt(r["model_a"]), "model_b": fmt(r["model_b"])})
 
 
 def write_geom_csv(a: dict[str, Any], b: dict[str, Any], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["metric", "model", "generated", "true", "rel_error"])
         w.writeheader()
-        for model_name, rec in [("Model A", a), ("Model B rollout", b)]:
+        for model_name, rec in [("Model A", a), ("Model B", b)]:
             for key in GEOM_KEYS:
                 g = rec["geometry"].get(key, {})
                 w.writerow({"metric": key, "model": model_name, "generated": fmt(g.get("generated")), "true": fmt(g.get("true")), "rel_error": fmt(g.get("rel_error"))})
 
 
 def plot_table(rows: list[dict[str, Any]], out_png: Path) -> None:
-    cell_text = [[r["metric"], fmt(r["model_a"]), fmt(r["model_b"]), r["winner"]] for r in rows]
+    cell_text = [[r["metric"], fmt(r["model_a"]), fmt(r["model_b"])] for r in rows]
     fig_h = max(4.5, 0.42 * len(cell_text) + 1.4)
     fig, ax = plt.subplots(figsize=(11, fig_h))
     ax.axis("off")
-    ax.set_title("Best Model A vs Best Rollout Model B", fontsize=16, fontweight="bold", pad=14)
+    ax.set_title("Best Model A vs Best Model B", fontsize=16, fontweight="bold", pad=14)
     table = ax.table(
         cellText=cell_text,
-        colLabels=["Metric", "Model A", "Model B rollout", "Winner"],
+        colLabels=["Metric", "Model A", "Model B"],
         cellLoc="center",
         colLoc="center",
         loc="center",
-        colWidths=[0.44, 0.20, 0.22, 0.12],
+        colWidths=[0.50, 0.24, 0.24],
     )
     table.auto_set_font_size(False)
     table.set_fontsize(10)
@@ -255,14 +251,12 @@ def plot_table(rows: list[dict[str, Any]], out_png: Path) -> None:
             cell.set_facecolor("#222222")
             cell.get_text().set_color("white")
             cell.get_text().set_fontweight("bold")
+        elif row == 1:
+            cell.set_facecolor("#3b0764")
+            cell.get_text().set_color("white")
+            cell.get_text().set_fontweight("bold")
         elif col == 0:
             cell.get_text().set_ha("left")
-        if row > 0 and col == 3:
-            val = cell.get_text().get_text()
-            if val == "A":
-                cell.set_facecolor("#dbeafe")
-            elif val == "B":
-                cell.set_facecolor("#fef3c7")
     fig.tight_layout()
     fig.savefig(out_png, dpi=220, bbox_inches="tight")
     plt.close(fig)
@@ -276,7 +270,7 @@ def plot_geometry(a: dict[str, Any], b: dict[str, Any], out_png: Path) -> None:
     width = 0.36
     fig, ax = plt.subplots(figsize=(11, 5.6))
     ax.bar(x - width / 2, a_vals, width, label="Model A", color="#2563eb")
-    ax.bar(x + width / 2, b_vals, width, label="Model B rollout", color="#f59e0b")
+    ax.bar(x + width / 2, b_vals, width, label="Model B", color="#f59e0b")
     ax.set_ylabel("relative error |generated - true| / |true|")
     ax.set_title("Geometry Descriptor Errors")
     ax.set_xticks(x)
@@ -285,6 +279,68 @@ def plot_geometry(a: dict[str, Any], b: dict[str, Any], out_png: Path) -> None:
     ax.legend(frameon=False)
     fig.tight_layout()
     fig.savefig(out_png, dpi=220)
+    plt.close(fig)
+
+
+def plot_component_table(out_png: Path) -> None:
+    rows = [
+        ["Data", r"$\{z_{initial}, z_{final}\}$", r"$\{z_i, z_{i+5}\}$"],
+        ["Training Data", "1 pair per optimization case", "2221 train / 901 val / 2664 test"],
+        ["Prediction Target", "Final airfoil geometry", r"$\Delta z = z_{i+5} - z_i$"],
+        ["AE Architecture", "", "Shared Bezier Autoencoder"],
+        ["Latent Space", "", "cp-layers=(384,384,256), w-layers=(384,256), latent_channels=3"],
+        ["Conditioning", "Mach, Reynolds, $C_L$ target, minimum\narea, AoA", "Mach, Reynolds, $C_L$ target, minimum\narea, AoA, progress"],
+        ["Diffusion Target", r"Noise prediction ($\epsilon$)", r"Delta prediction ($x_0$ parameterization)"],
+        ["Diffusion Schedule", "", r"1000 diffusion steps, linear $\beta$: $10^{-4} \rightarrow 0.02$"],
+        ["Additional Losses", "Geometry MSE", "Direction loss (w = 0.15), log-\nmagnitude loss (w = 0.005)"],
+        ["Rollout", "Not required", r"Autoregressive rollout with $\Delta$ clipping\n(0.075)"],
+        ["Optimizer", "", "Adam, batch size 32, max. 4500 epochs with early stopping"],
+    ]
+
+    fig, ax = plt.subplots(figsize=(12.8, 5.1))
+    ax.axis("off")
+    table = ax.table(
+        cellText=rows,
+        colLabels=["Component", "Model A", "Model B"],
+        cellLoc="left",
+        colLoc="left",
+        loc="center",
+        colWidths=[0.24, 0.37, 0.39],
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(13)
+    table.scale(1.0, 1.5)
+
+    nrows = len(rows) + 1
+    ncols = 3
+    for (row, col), cell in table.get_celld().items():
+        cell.set_facecolor("white")
+        cell.set_edgecolor("black")
+        cell.set_linewidth(0.0)
+        cell.visible_edges = ""
+        cell.PAD = 0.05
+        txt = cell.get_text()
+        txt.set_fontfamily("serif")
+        txt.set_va("center")
+        if row == 0:
+            txt.set_fontweight("bold")
+            cell.visible_edges = "TB"
+            cell.set_linewidth(1.1)
+        elif row == nrows - 1:
+            cell.visible_edges = "B"
+            cell.set_linewidth(1.1)
+        if col == 0:
+            txt.set_ha("left")
+        else:
+            txt.set_ha("left")
+
+    # Give wrapped rows a little more vertical room, matching the paper-style layout.
+    for r in [6, 9, 10]:
+        for c in range(ncols):
+            table[(r, c)].set_height(table[(r, c)].get_height() * 1.35)
+
+    fig.tight_layout(pad=0.35)
+    fig.savefig(out_png, dpi=240, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -306,13 +362,15 @@ def main() -> None:
     write_geom_csv(a, b, args.out / "geometry_values.csv")
     plot_table(rows, args.out / "presentation_table.png")
     plot_geometry(a, b, args.out / "geometry_bar_chart.png")
+    plot_component_table(args.out / "model_component_table.png")
 
     print(f"[table] {args.out / 'presentation_table.png'}")
+    print(f"[component] {args.out / 'model_component_table.png'}")
     print(f"[geometry] {args.out / 'geometry_bar_chart.png'}")
     print(f"[csv] {args.out / 'average_values.csv'}")
     print(f"[json] {args.out / 'summary.json'}")
     for r in rows[:6]:
-        print(f"{r['metric']}: A={fmt(r['model_a'])} B={fmt(r['model_b'])} winner={r['winner']}")
+        print(f"{r['metric']}: A={fmt(r['model_a'])} B={fmt(r['model_b'])}")
 
 
 if __name__ == "__main__":
