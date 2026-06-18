@@ -240,7 +240,7 @@ def plot_table(rows: list[dict[str, Any]], out_png: Path) -> None:
         cellLoc="center",
         colLoc="center",
         loc="center",
-        colWidths=[0.50, 0.24, 0.24],
+        colWidths=[1/3, 1/3, 1/3],
     )
     table.auto_set_font_size(False)
     table.set_fontsize(10)
@@ -248,15 +248,13 @@ def plot_table(rows: list[dict[str, Any]], out_png: Path) -> None:
     for (row, col), cell in table.get_celld().items():
         cell.set_edgecolor("#d7d7d7")
         if row == 0:
-            cell.set_facecolor("#222222")
-            cell.get_text().set_color("white")
-            cell.get_text().set_fontweight("bold")
-        elif row == 1:
             cell.set_facecolor("#3b0764")
             cell.get_text().set_color("white")
             cell.get_text().set_fontweight("bold")
-        elif col == 0:
-            cell.get_text().set_ha("left")
+        else:
+            cell.set_facecolor("white")
+            cell.get_text().set_color("#222222")
+        cell.get_text().set_ha("center")
     fig.tight_layout()
     fig.savefig(out_png, dpi=220, bbox_inches="tight")
     plt.close(fig)
@@ -285,16 +283,16 @@ def plot_geometry(a: dict[str, Any], b: dict[str, Any], out_png: Path) -> None:
 def plot_component_table(out_png: Path) -> None:
     rows = [
         ["Data", r"$\{z_{initial}, z_{final}\}$", r"$\{z_i, z_{i+5}\}$"],
-        ["Training Data", "1 pair per optimization case", "2221 train / 901 val / 2664 test"],
+        ["Training Data", "1 pair per optimization case", "2221"],
         ["Prediction Target", "Final airfoil geometry", r"$\Delta z = z_{i+5} - z_i$"],
-        ["AE Architecture", "", "Shared Bezier Autoencoder"],
-        ["Latent Space", "", "cp-layers=(384,384,256), w-layers=(384,256), latent_channels=3"],
+        ["AE Architecture", "Shared Bezier Autoencoder", ""],
+        ["Latent Space", "cp-layers=(384,384,256), w-layers=(384,256), latent_channels=3", ""],
         ["Conditioning", "Mach, Reynolds, $C_L$ target, minimum\narea, AoA", "Mach, Reynolds, $C_L$ target, minimum\narea, AoA, progress"],
         ["Diffusion Target", r"Noise prediction ($\epsilon$)", r"Delta prediction ($x_0$ parameterization)"],
-        ["Diffusion Schedule", "", r"1000 diffusion steps, linear $\beta$: $10^{-4} \rightarrow 0.02$"],
+        ["Diffusion Schedule", r"1000 diffusion steps, linear $\beta$: $10^{-4} \rightarrow 0.02$", ""],
         ["Additional Losses", "Geometry MSE", "Direction loss (w = 0.15), log-\nmagnitude loss (w = 0.005)"],
         ["Rollout", "Not required", r"Autoregressive rollout with $\Delta$ clipping\n(0.075)"],
-        ["Optimizer", "", "Adam, batch size 32, max. 4500 epochs with early stopping"],
+        ["Optimizer", "Adam, batch size 32, max. 4500 epochs with early stopping", ""],
     ]
 
     fig, ax = plt.subplots(figsize=(12.8, 5.1))
@@ -324,15 +322,24 @@ def plot_component_table(out_png: Path) -> None:
         txt.set_va("center")
         if row == 0:
             txt.set_fontweight("bold")
+            txt.set_color("white")
+            cell.set_facecolor("#d97706")
             cell.visible_edges = "TB"
             cell.set_linewidth(1.1)
         elif row == nrows - 1:
             cell.visible_edges = "B"
             cell.set_linewidth(1.1)
-        if col == 0:
-            txt.set_ha("left")
-        else:
-            txt.set_ha("left")
+        txt.set_ha("center")
+
+    # Visually merge Model A/B columns for shared components.
+    merged_rows = [4, 5, 8, 11]  # table row indices incl. header
+    for r in merged_rows:
+        left = table[(r, 1)]
+        right = table[(r, 2)]
+        left.set_width(left.get_width() + right.get_width())
+        right.set_width(0.0)
+        right.get_text().set_text("")
+        left.get_text().set_ha("center")
 
     # Give wrapped rows a little more vertical room, matching the paper-style layout.
     for r in [6, 9, 10]:
