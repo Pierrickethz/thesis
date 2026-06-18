@@ -19,6 +19,8 @@ OVERWRITE="${OVERWRITE:-1}"
 BACKUP="${BACKUP:-1}"
 N_STEPS="${N_STEPS:-3}"
 IDX="${IDX:-108}"
+DDIM_CASE_NUM="${DDIM_CASE_NUM:-1081}"
+DDIM_SLICE_CURR="${DDIM_SLICE_CURR:-}"
 N_CASES_LIST="${N_CASES_LIST:-50 100 200 300 500 700 748}"
 SEEDS="${SEEDS:-42 43 44}"
 ARM="${ARM:-x0_progress_logmag_bwd2grad_wavy_dir150_early075}"
@@ -43,7 +45,7 @@ echo "[chainplot-replot] outputs=${DATAEFF_OUTPUTS}"
 echo "[chainplot-replot] arm=${ARM}"
 echo "[chainplot-replot] n_cases=${N_CASES_LIST}"
 echo "[chainplot-replot] seeds=${SEEDS}"
-echo "[chainplot-replot] device=${DEVICE} overwrite=${OVERWRITE} backup=${BACKUP} idx=${IDX}"
+echo "[chainplot-replot] device=${DEVICE} overwrite=${OVERWRITE} backup=${BACKUP} idx=${IDX} ddim_case=${DDIM_CASE_NUM} ddim_slice=${DDIM_SLICE_CURR:-middle}"
 
 if [[ -f "${HOME}/myenv/bin/activate" ]]; then
   # shellcheck source=/dev/null
@@ -80,6 +82,12 @@ for n_cases in ${N_CASES_LIST}; do
         --device "${DEVICE}"
         --n_steps "${N_STEPS}"
         --idx "${IDX}")
+      if [[ -n "${DDIM_CASE_NUM}" ]]; then
+        args+=(--ddim_case_num "${DDIM_CASE_NUM}")
+      fi
+      if [[ -n "${DDIM_SLICE_CURR}" ]]; then
+        args+=(--ddim_slice_curr "${DDIM_SLICE_CURR}")
+      fi
       if [[ -n "${DATA_DIR}" ]]; then
         args+=(--data_dir "${DATA_DIR}")
       fi

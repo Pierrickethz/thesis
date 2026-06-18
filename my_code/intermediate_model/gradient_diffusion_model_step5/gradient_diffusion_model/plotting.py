@@ -340,10 +340,25 @@ def plot_chain_comparison(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png
 
 @torch.no_grad()
 def plot_ddim_delta_sampler_chain(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_png,
-                                  idx=0, sampler_steps=(999, 500, 350, 5), seed=42):
+                                  idx=0, case_num=None, slice_curr_value=None,
+                                  sampler_steps=(999, 500, 350, 5), seed=42):
     n_total = len(ds)
     if n_total == 0:
         return
+    if case_num is not None:
+        case_nums = np.asarray(pairs.get("case_nums_np", np.zeros(n_total, dtype=np.int64)))
+        slice_curr = np.asarray(pairs.get("slice_curr_np", np.full(n_total, -1, dtype=np.int64)))
+        pos = np.where(case_nums == int(case_num))[0]
+        if slice_curr_value is not None:
+            exact = pos[slice_curr[pos] == int(slice_curr_value)]
+            if exact.size:
+                pos = exact
+        pos = pos[np.argsort(slice_curr[pos])]
+        if pos.size:
+            idx = int(pos[len(pos) // 2])
+            print(f"[plot] DDIM sampler case {int(case_num)}: idx={idx} slice_curr={int(slice_curr[idx])}")
+        else:
+            print(f"[plot] DDIM sampler case {int(case_num)} not found; falling back to idx={idx}")
     idx = max(0, min(int(idx), n_total - 1))
     torch.manual_seed(int(seed))
 

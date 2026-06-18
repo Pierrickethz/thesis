@@ -39,6 +39,8 @@ def main() -> None:
     parser.add_argument("--data_dir", default=None)
     parser.add_argument("--n_steps", type=int, default=3)
     parser.add_argument("--idx", type=int, default=108)
+    parser.add_argument("--ddim_case_num", type=int, default=None)
+    parser.add_argument("--ddim_slice_curr", type=int, default=None)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--backup", action="store_true")
     args = parser.parse_args()
@@ -83,7 +85,11 @@ def main() -> None:
     )
     plot_ddim_delta_sampler_chain(
         ae, net, ddpm, test_ds, test_pairs, stats, cfg, device,
-        ddim_plot, idx=min(int(args.idx), len(test_ds) - 1), seed=cfg.seed,
+        ddim_plot,
+        idx=min(int(args.idx), len(test_ds) - 1),
+        case_num=args.ddim_case_num,
+        slice_curr_value=args.ddim_slice_curr,
+        seed=cfg.seed,
     )
     print(f"[chainplot] wrote {train_plot}")
     print(f"[chainplot] wrote {ddim_plot}")

@@ -146,7 +146,6 @@ class DDPM:
         return (x_t - torch.sqrt(1.0 - a_bar) * out) / torch.sqrt(torch.clamp(a_bar, min=1e-8))
 
     def _eps_from_out(self, out, x_t, a_bar):
-        """Recover the noise (epsilon) from the model output, given alpha_bar."""
         if self.prediction_type == "x0":
             return (x_t - torch.sqrt(a_bar) * out) / torch.sqrt(torch.clamp(1.0 - a_bar, min=1e-8))
         return out
