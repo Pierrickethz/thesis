@@ -282,24 +282,22 @@ class DDPM:
     @torch.no_grad()
     def ddim_sample(self, model, shape, grad, z_current, c, alpha, num_steps=5, eta=0.0,
                     z_initial=None, z_from_initial=None):
-        x = torch.randn(shape, device=self.device)
+        x = torch.randn(shape, device=self.device) #start from pure noise
         seq = torch.linspace(self.timesteps - 1, 0, int(num_steps) + 1).round().long().to(self.device)
+        #5steps: 999, 799, 599, 400, 200, 0
         for i in range(int(num_steps)):
-            t = int(seq[i].item())
-            t_prev = int(seq[i + 1].item())
+            t = int(seq[i].item()) #799
+            t_prev = int(seq[i + 1].item())#599
             tt = torch.full((shape[0],), t, device=self.device, dtype=torch.long)
             self_cond = self._self_condition_input(
                 model, x, grad, z_current, c, alpha, tt,
                 z_initial=z_initial, z_from_initial=z_from_initial
             )
-            out = self._model(
-                model, x, grad, z_current, c, alpha, tt,
-                self_cond=self_cond, z_initial=z_initial, z_from_initial=z_from_initial
-            )
+            out = self._model(model, x, grad, z_current, c, alpha, tt,self_cond=self_cond, z_initial=z_initial, z_from_initial=z_from_initial)#predict delta z at t
             a_bar = self.alpha_bars[t]
             a_bar_prev = self.alpha_bars[t_prev]
-            x0 = self._x0_from_out(out, x, a_bar)
-            eps = self._eps_from_out(out, x, a_bar)
+            x0 = self._x0_from_out(out, x, a_bar)#delta z clean
+            eps = self._eps_from_out(out, x, a_bar)#calculate the noise level
             if eta > 0.0 and t_prev > 0:
                 sigma = eta * torch.sqrt((1.0 - a_bar_prev) / (1.0 - a_bar) * (1.0 - a_bar / a_bar_prev))
                 x = (torch.sqrt(a_bar_prev) * x0
@@ -307,4 +305,4 @@ class DDPM:
                      + sigma * torch.randn_like(x))
             else:
                 x = torch.sqrt(a_bar_prev) * x0 + torch.sqrt(torch.clamp(1.0 - a_bar_prev, min=0.0)) * eps
-        return x
+        return x #return clean predicted delta

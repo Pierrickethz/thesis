@@ -258,11 +258,11 @@ def train(cfg: Config):
     for epoch in range(1, cfg.epochs + 1):
         net.train()
         train_losses = []
-        for batch in train_loader: 
+        for batch in train_loader:
             batch = {k: v.to(device) for k, v in batch.items()}#take batch of 32 pairs
-            loss = ddpm.loss(net, batch) 
+            loss = ddpm.loss(net, batch) #using q_sample to get x_t (by formula torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise )and noise, then passing through unet to get predicted delta, then calculating loss
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            loss.backward() #adjust the weights
             opt.step()
             train_losses.append(loss.item())
 
@@ -335,7 +335,7 @@ def train(cfg: Config):
     smooth_train_test_loss_plot(csv_dir / "train_loss_ddm.csv", csv_dir / "test_loss_ddm.csv", metrics_dir / "train_test_loss_plot_ddm_smooth.png", title="Gradient-DDPM Smoothed Train vs Val Loss", window=20)
 
     #test evaluation
-    test_metrics = test_evaluation_delta(net, ddpm, test_loader, device=device)
+    test_metrics = test_evaluation_delta(net, ddpm, test_loader, device=device) #test_delta_noise_loss, n_test ,prediction mode = x0
     gen_metrics, airfoil_stats_df = evaluate_generation_delta(
         unet=net, sampler=ddpm, ae=ae, ds=test_ds, pairs=test_pairs, stats=train_ds.stats, cfg=cfg,
         device=device, max_samples=cfg.max_generation_metric_samples, seed=cfg.seed,
@@ -344,11 +344,11 @@ def train(cfg: Config):
     if "xy_mse" in airfoil_stats_df.columns:
         airfoil_stats_df.sort_values("xy_mse", ascending=False).to_csv(csv_dir / "gradient_ddpm_xy_mse_outliers.csv", index=False)
 
+    #head of AoA evaluation which is seperatly form DDPM (geometry)
     if getattr(cfg, "train_aoa_head", False):
         try:
             from .aoa import train_aoa_head as _train_aoa
-            aoa_ckpt, aoa_m = _train_aoa(train_pairs, val_pairs, test_pairs, device,
-                                         mode=getattr(cfg, "aoa_head_mode", "diffusion"), verbose=False)
+            aoa_ckpt, aoa_m = _train_aoa(train_pairs, val_pairs, test_pairs, device, verbose=False)
             torch.save(aoa_ckpt, out / "aoa_head.pt")
             for k in ("aoa_mae", "aoa_rmse", "aoa_bias", "aoa_true_mean", "aoa_true_std",
                       "aoa_pred_mean", "aoa_pred_std", "aoa_corr"):
@@ -357,7 +357,7 @@ def train(cfg: Config):
             gen_metrics["aoa_note"] = aoa_m["note"]
             print(f"[aoa] decoupled {aoa_m['mode']} head: FINAL AoA over {aoa_m['aoa_n_cases']} cases "
                   f"mae={aoa_m['aoa_mae']:.3f} corr={aoa_m['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680) "
-                  f"| one-step mae={aoa_m['aoa_one_step_mae']:.3f} -> aoa_head.pt + AoA metrics filled")
+                  f"-> aoa_head.pt + AoA metrics filled")
         except Exception as e:
             print(f"[aoa] head skipped ({type(e).__name__}: {e})")
 

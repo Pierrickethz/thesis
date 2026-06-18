@@ -74,22 +74,23 @@ def main():
     npz = out / "diag_predictions_a.npz"
 
     # FAIR AoA: the geometry sampler runs fixed-alpha (DDM_WEIGHTS=(1,0)) and just ECHOES the input
-    # AoA -> that is NOT a prediction. model_a has a SEPARATE decoupled AoA head (aoa_head.pt) with
-    # the SAME architecture as the gradient model's head. Replace the npz's aoa_pred with this head's
-    # final-AoA prediction (init AoA + predicted delta) so plot 5 compares head-vs-head fairly.
+    # AoA -> that is NOT a prediction. model_a has a SEPARATE decoupled AoA head
+    # (aoa_head.pt). Replace the npz's aoa_pred with this head's direct final-AoA
+    # prediction so plot 5 compares fairly.
     try:
-        from aoa_head import AoADiffusionHead, ScalarDDPM, build_features, predict_delta
+        from aoa_head import AoADiffusionHead, ScalarDDPM, build_features, predict_final
         ai = prepared.get("alpha_init_test_np")
         if model.AOA_HEAD_PATH.exists() and ai is not None:
             ck = torch.load(model.AOA_HEAD_PATH, map_location=device, weights_only=False)
+            if ck.get("target") != "alpha_final":
+                raise RuntimeError("aoa_head.pt is an old delta-AoA checkpoint; retrain it for direct alpha_final prediction")
             z_init = model.encode_airfoils(bae, prepared["init_airfoils_test_np"], device=device)
             X = build_features(z_init, prepared["c_test_np"], ai)
             anet = AoADiffusionHead(int(ck["in_dim"]), hidden=int(ck["hidden"])).to(device)
             anet.load_state_dict(ck["state_dict"]); anet.eval()
             addpm = ScalarDDPM(T=int(ck.get("T", 100)), device=device)
-            dpred = predict_delta(anet, addpm, ck["stats"], X, device,
-                                  n_avg=int(ck.get("n_avg", 8)), ddim_steps=int(ck.get("ddim_steps", 20)))
-            head_pred = (np.asarray(ai, np.float32).reshape(-1) + np.asarray(dpred, np.float32).reshape(-1))
+            head_pred = predict_final(anet, addpm, ck["stats"], X, device,
+                                      n_avg=int(ck.get("n_avg", 8)), ddim_steps=int(ck.get("ddim_steps", 20)))
             d = dict(np.load(npz))
             if len(head_pred) == len(d["aoa_pred"]):
                 d["aoa_pred"] = head_pred.astype(np.float32)

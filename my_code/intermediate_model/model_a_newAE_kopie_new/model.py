@@ -1401,7 +1401,7 @@ def main(prepared):
         if "alpha_train_np" not in prepared and "aoa_train_np" not in prepared:
             recovered_alpha = _recover_alpha_arrays_from_data_dir()
 
-        #only train with the fraction (100, 75, 50, 25)%
+
         init_airfoils_train_np, target_airfoils_train_np, c_train_np, alpha_train_np, alpha_init_train_np = subset_fraction(
             _prepared_get(prepared, "init_airfoils_train_np"),
             _prepared_get(prepared, "target_airfoils_train_np"),
@@ -1412,7 +1412,6 @@ def main(prepared):
         all_airfoils_train_np = _prepared_get(prepared, "all_airfoils_train_np")
         all_airfoils_test_np = _prepared_get(prepared, "all_airfoils_test_np")
 
-        #use the full test set for evaluation
         init_airfoils_val_np = _prepared_get(prepared, "init_airfoils_val_np")
         target_airfoils_val_np = _prepared_get(prepared, "target_airfoils_val_np")
         c_val_np = _prepared_get(prepared, "c_val_np")
@@ -1639,7 +1638,8 @@ def main(prepared):
         ):
             block_a_metrics[dst] = aoa_head_metrics[src]
         block_a_metrics["aoa_note"] = (
-            "AoA from separate scalar diffusion head: predicts alpha_final - alpha_init; "
+            "AoA from separate scalar diffusion head: directly samples alpha_final from "
+            "z_init + conditions + alpha_init; "
             "geometry DDM uses DDM_WEIGHTS=(1,0), so AoA loss does not train geometry."
         )
         airfoil_stats_df.to_csv(csv_dir / "block_a_airfoil_statistics_per_sample_a_new.csv", index=False)

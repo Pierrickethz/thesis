@@ -59,6 +59,7 @@ class ScalarDDPM:
         self.betas = torch.linspace(1e-4, 2e-2, self.T, device=self.device)
         self.abar = torch.cumprod(1.0 - self.betas, 0)
 
+    #add noise
     def loss(self, model, feat, x0):
         b = x0.shape[0]
         t = torch.randint(0, self.T, (b,), device=x0.device)
@@ -88,7 +89,7 @@ def build_features(z_init, c, alpha_init):
     a = np.asarray(alpha_init, dtype=np.float32).reshape(len(z_init), 1)
     return np.concatenate([z, c, a], axis=1).astype(np.float32)
 
-
+#same architecture size as in gradient diffusion model step 5
 def train_aoa_head(
     z_train,
     c_train,
@@ -118,12 +119,9 @@ def train_aoa_head(
     Xtr = build_features(z_train, c_train, alpha_init_train)
     Xva = build_features(z_val, c_val, alpha_init_val)
     Xte = build_features(z_test, c_test, alpha_init_test)
-    ytr = (np.asarray(alpha_final_train, dtype=np.float32).reshape(-1)
-           - np.asarray(alpha_init_train, dtype=np.float32).reshape(-1))
-    yva = (np.asarray(alpha_final_val, dtype=np.float32).reshape(-1)
-           - np.asarray(alpha_init_val, dtype=np.float32).reshape(-1))
-    yte = (np.asarray(alpha_final_test, dtype=np.float32).reshape(-1)
-           - np.asarray(alpha_init_test, dtype=np.float32).reshape(-1))
+    ytr = np.asarray(alpha_final_train, dtype=np.float32).reshape(-1)
+    yva = np.asarray(alpha_final_val, dtype=np.float32).reshape(-1)
+    yte = np.asarray(alpha_final_test, dtype=np.float32).reshape(-1)
     st = {
         "x_mean": Xtr.mean(0),
         "x_std": Xtr.std(0) + 1e-6,
@@ -146,7 +144,7 @@ def train_aoa_head(
     best, best_state, bad = float("inf"), None, 0
     n = Xtr_t.shape[0]
     print(f"[aoa-head] train={n} val={Xva_t.shape[0]} test={Xte_t.shape[0]} "
-          f"| delta_AoA mean={st['y_mean']:.3f} std={st['y_std']:.3f} deg")
+          f"| alpha_final mean={st['y_mean']:.3f} std={st['y_std']:.3f} deg")
     for ep in range(1, int(epochs) + 1):
         net.train()
         perm = torch.randperm(n, device=device)
@@ -172,14 +170,13 @@ def train_aoa_head(
     if best_state is not None:
         net.load_state_dict(best_state)
 
-    pred_delta = predict_delta(net, ddpm, st, Xte, device, n_avg=n_avg, ddim_steps=ddim_steps)
-    metrics = _aoa_metrics_from_pred(pred_delta, yte)
-    pred_final = np.asarray(alpha_init_test, dtype=np.float32).reshape(-1) + pred_delta
     true_final = np.asarray(alpha_final_test, dtype=np.float32).reshape(-1)
+    pred_final = predict_final(net, ddpm, st, Xte, device, n_avg=n_avg, ddim_steps=ddim_steps)
+    metrics = {}
     final_metrics = _aoa_metrics_from_pred(pred_final, true_final)
     final_metrics = {f"final_{k}": v for k, v in final_metrics.items()}
     metrics.update(final_metrics)
-    metrics["target"] = "delta_AoA = alpha_final - alpha_init; final metrics compare alpha_init + delta_pred to alpha_final"
+    metrics["target"] = "alpha_final; conditional scalar DDPM samples final AoA directly from pure noise"
     ckpt = {
         "state_dict": net.state_dict(),
         "stats": st,
@@ -188,8 +185,9 @@ def train_aoa_head(
         "T": int(T),
         "n_avg": int(n_avg),
         "ddim_steps": int(ddim_steps),
+        "feature_set": "z_init_conditions_alpha_init",
+        "target": "alpha_final",
         "metrics": metrics,
-        "test_pred_delta": pred_delta.astype(np.float32),
         "test_pred_final": pred_final.astype(np.float32),
         "test_true_final": true_final.astype(np.float32),
     }
@@ -197,7 +195,7 @@ def train_aoa_head(
 
 
 @torch.no_grad()
-def predict_delta(net, ddpm, st, X, device, n_avg: int = 8, ddim_steps: int = 20):
+def predict_final(net, ddpm, st, X, device, n_avg: int = 8, ddim_steps: int = 20):
     Xn = torch.tensor((X - st["x_mean"]) / st["x_std"], dtype=torch.float32, device=device)
     acc = None
     for _ in range(max(1, int(n_avg))):

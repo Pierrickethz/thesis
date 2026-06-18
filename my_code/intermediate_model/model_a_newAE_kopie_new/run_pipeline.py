@@ -13,10 +13,8 @@ else:
     import pipeline
 
 
-# data-ablation regimes (thesis O3) = absolute number of training optimization RUNS (cases).
-# Override via env, e.g. MODEL_A_NCASES="50,100,200,300,500,700,748" (full=748; test: "50").
 n_cases_list = [int(x) for x in os.environ.get("MODEL_A_NCASES", "").replace(" ", "").split(",") if x]
-# legacy %-fractions fallback (used only when MODEL_A_NCASES is empty).
+
 fractions = [int(x) for x in os.environ.get("MODEL_A_FRACTIONS", "100").replace(" ", "").split(",") if x]
 
 
@@ -29,20 +27,17 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def main():
     prepared_a = pipeline.prepare_data_a()
-    # data-efficiency outputs go to the shared sibling folder intermediate_model/dataefficiency/
-    # outputs/ (where the model_a runs were moved). Override with MODEL_A_OUTPUT_ROOT if needed.
+
     _default_out_root = Path(__file__).resolve().parent.parent / "dataefficiency" / "outputs"
     local_output_root = Path(os.environ.get("MODEL_A_OUTPUT_ROOT", str(_default_out_root)))
     local_output_root.mkdir(parents=True, exist_ok=True)
-    # smoke-test escape hatch: shrink DDM training (AE is loaded, not retrained) for a fast A->B check
     _ddm_ep = os.environ.get("MODEL_A_DDM_EPOCHS")
     if _ddm_ep:
         model.DDM_TRAIN_EPOCHS = int(_ddm_ep)
         print(f"[test] MODEL_A_DDM_EPOCHS override -> DDM_TRAIN_EPOCHS={model.DDM_TRAIN_EPOCHS}")
     _seed = int(os.environ.get("MODEL_A_SEED", str(pipeline.seed)))
-    seed_tag = "" if _seed == pipeline.seed else f"_s{_seed}"   # tag non-default seeds (n>=3 runs)
+    seed_tag = "" if _seed == pipeline.seed else f"_s{_seed}"   
 
-    # prefer absolute case-count regimes (thesis O3 = # optimization runs); else legacy %-fractions
     regimes = [("n", n) for n in n_cases_list] if n_cases_list else [("frac", f) for f in fractions]
     print(f"[run_pipeline] regimes = {regimes}  seed = {_seed}")
     for kind, val in regimes:

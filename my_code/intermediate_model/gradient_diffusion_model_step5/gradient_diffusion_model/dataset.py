@@ -103,9 +103,11 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
     if "alpha" in final_like.columns:
         alpha = final_like[["alpha"]].to_numpy(np.float32)
         alpha_current = df.iloc[idx_current][["alpha"]].to_numpy(np.float32)
+        alpha_initial = df.iloc[idx_initial][["alpha"]].to_numpy(np.float32)
     else:
         alpha = np.zeros((len(pair_rows), 1), dtype=np.float32)
         alpha_current = np.zeros((len(pair_rows), 1), dtype=np.float32)
+        alpha_initial = np.zeros((len(pair_rows), 1), dtype=np.float32)
 
     return {
         "current_airfoils_np": current_airfoils,
@@ -117,6 +119,7 @@ def build_trajectory_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, s
         "conditions_np": conditions,
         "alpha_np": alpha,
         "alpha_current_np": alpha_current,
+        "alpha_initial_np": alpha_initial,
         "case_nums_np": pair_rows["case_num"].to_numpy(np.int64),
         "idx_current_np": idx_current,
         "idx_next_np": idx_next,

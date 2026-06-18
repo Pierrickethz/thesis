@@ -73,7 +73,6 @@ class Config:
     state_aug_progress_max: float | None = None
 
     train_aoa_head: bool = True
-    aoa_head_mode: str = "diffusion"
 
     base_channels: int = 64
     time_dim: int = 64

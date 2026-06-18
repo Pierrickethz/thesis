@@ -1,13 +1,3 @@
-"""Load a trained gradient-DDPM checkpoint and re-run the full evaluation
-(metrics + all plots) WITHOUT retraining — the 'load_ddm' path.
-
-    python -m gradient_diffusion_model.evaluate \
-        --checkpoint outputs/gradient_ddpm_cp128_frac100/best.pt \
-        --out outputs/gradient_ddpm_cp128_frac100/eval --device cuda
-
-Reuses the same checkpoint loader as diag_analyse (rebuilds AE + UNet + DDPM +
-test set from best.pt's stored config / stats / z_shape).
-"""
 from __future__ import annotations
 import argparse
 from pathlib import Path
@@ -71,8 +61,7 @@ def main():
                     gen_metrics[k] = am[k]
             gen_metrics["aoa_note"] = "decoupled AoA head (separate net; x0_progress geometry unchanged)"
             print(f"[eval] AoA head: FINAL AoA over {am.get('aoa_n_cases')} cases mae={am['aoa_mae']:.3f} "
-                  f"corr={am['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680) | "
-                  f"one-step mae={am.get('aoa_one_step_mae'):.3f}")
+                  f"corr={am['aoa_corr']:.3f} (vs model_a 0.31 / model_b rollout 0.680)")
         except Exception as e:
             print(f"[eval] AoA head skipped ({type(e).__name__}: {e})")
 

@@ -241,6 +241,7 @@ def mean_stat(dicts, key):
     return float(np.mean(vals)) if vals else float("nan")
 
 @torch.no_grad()
+#take test delta pass q_sample and predict delta
 def test_evaluation_delta(unet, sampler, test_loader, device="cpu"):
     unet.eval(); total=0.0; n=0
     for batch in test_loader:
@@ -261,6 +262,7 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
     ddim_steps = getattr(cfg, "eval_ddim_steps", None)
     n_avg = max(1, int(getattr(cfg, "eval_n_avg", 1) or 1))
 
+    #take batch of test deltas and generated delta by ddim5
     def _one():
         if ddim_steps:
             return sampler.ddim_sample(unet, (n, z_channels, n_points), batch["grad"], batch["z_current"],

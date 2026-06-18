@@ -687,7 +687,7 @@ def plot_bezier_chain_comparison_a_new(
     device: str,
     filename: str,
     idx: int = 0,
-    forward_steps=(0, 5, 350, 999),
+    forward_steps=(),
     backward_steps=(999, 350, 5, 0),
     latent_mean_std=None,
     alpha_true=None,
@@ -724,29 +724,7 @@ def plot_bezier_chain_comparison_a_new(
     def _to_model_latent(z):
         return (z - mean_t) / std_t if latent_mean_std is not None else z
 
-    # Forward diffusion runs in the SAME standardized space the model trains in
-    # (noise the standardized target latent), then is de-standardized for decoding
-    # so forward and backward live in one consistent space and look symmetric.
-    # Heatmaps show the standardized latent, where the injected Gaussian noise is
-    # actually visible at high t.
     target_latent_model = _to_model_latent(target_latent)
-    forward_items = []
-    for step in forward_steps:
-        step_i = min(max(int(step), 0), sampler.T - 1)
-        t = torch.tensor([step_i], device=device, dtype=torch.long)
-        with torch.no_grad():
-            noisy_latent_model, _ = sampler.schedule_x.forward_diffusion_sample(target_latent_model, t, device=device)
-            fwd_decode = _to_raw_latent(noisy_latent_model) if step_i <= raw_decode_max_t else noisy_latent_model
-            noisy_xy, _, _ = bae_model.decode_z(
-                fwd_decode, z_ae_mode=False, denormalize_output=True, normalized_data=False
-            )
-        forward_items.append(
-            (
-                f"forward t={int(step)}",
-                renorm_airfoil(noisy_xy[0].detach().cpu().numpy()),
-                noisy_latent_model[0].detach().cpu().numpy(),
-            )
-        )
 
     alpha_fixed = None
     if alpha_true is not None and alpha_stats is not None:
@@ -781,7 +759,7 @@ def plot_bezier_chain_comparison_a_new(
             )
         backward_items.append(
             (
-                f"backward t={int(step)}",
+                f"reverse t={int(step)}",
                 renorm_airfoil(xy[0].detach().cpu().numpy()),
                 snap["x"][0].detach().cpu().numpy(),
             )
@@ -799,10 +777,10 @@ def plot_bezier_chain_comparison_a_new(
 
     # Heatmaps are shown in the standardized (model) space so the noise level is
     # comparable across the chain and the Gaussian noise is visible at high t.
-    # Layout mirrors model_b's chainplot_inference (11 columns):
-    #   initial | 5x forward (green) | 3x backward (purple) | generated | target
+    # Layout shows the actual Model-A inference chain. There is no meaningful
+    # generated airfoil trajectory in the forward noising process, so only the
+    # reverse DDPM/DDIM denoising states are shown.
     columns = [("initial", init_xy_plot, init_latent_model[0].detach().cpu().numpy())]
-    columns.extend(forward_items)
     columns.extend(backward_items)
     columns.append(("xy reconstruction", renorm_airfoil(final_decoded_xy[0].detach().cpu().numpy()), final_latent[0].detach().cpu().numpy()))
     columns.append(("xy target", target_xy_plot, target_latent_model[0].detach().cpu().numpy()))
@@ -814,8 +792,6 @@ def plot_bezier_chain_comparison_a_new(
     for j, (title, xy, latent) in enumerate(columns):
         if title in {"initial", "xy target"}:
             color = "black"
-        elif title.startswith("forward"):
-            color = "#2ca02c"   # green forward (matches model_b)
         else:
             color = "#9467bd"   # purple reverse / generated
         _plot_airfoil(ax[0, j], xy, color=color, canonicalize=False)

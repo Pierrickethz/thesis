@@ -463,7 +463,7 @@ class DDM:
             print("Warning: Could not load the mean and std values from the checkpoint. Make sure to set them manually.")
         print(f"Loaded model from {checkpoint}")
 
-    #-----------------------training of the ddm model---------------------------------------------------------------------------------------------
+    #-----------------------training of ddpm the model---------------------------------------------------------------------------------------------
     def train(self,dataset_train,dataset_test,device,epochs,save,save_intvl,save_dir,save_plots,plot_intvl,stats_intvl,batch_train="full",batch_test="full",**kwargs,):
         if isinstance(save_dir, list):
             save_dir = os.path.join(*save_dir)
@@ -502,7 +502,7 @@ class DDM:
                 x_init = x_init.to(device)
                 batch_size = x_target.shape[0]
 
-                # add noise
+                # add noise - since noise is random its a DDPM
                 t = torch.randint(0, self.sampler.T, (batch_size,), device=device).long()
                 last_t_mean = float(t.detach().float().mean().cpu().item())
                 x_noisy, x_noise = self.sampler.schedule_x.forward_diffusion_sample(x_target, t, device)
