@@ -43,13 +43,6 @@ def _insert_after_key(mapping, after_key, new_items):
     return out
 
 def attach_rollout_metrics(metrics_summary, run_dir, clip=0.075):
-    """Attach full-rollout diagnostics next to one-step xy_mse when available.
-
-    `generation_metrics.xy_mse` is the local one-step metric. The full final
-    rollout is produced by the diagnostic pipeline and saved separately; this
-    helper copies the clipped rollout headline into the normal metrics summary
-    without recomputing anything.
-    """
     run_dir = Path(run_dir)
     clip_str = str(float(clip))
     candidates = [
@@ -193,7 +186,6 @@ def _choose_upper_first(points_xy):
     return float(np.mean(core[1, :half])) >= float(np.mean(core[1, half:]))
 
 def canonicalize_airfoil_loop(points_xy, n_points=399):
-    """Closed contour with TE start, upper side first, resampled to n_points."""
     pts = _close_loop(points_xy)
     if pts is None:
         return None
@@ -358,10 +350,6 @@ def evaluate_generation_delta(unet, sampler, ae, ds, pairs, stats, cfg, device="
 
 @torch.no_grad()
 def ae_reconstruction_floor(ae, z_latents_np, airfoils_np, cfg, device, max_samples=512):
-    """AE recon floor: DECODE the already-encoded latents and compare to the original
-    airfoils (= the AE encode->decode roundtrip error). Fair LOWER BOUND for the DDM's
-    decoded xy_mse. Reuses the latents the pipeline already encoded, so it does NOT
-    re-encode (avoids the AE's fixed batch-buffer issue). Mirrors model_a's AE_floor."""
     z = np.asarray(z_latents_np, dtype=np.float32)
     a = np.asarray(airfoils_np, dtype=np.float32)
     n = min(len(z), len(a)); z = z[:n]; a = a[:n]
@@ -388,8 +376,6 @@ def ae_reconstruction_floor(ae, z_latents_np, airfoils_np, cfg, device, max_samp
     }
 
 def _case_endpoint_indices(pairs):
-    """Per case: index of the FIRST pair (its current = trajectory init) and the LAST pair
-    (its next = trajectory final). Returns (init_idx, final_idx) of length = n_test_cases."""
     case = np.asarray(pairs["case_nums_np"]); slc = np.asarray(pairs["slice_curr_np"])
     init_idx, final_idx = [], []
     for cn in np.unique(case):
@@ -399,10 +385,6 @@ def _case_endpoint_indices(pairs):
     return np.asarray(init_idx), np.asarray(final_idx)
 
 def safe_ae_floor(ae, test_pairs, cfg, device):
-    """AE_floor on the TEST-SPLIT CASE ENDPOINTS (n finals + n inits) -- the SAME basis as
-    model_a (so it is directly comparable; same AE on the same endpoints gives the same floor).
-    model_a-style FLAT keys. Also reports the (higher) per-step trajectory floor for context.
-    Never fatal."""
     try:
         init_i, final_i = _case_endpoint_indices(test_pairs)
         tgt = ae_reconstruction_floor(ae, test_pairs["z_next"][final_i],
@@ -431,8 +413,6 @@ def safe_ae_floor(ae, test_pairs, cfg, device):
         return {"description": "AE_floor skipped", "error": f"{type(e).__name__}: {e}"}
 
 def readabilify(obj, thresh=1e-3):
-    """Recursively format small floats as exp-notation strings (model_a's
-    metrics_summary_readable style: e.g. 6.26e-06 -> "6.260304e-06")."""
     if isinstance(obj, dict):
         return {k: readabilify(v, thresh) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):

@@ -16,12 +16,14 @@ def resolve_existing_dir(*candidates):
             return path
     return Path(candidates[0])
 
+#same data as model a uses 
 data_dir = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data",
     repo_root.parents[2] / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
     repo_root / "external" / "OptimizingDiffusionSciTech2024-main" / "data" / "biased_data",
 )
 
+#take the same AE as model a 
 WAVY_AE_CHECKPOINT = resolve_existing_dir(
     "/cluster/home/pdeboer/thesis/my_code/intermediate_model/wavy_ae/outputs/wavy_ae_cp128/wavy_ae_best.pt",
     repo_root.parent / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt",

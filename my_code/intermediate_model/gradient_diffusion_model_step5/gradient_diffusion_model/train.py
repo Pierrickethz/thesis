@@ -42,6 +42,7 @@ def add_gradient_condition(pairs, ae, cfg: Config, device):
     pairs["grad_z"] = grad_z.astype(np.float32)
     return pairs
 
+#take the checkpoint from cp128
 def load_ae(cfg: Config, device):
     import hashlib
 
@@ -143,8 +144,8 @@ def train(cfg: Config):
     test_pairs = prepare_split(df_test, af_test, ae, cfg, device)
 
     #data loaders
-    train_ds = GradientTrajectoryDataset(train_pairs, use_progress_condition=cfg.use_progress_condition)
-    val_ds = GradientTrajectoryDataset(val_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition)
+    train_ds = GradientTrajectoryDataset(train_pairs, use_progress_condition=cfg.use_progress_condition) #(num_pairs, 3, 128)
+    val_ds = GradientTrajectoryDataset(val_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition) 
     test_ds = GradientTrajectoryDataset(test_pairs, stats=train_ds.stats, use_progress_condition=cfg.use_progress_condition)
     train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, drop_last=True)
     val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers)
@@ -152,7 +153,7 @@ def train(cfg: Config):
 
     #unet
     cfg.cond_dim = int(train_ds.c.shape[1])
-    z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2]
+    z_channels, n_points = train_ds.delta_norm.shape[1], train_ds.delta_norm.shape[2] #3 and 128
     net = SimpleGradientUNet1D(
         z_channels,
         n_points,
@@ -258,8 +259,8 @@ def train(cfg: Config):
         net.train()
         train_losses = []
         for batch in train_loader: 
-            batch = {k: v.to(device) for k, v in batch.items()}
-            loss = ddpm.loss(net, batch)
+            batch = {k: v.to(device) for k, v in batch.items()}#take batch of 32 pairs
+            loss = ddpm.loss(net, batch) 
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()

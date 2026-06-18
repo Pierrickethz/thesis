@@ -4,9 +4,9 @@ These mirror the model_a_newAE_kopie plots (chain plot + true_vs_reconstruction)
 adapted to this model, whose diffused quantity is the *latent step*
 ``delta_z = z_next - z_current`` rather than the absolute airfoil latent.
 
-Column meaning of the chain plot:
-    current (initial) | forward(noise true delta) | backward(reverse chain) | generated next | true next
-All latent heatmaps show the (standardized) delta latent that the DDPM diffuses.
+Column meaning of the inference chain plot:
+    z_i | z_i + noisy delta_z_t | z_i + predicted delta_z | z_{i+5}
+The noisy column is a diffusion-corrupted latent update, not an optimization step.
 """
 from __future__ import annotations
 
@@ -381,15 +381,11 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
     d_mean = _stat_tensor(stats, "d_mean", torch.zeros(1, device=device))
     d_std = _stat_tensor(stats, "d_std", torch.zeros(1, device=device))
     T = ddpm.timesteps
-    fwd = [min(max(int(s), 0), T - 1) for s in forward_steps]
-    rev_req = sorted(
-        {min(max(int(round(x)), 0), T - 1) for x in np.linspace(T - 1, T // 3, int(n_reverse))}
-        | {min(5, T - 1)},
-        reverse=True,
-    )
+    positive_forward_steps = [int(s) for s in forward_steps if int(s) > 0]
+    noisy_t = min(max(max(positive_forward_steps) if positive_forward_steps else T - 1, 0), T - 1)
 
     n_rows = len(sel)
-    n_cols = 1 + len(fwd) + len(rev_req) + 2
+    n_cols = 4
     fig, ax = plt.subplots(2 * n_rows, n_cols, figsize=(2.4 * n_cols, 2.7 * 2 * n_rows))
     ax = np.asarray(ax).reshape(2 * n_rows, n_cols)
     for a in ax.ravel():
@@ -408,51 +404,39 @@ def plot_chainplot_inference(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_
         def _abs_z(dn):
             return z_current + dn * d_std + d_mean
 
-        def _col(label, dn, color, z_display=None):
-            z_abs = z_display if z_display is not None else _abs_z(dn)
-            return (label, renorm_airfoil(_decode_z(ae, z_abs, cfg)[0]), color,
-                    dn[0].detach().cpu().numpy())
+        def _decode_abs(z_abs):
+            return renorm_airfoil(_decode_z(ae, z_abs, cfg)[0])
 
-        cols = [(f"AE current\ncase {cse} · s{sc}", renorm_airfoil(_decode_z(ae, z_current, cfg)[0]),
-                 COLOR_INITIAL, z_current[0].detach().cpu().numpy())]
-        for t in fwd:
-            if t == 0:
-                nd = delta0
-                lbl = "delta t=0 (clean)"
-                z_display = None
-            else:
-                nd, _ = ddpm.q_sample(delta0, torch.tensor([t], device=device, dtype=torch.long))
-                lbl = f"fwd t={t}"
-                alpha_bar = ddpm.alpha_bars[t].view(1, 1, 1)
-                z_clean = _abs_z(delta0)
-                z_display = torch.sqrt(alpha_bar) * z_clean + torch.sqrt(1.0 - alpha_bar) * torch.randn_like(z_clean)
-            cols.append(_col(lbl, nd, COLOR_FORWARD, z_display=z_display))
+        def _col(label, heatmap_label, dn, color, z_display=None):
+            z_abs = z_display if z_display is not None else _abs_z(dn)
+            return (label, heatmap_label, _decode_abs(z_abs), color, dn[0].detach().cpu().numpy())
+
+        noisy_delta, _ = ddpm.q_sample(delta0, torch.tensor([noisy_t], device=device, dtype=torch.long))
 
         _, snaps = _reverse_chain_with_snapshots(
-            ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, rev_req, device)
-        generated_abs = _abs_z(snaps[0])
-        for t in rev_req:
-            snap = snaps.get(t)
-            if snap is None:
-                continue
-            lbl = f"rev start t={t}" if t == rev_req[0] else f"rev t={t}"
-            alpha_bar = ddpm.alpha_bars[t].view(1, 1, 1)
-            z_display = torch.sqrt(alpha_bar) * generated_abs + torch.sqrt(1.0 - alpha_bar) * torch.randn_like(generated_abs)
-            cols.append(_col(lbl, snap, COLOR_REVERSE, z_display=z_display))
+            ddpm, unet, (1, z_channels, n_points), grad, z_current, c, alpha, [0], device)
+        pred_delta = snaps[0]
 
-        cols.append(_col("generated", snaps[0], COLOR_REVERSE))
-        cols.append((f"target\ns{sn}", renorm_airfoil(_decode_z(ae, z_next, cfg)[0]), COLOR_INITIAL,
-                     z_next[0].detach().cpu().numpy()))
+        cols = [
+            (f"$z_i$\ncase {cse} · s{sc}", "current z_i", _decode_abs(z_current), COLOR_INITIAL,
+             z_current[0].detach().cpu().numpy()),
+            _col(f"$z_i$ + noisy $\\Delta z_t$\nt={noisy_t}", "noisy delta_z_t",
+                 noisy_delta, COLOR_FORWARD),
+            _col("$z_i$ + predicted $\\Delta z$", "predicted delta_z",
+                 pred_delta, COLOR_REVERSE),
+            (f"$z_{{i+5}}$ target\ns{sn}", "true delta_z", _decode_abs(z_next), COLOR_INITIAL,
+             delta0[0].detach().cpu().numpy()),
+        ]
 
-        for cidx, (title, xy, color, latent) in enumerate(cols[:n_cols]):
+        for cidx, (title, heatmap_title, xy, color, latent) in enumerate(cols):
             a = ax[2 * r, cidx]
             if xy is not None:
                 a.plot(xy[0], xy[1], color=color, linewidth=1.4)
             a.set_title(title, fontsize=9)
             a.set_aspect("equal", adjustable="box")
-            _plot_latent_heatmap(ax[2 * r + 1, cidx], latent, title="latent map")
+            _plot_latent_heatmap(ax[2 * r + 1, cidx], latent, title=heatmap_title)
 
-    fig.suptitle("Gradient-DDPM single-step inference chains (one diverse case + slice per row)", fontsize=11)
+    fig.suptitle("Gradient-DDPM inference: noisy update vs denoised update", fontsize=11)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
     plt.savefig(out_png, dpi=200)
     plt.close(fig)

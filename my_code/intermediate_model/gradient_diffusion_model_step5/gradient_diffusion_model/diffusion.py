@@ -103,7 +103,8 @@ class DDPM:
             mask = (batch["progress"].reshape(-1) <= self.direction_vector_loss_progress_max).float()
             w = mask if w is None else w * mask
         return w
-
+    
+    #takes delta and t and returns x_t and noise
     def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor | None = None):
         if noise is None:
             noise = torch.randn_like(x0)
@@ -186,12 +187,13 @@ class DDPM:
             a_bar = self.alpha_bars[t].view(-1, 1, 1)
             return self._x0_from_out(out0, x_t, a_bar).detach()
 
+    #get unet and 32 pairs
     def loss(self, model, batch):
-        x0 = batch["delta"]
-        x0, z_current, grad = self._augment_state(batch, x0)
+        x0 = batch["delta"] #delta
+        x0, z_current, grad = self._augment_state(batch, x0) #get delta, z_current, grad
         b = x0.shape[0]
-        t = torch.randint(0, self.timesteps, (b,), device=x0.device).long()
-        x_t, noise = self.q_sample(x0, t)
+        t = torch.randint(0, self.timesteps, (b,), device=x0.device).long() #randomly sample t
+        x_t, noise = self.q_sample(x0, t) #creates x_t by directly adding noise at t using the formula torch.sqrt(a_bar) * x0 + torch.sqrt(1.0 - a_bar) * noise
         z_initial = batch.get("z_initial")
         z_from_initial = batch.get("z_from_initial")
         self_cond = self._self_condition_input(
@@ -205,6 +207,7 @@ class DDPM:
             z_initial=z_initial,
             z_from_initial=z_from_initial,
         )
+        #predict delta by passing through the unet model
         out = self._model(
             model,
             x_t,
@@ -217,8 +220,11 @@ class DDPM:
             z_initial=z_initial,
             z_from_initial=z_from_initial,
         )
+
+        #predict delta instead of noise
         target = x0 if self.prediction_type == "x0" else noise
 
+        #calculate the loss
         per_sample = ((out - target) ** 2).flatten(1).mean(dim=1)
         w = self._sample_weight(batch)
         total = self._reduce(per_sample, w)
