@@ -1,8 +1,8 @@
 """Diagnose where the CP128 wavy Bezier AE struggles.
 
 Creates one combined figure:
-  - top rows: tip and tail zooms for the worst AE reconstructions
-  - bottom rows: histograms of absolute errors for the same airfoil statistics
+  - top row: tip and tail zooms for selected AE reconstructions
+  - bottom row: mean squared errors for the same airfoil statistics
     used in the Model-A/DDM metrics summary.
 
 Run on the cluster:
@@ -87,7 +87,13 @@ def _region_mse(target, recon, x_lo, x_hi):
     return float(np.mean((rt[:, mask] - rr[:, mask]) ** 2))
 
 
-def compute_rows(targets, recons):
+def parse_indices(value: str) -> list[int]:
+    return [int(x) for x in str(value).replace(" ", "").split(",") if x != ""]
+
+
+def compute_rows(targets, recons, original_indices=None):
+    if original_indices is None:
+        original_indices = np.arange(len(targets), dtype=np.int64)
     rows = []
     errors = {k: [] for k in STAT_KEYS}
     signed = {k: [] for k in STAT_KEYS}
@@ -103,6 +109,7 @@ def compute_rows(targets, recons):
             xy_mse = float("nan")
         row = {
             "sample_index": int(i),
+            "original_index": int(original_indices[i]),
             "xy_mse": xy_mse,
             "tip_mse_x0_0p1": _region_mse(target_r, recon_r, 0.0, 0.1),
             "tail_mse_x0p9_1": _region_mse(target_r, recon_r, 0.9, 1.0),
@@ -180,50 +187,70 @@ def _plot_zoom(ax, target, recon, title, xlim):
     ax.grid(alpha=0.25)
 
 
-def make_plot(targets, recons, rows, errors, out_png: Path, n_examples: int):
-    order = np.argsort([
-        -max(
-            float(r.get("tip_mse_x0_0p1", np.nan)) if np.isfinite(r.get("tip_mse_x0_0p1", np.nan)) else -1.0,
-            float(r.get("tail_mse_x0p9_1", np.nan)) if np.isfinite(r.get("tail_mse_x0p9_1", np.nan)) else -1.0,
-        )
-        for r in rows
-    ])
-    selected = [int(rows[i]["sample_index"]) for i in order[:n_examples]]
+def make_plot(targets, recons, rows, out_png: Path, selected_original_indices: list[int]):
+    row_by_original = {int(r["original_index"]): r for r in rows}
+    selected_rows = [row_by_original[i] for i in selected_original_indices if i in row_by_original]
+    if not selected_rows:
+        raise ValueError(f"None of the requested indices are available: {selected_original_indices}")
 
-    fig = plt.figure(figsize=(17, 12))
-    gs = fig.add_gridspec(5, 6, height_ratios=[1.05, 1.05, 1.0, 1.0, 1.0])
+    n_sel = len(selected_rows)
+    fig = plt.figure(figsize=(4.1 * 2 * n_sel, 6.4))
+    gs = fig.add_gridspec(2, 2 * n_sel, height_ratios=[1.0, 1.08])
 
-    for col, idx in enumerate(selected[:3]):
-        row = next(r for r in rows if int(r["sample_index"]) == idx)
+    for col, row in enumerate(selected_rows):
+        pos = int(row["sample_index"])
+        original = int(row["original_index"])
         ax_tip = fig.add_subplot(gs[0, col * 2])
         ax_tail = fig.add_subplot(gs[0, col * 2 + 1])
-        _plot_zoom(ax_tip, targets[idx], recons[idx], f"idx {idx} tip | mse={row['tip_mse_x0_0p1']:.1e}", (-0.005, 0.10))
-        _plot_zoom(ax_tail, targets[idx], recons[idx], f"idx {idx} tail | mse={row['tail_mse_x0p9_1']:.1e}", (0.90, 1.005))
+        _plot_zoom(
+            ax_tip,
+            targets[pos],
+            recons[pos],
+            f"idx {original} tip | mse={row['tip_mse_x0_0p1']:.1e}",
+            (-0.005, 0.10),
+        )
+        _plot_zoom(
+            ax_tail,
+            targets[pos],
+            recons[pos],
+            f"idx {original} tail | mse={row['tail_mse_x0p9_1']:.1e}",
+            (0.90, 1.005),
+        )
         if col == 0:
             ax_tip.legend(fontsize=8, loc="best")
 
-    for col, idx in enumerate(selected[3:6]):
-        row = next(r for r in rows if int(r["sample_index"]) == idx)
-        ax_tip = fig.add_subplot(gs[1, col * 2])
-        ax_tail = fig.add_subplot(gs[1, col * 2 + 1])
-        _plot_zoom(ax_tip, targets[idx], recons[idx], f"idx {idx} tip | mse={row['tip_mse_x0_0p1']:.1e}", (-0.005, 0.10))
-        _plot_zoom(ax_tail, targets[idx], recons[idx], f"idx {idx} tail | mse={row['tail_mse_x0p9_1']:.1e}", (0.90, 1.005))
+    ax = fig.add_subplot(gs[1, :])
+    mse_values = []
+    for key in STAT_KEYS:
+        vals = []
+        for row in selected_rows:
+            err = row.get(f"{key}_error", float("nan"))
+            if np.isfinite(err):
+                vals.append(float(err) ** 2)
+        mse_values.append(float(np.mean(vals)) if vals else float("nan"))
 
-    for j, key in enumerate(STAT_KEYS):
-        ax = fig.add_subplot(gs[2 + j // 3, (j % 3) * 2:(j % 3) * 2 + 2])
-        vals = np.asarray(errors[key], dtype=np.float32)
-        vals = vals[np.isfinite(vals)]
-        if vals.size:
-            ax.hist(vals, bins=40, color="#9467bd", alpha=0.82)
-            ax.axvline(float(np.mean(vals)), color="black", lw=1.1, label=f"mean {np.mean(vals):.2e}")
-            ax.axvline(float(np.percentile(vals, 90)), color="#d62728", lw=1.1, ls="--", label=f"p90 {np.percentile(vals, 90):.2e}")
-        ax.set_title(STAT_LABELS[key], fontsize=9)
-        ax.set_xlabel("|AE recon - true|")
-        ax.set_ylabel("count")
-        ax.grid(axis="y", alpha=0.25)
-        ax.legend(fontsize=7)
+    x = np.arange(len(STAT_KEYS))
+    bars = ax.bar(x, mse_values, color="#9467bd", alpha=0.86, width=0.64)
+    for bar, val in zip(bars, mse_values):
+        if np.isfinite(val):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height(),
+                f"{val:.1e}",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                rotation=90,
+            )
+    ax.set_xticks(x)
+    ax.set_xticklabels([STAT_LABELS[k] for k in STAT_KEYS], rotation=25, ha="right")
+    ax.set_ylabel("mean squared statistic error")
+    ax.set_title("Average MSE over selected AE reconstructions")
+    ax.grid(axis="y", alpha=0.25)
+    ax.margins(y=0.24)
 
-    fig.suptitle("CP128 wavy AE: tip/tail zooms and airfoil-statistic reconstruction errors", fontsize=13)
+    selected_label = ", ".join(str(i) for i in selected_original_indices)
+    fig.suptitle(f"CP128 wavy AE: tip/tail zooms and average statistic MSE | indices {selected_label}", fontsize=13)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=220)
@@ -239,7 +266,7 @@ def main():
     parser.add_argument("--json", type=Path, default=HERE / "outputs" / "wavy_ae_cp128" / "ae_tip_tail_stat_summary.json")
     parser.add_argument("--split", choices=["train", "val", "test", "all"], default="test")
     parser.add_argument("--max_samples", type=int, default=0, help="0 = all samples from selected split")
-    parser.add_argument("--n_examples", type=int, default=6)
+    parser.add_argument("--indices", default="1243,1404")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
@@ -264,16 +291,19 @@ def main():
             continue
         recons.append(rec_r)
         keep.append(i)
-    targets = targets[np.asarray(keep, dtype=np.int64)]
+    original_indices = np.asarray(keep, dtype=np.int64)
+    targets = targets[original_indices]
     recons = np.asarray(recons, dtype=np.float32)
 
-    rows, errors, signed, valid_stats = compute_rows(targets, recons)
+    selected_indices = parse_indices(args.indices)
+    rows, errors, signed, valid_stats = compute_rows(targets, recons, original_indices=original_indices)
     save_csv(rows, args.csv)
     write_summary(rows, errors, signed, valid_stats, args.json, args.checkpoint, args.data_dir)
-    make_plot(targets, recons, rows, errors, args.out, n_examples=max(1, int(args.n_examples)))
+    make_plot(targets, recons, rows, args.out, selected_original_indices=selected_indices)
 
     print(f"[ae] checkpoint={args.checkpoint} ({ncp} CP)")
     print(f"[data] split={args.split} n={len(targets)} valid_stats={valid_stats}")
+    print(f"[indices] {selected_indices}")
     print(f"[plot] {args.out}")
     print(f"[csv]  {args.csv}")
     print(f"[json] {args.json}")
