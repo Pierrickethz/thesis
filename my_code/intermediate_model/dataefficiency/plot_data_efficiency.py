@@ -190,8 +190,14 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
         n_train = int(m.group("n"))
         seed = int(m.group("seed") or 42)
         regime = "full" if n_train == 748 else str(n_train)
-        summary_path = run_dir / "metrics" / "metrics_summary.json"
-        if not summary_path.exists():
+        summary_candidates = [
+            run_dir / "metrics" / "metrics_summary.json",
+            run_dir / "metrics_summary.json",
+            run_dir / "metrics" / "metrics_summary_readable.json",
+            run_dir / "metrics_summary_readable.json",
+        ]
+        summary_path = next((p for p in summary_candidates if p.exists()), None)
+        if summary_path is None:
             return None
         return {
             "regime": regime,
@@ -205,12 +211,13 @@ def _parse_flat_run_dir(run_dir: Path) -> dict[str, Any] | None:
     return None
 
 
-def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False) -> list[dict[str, Any]]:
+def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False, verbose: bool = False) -> list[dict[str, Any]]:
     parsed_runs: list[dict[str, Any]] = []
     search_dirs = [output_dir]
     if output_dir == DEFAULT_OUTPUT_DIR:
         search_dirs.extend(p for p in GRADIENT_OUTPUT_DIRS if p.exists())
     seen_dirs: set[Path] = set()
+    skipped_gradient_variants: list[str] = []
     for root in search_dirs:
         if not root.exists():
             continue
@@ -223,6 +230,12 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
             if parsed is None:
                 continue
             parsed_runs.append(parsed)
+    if verbose:
+        print(f"[dataeff] scan roots: {', '.join(str(p) for p in search_dirs)}")
+        print(f"[dataeff] parsed flat runs: {len(parsed_runs)}")
+        for parsed in sorted(parsed_runs, key=lambda r: (str(r['model']), int(r['n_train_case_nums']), int(r['seed']), str(r.get('variant') or ''))):
+            extra = f" variant={parsed.get('variant')}" if parsed["model"] == "gradient_diffusion_model" else ""
+            print(f"[dataeff] parsed {parsed['model']} n={parsed['n_train_case_nums']} seed={parsed['seed']}{extra} summary={parsed['summary_path']}")
 
     best_by_key: dict[tuple[str, int, int, str], dict[str, Any]] = {}
     for parsed in parsed_runs:
@@ -236,6 +249,7 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
             best_by_key[key] = parsed
             continue
         if not allow_gradient_fallback and parsed.get("variant") != PREFERRED_GRADIENT_DDM_VARIANT:
+            skipped_gradient_variants.append(str(parsed.get("variant") or ""))
             continue
         current = best_by_key.get(key)
         new_rank = GRADIENT_DDM_VARIANTS.index(parsed["variant"]) if parsed["variant"] in GRADIENT_DDM_VARIANTS else len(GRADIENT_DDM_VARIANTS)
@@ -246,6 +260,12 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
         )
         if current is None or new_rank < old_rank:
             best_by_key[key] = parsed
+    if verbose and skipped_gradient_variants:
+        uniq = sorted(set(skipped_gradient_variants))
+        print(
+            "[dataeff] skipped gradient variants because --allow-gradient-fallback is off: "
+            + ", ".join(uniq)
+        )
 
     rows: list[dict[str, Any]] = []
     for parsed in sorted(best_by_key.values(), key=lambda r: (int(r["n_train_case_nums"]), str(r["model"]), int(r["seed"]))):
@@ -281,8 +301,8 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
     return rows
 
 
-def collect_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False) -> list[dict[str, Any]]:
-    flat_rows = _collect_flat_seed_rows(output_dir, allow_gradient_fallback=allow_gradient_fallback)
+def collect_seed_rows(output_dir: Path, allow_gradient_fallback: bool = False, verbose: bool = False) -> list[dict[str, Any]]:
+    flat_rows = _collect_flat_seed_rows(output_dir, allow_gradient_fallback=allow_gradient_fallback, verbose=verbose)
     if flat_rows:
         return flat_rows
 
@@ -557,9 +577,18 @@ def main() -> None:
         action="store_true",
         help="Fill missing Gradient Diffusion regimes with older gradient variants. Default: strict preferred variant only.",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print every parsed flat run and skipped Gradient Diffusion variant.",
+    )
     args = parser.parse_args()
 
-    seed_rows = collect_seed_rows(args.output_dir, allow_gradient_fallback=args.allow_gradient_fallback)
+    seed_rows = collect_seed_rows(
+        args.output_dir,
+        allow_gradient_fallback=args.allow_gradient_fallback,
+        verbose=args.verbose,
+    )
     if not seed_rows:
         raise RuntimeError(
             f"No run metrics found in {args.output_dir}. Expected folders like "
