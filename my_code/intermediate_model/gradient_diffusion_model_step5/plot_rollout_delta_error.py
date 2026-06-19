@@ -59,7 +59,13 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> 
 
 
 @torch.no_grad()
-def rollout_delta_rows(checkpoint: Path, device: torch.device, ddim_steps: int, delta_clip: float) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def rollout_delta_rows(
+    checkpoint: Path,
+    device: torch.device,
+    ddim_steps: int,
+    delta_clip: float,
+    case_num_filter: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     cfg, _ae, net, ddpm, stats, ds, pairs = load_from_checkpoint(str(checkpoint), device)
     g_mean = torch.as_tensor(stats["g_mean"], dtype=torch.float32, device=device)
     g_std = torch.as_tensor(stats["g_std"], dtype=torch.float32, device=device)
@@ -72,6 +78,8 @@ def rollout_delta_rows(checkpoint: Path, device: torch.device, ddim_steps: int, 
     rows: list[dict[str, Any]] = []
 
     for case_num, idx_seq_raw in case_order.items():
+        if case_num_filter is not None and int(case_num) != int(case_num_filter):
+            continue
         idx_seq = _step_rollout_order(idx_seq_raw, pairs, cfg)
         if len(idx_seq) == 0:
             continue
@@ -132,6 +140,7 @@ def rollout_delta_rows(checkpoint: Path, device: torch.device, ddim_steps: int, 
     meta = {
         "checkpoint": str(checkpoint),
         "n_cases": int(len(case_order)),
+        "case_num_filter": None if case_num_filter is None else int(case_num_filter),
         "n_steps": int(len(rows)),
         "ddim_steps": int(ddim_steps),
         "delta_clip": float(delta_clip),
@@ -140,7 +149,7 @@ def rollout_delta_rows(checkpoint: Path, device: torch.device, ddim_steps: int, 
     return rows, meta
 
 
-def aggregate_to_grid(rows: list[dict[str, Any]], seed: int) -> list[dict[str, Any]]:
+def aggregate_to_grid(rows: list[dict[str, Any]], seed: int, metric: str) -> list[dict[str, Any]]:
     by_case: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         by_case.setdefault(int(row["case_num"]), []).append(row)
@@ -149,7 +158,7 @@ def aggregate_to_grid(rows: list[dict[str, Any]], seed: int) -> list[dict[str, A
     for case_rows in by_case.values():
         case_rows = sorted(case_rows, key=lambda r: float(r["progress"]))
         x = np.asarray([float(r["progress"]) for r in case_rows], dtype=np.float64)
-        y = np.asarray([float(r["delta_mse"]) for r in case_rows], dtype=np.float64)
+        y = np.asarray([float(r[metric]) for r in case_rows], dtype=np.float64)
         good = np.isfinite(x) & np.isfinite(y)
         x, y = x[good], y[good]
         if len(x) < 1:
@@ -165,19 +174,29 @@ def aggregate_to_grid(rows: list[dict[str, Any]], seed: int) -> list[dict[str, A
     arr = np.vstack(curves)
     mean = np.nanmean(arr, axis=0)
     std = np.nanstd(arr, axis=0, ddof=1) if arr.shape[0] > 1 else np.zeros_like(mean)
+    median = np.nanmedian(arr, axis=0)
+    p25 = np.nanpercentile(arr, 25, axis=0)
+    p75 = np.nanpercentile(arr, 75, axis=0)
+    p10 = np.nanpercentile(arr, 10, axis=0)
+    p90 = np.nanpercentile(arr, 90, axis=0)
     return [
         {
             "seed": int(seed),
             "progress": float(x),
-            "delta_mse_mean": float(m),
-            "delta_mse_std": float(s),
+            f"{metric}_mean": float(m),
+            f"{metric}_std": float(s),
+            f"{metric}_median": float(md),
+            f"{metric}_p25": float(lo),
+            f"{metric}_p75": float(hi),
+            f"{metric}_p10": float(lo10),
+            f"{metric}_p90": float(hi90),
             "n_cases": int(arr.shape[0]),
         }
-        for x, m, s in zip(GRID, mean, std)
+        for x, m, s, md, lo, hi, lo10, hi90 in zip(GRID, mean, std, median, p25, p75, p10, p90)
     ]
 
 
-def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path) -> None:
+def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path, metric: str, yscale: str) -> None:
     fig, ax = plt.subplots(figsize=(8.4, 5.0))
     violet = {
         42: "#c7a6e8",
@@ -187,18 +206,73 @@ def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path) -> None:
     for seed in sorted({int(r["seed"]) for r in aggregate_rows}):
         rows = sorted([r for r in aggregate_rows if int(r["seed"]) == seed], key=lambda r: float(r["progress"]))
         x = np.asarray([float(r["progress"]) for r in rows], dtype=np.float64)
-        y = np.asarray([float(r["delta_mse_mean"]) for r in rows], dtype=np.float64)
-        s = np.asarray([float(r["delta_mse_std"]) for r in rows], dtype=np.float64)
+        y = np.asarray([float(r[f"{metric}_median"]) for r in rows], dtype=np.float64)
+        lo = np.asarray([float(r[f"{metric}_p25"]) for r in rows], dtype=np.float64)
+        hi = np.asarray([float(r[f"{metric}_p75"]) for r in rows], dtype=np.float64)
         color = violet.get(seed, "#9467bd")
         ax.plot(x, y, color=color, linewidth=2.2, label=f"Model B n748 seed {seed}")
-        ax.fill_between(x, np.maximum(y - s, np.finfo(float).tiny), y + s, color=color, alpha=0.14, linewidth=0)
+        if yscale == "log":
+            positive = np.asarray([v for v in np.r_[y, lo, hi] if np.isfinite(v) and v > 0.0], dtype=np.float64)
+            floor = float(np.min(positive) * 0.5) if positive.size else np.finfo(float).tiny
+            lo = np.maximum(lo, floor)
+            y = np.maximum(y, floor)
+        ax.fill_between(x, lo, hi, color=color, alpha=0.16, linewidth=0)
 
-    ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="true delta reference")
-    ax.set_yscale("log")
+    ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="perfect delta match")
+    if yscale == "log":
+        ax.set_yscale("log")
     ax.set_xlim(0.0, 1.0)
     ax.set_xlabel("Normalized optimization progress")
-    ax.set_ylabel(r"Mean squared error: $(\Delta z_{pred} - \Delta z_{true})^2$")
+    if metric == "delta_l2":
+        ax.set_ylabel(r"Median rollout step error: $\|\Delta z_{pred} - \Delta z_{true}\|_2$")
+    else:
+        ax.set_ylabel(r"Median rollout step error: mean$(\Delta z_{pred} - \Delta z_{true})^2$")
     ax.set_title("Model B Rollout Delta-Z Error Along SLSQP Trajectories")
+    ax.grid(True, which="both", color="white", linewidth=1.0)
+    ax.set_facecolor("#e8e8e8")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="best")
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[delta-rollout] wrote {out_png}")
+
+
+def plot_single_case(step_rows: list[dict[str, Any]], out_png: Path, metric: str, yscale: str, case_num: int) -> None:
+    fig, ax = plt.subplots(figsize=(8.4, 5.0))
+    violet = {
+        42: "#c7a6e8",
+        43: "#9467bd",
+        44: "#5e3c99",
+    }
+    for seed in sorted({int(r["seed"]) for r in step_rows}):
+        rows = sorted(
+            [r for r in step_rows if int(r["seed"]) == seed and int(r["case_num"]) == int(case_num)],
+            key=lambda r: float(r["progress"]),
+        )
+        if not rows:
+            continue
+        x = np.asarray([float(r["progress"]) for r in rows], dtype=np.float64)
+        y = np.asarray([float(r[metric]) for r in rows], dtype=np.float64)
+        color = violet.get(seed, "#9467bd")
+        if yscale == "log":
+            positive = y[np.isfinite(y) & (y > 0.0)]
+            floor = float(np.min(positive) * 0.5) if positive.size else np.finfo(float).tiny
+            y = np.maximum(y, floor)
+        ax.plot(x, y, marker="o", markersize=4.0, color=color, linewidth=2.2, label=f"seed {seed}")
+
+    ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="perfect delta match")
+    if yscale == "log":
+        ax.set_yscale("log")
+    ax.set_xlim(0.0, 1.0)
+    ax.set_xlabel("Normalized optimization progress")
+    if metric == "delta_l2":
+        ax.set_ylabel(r"Rollout step error: $\|\Delta z_{pred} - \Delta z_{true}\|_2$")
+    else:
+        ax.set_ylabel(r"Rollout step error: mean$(\Delta z_{pred} - \Delta z_{true})^2$")
+    ax.set_title(f"Model B Delta-Z Rollout Error for Case {case_num}")
     ax.grid(True, which="both", color="white", linewidth=1.0)
     ax.set_facecolor("#e8e8e8")
     ax.spines["top"].set_visible(False)
@@ -221,6 +295,9 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--ddim_steps", type=int, default=5)
     parser.add_argument("--delta_clip", type=float, default=0.075)
+    parser.add_argument("--metric", choices=["delta_l2", "delta_mse"], default="delta_l2")
+    parser.add_argument("--yscale", choices=["linear", "log"], default="linear")
+    parser.add_argument("--case_num", type=int, default=None, help="If set, plot only this test case instead of aggregate over all cases.")
     args = parser.parse_args()
 
     device = pick_device(args.device)
@@ -236,6 +313,9 @@ def main() -> None:
         "pattern": args.pattern,
         "ddim_steps": int(args.ddim_steps),
         "delta_clip": float(args.delta_clip),
+        "metric": args.metric,
+        "yscale": args.yscale,
+        "case_num": args.case_num,
         "runs": [],
     }
 
@@ -246,19 +326,27 @@ def main() -> None:
             continue
         seed = infer_seed(run_dir.name)
         print(f"[delta-rollout] run={run_dir.name} seed={seed}")
-        rows, meta = rollout_delta_rows(checkpoint, device, args.ddim_steps, args.delta_clip)
+        rows, meta = rollout_delta_rows(
+            checkpoint,
+            device,
+            args.ddim_steps,
+            args.delta_clip,
+            case_num_filter=args.case_num,
+        )
         for row in rows:
             row["run_name"] = run_dir.name
             row["seed"] = int(seed)
-        agg = aggregate_to_grid(rows, seed=seed)
+        agg = [] if args.case_num is not None else aggregate_to_grid(rows, seed=seed, metric=args.metric)
         all_step_rows.extend(rows)
         all_aggregate_rows.extend(agg)
         meta["run_name"] = run_dir.name
         meta["seed"] = int(seed)
         summary["runs"].append(meta)
 
-    if not all_aggregate_rows:
+    if args.case_num is None and not all_aggregate_rows:
         raise RuntimeError("No aggregate rows were produced.")
+    if args.case_num is not None and not all_step_rows:
+        raise RuntimeError(f"No rows were produced for case_num={args.case_num}. Check that this case is in the test split.")
 
     write_csv(
         out_dir / "rollout_delta_z_error_per_step.csv",
@@ -268,15 +356,29 @@ def main() -> None:
             "delta_mse", "delta_l2", "delta_pred_l2", "delta_true_l2",
         ],
     )
-    write_csv(
-        out_dir / "rollout_delta_z_error_aggregate.csv",
-        all_aggregate_rows,
-        ["seed", "progress", "delta_mse_mean", "delta_mse_std", "n_cases"],
-    )
     save_json(summary, out_dir / "rollout_delta_z_error_summary.json")
-    plot_aggregate(all_aggregate_rows, out_dir / "rollout_delta_z_error.png")
+    if args.case_num is None:
+        write_csv(
+            out_dir / "rollout_delta_z_error_aggregate.csv",
+            all_aggregate_rows,
+            [
+                "seed", "progress",
+                f"{args.metric}_mean", f"{args.metric}_std", f"{args.metric}_median",
+                f"{args.metric}_p25", f"{args.metric}_p75", f"{args.metric}_p10", f"{args.metric}_p90",
+                "n_cases",
+            ],
+        )
+        plot_aggregate(all_aggregate_rows, out_dir / "rollout_delta_z_error.png", metric=args.metric, yscale=args.yscale)
+        print(f"[delta-rollout] wrote {out_dir / 'rollout_delta_z_error_aggregate.csv'}")
+    else:
+        plot_single_case(
+            all_step_rows,
+            out_dir / f"rollout_delta_z_error_case{int(args.case_num)}.png",
+            metric=args.metric,
+            yscale=args.yscale,
+            case_num=int(args.case_num),
+        )
     print(f"[delta-rollout] wrote {out_dir / 'rollout_delta_z_error_per_step.csv'}")
-    print(f"[delta-rollout] wrote {out_dir / 'rollout_delta_z_error_aggregate.csv'}")
 
 
 if __name__ == "__main__":
