@@ -322,6 +322,36 @@ def plot_single_case(
     print(f"[delta-rollout] wrote {out_png}")
 
 
+def print_single_case_table(step_rows: list[dict[str, Any]], case_num: int) -> None:
+    rows = [r for r in step_rows if int(r["case_num"]) == int(case_num)]
+    if not rows:
+        return
+    seeds = sorted({int(r["seed"]) for r in rows})
+    by_progress: dict[float, dict[int, dict[str, Any]]] = {}
+    for row in rows:
+        by_progress.setdefault(float(row["progress"]), {})[int(row["seed"])] = row
+
+    header = ["progress", "slice", "true_l2"] + [f"pred_l2_s{seed}" for seed in seeds] + [f"err_l2_s{seed}" for seed in seeds]
+    print("\n[delta-rollout] single-case delta table")
+    print("  " + "  ".join(f"{h:>12}" for h in header))
+    for progress in sorted(by_progress):
+        seed_rows = by_progress[progress]
+        first = next(iter(seed_rows.values()))
+        true_l2 = float(first["delta_true_l2"])
+        values = [
+            f"{progress:12.3f}",
+            f"{int(first['slice_curr']):>5}->{int(first['slice_next']):<5}",
+            f"{true_l2:12.6f}",
+        ]
+        for seed in seeds:
+            row = seed_rows.get(seed)
+            values.append(f"{float(row['delta_pred_l2']):12.6f}" if row else f"{'nan':>12}")
+        for seed in seeds:
+            row = seed_rows.get(seed)
+            values.append(f"{float(row['delta_l2']):12.6f}" if row else f"{'nan':>12}")
+        print("  " + "  ".join(values))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Plot autoregressive Model-B rollout error against true Step5 SLSQP delta_z."
@@ -410,6 +440,7 @@ def main() -> None:
         plot_aggregate(all_aggregate_rows, out_dir / "rollout_delta_z_error.png", metric=args.metric, yscale=args.yscale)
         print(f"[delta-rollout] wrote {out_dir / 'rollout_delta_z_error_aggregate.csv'}")
     else:
+        print_single_case_table(all_step_rows, int(args.case_num))
         plot_single_case(
             all_step_rows,
             out_dir / f"rollout_delta_z_{args.plot_value}_case{int(args.case_num)}.png",
