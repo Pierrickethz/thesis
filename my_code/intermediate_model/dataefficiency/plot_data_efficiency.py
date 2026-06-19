@@ -69,7 +69,6 @@ def extract_xy_mse(summary: dict, model_key: str | None = None) -> tuple[float |
     if model_key == "gradient_diffusion_model":
         candidates = [
             ("DDM.generation_metrics.rollout_clip_0_075_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_075_xy_mse")),
-            ("rollout_eval.rollout_final_xy_mse_mean", ("rollout_eval", "rollout_final_xy_mse_mean")),
         ]
     else:
         candidates = [
