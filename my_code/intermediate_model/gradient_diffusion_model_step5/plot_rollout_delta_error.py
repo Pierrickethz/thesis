@@ -240,13 +240,42 @@ def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path, metric: 
     print(f"[delta-rollout] wrote {out_png}")
 
 
-def plot_single_case(step_rows: list[dict[str, Any]], out_png: Path, metric: str, yscale: str, case_num: int) -> None:
+def plot_single_case(
+    step_rows: list[dict[str, Any]],
+    out_png: Path,
+    metric: str,
+    yscale: str,
+    case_num: int,
+    plot_value: str,
+) -> None:
     fig, ax = plt.subplots(figsize=(8.4, 5.0))
     violet = {
         42: "#c7a6e8",
         43: "#9467bd",
         44: "#5e3c99",
     }
+    case_all = sorted(
+        [r for r in step_rows if int(r["case_num"]) == int(case_num)],
+        key=lambda r: (float(r["progress"]), int(r["seed"])),
+    )
+    if plot_value == "delta_norm" and case_all:
+        # True delta is identical across seeds for a given case; take the first row per progress.
+        true_by_progress = {}
+        for row in case_all:
+            true_by_progress.setdefault(float(row["progress"]), float(row["delta_true_l2"]))
+        x_true = np.asarray(sorted(true_by_progress), dtype=np.float64)
+        y_true = np.asarray([true_by_progress[x] for x in x_true], dtype=np.float64)
+        ax.plot(
+            x_true,
+            y_true,
+            color="black",
+            linestyle="--",
+            linewidth=2.0,
+            marker="o",
+            markersize=3.5,
+            label=r"true $\|\Delta z\|_2$",
+        )
+
     for seed in sorted({int(r["seed"]) for r in step_rows}):
         rows = sorted(
             [r for r in step_rows if int(r["seed"]) == seed and int(r["case_num"]) == int(case_num)],
@@ -255,24 +284,32 @@ def plot_single_case(step_rows: list[dict[str, Any]], out_png: Path, metric: str
         if not rows:
             continue
         x = np.asarray([float(r["progress"]) for r in rows], dtype=np.float64)
-        y = np.asarray([float(r[metric]) for r in rows], dtype=np.float64)
+        if plot_value == "delta_norm":
+            y = np.asarray([float(r["delta_pred_l2"]) for r in rows], dtype=np.float64)
+        else:
+            y = np.asarray([float(r[metric]) for r in rows], dtype=np.float64)
         color = violet.get(seed, "#9467bd")
         if yscale == "log":
             positive = y[np.isfinite(y) & (y > 0.0)]
             floor = float(np.min(positive) * 0.5) if positive.size else np.finfo(float).tiny
             y = np.maximum(y, floor)
-        ax.plot(x, y, marker="o", markersize=4.0, color=color, linewidth=2.2, label=f"seed {seed}")
+        label = f"pred seed {seed}" if plot_value == "delta_norm" else f"seed {seed}"
+        ax.plot(x, y, marker="o", markersize=4.0, color=color, linewidth=2.2, label=label)
 
-    ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="perfect delta match")
+    if plot_value == "error":
+        ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="perfect delta match")
     if yscale == "log":
         ax.set_yscale("log")
     ax.set_xlim(0.0, 1.0)
     ax.set_xlabel("Normalized optimization progress")
-    if metric == "delta_l2":
+    if plot_value == "delta_norm":
+        ax.set_ylabel(r"Step size: $\|\Delta z\|_2$")
+    elif metric == "delta_l2":
         ax.set_ylabel(r"Rollout step error: $\|\Delta z_{pred} - \Delta z_{true}\|_2$")
     else:
         ax.set_ylabel(r"Rollout step error: mean$(\Delta z_{pred} - \Delta z_{true})^2$")
-    ax.set_title(f"Model B Delta-Z Rollout Error for Case {case_num}")
+    title_kind = "Delta-Z Step Size" if plot_value == "delta_norm" else "Delta-Z Rollout Error"
+    ax.set_title(f"Model B {title_kind} for Case {case_num}")
     ax.grid(True, which="both", color="white", linewidth=1.0)
     ax.set_facecolor("#e8e8e8")
     ax.spines["top"].set_visible(False)
@@ -297,6 +334,7 @@ def main() -> None:
     parser.add_argument("--delta_clip", type=float, default=0.075)
     parser.add_argument("--metric", choices=["delta_l2", "delta_mse"], default="delta_l2")
     parser.add_argument("--yscale", choices=["linear", "log"], default="linear")
+    parser.add_argument("--plot_value", choices=["error", "delta_norm"], default="error")
     parser.add_argument("--case_num", type=int, default=None, help="If set, plot only this test case instead of aggregate over all cases.")
     args = parser.parse_args()
 
@@ -315,6 +353,7 @@ def main() -> None:
         "delta_clip": float(args.delta_clip),
         "metric": args.metric,
         "yscale": args.yscale,
+        "plot_value": args.plot_value,
         "case_num": args.case_num,
         "runs": [],
     }
@@ -373,10 +412,11 @@ def main() -> None:
     else:
         plot_single_case(
             all_step_rows,
-            out_dir / f"rollout_delta_z_error_case{int(args.case_num)}.png",
+            out_dir / f"rollout_delta_z_{args.plot_value}_case{int(args.case_num)}.png",
             metric=args.metric,
             yscale=args.yscale,
             case_num=int(args.case_num),
+            plot_value=args.plot_value,
         )
     print(f"[delta-rollout] wrote {out_dir / 'rollout_delta_z_error_per_step.csv'}")
 
