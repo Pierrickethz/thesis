@@ -69,6 +69,12 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--out", type=Path, default=THIS_DIR / "outputs" / "one_shot_prediction")
+    parser.add_argument(
+        "--mse-mode",
+        choices=["teacher_forced", "reverse", "both"],
+        default="teacher_forced",
+        help="MSE diagnostic mode: teacher-forced q_sample, free reverse chain from pure noise, or both.",
+    )
     parser.add_argument("--skip-mse", action="store_true")
     parser.add_argument("--skip-geometry", action="store_true")
     args = parser.parse_args()
@@ -100,7 +106,7 @@ def main() -> None:
             "--device",
             args.device,
             "--mode",
-            "teacher_forced",
+            args.mse_mode,
             "--seed",
             str(args.seed),
             "--out",
