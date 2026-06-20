@@ -24,11 +24,15 @@ MODEL_LABELS = {
     "model_a": "Model A (Direct)",
     "model_b": "Model B (Trajectory)",
     "gradient_diffusion_model": "Gradient Diffusion",
+    "gradient_diffusion_model_unclipped": "Gradient Diffusion (clip=0.0)",
+    "gradient_diffusion_model_clipped": "Gradient Diffusion (clip=0.075)",
 }
 MODEL_STYLES = {
     "model_a": {"color": "#ff7f0e", "marker": "o"},   # orange / circle
     "model_b": {"color": "#1f77b4", "marker": "s"},   # blue   / square
     "gradient_diffusion_model": {"color": "#9467bd", "marker": "s"},
+    "gradient_diffusion_model_unclipped": {"color": "#9467bd", "marker": "s"},
+    "gradient_diffusion_model_clipped": {"color": "#e377c2", "marker": "D"},
 }
 
 GRADIENT_DDM_VARIANTS = (
@@ -325,6 +329,36 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
             int(parsed["seed"]),
             model_key,
         )
+        if model_key == "gradient_diffusion_model":
+            gradient_rows = [
+                ("gradient_diffusion_model_unclipped", 0.0),
+                ("gradient_diffusion_model_clipped", 0.075),
+            ]
+            for gradient_model_key, clip in gradient_rows:
+                clip_xy_mse, clip_xy_path = _read_rollout_clip_xy_mse(Path(parsed["run_dir"]), clip=clip)
+                if verbose and clip_xy_mse is None:
+                    print(
+                        f"[dataeff] WARNING no gradient clip={clip:g} xy_mse for "
+                        f"n={parsed['n_train_case_nums']} seed={parsed['seed']} run={parsed['run_dir']}"
+                    )
+                rows.append(
+                    {
+                        "regime": parsed["regime"],
+                        "n_train_case_nums": int(parsed["n_train_case_nums"]),
+                        "seed": int(parsed["seed"]),
+                        "model": gradient_model_key,
+                        "model_label": MODEL_LABELS.get(gradient_model_key, gradient_model_key),
+                        "run_variant": str(parsed.get("variant") or ""),
+                        "xy_mse": "" if clip_xy_mse is None else clip_xy_mse,
+                        "aoa_mae": "",
+                        "contour_rate": "",
+                        "training_time_s": "" if train_time is None else train_time,
+                        "xy_mse_path": "" if clip_xy_path is None else f"rollout_eval_clip{clip}:{clip_xy_path}",
+                        "aoa_mae_path": "",
+                        "summary_path": str(parsed["summary_path"]),
+                    }
+                )
+            continue
         if verbose and model_key == "gradient_diffusion_model" and xy_mse is None:
             print(
                 f"[dataeff] WARNING no gradient xy_mse for n={parsed['n_train_case_nums']} "
