@@ -66,8 +66,6 @@ def _read_rollout_clip_xy_mse(run_dir: Path, clip: float = 0.0) -> tuple[float |
         run_dir / "diag_pipeline" / "rollout" / f"rollout_eval_clip{clip_str}.json",
         run_dir / "plots" / f"rollout_eval_clip{clip_str}.json",
     ]
-    globbed = sorted(run_dir.glob("**/rollout_eval_clip0*.json"))
-    candidates.extend(p for p in globbed if p not in candidates)
     for path in candidates:
         if not path.exists():
             continue
