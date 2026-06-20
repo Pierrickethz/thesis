@@ -167,9 +167,7 @@ class BaselineSampler_AoA:
         return sqrt_alpha_prev * x0_pred + sqrt_1m_alpha_prev * eps_pred
 
     def sample_airfoil_ddim(self, model, noise_x: torch.Tensor, noise_alpha: torch.Tensor, c: torch.Tensor, x0: torch.Tensor, T=None, ddim_steps=None):
-        """Deterministic DDIM sampling for epsilon prediction (eta=0).
-        ddim_steps < T → skips timesteps, enabling fast inference (e.g. DDIM-5).
-        """
+        
         if T is None:
             T = self.T
         n_steps = ddim_steps if (ddim_steps is not None and ddim_steps < T) else T
@@ -210,9 +208,6 @@ class BaselineSampler_AoA:
             for i in range(0, T)[::-1]:
                 t = torch.full((batch_size,), i, device=device, dtype=torch.long)
                 gen_airfoil_latent, gen_alpha = self.sample_timestep(model, gen_airfoil_latent, gen_alpha, c, x0, t, t_mask=None)
-                # return_z latents include fixed first/last Bezier points. Keep
-                # them fixed to the known initial latent to avoid wasting reverse
-                # diffusion capacity/noise on constants.
                 if gen_airfoil_latent.ndim == 3 and gen_airfoil_latent.shape[-1] >= 2 and x0.shape == gen_airfoil_latent.shape:
                     gen_airfoil_latent[..., 0] = x0[..., 0]
                     gen_airfoil_latent[..., -1] = x0[..., -1]
@@ -220,18 +215,10 @@ class BaselineSampler_AoA:
         return gen_airfoil_latent, gen_alpha
 
     def sample_airfoil_fixed_alpha(self, model, noise_x: torch.Tensor, alpha_fixed: torch.Tensor, c: torch.Tensor, x0: torch.Tensor, T=None):
-        """Sample geometry only while keeping AoA as a stable conditioning scalar.
-
-        This is used when AoA is learned by a separate head and the shared UNet's
-        AoA loss weight is zero. In that setting alpha_pred is intentionally
-        untrained, so running the AoA reverse process can inject NaN/Inf into the
-        geometry path. The geometry branch still receives alpha as input, but
-        alpha is not reverse-diffused.
-        """
         if T is None:
             T = self.T
         device = noise_x.device
-        x_t = noise_x.detach().clone().to(device)
+        x_t = noise_x.detach().clone().to(device) #from pure noise
         alpha_t = alpha_fixed.detach().clone().to(device)
         batch_size = x_t.shape[0]
 
@@ -258,7 +245,6 @@ class BaselineSampler_AoA:
         return x_t, alpha_t
 
     def _ddim_step_x0(self, x_t: torch.Tensor, x0_pred: torch.Tensor, t: torch.Tensor, schedule) -> torch.Tensor:
-        """Deterministic DDIM step from x_t to x_{t-1} given x0 prediction (eta=0)."""
         alpha_t    = get_index_from_list(schedule.alphas_cumprod,      t, x_t.shape)
         alpha_prev = get_index_from_list(schedule.alphas_cumprod_prev, t, x_t.shape)
         sqrt_alpha_t       = torch.sqrt(alpha_t)
