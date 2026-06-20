@@ -149,66 +149,97 @@ def rollout_delta_rows(
     return rows, meta
 
 
-def aggregate_to_grid(rows: list[dict[str, Any]], seed: int, metric: str) -> list[dict[str, Any]]:
+def _curve_stats(curves: list[np.ndarray]) -> dict[str, np.ndarray]:
+    arr = np.vstack(curves)
+    return {
+        "mean": np.nanmean(arr, axis=0),
+        "std": np.nanstd(arr, axis=0, ddof=1) if arr.shape[0] > 1 else np.zeros(arr.shape[1], dtype=np.float64),
+        "median": np.nanmedian(arr, axis=0),
+        "p25": np.nanpercentile(arr, 25, axis=0),
+        "p75": np.nanpercentile(arr, 75, axis=0),
+        "p10": np.nanpercentile(arr, 10, axis=0),
+        "p90": np.nanpercentile(arr, 90, axis=0),
+    }
+
+
+def aggregate_to_grid(rows: list[dict[str, Any]], seed: int, metric: str, plot_value: str) -> list[dict[str, Any]]:
     by_case: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         by_case.setdefault(int(row["case_num"]), []).append(row)
 
-    curves = []
+    pred_curves = []
+    true_curves = []
     for case_rows in by_case.values():
         case_rows = sorted(case_rows, key=lambda r: float(r["progress"]))
         x = np.asarray([float(r["progress"]) for r in case_rows], dtype=np.float64)
-        y = np.asarray([float(r[metric]) for r in case_rows], dtype=np.float64)
-        good = np.isfinite(x) & np.isfinite(y)
-        x, y = x[good], y[good]
+        y_key = "delta_pred_l2" if plot_value == "delta_norm" else metric
+        y = np.asarray([float(r[y_key]) for r in case_rows], dtype=np.float64)
+        y_true = np.asarray([float(r["delta_true_l2"]) for r in case_rows], dtype=np.float64)
+        good = np.isfinite(x) & np.isfinite(y) & np.isfinite(y_true)
+        x, y, y_true = x[good], y[good], y_true[good]
         if len(x) < 1:
             continue
         if len(x) == 1:
-            curves.append(np.full_like(GRID, y[0], dtype=np.float64))
+            pred_curves.append(np.full_like(GRID, y[0], dtype=np.float64))
+            true_curves.append(np.full_like(GRID, y_true[0], dtype=np.float64))
             continue
         uniq, uniq_idx = np.unique(x, return_index=True)
-        curves.append(np.interp(GRID, uniq, y[uniq_idx]))
+        pred_curves.append(np.interp(GRID, uniq, y[uniq_idx]))
+        true_curves.append(np.interp(GRID, uniq, y_true[uniq_idx]))
 
-    if not curves:
+    if not pred_curves:
         return []
-    arr = np.vstack(curves)
-    mean = np.nanmean(arr, axis=0)
-    std = np.nanstd(arr, axis=0, ddof=1) if arr.shape[0] > 1 else np.zeros_like(mean)
-    median = np.nanmedian(arr, axis=0)
-    p25 = np.nanpercentile(arr, 25, axis=0)
-    p75 = np.nanpercentile(arr, 75, axis=0)
-    p10 = np.nanpercentile(arr, 10, axis=0)
-    p90 = np.nanpercentile(arr, 90, axis=0)
+    pred = _curve_stats(pred_curves)
+    true = _curve_stats(true_curves)
+    key = "delta_pred_l2" if plot_value == "delta_norm" else metric
     return [
         {
             "seed": int(seed),
             "progress": float(x),
-            f"{metric}_mean": float(m),
-            f"{metric}_std": float(s),
-            f"{metric}_median": float(md),
-            f"{metric}_p25": float(lo),
-            f"{metric}_p75": float(hi),
-            f"{metric}_p10": float(lo10),
-            f"{metric}_p90": float(hi90),
-            "n_cases": int(arr.shape[0]),
+            f"{key}_mean": float(pred["mean"][i]),
+            f"{key}_std": float(pred["std"][i]),
+            f"{key}_median": float(pred["median"][i]),
+            f"{key}_p25": float(pred["p25"][i]),
+            f"{key}_p75": float(pred["p75"][i]),
+            f"{key}_p10": float(pred["p10"][i]),
+            f"{key}_p90": float(pred["p90"][i]),
+            "delta_true_l2_mean": float(true["mean"][i]),
+            "delta_true_l2_std": float(true["std"][i]),
+            "delta_true_l2_median": float(true["median"][i]),
+            "delta_true_l2_p25": float(true["p25"][i]),
+            "delta_true_l2_p75": float(true["p75"][i]),
+            "delta_true_l2_p10": float(true["p10"][i]),
+            "delta_true_l2_p90": float(true["p90"][i]),
+            "n_cases": int(len(pred_curves)),
         }
-        for x, m, s, md, lo, hi, lo10, hi90 in zip(GRID, mean, std, median, p25, p75, p10, p90)
+        for i, x in enumerate(GRID)
     ]
 
 
-def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path, metric: str, yscale: str) -> None:
+def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path, metric: str, yscale: str, plot_value: str) -> None:
     fig, ax = plt.subplots(figsize=(8.4, 5.0))
     violet = {
         42: "#c7a6e8",
         43: "#9467bd",
         44: "#5e3c99",
     }
+    key = "delta_pred_l2" if plot_value == "delta_norm" else metric
+    if plot_value == "delta_norm":
+        first_seed = sorted({int(r["seed"]) for r in aggregate_rows})[0]
+        rows = sorted([r for r in aggregate_rows if int(r["seed"]) == first_seed], key=lambda r: float(r["progress"]))
+        x = np.asarray([float(r["progress"]) for r in rows], dtype=np.float64)
+        y = np.asarray([float(r["delta_true_l2_median"]) for r in rows], dtype=np.float64)
+        lo = np.asarray([float(r["delta_true_l2_p25"]) for r in rows], dtype=np.float64)
+        hi = np.asarray([float(r["delta_true_l2_p75"]) for r in rows], dtype=np.float64)
+        ax.plot(x, y, color="black", linestyle="--", linewidth=2.4, label=r"true median $\|\Delta z\|_2$")
+        ax.fill_between(x, lo, hi, color="black", alpha=0.10, linewidth=0)
+
     for seed in sorted({int(r["seed"]) for r in aggregate_rows}):
         rows = sorted([r for r in aggregate_rows if int(r["seed"]) == seed], key=lambda r: float(r["progress"]))
         x = np.asarray([float(r["progress"]) for r in rows], dtype=np.float64)
-        y = np.asarray([float(r[f"{metric}_median"]) for r in rows], dtype=np.float64)
-        lo = np.asarray([float(r[f"{metric}_p25"]) for r in rows], dtype=np.float64)
-        hi = np.asarray([float(r[f"{metric}_p75"]) for r in rows], dtype=np.float64)
+        y = np.asarray([float(r[f"{key}_median"]) for r in rows], dtype=np.float64)
+        lo = np.asarray([float(r[f"{key}_p25"]) for r in rows], dtype=np.float64)
+        hi = np.asarray([float(r[f"{key}_p75"]) for r in rows], dtype=np.float64)
         color = violet.get(seed, "#9467bd")
         ax.plot(x, y, color=color, linewidth=2.2, label=f"Model B n748 seed {seed}")
         if yscale == "log":
@@ -218,16 +249,20 @@ def plot_aggregate(aggregate_rows: list[dict[str, Any]], out_png: Path, metric: 
             y = np.maximum(y, floor)
         ax.fill_between(x, lo, hi, color=color, alpha=0.16, linewidth=0)
 
-    ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="perfect delta match")
+    if plot_value == "error":
+        ax.axhline(0.0, color="black", linewidth=1.2, linestyle="--", label="perfect delta match")
     if yscale == "log":
         ax.set_yscale("log")
     ax.set_xlim(0.0, 1.0)
     ax.set_xlabel("Normalized optimization progress")
-    if metric == "delta_l2":
+    if plot_value == "delta_norm":
+        ax.set_ylabel(r"Median step size over test trajectories: $\|\Delta z\|_2$")
+    elif metric == "delta_l2":
         ax.set_ylabel(r"Median rollout step error: $\|\Delta z_{pred} - \Delta z_{true}\|_2$")
     else:
         ax.set_ylabel(r"Median rollout step error: mean$(\Delta z_{pred} - \Delta z_{true})^2$")
-    ax.set_title("Model B Rollout Delta-Z Error Along SLSQP Trajectories")
+    title_kind = "Step Magnitude" if plot_value == "delta_norm" else "Delta-Z Error"
+    ax.set_title(f"Model B Rollout {title_kind} Along SLSQP Trajectories")
     ax.grid(True, which="both", color="white", linewidth=1.0)
     ax.set_facecolor("#e8e8e8")
     ax.spines["top"].set_visible(False)
@@ -405,7 +440,12 @@ def main() -> None:
         for row in rows:
             row["run_name"] = run_dir.name
             row["seed"] = int(seed)
-        agg = [] if args.case_num is not None else aggregate_to_grid(rows, seed=seed, metric=args.metric)
+        agg = [] if args.case_num is not None else aggregate_to_grid(
+            rows,
+            seed=seed,
+            metric=args.metric,
+            plot_value=args.plot_value,
+        )
         all_step_rows.extend(rows)
         all_aggregate_rows.extend(agg)
         meta["run_name"] = run_dir.name
@@ -427,17 +467,27 @@ def main() -> None:
     )
     save_json(summary, out_dir / "rollout_delta_z_error_summary.json")
     if args.case_num is None:
+        agg_key = "delta_pred_l2" if args.plot_value == "delta_norm" else args.metric
         write_csv(
             out_dir / "rollout_delta_z_error_aggregate.csv",
             all_aggregate_rows,
             [
                 "seed", "progress",
-                f"{args.metric}_mean", f"{args.metric}_std", f"{args.metric}_median",
-                f"{args.metric}_p25", f"{args.metric}_p75", f"{args.metric}_p10", f"{args.metric}_p90",
+                f"{agg_key}_mean", f"{agg_key}_std", f"{agg_key}_median",
+                f"{agg_key}_p25", f"{agg_key}_p75", f"{agg_key}_p10", f"{agg_key}_p90",
+                "delta_true_l2_mean", "delta_true_l2_std", "delta_true_l2_median",
+                "delta_true_l2_p25", "delta_true_l2_p75", "delta_true_l2_p10", "delta_true_l2_p90",
                 "n_cases",
             ],
         )
-        plot_aggregate(all_aggregate_rows, out_dir / "rollout_delta_z_error.png", metric=args.metric, yscale=args.yscale)
+        plot_name = "rollout_delta_z_delta_norm_aggregate.png" if args.plot_value == "delta_norm" else "rollout_delta_z_error.png"
+        plot_aggregate(
+            all_aggregate_rows,
+            out_dir / plot_name,
+            metric=args.metric,
+            yscale=args.yscale,
+            plot_value=args.plot_value,
+        )
         print(f"[delta-rollout] wrote {out_dir / 'rollout_delta_z_error_aggregate.csv'}")
     else:
         print_single_case_table(all_step_rows, int(args.case_num))
