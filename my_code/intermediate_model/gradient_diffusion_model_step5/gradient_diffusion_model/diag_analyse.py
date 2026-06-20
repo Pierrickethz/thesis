@@ -53,11 +53,13 @@ from .dataset import load_raw_splits, GradientTrajectoryDataset
 from .metrics import renorm_airfoil, shape_distance
 from .train import load_ae, prepare_split
 
-def load_from_checkpoint(checkpoint, device, data_dir=None):
+def load_from_checkpoint(checkpoint, device, data_dir=None, ae_checkpoint=None):
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = config_from_checkpoint_dict(ckpt.get("config", {}))
     if data_dir:
         cfg.data_dir = data_dir
+    if ae_checkpoint:
+        cfg.ae_checkpoint = ae_checkpoint
     cfg.device = str(device)
     ae = load_ae(cfg, device)
     z_channels, n_points = ckpt["z_shape"]
