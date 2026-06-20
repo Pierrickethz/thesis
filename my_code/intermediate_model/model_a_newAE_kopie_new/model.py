@@ -343,6 +343,16 @@ def common_model_a_b_test_indices(case_nums_test_np):
     return indices, common_cases
 
 
+def contour_extreme_x_error_l2(pred_xy: np.ndarray, true_xy: np.ndarray, extreme: str) -> float:
+    if extreme == "tip":
+        idx = int(np.argmin(true_xy[0]))
+    elif extreme == "tail":
+        idx = int(np.argmax(true_xy[0]))
+    else:
+        raise ValueError(f"unknown contour extreme: {extreme}")
+    return float(np.linalg.norm(pred_xy[:, idx] - true_xy[:, idx]))
+
+
 def evaluate_generation(
     bae_model,
     unet,
@@ -462,6 +472,7 @@ def evaluate_generation(
     sample_xy_mse = np.mean(diff ** 2, axis=(1, 2))
     sample_xy_mae = np.mean(np.abs(diff), axis=(1, 2))
     tip_l2_vals = []
+    tail_l2_vals = []
     tip_upper_1_l2_vals = []
     tip_lower_1_l2_vals = []
 
@@ -484,8 +495,8 @@ def evaluate_generation(
         return float(np.min(np.linalg.norm(gen_points - target_point[None, :], axis=1)))
 
     for gen_xy_i, target_xy_i in zip(gen_xy_r, target_xy_r):
-        tip_idx_i = int(np.argmin(target_xy_i[0]))
-        tip_l2_vals.append(float(np.linalg.norm(gen_xy_i[:, tip_idx_i] - target_xy_i[:, tip_idx_i])))
+        tip_l2_vals.append(contour_extreme_x_error_l2(gen_xy_i, target_xy_i, "tip"))
+        tail_l2_vals.append(contour_extreme_x_error_l2(gen_xy_i, target_xy_i, "tail"))
         tip_upper_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="upper"))
         tip_lower_1_l2_vals.append(_nearest_side_point_error(gen_xy_i, target_xy_i, side="lower"))
 
@@ -555,6 +566,7 @@ def evaluate_generation(
         "shape_mse": float(shape_mse_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "shape_mae": float(shape_mae_sum / shape_pair_count) if shape_pair_count > 0 else float("nan"),
         "tip_error_l2": float(np.nanmean(np.asarray(tip_l2_vals, dtype=np.float32))) if tip_l2_vals else float("nan"),
+        "tail_error_l2": float(np.nanmean(np.asarray(tail_l2_vals, dtype=np.float32))) if tail_l2_vals else float("nan"),
         "tip_upper_1_error_l2": float(np.nanmean(np.asarray(tip_upper_1_l2_vals, dtype=np.float32))) if tip_upper_1_l2_vals else float("nan"),
         "tip_lower_1_error_l2": float(np.nanmean(np.asarray(tip_lower_1_l2_vals, dtype=np.float32))) if tip_lower_1_l2_vals else float("nan"),
         "latent_mse": float(np.mean((gen_latent_valid - target_latent_valid) ** 2)),
@@ -1231,6 +1243,7 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
     tip_error_sum = 0.0
     tip_upper_1_error_sum = 0.0
     tip_lower_1_error_sum = 0.0
+    tail_error_sum = 0.0
     tip_eval_count = 0
     tip_side_eval_count = 0
 
@@ -1300,6 +1313,10 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
             recon_tip = _gather_np_points(recon_xy, tip_idx)
             true_tip = _gather_np_points(true_xy, tip_idx)
             tip_error_sum += float(np.linalg.norm(recon_tip - true_tip, axis=1).sum())
+            tail_idx = np.argmax(true_xy[:, 0, :], axis=1)
+            recon_tail = _gather_np_points(recon_xy, tail_idx)
+            true_tail = _gather_np_points(true_xy, tail_idx)
+            tail_error_sum += float(np.linalg.norm(recon_tail - true_tail, axis=1).sum())
             tip_eval_count += int(true_xy.shape[0])
 
             if hasattr(bae_model, "_build_hard_contour_landmarks"):
@@ -1362,6 +1379,7 @@ def evaluate_bezier_autoencoder(bae_model, x_np, device: str, batch_size: int = 
         "middle_band_slope_error_mean_l2": float(middle_slope_l2_sum / middle_slope_count) if middle_slope_count > 0 else float("nan"),
         "middle_band_curvature_error_mean_l2": float(middle_curvature_l2_sum / middle_curvature_count) if middle_curvature_count > 0 else float("nan"),
         "tip_error_l2": float(tip_error_sum / tip_eval_count) if tip_eval_count > 0 else float("nan"),
+        "tail_error_l2": float(tail_error_sum / tip_eval_count) if tip_eval_count > 0 else float("nan"),
         "tip_upper_1_error_l2": float(tip_upper_1_error_sum / tip_side_eval_count) if tip_side_eval_count > 0 else float("nan"),
         "tip_lower_1_error_l2": float(tip_lower_1_error_sum / tip_side_eval_count) if tip_side_eval_count > 0 else float("nan"),
         "n_test": int(n_items),
