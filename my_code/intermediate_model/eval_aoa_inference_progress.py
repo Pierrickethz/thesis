@@ -41,6 +41,9 @@ import torch
 THIS_DIR = Path(__file__).resolve().parent
 MODEL_A_DIR = THIS_DIR / "model_a_newAE_kopie_new"
 STEP5_DIR = THIS_DIR / "gradient_diffusion_model_step5"
+DATAEFF_OUT = THIS_DIR / "dataefficiency" / "outputs"
+MODEL_A_N748_HEAD = DATAEFF_OUT / "model_a_newAE_kopie_new_n748" / "metrics" / "aoa_head.pt"
+STEP5_N748_HEAD = DATAEFF_OUT / "gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748" / "aoa_head.pt"
 ORANGE = "#ff7f0e"
 
 if str(THIS_DIR) not in sys.path:
@@ -103,6 +106,48 @@ def _resolve_ae_checkpoint(requested: Path | str | None) -> Path:
             return candidate
     checked = [str(c) for c in candidates if c is not None]
     raise FileNotFoundError(f"Could not find wavy AE checkpoint. Checked: {checked}")
+
+
+def _resolve_model_a_head(requested: Path | str | None) -> Path:
+    candidates = [
+        Path(requested) if requested else None,
+        MODEL_A_N748_HEAD,
+        MODEL_A_DIR / "checkpoint_ddm" / "aoa_head.pt",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.exists():
+            return candidate
+    checked = [str(c) for c in candidates if c is not None]
+    raise FileNotFoundError(f"Model-A AoA head not found. Checked: {checked}")
+
+
+def _resolve_gradient_heads(single_head: Path | None, pattern: str) -> list[Path]:
+    if single_head is not None:
+        p = Path(single_head)
+        return [p] if p.exists() else []
+
+    roots = [THIS_DIR, STEP5_DIR]
+    matches: list[Path] = []
+    pat = str(pattern)
+    p = Path(pat)
+    if p.is_absolute():
+        matches.extend(sorted(p.parent.glob(p.name)))
+    else:
+        for root in roots:
+            matches.extend(sorted(root.glob(pat)))
+        # Thesis n748 default/head-of-interest even if the glob was narrowed.
+        if STEP5_N748_HEAD.exists():
+            matches.append(STEP5_N748_HEAD)
+
+    seen = set()
+    unique = []
+    for match in matches:
+        if match.exists():
+            resolved = match.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                unique.append(match)
+    return unique
 
 
 def _pick_device(name: str) -> torch.device:
@@ -259,9 +304,7 @@ def evaluate_model_a(args, device: torch.device) -> dict:
     from model_a_newAE_kopie_new import model as model_a
     from model_a_newAE_kopie_new import pipeline as pipeline_a
 
-    head_path = Path(args.model_a_head)
-    if not head_path.exists():
-        raise FileNotFoundError(f"Model-A AoA head not found: {head_path}")
+    head_path = _resolve_model_a_head(args.model_a_head)
     data_dir = _resolve_data_dir(args.data_dir)
     pipeline_a.data_dir_a = data_dir
     model_a.DATA_DIR = str(data_dir)
@@ -397,18 +440,18 @@ def evaluate_gradient(args, device: torch.device) -> list[dict]:
 
     data_dir = _resolve_data_dir(args.data_dir)
     ae_checkpoint = _resolve_ae_checkpoint(args.ae_checkpoint)
-    head_paths = sorted(Path(STEP5_DIR).glob(args.gradient_head_glob))
-    if args.gradient_head:
-        head_paths = [Path(args.gradient_head)]
-    head_paths = [p for p in head_paths if p.exists()]
+    head_paths = _resolve_gradient_heads(args.gradient_head, args.gradient_head_glob)
     if not head_paths:
-        raise FileNotFoundError(f"No gradient AoA heads found with glob {args.gradient_head_glob!r}")
+        raise FileNotFoundError(
+            f"No gradient AoA heads found. Checked --gradient-head={args.gradient_head} "
+            f"and --gradient-head-glob={args.gradient_head_glob!r} relative to {THIS_DIR} and {STEP5_DIR}."
+        )
     print(f"[gradient] heads={len(head_paths)}")
 
     cache = {}
     summaries = []
     for head_path in head_paths:
-        label = _safe_label(head_path.parent, STEP5_DIR / "outputs")
+        label = _safe_label(head_path.parent, DATAEFF_OUT)
         best_path = head_path.parent / "best.pt"
         cfg = _cfg_from_best(best_path, data_dir, ae_checkpoint)
         key = _gradient_feature_cache_key(cfg)
@@ -507,9 +550,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--skip-model-a", action="store_true")
     parser.add_argument("--skip-gradient", action="store_true")
-    parser.add_argument("--model-a-head", type=Path, default=MODEL_A_DIR / "checkpoint_ddm" / "aoa_head.pt")
+    parser.add_argument("--model-a-head", type=Path, default=None)
     parser.add_argument("--gradient-head", type=Path, default=None, help="Optional single Step5 aoa_head.pt")
-    parser.add_argument("--gradient-head-glob", default="outputs/**/aoa_head.pt")
+    parser.add_argument("--gradient-head-glob", default="dataefficiency/outputs/gradient_ddpm*_n748/aoa_head.pt")
     args = parser.parse_args()
 
     device = _pick_device(args.device)
