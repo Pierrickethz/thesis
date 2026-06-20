@@ -267,6 +267,35 @@ def plot_mse(rows: list[dict], out: Path, metric: str, title: str, log_y: bool) 
     plt.close(fig)
 
 
+def plot_mse_by_noise_t(rows: list[dict], out: Path, metric: str, title: str, log_y: bool) -> None:
+    sub = [r for r in rows if r["metric"] == metric]
+    sub = sorted(sub, key=lambda r: r["denoise_t"])
+    x = np.asarray([r["denoise_t"] for r in sub], dtype=np.float64)
+    mean = np.asarray([r["mean"] for r in sub], dtype=np.float64)
+    std = np.asarray([r["std"] for r in sub], dtype=np.float64)
+    p10 = np.asarray([r["p10"] for r in sub], dtype=np.float64)
+    p50 = np.asarray([r["p50"] for r in sub], dtype=np.float64)
+    p90 = np.asarray([r["p90"] for r in sub], dtype=np.float64)
+
+    fig, ax = plt.subplots(figsize=(10.5, 5.4))
+    ax.fill_between(x, np.maximum(mean - std, 0.0), mean + std, color="#9467bd", alpha=0.22, label="mean +/- std")
+    ax.fill_between(x, p10, p90, color="#9467bd", alpha=0.10, label="p10-p90")
+    ax.plot(x, mean, color="#6f3fb3", linewidth=2.0, label="mean")
+    ax.plot(x, p50, color="#2f2f2f", linewidth=1.0, alpha=0.75, label="median")
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.2, alpha=0.75, label="true delta target (MSE=0)")
+    ax.set_xlabel("DDPM noise level t (0 = almost clean, T-1 = most noisy)")
+    ax.set_ylabel(metric)
+    ax.set_title(title)
+    ax.grid(alpha=0.25)
+    if log_y:
+        ax.set_yscale("log")
+    ax.legend(loc="best")
+    fig.tight_layout()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=180)
+    plt.close(fig)
+
+
 def summarize_magnitude(
     denoise_t: np.ndarray,
     progress: np.ndarray,
@@ -439,11 +468,25 @@ def main() -> None:
             f"{args.split} split: {mode_name} x0/delta MSE",
             args.log_y,
         )
+        plot_mse_by_noise_t(
+            rows,
+            args.out / f"{args.split}_{mode_name}_normalized_delta_mse_by_noise_t.png",
+            "normalized_delta_mse",
+            f"{args.split} split: {mode_name} one-step MSE vs noise level t",
+            args.log_y,
+        )
         plot_mse(
             rows,
             args.out / f"{args.split}_{mode_name}_raw_delta_mse_progress.png",
             "raw_delta_mse",
             f"{args.split} split: {mode_name} raw latent-delta MSE",
+            args.log_y,
+        )
+        plot_mse_by_noise_t(
+            rows,
+            args.out / f"{args.split}_{mode_name}_raw_delta_mse_by_noise_t.png",
+            "raw_delta_mse",
+            f"{args.split} split: {mode_name} raw one-step MSE vs noise level t",
             args.log_y,
         )
         plot_magnitude(
