@@ -3,15 +3,15 @@ set -euo pipefail
 
 OUTPUT_ROOT="${OUTPUT_ROOT:-/cluster/home/pdeboer/thesis/my_code/intermediate_model/dataefficiency/outputs_new}"
 PATTERN="${PATTERN:-gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n*}"
-ROLL_OUT_REL="${ROLL_OUT_REL:-diag_pipeline/rollout/rollout_eval_clip0.0.json}"
+ROLL_OUT_RELS="${ROLL_OUT_RELS:-diag_pipeline/rollout/rollout_eval_clip0.0.json plots/rollout_eval_clip0.0.json}"
 SUMMARY_FILES="${SUMMARY_FILES:-metrics_summary_readable.json metrics_summary.json}"
 
 echo "[clip0-metrics] output_root=${OUTPUT_ROOT}"
 echo "[clip0-metrics] pattern=${PATTERN}"
-echo "[clip0-metrics] rollout=${ROLL_OUT_REL}"
+echo "[clip0-metrics] rollouts=${ROLL_OUT_RELS}"
 echo "[clip0-metrics] summaries=${SUMMARY_FILES}"
 
-python - "$OUTPUT_ROOT" "$PATTERN" "$ROLL_OUT_REL" "$SUMMARY_FILES" <<'PY'
+python - "$OUTPUT_ROOT" "$PATTERN" "$ROLL_OUT_RELS" "$SUMMARY_FILES" <<'PY'
 from __future__ import annotations
 
 import glob
@@ -22,7 +22,7 @@ from typing import Any
 
 output_root = Path(sys.argv[1])
 pattern = sys.argv[2]
-rollout_rel = Path(sys.argv[3])
+rollout_rels = [Path(p) for p in sys.argv[3].split()]
 summary_files = sys.argv[4].split()
 
 
@@ -83,10 +83,17 @@ skipped_missing_rollout = 0
 skipped_missing_summary = 0
 
 for run_dir in run_dirs:
-    rollout_path = run_dir / rollout_rel
-    rollout = load_json(rollout_path)
+    rollout_path = None
+    rollout = None
+    for rollout_rel in rollout_rels:
+        candidate = run_dir / rollout_rel
+        rollout = load_json(candidate)
+        if rollout is not None:
+            rollout_path = candidate
+            break
     if rollout is None:
-        print(f"[skip rollout-missing] {run_dir.name}: {rollout_path}")
+        tried = ", ".join(str(run_dir / rel) for rel in rollout_rels)
+        print(f"[skip rollout-missing] {run_dir.name}: tried {tried}")
         skipped_missing_rollout += 1
         continue
 
