@@ -1,10 +1,10 @@
-"""Plot a low-MSE free reverse-chain test case with geometry snapshots.
+"""Plot a diagnostic free reverse-chain test case with geometry snapshots.
 
 This diagnostic complements:
     outputs/teacher_vs_free_reverse_quick/mse_progress/test_reverse_chain_raw_delta_mse_progress.png
 
-It recomputes free reverse-chain inference on the test split, ranks pairs by the
-final raw latent-delta MSE, selects a very good case, and plots:
+It recomputes free reverse-chain inference on the test split, ranks pairs either
+by final raw latent-delta MSE or by inference improvement, and plots:
   - the selected pair's raw-delta MSE over inference progress
   - decoded geometry at DDPM t=999, t=500, t=5, and t=0
 
@@ -145,6 +145,58 @@ def _reverse_chain_batch(net, ddpm, batch: dict, device: torch.device, seed: int
     return denoise_t, progress, mse_raw, pred_raw_by_t
 
 
+@torch.no_grad()
+def _ddim_chain_batch(net, ddpm, batch: dict, device: torch.device, seed: int, num_steps: int):
+    b = int(batch["delta"].shape[0])
+    torch.manual_seed(int(seed))
+    x = torch.randn_like(batch["delta"], device=device)
+    true_norm = batch["delta"]
+    true_raw = true_norm * ddpm.delta_std + ddpm.delta_mean
+    z_current = batch["z_current"]
+    z_initial = batch.get("z_initial")
+    z_from_initial = batch.get("z_from_initial")
+    grad = batch["grad"]
+    c = batch["c"]
+    alpha = batch["alpha"]
+
+    seq = torch.linspace(ddpm.timesteps - 1, 0, int(num_steps) + 1).round().long().to(device)
+    denoise_t = seq.detach().cpu().numpy().astype(np.int64)
+    progress = np.linspace(0.0, 1.0, len(denoise_t), dtype=np.float32)
+    mse_raw = np.empty((len(denoise_t), b), dtype=np.float32)
+    pred_raw_by_t: dict[int, torch.Tensor] = {}
+
+    for out_i in range(int(num_steps)):
+        t_i = int(seq[out_i].item())
+        t_prev = int(seq[out_i + 1].item())
+        t = torch.full((b,), t_i, device=device, dtype=torch.long)
+        self_cond = ddpm._self_condition_input(
+            net, x, grad, z_current, c, alpha, t, z_initial=z_initial, z_from_initial=z_from_initial
+        )
+        out = ddpm._model(
+            net, x, grad, z_current, c, alpha, t,
+            self_cond=self_cond, z_initial=z_initial, z_from_initial=z_from_initial
+        )
+        a_bar = ddpm.alpha_bars[t_i]
+        a_bar_prev = ddpm.alpha_bars[t_prev]
+        x0_pred = ddpm._x0_from_out(out, x, a_bar)
+        eps = ddpm._eps_from_out(out, x, a_bar)
+        pred_raw = x0_pred * ddpm.delta_std + ddpm.delta_mean
+        mse_raw[out_i] = ((pred_raw - true_raw) ** 2).flatten(1).mean(dim=1).detach().cpu().numpy()
+        pred_raw_by_t[t_i] = pred_raw.detach().clone()
+        x = torch.sqrt(a_bar_prev) * x0_pred + torch.sqrt(torch.clamp(1.0 - a_bar_prev, min=0.0)) * eps
+
+    final_raw = x * ddpm.delta_std + ddpm.delta_mean
+    mse_raw[-1] = ((final_raw - true_raw) ** 2).flatten(1).mean(dim=1).detach().cpu().numpy()
+    pred_raw_by_t[0] = final_raw.detach().clone()
+    return denoise_t, progress, mse_raw, pred_raw_by_t
+
+
+def _run_sampler_batch(net, ddpm, batch: dict, device: torch.device, seed: int, sampler: str, ddim_steps: int):
+    if sampler == "ddim":
+        return _ddim_chain_batch(net, ddpm, batch, device, seed=seed, num_steps=ddim_steps)
+    return _reverse_chain_batch(net, ddpm, batch, device, seed=seed)
+
+
 def _write_csv(rows: list[dict], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not rows:
@@ -172,7 +224,15 @@ def plot_selected_case(
     target_decoded_xy: np.ndarray,
     meta: dict,
 ) -> None:
-    snapshot_order = [int(meta["timesteps"]) - 1, min(500, int(meta["timesteps"]) - 1), min(5, int(meta["timesteps"]) - 1), 0]
+    preferred = [int(meta["timesteps"]) - 1, min(500, int(meta["timesteps"]) - 1), min(5, int(meta["timesteps"]) - 1), 0]
+    available = sorted([int(k) for k in geometries], reverse=True)
+    snapshot_order = [t for t in preferred if t in geometries]
+    if len(snapshot_order) < 4:
+        for t in available:
+            if t not in snapshot_order:
+                snapshot_order.append(t)
+            if len(snapshot_order) >= 4:
+                break
     fig = plt.figure(figsize=(15.5, 7.8))
     gs = fig.add_gridspec(2, 4, height_ratios=[1.05, 1.0], hspace=0.34, wspace=0.28)
 
@@ -184,9 +244,11 @@ def plot_selected_case(
         ax_mse.annotate(f"t={t}", (progress[idx], mse_raw[idx]), xytext=(6, 8), textcoords="offset points", fontsize=9)
     ax_mse.set_xlabel("DDPM inference progress (0 = pure noise, 1 = final delta)")
     ax_mse.set_ylabel("raw latent-delta MSE")
+    title_mode = "Best-improvement" if meta.get("select_mode") == "best_improvement" else "Low-MSE"
     ax_mse.set_title(
-        f"Low-MSE free reverse-chain test pair | case {meta['case_num']} "
-        f"slice {meta['slice_curr']}->{meta['slice_next']} | final raw MSE={meta['final_raw_mse']:.3e}"
+        f"{title_mode} {meta['sampler']} reverse-chain test pair | case {meta['case_num']} "
+        f"slice {meta['slice_curr']}->{meta['slice_next']} | final raw MSE={meta['final_raw_mse']:.3e} "
+        f"| improvement={meta['raw_mse_improvement']:.3e}"
     )
     ax_mse.grid(alpha=0.25)
     ax_mse.legend(loc="best")
@@ -222,7 +284,10 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--max-pairs", type=int, default=0, help="0 = all test pairs")
     parser.add_argument("--seed", type=int, default=123)
-    parser.add_argument("--rank", type=int, default=0, help="0 = best/lowest final raw MSE, 1 = second best, ...")
+    parser.add_argument("--rank", type=int, default=0, help="0 = best row for the selected ranking, 1 = second best, ...")
+    parser.add_argument("--select-mode", choices=["best_final", "best_improvement"], default="best_final")
+    parser.add_argument("--sampler", choices=["ddpm", "ddim"], default="ddpm")
+    parser.add_argument("--ddim-steps", type=int, default=5)
     parser.add_argument(
         "--out",
         type=Path,
@@ -250,8 +315,12 @@ def main() -> None:
         batch_idx = indices[start : start + int(args.batch_size)]
         batch = _batch_from_dataset(ds, batch_idx, device)
         batch_seed = int(args.seed) + int(start)
-        _, _, mse_raw, _ = _reverse_chain_batch(net, ddpm, batch, device, seed=batch_seed)
+        _, _, mse_raw, _ = _run_sampler_batch(
+            net, ddpm, batch, device, seed=batch_seed, sampler=args.sampler, ddim_steps=args.ddim_steps
+        )
         final_mse = mse_raw[-1]
+        start_mse = mse_raw[0]
+        improvement = start_mse - final_mse
         final_mse_parts.append(final_mse)
         for local_i, pair_idx in enumerate(batch_idx):
             final_rows.append(
@@ -262,15 +331,24 @@ def main() -> None:
                     "case_num": int(pairs["case_nums_np"][int(pair_idx)]),
                     "slice_curr": int(pairs["slice_curr_np"][int(pair_idx)]),
                     "slice_next": int(pairs["slice_next_np"][int(pair_idx)]),
+                    "start_raw_delta_mse": float(start_mse[local_i]),
                     "final_raw_delta_mse": float(final_mse[local_i]),
+                    "raw_mse_improvement": float(improvement[local_i]),
                 }
             )
         print(f"[rank] {start + len(batch_idx):>5}/{len(indices)}")
 
-    final_rows_sorted = sorted(final_rows, key=lambda r: r["final_raw_delta_mse"])
+    if args.select_mode == "best_improvement":
+        final_rows_sorted = sorted(final_rows, key=lambda r: r["raw_mse_improvement"], reverse=True)
+    else:
+        final_rows_sorted = sorted(final_rows, key=lambda r: r["final_raw_delta_mse"])
     selected = final_rows_sorted[int(np.clip(args.rank, 0, len(final_rows_sorted) - 1))]
     selected_idx = int(selected["pair_index"])
-    print(f"[select] rank={args.rank} pair={selected_idx} case={selected['case_num']} mse={selected['final_raw_delta_mse']:.6e}")
+    print(
+        f"[select] mode={args.select_mode} sampler={args.sampler} rank={args.rank} "
+        f"pair={selected_idx} case={selected['case_num']} start={selected['start_raw_delta_mse']:.6e} "
+        f"final={selected['final_raw_delta_mse']:.6e} improvement={selected['raw_mse_improvement']:.6e}"
+    )
 
     selected_batch_start = int(selected["batch_start"])
     selected_batch_idx = indices[selected_batch_start : selected_batch_start + int(args.batch_size)]
@@ -279,12 +357,14 @@ def main() -> None:
         raise RuntimeError(f"selected pair {selected_idx} not found in reproduced batch starting at {selected_batch_start}")
     selected_local = int(local_pos_arr[0])
     batch = _batch_from_dataset(ds, selected_batch_idx, device)
-    denoise_t, progress, mse_raw_2d, pred_raw_by_t = _reverse_chain_batch(
+    denoise_t, progress, mse_raw_2d, pred_raw_by_t = _run_sampler_batch(
         net,
         ddpm,
         batch,
         device,
         seed=int(selected["seed"]),
+        sampler=args.sampler,
+        ddim_steps=args.ddim_steps,
     )
     mse_raw = mse_raw_2d[:, selected_local]
 
@@ -298,7 +378,8 @@ def main() -> None:
         geometries[int(t)] = _decode_one(ae, z_current + pred_raw[selected_local : selected_local + 1], cfg)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    _write_csv(final_rows_sorted[:100], args.out / f"{args.split}_lowest_final_raw_mse_top100.csv")
+    ranking_name = "best_improvement" if args.select_mode == "best_improvement" else "lowest_final_raw_mse"
+    _write_csv(final_rows_sorted[:100], args.out / f"{args.split}_{args.sampler}_{ranking_name}_top100.csv")
     curve_rows = [
         {
             "inference_index": int(i),
@@ -313,6 +394,9 @@ def main() -> None:
     meta = {
         **selected,
         "rank": int(args.rank),
+        "select_mode": args.select_mode,
+        "sampler": args.sampler,
+        "ddim_steps": int(args.ddim_steps),
         "timesteps": int(ddpm.timesteps),
         "checkpoint": str(args.checkpoint),
         "data_dir": str(args.data_dir),
@@ -320,9 +404,11 @@ def main() -> None:
         "selected_seed": int(selected["seed"]),
         "selected_batch_start": int(selected_batch_start),
         "selected_local_index_in_batch": int(selected_local),
+        "start_raw_mse": float(mse_raw[0]),
         "final_raw_mse": float(mse_raw[-1]),
+        "raw_mse_improvement": float(mse_raw[0] - mse_raw[-1]),
     }
-    png = args.out / f"{args.split}_low_mse_reverse_chain_case_rank{int(args.rank)}.png"
+    png = args.out / f"{args.split}_{args.sampler}_{args.select_mode}_reverse_chain_case_rank{int(args.rank)}.png"
     plot_selected_case(
         out_png=png,
         denoise_t=denoise_t,
@@ -336,8 +422,8 @@ def main() -> None:
     )
     meta["png"] = str(png)
     meta["curve_csv"] = str(args.out / f"{args.split}_selected_pair_mse_curve.csv")
-    meta["top100_csv"] = str(args.out / f"{args.split}_lowest_final_raw_mse_top100.csv")
-    (args.out / f"{args.split}_low_mse_reverse_chain_case_summary.json").write_text(
+    meta["top100_csv"] = str(args.out / f"{args.split}_{args.sampler}_{ranking_name}_top100.csv")
+    (args.out / f"{args.split}_{args.sampler}_{args.select_mode}_reverse_chain_case_summary.json").write_text(
         json.dumps(meta, indent=2),
         encoding="utf-8",
     )
