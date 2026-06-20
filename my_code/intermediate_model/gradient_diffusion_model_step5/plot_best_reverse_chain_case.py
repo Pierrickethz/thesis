@@ -289,6 +289,12 @@ def main() -> None:
     parser.add_argument("--sampler", choices=["ddpm", "ddim"], default="ddpm")
     parser.add_argument("--ddim-steps", type=int, default=5)
     parser.add_argument(
+        "--improvement-eps",
+        type=float,
+        default=1e-2,
+        help="Tolerance for counting improvement: start_mse-final_mse > eps improves, < -eps worsens, otherwise stable.",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=THIS_DIR / "outputs" / "teacher_vs_free_reverse_quick" / "best_low_mse_case",
@@ -338,6 +344,52 @@ def main() -> None:
             )
         print(f"[rank] {start + len(batch_idx):>5}/{len(indices)}")
 
+    improvements = np.asarray([r["raw_mse_improvement"] for r in final_rows], dtype=np.float64)
+    start_vals = np.asarray([r["start_raw_delta_mse"] for r in final_rows], dtype=np.float64)
+    final_vals = np.asarray([r["final_raw_delta_mse"] for r in final_rows], dtype=np.float64)
+    eps = float(args.improvement_eps)
+    n_total = int(len(final_rows))
+    n_improved = int(np.sum(improvements > eps))
+    n_worse = int(np.sum(improvements < -eps))
+    n_stable = int(np.sum(np.abs(improvements) <= eps))
+    n_positive_any = int(np.sum(improvements > 0.0))
+    n_negative_any = int(np.sum(improvements < 0.0))
+    improvement_summary = {
+        "split": args.split,
+        "sampler": args.sampler,
+        "ddim_steps": int(args.ddim_steps),
+        "n_pairs": n_total,
+        "improvement_definition": "raw_mse_improvement = start_raw_delta_mse - final_raw_delta_mse",
+        "improvement_eps": eps,
+        "improved_gt_eps_n": n_improved,
+        "improved_gt_eps_frac": float(n_improved / max(n_total, 1)),
+        "worse_lt_minus_eps_n": n_worse,
+        "worse_lt_minus_eps_frac": float(n_worse / max(n_total, 1)),
+        "stable_abs_le_eps_n": n_stable,
+        "stable_abs_le_eps_frac": float(n_stable / max(n_total, 1)),
+        "positive_improvement_any_n": n_positive_any,
+        "positive_improvement_any_frac": float(n_positive_any / max(n_total, 1)),
+        "negative_improvement_any_n": n_negative_any,
+        "negative_improvement_any_frac": float(n_negative_any / max(n_total, 1)),
+        "start_raw_mse_mean": float(np.mean(start_vals)),
+        "start_raw_mse_median": float(np.median(start_vals)),
+        "final_raw_mse_mean": float(np.mean(final_vals)),
+        "final_raw_mse_median": float(np.median(final_vals)),
+        "improvement_mean": float(np.mean(improvements)),
+        "improvement_median": float(np.median(improvements)),
+        "improvement_p10": float(np.percentile(improvements, 10)),
+        "improvement_p90": float(np.percentile(improvements, 90)),
+        "improvement_max": float(np.max(improvements)),
+        "improvement_min": float(np.min(improvements)),
+    }
+    args.out.mkdir(parents=True, exist_ok=True)
+    _write_csv(final_rows, args.out / f"{args.split}_{args.sampler}_all_pair_improvements.csv")
+    (args.out / f"{args.split}_{args.sampler}_improvement_summary.json").write_text(
+        json.dumps(improvement_summary, indent=2),
+        encoding="utf-8",
+    )
+    print("[improvement-summary]", json.dumps(improvement_summary, indent=2))
+
     if args.select_mode == "best_improvement":
         final_rows_sorted = sorted(final_rows, key=lambda r: r["raw_mse_improvement"], reverse=True)
     else:
@@ -377,7 +429,6 @@ def main() -> None:
     for t, pred_raw in pred_raw_by_t.items():
         geometries[int(t)] = _decode_one(ae, z_current + pred_raw[selected_local : selected_local + 1], cfg)
 
-    args.out.mkdir(parents=True, exist_ok=True)
     ranking_name = "best_improvement" if args.select_mode == "best_improvement" else "lowest_final_raw_mse"
     _write_csv(final_rows_sorted[:100], args.out / f"{args.split}_{args.sampler}_{ranking_name}_top100.csv")
     curve_rows = [
