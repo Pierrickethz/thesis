@@ -26,16 +26,19 @@ import numpy as np
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
+INTERMEDIATE_DIR = THIS_DIR.parent
+DATA_INVESTIGATION_DIR = INTERMEDIATE_DIR / "data_investigation"
 STEP5_REPO = Path(
     os.environ.get(
         "DATA_INVESTIGATION_GRADIENT_REPO",
-        str(THIS_DIR.parent / "gradient_diffusion_model_step5"),
+        str(INTERMEDIATE_DIR / "gradient_diffusion_model_step5"),
     )
 )
 if str(STEP5_REPO) not in sys.path:
     sys.path.insert(0, str(STEP5_REPO))
-if str(THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(THIS_DIR))
+for path in (THIS_DIR, DATA_INVESTIGATION_DIR):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 from gradient_diffusion_model.dataset import GradientTrajectoryDataset, load_raw_splits
 from gradient_diffusion_model.train import prepare_split
@@ -44,14 +47,13 @@ from upper_surface_smoothness import load_gradient_checkpoint
 
 
 DEFAULT_DATA_DIR = Path("/Users/pierrickdeboer/Desktop/Bachelor Thesis/OptimizingDiffusionSciTech2024-main/data/biased_data")
+DEFAULT_RUN_NAME = "gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748"
 DEFAULT_CHECKPOINT = (
-    THIS_DIR.parent
-    / "dataefficiency"
-    / "outputs"
-    / "gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748"
-    / "best.pt"
+    INTERMEDIATE_DIR / "dataefficiency" / "outputs_new" / DEFAULT_RUN_NAME / "best.pt"
+    if (INTERMEDIATE_DIR / "dataefficiency" / "outputs_new" / DEFAULT_RUN_NAME / "best.pt").exists()
+    else INTERMEDIATE_DIR / "dataefficiency" / "outputs" / DEFAULT_RUN_NAME / "best.pt"
 )
-DEFAULT_AE_CHECKPOINT = THIS_DIR.parent / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt"
+DEFAULT_AE_CHECKPOINT = INTERMEDIATE_DIR / "wavy_ae" / "outputs" / "wavy_ae_cp128" / "wavy_ae_best.pt"
 
 
 def _batch_from_dataset(ds: GradientTrajectoryDataset, indices: np.ndarray, device: torch.device) -> dict:
