@@ -13,6 +13,8 @@ Optional env vars:
     PATTERN           glob pattern for run dirs (default: gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n*)
     DEVICE            cuda / cpu (default: cuda)
     OVERWRITE         set to 1 to write; any other value = dry-run
+    DELTA_CLIP        rollout delta clip for generated column (default: 0.075; use 0.0 for unclipped)
+    PLOT_FILENAME     output filename under plots/bezier_test/
 """
 from __future__ import annotations
 
@@ -44,10 +46,10 @@ PATTERN        = os.environ.get(
     "gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n*",
 )
 
-PLOT_FILENAME  = "true_vs_generated_bezier_airfoils_gradient_ddpm.png"
+PLOT_FILENAME  = os.environ.get("PLOT_FILENAME", "true_vs_generated_bezier_airfoils_gradient_ddpm.png")
 CASE_INDICES   = [108, 67, 52, 119, 42]
 DDIM_STEPS     = 5
-DELTA_CLIP     = 0.075
+DELTA_CLIP     = float(os.environ.get("DELTA_CLIP", "0.075"))
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
@@ -80,7 +82,7 @@ def replot_run(run_dir: Path) -> None:
             print(f"  [backup-orig] {bak_orig.name}")
 
     plot_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"  plotting {len(CASE_INDICES)} rows …")
+    print(f"  plotting {len(CASE_INDICES)} rows with delta_clip={DELTA_CLIP:g} …")
     plot_true_vs_generated(
         ae, net, ddpm, test_ds, test_pairs, stats, cfg, DEVICE,
         plot_path,
