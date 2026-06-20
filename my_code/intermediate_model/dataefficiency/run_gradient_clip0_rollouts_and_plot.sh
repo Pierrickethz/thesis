@@ -37,7 +37,7 @@ for run_dir in "${runs[@]}"; do
     continue
   fi
   echo "[clip0] running: ${run_dir}"
-  python -m gradient_diffusion_model.rollout \
+  PYTHONPATH="${STEP5}:${PYTHONPATH:-}" python -m gradient_diffusion_model.rollout \
     --checkpoint "${ckpt}" \
     --out "${out_dir}" \
     --device "${DEVICE}" \
