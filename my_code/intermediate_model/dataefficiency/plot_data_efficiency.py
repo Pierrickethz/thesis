@@ -66,6 +66,8 @@ def _read_rollout_clip_xy_mse(run_dir: Path, clip: float = 0.0) -> tuple[float |
         run_dir / "diag_pipeline" / "rollout" / f"rollout_eval_clip{clip_str}.json",
         run_dir / "plots" / f"rollout_eval_clip{clip_str}.json",
     ]
+    globbed = sorted(run_dir.glob("**/rollout_eval_clip0*.json"))
+    candidates.extend(p for p in globbed if p not in candidates)
     for path in candidates:
         if not path.exists():
             continue
@@ -74,7 +76,16 @@ def _read_rollout_clip_xy_mse(run_dir: Path, clip: float = 0.0) -> tuple[float |
                 rollout = json.load(f)
         except Exception:
             continue
-        v = _as_float(rollout.get("rollout_final_xy_mse_mean"))
+        v = None
+        for key in (
+            "rollout_final_xy_mse_mean",
+            "xy_mse_rollout",
+            "rollout_xy_mse",
+            "xy_mse",
+        ):
+            v = _as_float(rollout.get(key))
+            if v is not None:
+                break
         if v is not None:
             return v, str(path)
     return None, None
@@ -97,6 +108,10 @@ def extract_xy_mse(
                 return v, f"rollout_eval_clip0.0:{source}"
         candidates = [
             ("DDM.generation_metrics.rollout_clip_0_0_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_0_xy_mse")),
+            ("DDM.generation_metrics.rollout_clip_0_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_xy_mse")),
+            ("DDM.generation_metrics.xy_mse_rollout", ("DDM", "generation_metrics", "xy_mse_rollout")),
+            ("DDM.generation_metrics.rollout_xy_mse", ("DDM", "generation_metrics", "rollout_xy_mse")),
+            ("DDM.generation_metrics.xy_mse", ("DDM", "generation_metrics", "xy_mse")),
         ]
     else:
         candidates = [
@@ -312,6 +327,11 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
             int(parsed["seed"]),
             model_key,
         )
+        if verbose and model_key == "gradient_diffusion_model" and xy_mse is None:
+            print(
+                f"[dataeff] WARNING no gradient xy_mse for n={parsed['n_train_case_nums']} "
+                f"seed={parsed['seed']} run={parsed['run_dir']}"
+            )
         rows.append(
             {
                 "regime": parsed["regime"],
