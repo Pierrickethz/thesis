@@ -224,13 +224,20 @@ def main():
     p.add_argument("--delta_clip", type=float, default=0.075,
                    help="cap each rollout step's raw-latent L2 (model_b uses 0.075; 0 = off). "
                         "0.075 matches/beats model_b's rollout; set 0.0 to disable.")
+    p.add_argument("--ae_checkpoint", type=str, default=None,
+                   help="override AE checkpoint path stored in the DDM checkpoint")
     p.add_argument("--rollout_eval", action="store_true",
                    help="also run the full-set rollout xy_mse over ALL cases (model_b-comparable)")
     p.add_argument("--device", type=str, default=None)
     args = p.parse_args()
 
     device = pick_device(args.device) if args.device else pick_device("cuda")
-    cfg, ae, net, ddpm, stats, test_ds, test_pairs = load_from_checkpoint(args.checkpoint, device, args.data_dir)
+    cfg, ae, net, ddpm, stats, test_ds, test_pairs = load_from_checkpoint(
+        args.checkpoint,
+        device,
+        args.data_dir,
+        ae_checkpoint=args.ae_checkpoint,
+    )
     out_dir = Path(args.out) if args.out else Path(args.checkpoint).resolve().parent / "plots"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_png = out_dir / "rollout_inference.png"

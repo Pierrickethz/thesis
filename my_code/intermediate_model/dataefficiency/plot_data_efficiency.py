@@ -63,12 +63,12 @@ def _get_nested(data: dict[str, Any], path: tuple[str, ...]) -> Any:
 def extract_xy_mse(summary: dict, model_key: str | None = None) -> tuple[float | None, str | None]:
     """Primary metric: generated airfoil XY-MSE vs target.
 
-    Gradient Diffusion: uses the clipped full rollout end-to-end trajectory result.
+    Gradient Diffusion: uses the unclipped full rollout end-to-end trajectory result.
     Model A: uses xy_mse (single direct generation).
     """
     if model_key == "gradient_diffusion_model":
         candidates = [
-            ("DDM.generation_metrics.rollout_clip_0_075_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_075_xy_mse")),
+            ("DDM.generation_metrics.rollout_clip_0_0_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_0_xy_mse")),
         ]
     else:
         candidates = [
