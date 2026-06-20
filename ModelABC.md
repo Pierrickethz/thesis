@@ -8,6 +8,46 @@ Nach der Data-Efficiency-Auswertung wurde das beste Gradient-Diffusion-Modell ni
 - Diagnose: `teacher_force_first25`
 - Zweck: obere Grenze messen, wenn die ersten 25% der Optimierungstrajektorie mit dem wahren Zustand statt mit dem ausgerollten Modellzustand laufen
 
+## Gradient Diffusion Step5: One-Shot Prediction Check
+
+Wichtige Korrektur nach der neuen Diagnose: Die lokale one-step/one-shot Prediction des Step5-Modells ist gut. Der schlechte Eindruck aus alten `chainplot_inference.png`-Plots war nicht die gleiche Evaluation wie eine teacher-forced one-step Prediction.
+
+Der saubere Test ist:
+
+```text
+true delta -> q_sample(true delta, t) -> model predicts clean delta
+```
+
+Das prueft direkt: Wenn das Modell bei einem bestimmten Diffusionstimestep eine verrauschte Version des wahren Step5-Deltas sieht, rekonstruiert es dann den clean delta? Fuer den aktuellen Checkpoint in
+
+```text
+dataefficiency/outputs_new/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/best.pt
+```
+
+sehen die teacher-forced one-step Geometrien gut aus: `current + predicted delta` liegt sehr nahe bei `current + true delta` bzw. beim originalen SLSQP-next. Die Beispielplots zeigen, dass der lokale Schritt in der Geometrie plausibel gelernt ist. In den drei geprueften Testbeispielen lagen die predicted-vs-original XY-MSEs etwa auf AE-Floor-Niveau.
+
+Was vorher wahrscheinlich falsch war:
+
+- Es wurde teilweise nicht der `outputs_new`-Checkpoint getestet, sondern ein anderer/fallback Checkpoint aus `dataefficiency/outputs`.
+- Der alte `chainplot_inference.png` visualisiert freie reverse-chain Sampling-Inferenz aus Rauschen, nicht teacher-forced one-step Rekonstruktion des wahren Deltas.
+- Die Chainplot-Routine kann zudem von der eigentlichen Evaluationsroute abweichen, z.B. durch andere Imports/alte Plotting-Implementierung oder nicht exakt dieselben Conditioning-Pfade wie der trainierte Step5-Run.
+
+Interpretation: Der lokale one-step Fehler ist wahrscheinlich nicht der Hauptgrund, warum Model B im Rollout schlechter wirkt. Das Problem liegt eher in der freien Sampling-/Rollout-Dynamik: Start aus Rauschen, Sampler, State-Drift, Fehlerakkumulation und die schwierige stepweise Trajektorie. One-step Prediction ist also gut, aber das beweist noch nicht, dass der autoregressive Rollout stabil ist.
+
+Reproduzierbarer Cluster-Test:
+
+```bash
+cd /cluster/home/pdeboer/thesis
+
+python my_code/intermediate_model/gradient_diffusion_model_step5/pipeline_test_one_shot_prediction.py \
+  --checkpoint /cluster/home/pdeboer/thesis/my_code/intermediate_model/dataefficiency/outputs_new/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/best.pt \
+  --data-dir /cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data \
+  --device cuda \
+  --batch-size 128 \
+  --pair-indices 0 400 1200 \
+  --out my_code/intermediate_model/gradient_diffusion_model_step5/outputs/one_shot_prediction_outputs_new
+```
+
 Das Ergebnis war eindeutig: `teacher_force_first25` senkte den finalen Rollout-MSE von ungefaehr `5.20e-05` auf `4.22e-05`. Das zeigt, dass die ersten 25% kausal wichtig sind. Gleichzeitig half simples fruehes Skalieren kaum (`early_scale` blieb etwa bei `5.05e-05` bis `5.22e-05`). Die Ursache ist also nicht nur eine falsche fruehe Schrittlaenge, sondern frueher Direction-/State-Drift.
 
 Der Oracle-Split fuer `smooth_to_wavy` bestaetigt das: Modellrichtung plus wahre Magnitude wurde schlechter (`~9.46e-05`), wahre Richtung plus Modell-Magnitude wurde besser (`~4.15e-05`). Damit ist Richtung/State fuer `smooth_to_wavy` der wichtigere Engpass als reine Magnitude.

@@ -60,6 +60,13 @@ def main() -> None:
     parser.add_argument("--max-pairs", type=int, default=0, help="0 = all pairs")
     parser.add_argument("--pair-indices", type=int, nargs="*", default=[0, 400, 1200])
     parser.add_argument("--inference-progress", type=float, default=1.0)
+    parser.add_argument(
+        "--denoise-timesteps",
+        type=int,
+        nargs="*",
+        default=None,
+        help="Optional concrete DDPM t values for geometry plots, e.g. 30 500 1000.",
+    )
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--out", type=Path, default=THIS_DIR / "outputs" / "one_shot_prediction")
     parser.add_argument("--skip-mse", action="store_true")
@@ -125,6 +132,9 @@ def main() -> None:
         if args.pair_indices:
             cmd.append("--pair-indices")
             cmd.extend(str(i) for i in args.pair_indices)
+        if args.denoise_timesteps:
+            cmd.append("--denoise-timesteps")
+            cmd.extend(str(t) for t in args.denoise_timesteps)
         run(cmd)
 
     print(f"\n[pipeline] done. Outputs written to: {args.out}")
