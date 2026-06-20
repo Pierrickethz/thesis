@@ -230,7 +230,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    device = pick_device(args.device)
+    device_arg = "cuda" if args.device == "auto" and torch.cuda.is_available() else ("cpu" if args.device == "auto" else args.device)
+    device = pick_device(device_arg)
     cfg, ae, net, ddpm, stats = load_gradient_checkpoint(args.checkpoint, device, str(args.data_dir), str(args.ae_checkpoint))
     splits = load_raw_splits(cfg.data_dir)
     split_map = {"train": splits[0], "val": splits[1], "test": splits[2]}
