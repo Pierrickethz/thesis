@@ -60,13 +60,41 @@ def _get_nested(data: dict[str, Any], path: tuple[str, ...]) -> Any:
     return cur
 
 
-def extract_xy_mse(summary: dict, model_key: str | None = None) -> tuple[float | None, str | None]:
+def _read_rollout_clip_xy_mse(run_dir: Path, clip: float = 0.0) -> tuple[float | None, str | None]:
+    clip_str = str(float(clip))
+    candidates = [
+        run_dir / "diag_pipeline" / "rollout" / f"rollout_eval_clip{clip_str}.json",
+        run_dir / "plots" / f"rollout_eval_clip{clip_str}.json",
+    ]
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                rollout = json.load(f)
+        except Exception:
+            continue
+        v = _as_float(rollout.get("rollout_final_xy_mse_mean"))
+        if v is not None:
+            return v, str(path)
+    return None, None
+
+
+def extract_xy_mse(
+    summary: dict,
+    model_key: str | None = None,
+    run_dir: Path | None = None,
+) -> tuple[float | None, str | None]:
     """Primary metric: generated airfoil XY-MSE vs target.
 
     Gradient Diffusion: uses the unclipped full rollout end-to-end trajectory result.
     Model A: uses xy_mse (single direct generation).
     """
     if model_key == "gradient_diffusion_model":
+        if run_dir is not None:
+            v, source = _read_rollout_clip_xy_mse(run_dir, clip=0.0)
+            if v is not None:
+                return v, f"rollout_eval_clip0.0:{source}"
         candidates = [
             ("DDM.generation_metrics.rollout_clip_0_0_xy_mse", ("DDM", "generation_metrics", "rollout_clip_0_0_xy_mse")),
         ]
@@ -271,7 +299,11 @@ def _collect_flat_seed_rows(output_dir: Path, allow_gradient_fallback: bool = Fa
         with parsed["summary_path"].open("r", encoding="utf-8") as f:
             model_summary = json.load(f)
         model_key = str(parsed["model"])
-        xy_mse, xy_path = extract_xy_mse(model_summary, model_key=model_key)
+        xy_mse, xy_path = extract_xy_mse(
+            model_summary,
+            model_key=model_key,
+            run_dir=Path(parsed["run_dir"]),
+        )
         aoa_mae, aoa_path = extract_aoa_mae(model_summary)
         contour_rate, cr_path = extract_contour_rate(model_summary)
         train_time = _read_training_time(
