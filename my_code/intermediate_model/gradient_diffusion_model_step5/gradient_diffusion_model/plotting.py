@@ -252,10 +252,11 @@ def plot_true_vs_generated(ae, unet, ddpm, ds, pairs, stats, cfg, device, out_pn
         _plot_airfoil(ax[row, 1], item["target_xy"], color="black")
         ax[row, 1].set_title(f"target final\ns{item['slice_final']}")
         _plot_airfoil(ax[row, 2], item["generated_xy"], color=COLOR_REVERSE)
+        rollout_title = f"generated rollout\n(clipping = {float(rollout_delta_clip):g})"
         if use_rollout_final and np.isfinite(item.get("xy_mse", float("nan"))):
-            ax[row, 2].set_title(f"generated rollout\ns{item['slice_final']} mse={item['xy_mse']:.1e}")
+            ax[row, 2].set_title(f"{rollout_title}\ns{item['slice_final']} mse={item['xy_mse']:.1e}")
         else:
-            ax[row, 2].set_title(f"generated rollout\ns{item['slice_final']}" if use_rollout_final else "generated final")
+            ax[row, 2].set_title(f"{rollout_title}\ns{item['slice_final']}" if use_rollout_final else "generated final")
     plt.tight_layout()
     plt.savefig(out_png, dpi=200)
     plt.close(fig)
