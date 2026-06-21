@@ -250,7 +250,6 @@ def aggregate_rows(rows: list[dict[str, Any]], clip: float) -> list[dict[str, An
                 "progress": float(progress),
                 "mean": float(np.mean(vals)),
                 "std": float(np.std(vals)),
-                "median": float(np.median(vals)),
                 "p10": float(np.percentile(vals, 10)),
                 "p90": float(np.percentile(vals, 90)),
                 "n": int(vals.size),
@@ -283,14 +282,12 @@ def plot_accumulation(all_rows: list[dict[str, Any]], agg_rows: list[dict[str, A
         x = np.asarray([float(r["progress"]) for r in sub], dtype=np.float64)
         mean = np.asarray([float(r["mean"]) for r in sub], dtype=np.float64)
         std = np.asarray([float(r["std"]) for r in sub], dtype=np.float64)
-        median = np.asarray([float(r["median"]) for r in sub], dtype=np.float64)
         ax.fill_between(x, np.maximum(mean - std, 0.0), mean + std, color=color, alpha=0.16, label=f"{label} mean +/- std")
         ax.plot(x, mean, color=color, linewidth=2.3, label=f"{label} mean")
-        ax.plot(x, median, color=color, linewidth=1.4, linestyle="--", label=f"{label} median")
 
     ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--", alpha=0.75, label="true final target (MSE=0)")
     ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(0.0, 0.005)
+    ax.set_ylim(0.0, 0.0035)
     ax.set_xlabel("rollout trajectory progress (0 = z_initial, 1 = current final state)")
     ax.set_ylabel("MSE(current rollout latent, true final latent)")
     ax.set_title("Model B Step5: current-to-final rollout MSE over all test cases")
