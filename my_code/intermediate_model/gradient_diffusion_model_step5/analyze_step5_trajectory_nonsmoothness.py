@@ -231,10 +231,34 @@ def cosine_grid_rows(rows: list[dict[str, Any]], n_grid: int = 101) -> tuple[lis
     return out, case_curves
 
 
+def select_highlight_cases(case_curves: dict[int, tuple[np.ndarray, np.ndarray]]) -> list[dict[str, Any]]:
+    scored = []
+    for case_num, (x, y) in case_curves.items():
+        if y.size < 2:
+            continue
+        scored.append(
+            {
+                "case_num": int(case_num),
+                "mean_cos": float(np.mean(y)),
+                "median_cos": float(np.median(y)),
+                "min_cos": float(np.min(y)),
+                "frac_cos_lt_0": float(np.mean(y < 0.0)),
+            }
+        )
+    if not scored:
+        return []
+    smooth = max(scored, key=lambda r: (r["mean_cos"], r["median_cos"]))
+    rough = min(scored, key=lambda r: (r["mean_cos"], -r["frac_cos_lt_0"]))
+    if smooth["case_num"] == rough["case_num"]:
+        return [smooth]
+    return [smooth, rough]
+
+
 def plot_cosine_over_trajectory(
     case_curves: dict[int, tuple[np.ndarray, np.ndarray]],
     grid_rows: list[dict[str, Any]],
     summary: dict[str, Any],
+    highlight_cases: list[dict[str, Any]],
     out_png: Path,
 ) -> None:
     fig, ax = plt.subplots(figsize=(11.4, 5.8))
@@ -245,12 +269,37 @@ def plot_cosine_over_trajectory(
     xg = np.asarray([r["progress"] for r in grid_rows], dtype=np.float64)
     mean = np.asarray([r["cos_mean"] for r in grid_rows], dtype=np.float64)
     median = np.asarray([r["cos_median"] for r in grid_rows], dtype=np.float64)
-    p10 = np.asarray([r["cos_p10"] for r in grid_rows], dtype=np.float64)
-    p90 = np.asarray([r["cos_p90"] for r in grid_rows], dtype=np.float64)
+    std = np.asarray([r["cos_std"] for r in grid_rows], dtype=np.float64)
 
-    ax.fill_between(xg, p10, p90, color=PURPLE, alpha=0.16, label="Model B Step5 p10-p90")
+    ax.fill_between(
+        xg,
+        np.clip(mean - std, -1.0, 1.0),
+        np.clip(mean + std, -1.0, 1.0),
+        color=PURPLE,
+        alpha=0.16,
+        label="Model B Step5 mean +/- std",
+    )
     ax.plot(xg, mean, color=PURPLE, linewidth=2.4, label="Model B Step5 mean")
     ax.plot(xg, median, color=PURPLE, linewidth=2.0, linestyle="--", label="Model B Step5 median")
+
+    highlight_styles = [
+        ("#111111", "high-cosine case"),
+        (PINK, "low-cosine case"),
+    ]
+    for row, (color, label) in zip(highlight_cases, highlight_styles):
+        case_num = int(row["case_num"])
+        if case_num not in case_curves:
+            continue
+        x, y = case_curves[case_num]
+        ax.plot(
+            x,
+            y,
+            color=color,
+            linewidth=2.6,
+            alpha=0.95,
+            label=f"{label} {case_num} (mean={row['mean_cos']:.2f})",
+        )
+
     ax.axhline(1.0, color=ORANGE, linewidth=2.6, label="Model A direct target (cos=1)")
     ax.axhline(0.0, color=GRAY, linewidth=1.1, linestyle=":", label="orthogonal (cos=0)")
     ax.axhspan(-1.0, 0.0, color=PINK, alpha=0.055)
@@ -421,6 +470,7 @@ def main() -> None:
     turn_l2 = np.asarray([r["unit_direction_change_l2"] for r in rows], dtype=np.float64)
     bin_rows = progress_bin_rows(rows, args.progress_bins)
     cosine_grid, cosine_case_curves = cosine_grid_rows(rows)
+    highlight_cases = select_highlight_cases(cosine_case_curves)
     summary = {
         "analysis": "true Step5 target trajectory non-smoothness",
         "definition": "cosine and angle between consecutive true latent deltas within each training trajectory",
@@ -445,6 +495,7 @@ def main() -> None:
             "cosine_progress_csv": str(args.out / "train_step5_cosine_over_trajectory.csv"),
             "plot": str(args.out / "train_step5_trajectory_nonsmoothness.png"),
             "cosine_trajectory_plot": str(args.out / "train_step5_cosine_over_trajectory.png"),
+            "highlight_cases_csv": str(args.out / "train_step5_cosine_highlight_cases.csv"),
         },
     }
 
@@ -452,9 +503,16 @@ def main() -> None:
     write_csv(rows, args.out / "train_step5_consecutive_delta_turns.csv")
     write_csv(bin_rows, args.out / "train_step5_consecutive_delta_turns_by_progress.csv")
     write_csv(cosine_grid, args.out / "train_step5_cosine_over_trajectory.csv")
+    write_csv(highlight_cases, args.out / "train_step5_cosine_highlight_cases.csv")
     save_json(summary, args.out / "train_step5_trajectory_nonsmoothness_summary.json")
     plot_nonsmoothness(rows, bin_rows, summary, args.out / "train_step5_trajectory_nonsmoothness.png")
-    plot_cosine_over_trajectory(cosine_case_curves, cosine_grid, summary, args.out / "train_step5_cosine_over_trajectory.png")
+    plot_cosine_over_trajectory(
+        cosine_case_curves,
+        cosine_grid,
+        summary,
+        highlight_cases,
+        args.out / "train_step5_cosine_over_trajectory.png",
+    )
     print(json.dumps(summary, indent=2))
     print(f"[done] wrote {args.out / 'train_step5_trajectory_nonsmoothness.png'}")
 
