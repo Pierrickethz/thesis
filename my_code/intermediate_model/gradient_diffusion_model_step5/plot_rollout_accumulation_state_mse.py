@@ -1,12 +1,12 @@
-"""Plot accumulated Model-B rollout state error over the full test set.
+"""Plot current-to-final Model-B rollout latent MSE over the full test set.
 
 For every test case this rolls autoregressively
 
     z_initial -> z_initial + delta_1 -> ... -> z_final
 
-and compares each accumulated latent state to the corresponding true Step5
-trajectory state. This captures rollout accumulation error, which is different
-from the one-step delta error.
+and compares each accumulated latent state to the true final latent state. This
+shows how far the current rollout state is from the final target; for a perfect
+rollout the curve ends at MSE=0 when progress reaches 1.
 
 Example:
     cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5
@@ -153,6 +153,9 @@ def rollout_state_rows(
         z_prev2 = z_prev.clone()
         zc, n_points = z.shape[1], z.shape[2]
         n_steps = int(len(idx_seq))
+        last = int(idx_seq[-1])
+        z_true_final = torch.as_tensor(pairs["z_next"][last], dtype=torch.float32, device=device).unsqueeze(0)
+        initial_diff = z - z_true_final
 
         rows.append(
             {
@@ -162,8 +165,8 @@ def rollout_state_rows(
                 "slice_curr": int(slice_curr[first]),
                 "slice_next": int(slice_curr[first]),
                 "delta_clip": float(delta_clip),
-                "rollout_state_mse": 0.0,
-                "rollout_state_l2": 0.0,
+                "current_to_final_mse": float(torch.mean(initial_diff**2).detach().cpu().item()),
+                "current_to_final_l2": float(initial_diff.flatten(1).norm(dim=1).detach().cpu().item()),
             }
         )
 
@@ -192,8 +195,7 @@ def rollout_state_rows(
 
             z_old = z
             z = z + delta_pred
-            z_true_next = torch.as_tensor(pairs["z_next"][pair_idx], dtype=torch.float32, device=device).unsqueeze(0)
-            diff = z - z_true_next
+            diff = z - z_true_final
             rows.append(
                 {
                     "case_num": int(case_num),
@@ -202,8 +204,8 @@ def rollout_state_rows(
                     "slice_curr": int(slice_curr[pair_idx]),
                     "slice_next": int(slice_next[pair_idx]),
                     "delta_clip": float(delta_clip),
-                    "rollout_state_mse": float(torch.mean(diff**2).detach().cpu().item()),
-                    "rollout_state_l2": float(diff.flatten(1).norm(dim=1).detach().cpu().item()),
+                    "current_to_final_mse": float(torch.mean(diff**2).detach().cpu().item()),
+                    "current_to_final_l2": float(diff.flatten(1).norm(dim=1).detach().cpu().item()),
                 }
             )
 
@@ -216,7 +218,7 @@ def rollout_state_rows(
         "n_rows": int(len(rows)),
         "ddim_steps": int(ddim_steps),
         "delta_clip": float(delta_clip),
-        "metric": "rollout_state_mse = mean((z_rollout_accumulated - z_true_trajectory_state)^2)",
+        "metric": "current_to_final_mse = mean((z_rollout_accumulated_current - z_true_final)^2)",
     }
     return rows, meta
 
@@ -229,7 +231,7 @@ def aggregate_rows(rows: list[dict[str, Any]], clip: float) -> list[dict[str, An
     for case_rows in by_case.values():
         case_rows = sorted(case_rows, key=lambda r: float(r["progress"]))
         x = np.asarray([float(r["progress"]) for r in case_rows], dtype=np.float64)
-        y = np.asarray([float(r["rollout_state_mse"]) for r in case_rows], dtype=np.float64)
+        y = np.asarray([float(r["current_to_final_mse"]) for r in case_rows], dtype=np.float64)
         keep = np.isfinite(x) & np.isfinite(y)
         x = x[keep]
         y = y[keep]
@@ -271,7 +273,7 @@ def plot_accumulation(all_rows: list[dict[str, Any]], agg_rows: list[dict[str, A
             rows = sorted(rows, key=lambda r: float(r["progress"]))
             ax.plot(
                 [float(r["progress"]) for r in rows],
-                [float(r["rollout_state_mse"]) for r in rows],
+                [float(r["current_to_final_mse"]) for r in rows],
                 color=color,
                 alpha=0.09,
                 linewidth=0.8,
@@ -286,11 +288,11 @@ def plot_accumulation(all_rows: list[dict[str, Any]], agg_rows: list[dict[str, A
         ax.plot(x, mean, color=color, linewidth=2.3, label=f"{label} mean")
         ax.plot(x, median, color=color, linewidth=1.4, linestyle="--", label=f"{label} median")
 
-    ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--", alpha=0.75, label="true trajectory (MSE=0)")
+    ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--", alpha=0.75, label="true final target (MSE=0)")
     ax.set_xlim(0.0, 1.0)
-    ax.set_xlabel("rollout trajectory progress (0 = z_initial, 1 = final)")
-    ax.set_ylabel("accumulated rollout latent-state MSE")
-    ax.set_title("Model B Step5: accumulated rollout error over all test cases")
+    ax.set_xlabel("rollout trajectory progress (0 = z_initial, 1 = current final state)")
+    ax.set_ylabel("MSE(current rollout latent, true final latent)")
+    ax.set_title("Model B Step5: current-to-final rollout MSE over all test cases")
     ax.grid(alpha=0.24)
     ax.legend(loc="best", fontsize=8)
     fig.tight_layout()
@@ -325,7 +327,7 @@ def main() -> None:
         "device": str(device),
         "data_dir": args.data_dir,
         "ae_checkpoint": args.ae_checkpoint,
-        "definition": "Autoregressive latent rollout z_initial + predicted deltas; MSE at each progress is against the true Step5 trajectory latent state.",
+        "definition": "Autoregressive latent rollout z_initial + predicted deltas; MSE at each progress is against the true final latent state.",
         "clip_note": "Use --clips 0.75 0.0 if the intended cap is 0.75; default uses the existing project rollout clip 0.075.",
     }
     for clip in args.clips:
@@ -345,10 +347,10 @@ def main() -> None:
         meta[f"clip_{clip:g}"] = clip_meta
 
     out.mkdir(parents=True, exist_ok=True)
-    write_csv(out / "test_rollout_accumulated_state_mse_per_case_step.csv", all_rows)
-    write_csv(out / "test_rollout_accumulated_state_mse_progress.csv", all_agg)
-    save_json(meta, out / "test_rollout_accumulated_state_mse_summary.json")
-    plot_accumulation(all_rows, all_agg, out / "test_rollout_accumulated_state_mse_progress.png")
+    write_csv(out / "test_rollout_current_to_final_mse_per_case_step.csv", all_rows)
+    write_csv(out / "test_rollout_current_to_final_mse_progress.csv", all_agg)
+    save_json(meta, out / "test_rollout_current_to_final_mse_summary.json")
+    plot_accumulation(all_rows, all_agg, out / "test_rollout_current_to_final_mse_progress.png")
     print(f"[done] wrote {out}")
 
 
