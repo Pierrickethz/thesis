@@ -258,25 +258,101 @@ def aggregate_rows(rows: list[dict[str, Any]], clip: float) -> list[dict[str, An
     return out
 
 
-def plot_accumulation(all_rows: list[dict[str, Any]], agg_rows: list[dict[str, Any]], out_png: Path) -> None:
+def compute_drop_summary(agg_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    clips = sorted({float(r["delta_clip"]) for r in agg_rows}, reverse=True)
+    for clip in clips:
+        sub = sorted(
+            [r for r in agg_rows if abs(float(r["delta_clip"]) - clip) < 1e-12],
+            key=lambda r: float(r["progress"]),
+        )
+        if not sub:
+            continue
+        start = float(sub[0]["mean"])
+        final = float(sub[-1]["mean"])
+        drop = start - final
+        out.append(
+            {
+                "delta_clip": float(clip),
+                "start_progress": float(sub[0]["progress"]),
+                "final_progress": float(sub[-1]["progress"]),
+                "mean_mse_start": start,
+                "mean_mse_final": final,
+                "mean_mse_drop": drop,
+                "mean_mse_drop_percent": float(100.0 * drop / max(abs(start), 1e-12)),
+                "mean_mse_final_over_start": float(final / max(abs(start), 1e-12)),
+            }
+        )
+    return out
+
+
+def plot_drop_table(drop_rows: list[dict[str, Any]], out_png: Path) -> None:
+    table_data = []
+    for row in drop_rows:
+        table_data.append(
+            [
+                clip_label(float(row["delta_clip"])),
+                f"{row['mean_mse_start']:.3e}",
+                f"{row['mean_mse_final']:.3e}",
+                f"{row['mean_mse_drop']:.3e}",
+                f"{row['mean_mse_drop_percent']:.1f}%",
+            ]
+        )
+    fig, ax = plt.subplots(figsize=(7.8, 2.25))
+    ax.axis("off")
+    tbl = ax.table(
+        cellText=table_data,
+        colLabels=["rollout", "mean start", "mean final", "drop", "drop %"],
+        cellLoc="center",
+        colLoc="center",
+        loc="center",
+        colWidths=[0.18, 0.20, 0.20, 0.20, 0.16],
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(9.6)
+    tbl.scale(1.0, 1.35)
+    for (row, col), cell in tbl.get_celld().items():
+        cell.set_edgecolor("#444444")
+        if row == 0:
+            cell.set_facecolor("#eeeeee")
+            cell.set_text_props(weight="bold")
+        elif row == 1:
+            cell.set_facecolor("#efe7fb")
+        elif row == 2:
+            cell.set_facecolor("#fde8f7")
+    ax.set_title("Current-to-final mean MSE drop from the plotted curves", fontsize=12, pad=10)
+    fig.tight_layout()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=180)
+    plt.close(fig)
+
+
+def plot_accumulation(
+    all_rows: list[dict[str, Any]],
+    agg_rows: list[dict[str, Any]],
+    drop_rows: list[dict[str, Any]],
+    out_png: Path,
+    show_cases: bool = False,
+) -> None:
     fig, ax = plt.subplots(figsize=(10.6, 5.8))
     clips = sorted({float(r["delta_clip"]) for r in all_rows}, reverse=True)
     for clip in clips:
         color = clip_color(clip)
         label = clip_label(clip)
-        case_rows = [r for r in all_rows if abs(float(r["delta_clip"]) - clip) < 1e-12]
-        by_case: dict[int, list[dict[str, Any]]] = {}
-        for row in case_rows:
-            by_case.setdefault(int(row["case_num"]), []).append(row)
-        for rows in by_case.values():
-            rows = sorted(rows, key=lambda r: float(r["progress"]))
-            ax.plot(
-                [float(r["progress"]) for r in rows],
-                [float(r["current_to_final_mse"]) for r in rows],
-                color=color,
-                alpha=0.09,
-                linewidth=0.8,
-            )
+        if show_cases:
+            case_rows = [r for r in all_rows if abs(float(r["delta_clip"]) - clip) < 1e-12]
+            by_case: dict[int, list[dict[str, Any]]] = {}
+            for row in case_rows:
+                by_case.setdefault(int(row["case_num"]), []).append(row)
+            for rows in by_case.values():
+                rows = sorted(rows, key=lambda r: float(r["progress"]))
+                ax.plot(
+                    [float(r["progress"]) for r in rows],
+                    [float(r["current_to_final_mse"]) for r in rows],
+                    color=color,
+                    alpha=0.055,
+                    linewidth=0.65,
+                )
 
         sub = [r for r in agg_rows if abs(float(r["delta_clip"]) - clip) < 1e-12]
         x = np.asarray([float(r["progress"]) for r in sub], dtype=np.float64)
@@ -293,6 +369,24 @@ def plot_accumulation(all_rows: list[dict[str, Any]], agg_rows: list[dict[str, A
     ax.set_title("Model B Step5: current-to-final rollout MSE over all test cases")
     ax.grid(alpha=0.24)
     ax.legend(loc="best", fontsize=8)
+    drop_text = []
+    for row in sorted(drop_rows, key=lambda r: float(r["delta_clip"]), reverse=True):
+        drop_text.append(
+            f"{clip_label(float(row['delta_clip']))}: "
+            f"{row['mean_mse_start']:.2e} -> {row['mean_mse_final']:.2e} "
+            f"({row['mean_mse_drop_percent']:.1f}% drop)"
+        )
+    if drop_text:
+        ax.text(
+            0.02,
+            0.04,
+            "\n".join(drop_text),
+            transform=ax.transAxes,
+            ha="left",
+            va="bottom",
+            fontsize=9,
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "white", "edgecolor": "#bbbbbb", "alpha": 0.88},
+        )
     fig.tight_layout()
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=180)
@@ -310,6 +404,7 @@ def main() -> None:
     parser.add_argument("--max-cases", type=int, default=None)
     parser.add_argument("--data-dir", default=default_data_dir())
     parser.add_argument("--ae-checkpoint", default=str(LOCAL_AE_CHECKPOINT) if LOCAL_AE_CHECKPOINT.exists() else None)
+    parser.add_argument("--show-cases", action="store_true")
     args = parser.parse_args()
 
     checkpoint = args.checkpoint or (args.run_dir / "best.pt")
@@ -343,12 +438,28 @@ def main() -> None:
         agg = aggregate_rows(rows, float(clip))
         all_agg.extend(agg)
         meta[f"clip_{clip:g}"] = clip_meta
+    drop_summary = compute_drop_summary(all_agg)
+    meta["mean_mse_drop_summary"] = drop_summary
 
     out.mkdir(parents=True, exist_ok=True)
     write_csv(out / "test_rollout_current_to_final_mse_per_case_step.csv", all_rows)
     write_csv(out / "test_rollout_current_to_final_mse_progress.csv", all_agg)
+    write_csv(out / "test_rollout_current_to_final_mse_drop_summary.csv", drop_summary)
     save_json(meta, out / "test_rollout_current_to_final_mse_summary.json")
-    plot_accumulation(all_rows, all_agg, out / "test_rollout_current_to_final_mse_progress.png")
+    plot_drop_table(drop_summary, out / "test_rollout_current_to_final_mse_drop_summary.png")
+    plot_accumulation(
+        all_rows,
+        all_agg,
+        drop_summary,
+        out / "test_rollout_current_to_final_mse_progress.png",
+        show_cases=args.show_cases,
+    )
+    for row in drop_summary:
+        print(
+            f"[drop] clip={row['delta_clip']:g} "
+            f"start={row['mean_mse_start']:.6e} final={row['mean_mse_final']:.6e} "
+            f"drop={row['mean_mse_drop']:.6e} ({row['mean_mse_drop_percent']:.1f}%)"
+        )
     print(f"[done] wrote {out}")
 
 
