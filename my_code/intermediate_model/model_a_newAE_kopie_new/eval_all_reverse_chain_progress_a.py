@@ -191,7 +191,24 @@ def _tip_error(pred_xy: np.ndarray, true_xy: np.ndarray) -> float:
     return model.contour_extreme_x_error_l2(pred_r, true_r, "tip")
 
 
-def plot_worst_cases(rows: list[dict], pred_xy: np.ndarray, true_xy: np.ndarray, out: Path) -> None:
+def _set_tip_zoom(ax, pred_r: np.ndarray | None, true_r: np.ndarray | None, tip_xmax: float = 0.18) -> None:
+    ys = []
+    for pts in (true_r, pred_r):
+        if pts is None:
+            continue
+        mask = pts[0] <= float(tip_xmax)
+        if np.any(mask):
+            ys.append(pts[1, mask])
+    if ys:
+        y = np.concatenate(ys)
+        lo = float(np.min(y))
+        hi = float(np.max(y))
+        pad = max(0.012, 0.18 * (hi - lo))
+        ax.set_ylim(lo - pad, hi + pad)
+    ax.set_xlim(-0.005, float(tip_xmax))
+
+
+def plot_worst_cases(rows: list[dict], pred_xy: np.ndarray, true_xy: np.ndarray, out: Path, tip_zoom: bool = False) -> None:
     if not rows:
         return
     n = len(rows)
@@ -204,9 +221,12 @@ def plot_worst_cases(rows: list[dict], pred_xy: np.ndarray, true_xy: np.ndarray,
             ax.plot(true_r[0], true_r[1], color="black", linewidth=1.8, label="true final")
         if pred_r is not None:
             ax.plot(pred_r[0], pred_r[1], color="#9467bd", linewidth=1.8, label="pred final")
+        if tip_zoom:
+            _set_tip_zoom(ax, pred_r, true_r)
         ax.set_aspect("equal", adjustable="box")
         ax.grid(alpha=0.2)
-        ax.set_title(f"case {row['case_num']} | tip_error_l2={row['tip_error_l2']:.6g}")
+        suffix = " | tip zoom" if tip_zoom else ""
+        ax.set_title(f"case {row['case_num']} | tip_error_l2={row['tip_error_l2']:.6g}{suffix}")
         ax.legend(loc="best")
     fig.tight_layout()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +387,7 @@ def evaluate_checkpoint(
     )[: int(top_k)]
     write_csv(worst_rows, out_dir / f"worst_tip_error_top{int(top_k)}.csv")
     plot_worst_cases(worst_rows, pred_xy, target_np, out_dir / f"worst_tip_error_top{int(top_k)}.png")
+    plot_worst_cases(worst_rows, pred_xy, target_np, out_dir / f"worst_tip_error_top{int(top_k)}_tip_zoom.png", tip_zoom=True)
 
     summary = {
         "checkpoint_label": label,
