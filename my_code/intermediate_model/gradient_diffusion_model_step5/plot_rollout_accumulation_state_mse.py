@@ -1,12 +1,13 @@
-"""Plot current-to-final Model-B rollout latent MSE over the full test set.
+"""Plot current-to-final Model-B rollout decoded XY MSE over the full test set.
 
 For every test case this rolls autoregressively
 
     z_initial -> z_initial + delta_1 -> ... -> z_final
 
-and compares each accumulated latent state to the true final latent state. This
-shows how far the current rollout state is from the final target; for a perfect
-rollout the curve ends at MSE=0 when progress reaches 1.
+decodes each accumulated latent state, and compares the current generated
+airfoil to the true final airfoil. This shows how far the current rollout state
+is from the final target in the same decoded XY space used by the data-ablation
+metrics; for a perfect rollout the curve ends at MSE=0 when progress reaches 1.
 
 Example:
     cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5
@@ -39,6 +40,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gradient_diffusion_model.diag_analyse import load_from_checkpoint
+from gradient_diffusion_model.metrics import renorm_airfoil
+from gradient_diffusion_model.plotting import _decode_z
 from gradient_diffusion_model.rollout import _case_order, _raw_grad, _step_rollout_order
 from gradient_diffusion_model.utils import pick_device
 
@@ -110,6 +113,14 @@ def clip_color(value: float) -> str:
     return "#6f3fb3" if value > 0 else "#e377c2"
 
 
+def decoded_xy_mse_to_final(ae, z: torch.Tensor, true_final_xy: np.ndarray, cfg) -> float:
+    gen = renorm_airfoil(_decode_z(ae, z, cfg)[0])
+    tru = renorm_airfoil(true_final_xy)
+    if gen is None or tru is None or gen.shape != tru.shape:
+        return float("nan")
+    return float(np.mean((gen - tru) ** 2))
+
+
 @torch.no_grad()
 def rollout_state_rows(
     checkpoint: Path,
@@ -120,7 +131,7 @@ def rollout_state_rows(
     ae_checkpoint: str | None = None,
     max_cases: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    cfg, _ae, net, ddpm, stats, ds, pairs = load_from_checkpoint(
+    cfg, ae, net, ddpm, stats, ds, pairs = load_from_checkpoint(
         str(checkpoint),
         device,
         data_dir=data_dir,
@@ -154,8 +165,8 @@ def rollout_state_rows(
         zc, n_points = z.shape[1], z.shape[2]
         n_steps = int(len(idx_seq))
         last = int(idx_seq[-1])
-        z_true_final = torch.as_tensor(pairs["z_next"][last], dtype=torch.float32, device=device).unsqueeze(0)
-        initial_diff = z - z_true_final
+        true_final_xy = np.asarray(pairs["next_airfoils_np"][last], dtype=np.float32)
+        initial_xy_mse = decoded_xy_mse_to_final(ae, z, true_final_xy, cfg)
 
         rows.append(
             {
@@ -165,8 +176,7 @@ def rollout_state_rows(
                 "slice_curr": int(slice_curr[first]),
                 "slice_next": int(slice_curr[first]),
                 "delta_clip": float(delta_clip),
-                "current_to_final_mse": float(torch.mean(initial_diff**2).detach().cpu().item()),
-                "current_to_final_l2": float(initial_diff.flatten(1).norm(dim=1).detach().cpu().item()),
+                "current_to_final_xy_mse": float(initial_xy_mse),
             }
         )
 
@@ -195,7 +205,7 @@ def rollout_state_rows(
 
             z_old = z
             z = z + delta_pred
-            diff = z - z_true_final
+            xy_mse = decoded_xy_mse_to_final(ae, z, true_final_xy, cfg)
             rows.append(
                 {
                     "case_num": int(case_num),
@@ -204,8 +214,7 @@ def rollout_state_rows(
                     "slice_curr": int(slice_curr[pair_idx]),
                     "slice_next": int(slice_next[pair_idx]),
                     "delta_clip": float(delta_clip),
-                    "current_to_final_mse": float(torch.mean(diff**2).detach().cpu().item()),
-                    "current_to_final_l2": float(diff.flatten(1).norm(dim=1).detach().cpu().item()),
+                    "current_to_final_xy_mse": float(xy_mse),
                 }
             )
 
@@ -218,7 +227,7 @@ def rollout_state_rows(
         "n_rows": int(len(rows)),
         "ddim_steps": int(ddim_steps),
         "delta_clip": float(delta_clip),
-        "metric": "current_to_final_mse = mean((z_rollout_accumulated_current - z_true_final)^2)",
+        "metric": "current_to_final_xy_mse = mean((decode(z_rollout_accumulated_current) - true_final_airfoil)^2)",
     }
     return rows, meta
 
@@ -231,7 +240,7 @@ def aggregate_rows(rows: list[dict[str, Any]], clip: float) -> list[dict[str, An
     for case_rows in by_case.values():
         case_rows = sorted(case_rows, key=lambda r: float(r["progress"]))
         x = np.asarray([float(r["progress"]) for r in case_rows], dtype=np.float64)
-        y = np.asarray([float(r["current_to_final_mse"]) for r in case_rows], dtype=np.float64)
+        y = np.asarray([float(r["current_to_final_xy_mse"]) for r in case_rows], dtype=np.float64)
         keep = np.isfinite(x) & np.isfinite(y)
         x = x[keep]
         y = y[keep]
@@ -320,7 +329,7 @@ def plot_drop_table(drop_rows: list[dict[str, Any]], out_png: Path) -> None:
             cell.set_facecolor("#efe7fb")
         elif row == 2:
             cell.set_facecolor("#fde8f7")
-    ax.set_title("Current-to-final mean MSE drop from the plotted curves", fontsize=12, pad=10)
+    ax.set_title("Current-to-final decoded XY mean MSE drop from the plotted curves", fontsize=12, pad=10)
     fig.tight_layout()
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=180)
@@ -348,7 +357,7 @@ def plot_accumulation(
                 rows = sorted(rows, key=lambda r: float(r["progress"]))
                 ax.plot(
                     [float(r["progress"]) for r in rows],
-                    [float(r["current_to_final_mse"]) for r in rows],
+                    [float(r["current_to_final_xy_mse"]) for r in rows],
                     color=color,
                     alpha=0.055,
                     linewidth=0.65,
@@ -364,9 +373,9 @@ def plot_accumulation(
     ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--", alpha=0.75, label="true final target (MSE=0)")
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 0.0035)
-    ax.set_xlabel("rollout trajectory progress (0 = z_initial, 1 = current final state)")
-    ax.set_ylabel("MSE(current rollout latent, true final latent)")
-    ax.set_title("Model B Step5: current-to-final rollout MSE over all test cases")
+    ax.set_xlabel("rollout trajectory progress (0 = initial airfoil, 1 = current final airfoil)")
+    ax.set_ylabel("decoded XY MSE(current rollout airfoil, true final airfoil)")
+    ax.set_title("Model B Step5: current-to-final decoded XY MSE over all test cases")
     ax.grid(alpha=0.24)
     ax.legend(loc="best", fontsize=8)
     drop_text = []
@@ -420,7 +429,7 @@ def main() -> None:
         "device": str(device),
         "data_dir": args.data_dir,
         "ae_checkpoint": args.ae_checkpoint,
-        "definition": "Autoregressive latent rollout z_initial + predicted deltas; MSE at each progress is against the true final latent state.",
+        "definition": "Autoregressive latent rollout z_initial + predicted deltas; each current latent is decoded and compared to the true final airfoil in XY space.",
         "clip_note": "Use --clips 0.75 0.0 if the intended cap is 0.75; default uses the existing project rollout clip 0.075.",
     }
     for clip in args.clips:
@@ -442,16 +451,16 @@ def main() -> None:
     meta["mean_mse_drop_summary"] = drop_summary
 
     out.mkdir(parents=True, exist_ok=True)
-    write_csv(out / "test_rollout_current_to_final_mse_per_case_step.csv", all_rows)
-    write_csv(out / "test_rollout_current_to_final_mse_progress.csv", all_agg)
-    write_csv(out / "test_rollout_current_to_final_mse_drop_summary.csv", drop_summary)
-    save_json(meta, out / "test_rollout_current_to_final_mse_summary.json")
-    plot_drop_table(drop_summary, out / "test_rollout_current_to_final_mse_drop_summary.png")
+    write_csv(out / "test_rollout_current_to_final_xy_mse_per_case_step.csv", all_rows)
+    write_csv(out / "test_rollout_current_to_final_xy_mse_progress.csv", all_agg)
+    write_csv(out / "test_rollout_current_to_final_xy_mse_drop_summary.csv", drop_summary)
+    save_json(meta, out / "test_rollout_current_to_final_xy_mse_summary.json")
+    plot_drop_table(drop_summary, out / "test_rollout_current_to_final_xy_mse_drop_summary.png")
     plot_accumulation(
         all_rows,
         all_agg,
         drop_summary,
-        out / "test_rollout_current_to_final_mse_progress.png",
+        out / "test_rollout_current_to_final_xy_mse_progress.png",
         show_cases=args.show_cases,
     )
     for row in drop_summary:
