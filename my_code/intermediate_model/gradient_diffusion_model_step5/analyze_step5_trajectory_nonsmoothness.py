@@ -4,9 +4,9 @@ The diagnostic measures how much consecutive true Step5 latent deltas change
 direction within each training trajectory. A smooth local trajectory would keep
 consecutive deltas nearly parallel, i.e. cosine(delta_i, delta_{i+1}) close to 1.
 
-This is useful as a presentation figure: Model A predicts one direct final
-target, while Model B must learn many local updates whose directions can change
-substantially along the optimization trajectory.
+This is useful as a presentation figure: the Model A path is one direct final
+target, while the SLSQP path contains many local updates whose directions can
+change substantially along the optimization trajectory.
 """
 from __future__ import annotations
 
@@ -294,10 +294,10 @@ def plot_cosine_over_trajectory(
         np.clip(mean + std, -1.0, 1.0),
         color=PURPLE,
         alpha=0.16,
-        label="Model B Step5 mean +/- std",
+        label="SLSQP path mean +/- std",
     )
-    ax.plot(xg, mean, color=PURPLE, linewidth=2.4, label="Model B Step5 mean")
-    ax.plot(xg, median, color=PURPLE, linewidth=2.0, linestyle="--", label="Model B Step5 median")
+    ax.plot(xg, mean, color=PURPLE, linewidth=2.4, label="SLSQP path mean")
+    ax.plot(xg, median, color=PURPLE, linewidth=2.0, linestyle="--", label="SLSQP path median")
 
     highlight_styles = [
         ("#111111", "high-cosine case"),
@@ -317,13 +317,13 @@ def plot_cosine_over_trajectory(
             label=f"{label} {case_num} (turns={row['sign_changes']})",
         )
 
-    ax.axhline(1.0, color=ORANGE, linewidth=2.6, label="Model A direct target (cos=1)")
+    ax.axhline(1.0, color=ORANGE, linewidth=2.6, label="Model A path direct target (cos=1)")
     ax.axhline(0.0, color=GRAY, linewidth=1.1, linestyle=":", label="orthogonal (cos=0)")
     ax.axhspan(-1.0, 0.0, color=PINK, alpha=0.055)
     ax.axvspan(0.0, 0.25, color=ORANGE, alpha=0.08, label="first 25% trajectory")
 
     txt = (
-        f"Model B turns: {summary['n_turns']:,}\n"
+        f"SLSQP turns: {summary['n_turns']:,}\n"
         f"median cos: {summary['cos_consecutive_delta']['median']:.2f}\n"
         f"cos < 0: {100.0 * summary['fraction_cos_lt_0']:.1f}%\n"
         f"cos < 0.5: {100.0 * summary['fraction_cos_lt_0_5']:.1f}%"
@@ -343,7 +343,7 @@ def plot_cosine_over_trajectory(
     ax.set_ylim(-1.05, 1.05)
     ax.set_xlabel("normalized trajectory progress")
     ax.set_ylabel(r"cosine between consecutive true Step5 deltas")
-    ax.set_title("Model B target direction changes along the trajectory; Model A has one direct target")
+    ax.set_title("SLSQP target direction changes along the trajectory; Model A path has one direct target")
     ax.grid(alpha=0.22)
     ax.legend(loc="upper right", fontsize=8.6)
     fig.tight_layout()
@@ -368,7 +368,7 @@ def plot_nonsmoothness(rows: list[dict[str, Any]], bin_rows: list[dict[str, Any]
     ax1 = fig.add_subplot(gs[0, 1])
     ax2 = fig.add_subplot(gs[1, 1])
 
-    ax0.hist(cos, bins=70, range=(-1.0, 1.0), density=True, color=PURPLE, alpha=0.62, label="Model B Step5: consecutive local targets")
+    ax0.hist(cos, bins=70, range=(-1.0, 1.0), density=True, color=PURPLE, alpha=0.62, label="SLSQP path: consecutive Step5 targets")
     ax0.hist(
         model_a_cos,
         bins=np.linspace(-1.0, 1.0, 71),
@@ -376,13 +376,13 @@ def plot_nonsmoothness(rows: list[dict[str, Any]], bin_rows: list[dict[str, Any]
         histtype="step",
         color=ORANGE,
         linewidth=2.8,
-        label="Model A: direct endpoint target",
+        label="Model A path: direct endpoint target",
     )
     ax0.axvline(1.0, color=ORANGE, linewidth=2.4, linestyle="--")
     ax0.axvline(0.0, color=GRAY, linewidth=1.2, linestyle=":", label="orthogonal")
     ax0.axvline(summary["cos_consecutive_delta"]["median"], color=PINK, linewidth=2.0, label=f"median={summary['cos_consecutive_delta']['median']:.2f}")
     txt = (
-        f"Model B turns = {summary['n_turns']:,}\n"
+        f"SLSQP turns = {summary['n_turns']:,}\n"
         f"B cos < 0: {100.0 * summary['fraction_cos_lt_0']:.1f}%\n"
         f"B cos < 0.5: {100.0 * summary['fraction_cos_lt_0_5']:.1f}%\n"
         f"B median angle: {summary['angle_deg']['median']:.1f} deg\n"
@@ -400,24 +400,24 @@ def plot_nonsmoothness(rows: list[dict[str, Any]], bin_rows: list[dict[str, Any]
     )
     ax0.set_xlabel("cosine between consecutive true Step5 deltas")
     ax0.set_ylabel("density")
-    ax0.set_title("Target-direction smoothness: Model A vs. Model B")
+    ax0.set_title("Target-direction smoothness: Model A path vs. SLSQP path")
     ax0.grid(alpha=0.22)
     ax0.legend(loc="lower right", fontsize=9)
 
-    ax1.hist(angle, bins=70, range=(0.0, 180.0), color=PURPLE, alpha=0.68, label="Model B Step5")
+    ax1.hist(angle, bins=70, range=(0.0, 180.0), color=PURPLE, alpha=0.68, label="SLSQP path Step5")
     ax1.hist(
         model_a_angle,
         bins=np.linspace(0.0, 180.0, 71),
         histtype="step",
         color=ORANGE,
         linewidth=2.8,
-        label="Model A direct",
+        label="Model A path",
     )
     ax1.axvline(summary["angle_deg"]["median"], color=PINK, linewidth=2.0, label=f"B median={summary['angle_deg']['median']:.1f} deg")
     ax1.axvline(0.0, color=ORANGE, linewidth=2.0, linestyle="--")
     ax1.set_xlabel("target-direction change angle (deg)")
     ax1.set_ylabel("count")
-    ax1.set_title("Model A has no local turns; Model B often turns sharply")
+    ax1.set_title("Model A path has no local turns; SLSQP path turns sharply")
     ax1.grid(alpha=0.22)
     ax1.legend(loc="best", fontsize=9)
 
@@ -436,7 +436,7 @@ def plot_nonsmoothness(rows: list[dict[str, Any]], bin_rows: list[dict[str, Any]
     lines2, labels2 = ax2_t.get_legend_handles_labels()
     ax2.legend(lines + lines2, labels + labels2, loc="best", fontsize=9)
 
-    fig.suptitle("Why Model B is harder: direct endpoint learning vs. non-smooth local trajectory learning", fontsize=14)
+    fig.suptitle("Why local path learning is harder: direct Model A path vs. non-smooth SLSQP path", fontsize=14)
     fig.tight_layout(rect=[0, 0, 1, 0.96])
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=180)
@@ -491,9 +491,9 @@ def main() -> None:
     exclude_highlight_cases = {int(c) for c in args.exclude_highlight_cases}
     highlight_cases = select_highlight_cases(cosine_case_curves, exclude_cases=exclude_highlight_cases)
     summary = {
-        "analysis": "true Step5 target trajectory non-smoothness",
+        "analysis": "true SLSQP Step5 target trajectory non-smoothness",
         "definition": "cosine and angle between consecutive true latent deltas within each training trajectory",
-        "model_a_reference": "Model A predicts one direct initial-to-final target and therefore has no sequence of local direction turns.",
+        "model_a_reference": "Model A path is a direct initial-to-final target and therefore has no sequence of local direction turns.",
         "checkpoint": str(args.checkpoint),
         "data_dir": str(args.data_dir),
         "ae_checkpoint": str(args.ae_checkpoint),
