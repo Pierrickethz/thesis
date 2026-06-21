@@ -236,9 +236,15 @@ def cosine_grid_rows(rows: list[dict[str, Any]], n_grid: int = 101) -> tuple[lis
     return out, case_curves
 
 
-def select_highlight_cases(case_curves: dict[int, tuple[np.ndarray, np.ndarray]]) -> list[dict[str, Any]]:
+def select_highlight_cases(
+    case_curves: dict[int, tuple[np.ndarray, np.ndarray]],
+    exclude_cases: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    exclude_cases = exclude_cases or set()
     scored = []
     for case_num, (x, y) in case_curves.items():
+        if int(case_num) in exclude_cases:
+            continue
         if y.size < 2:
             continue
         signs = np.sign(y)
@@ -446,6 +452,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--progress-bins", type=int, default=20)
     p.add_argument("--max-cases", type=int, default=0, help="debug only; 0 = all train cases")
+    p.add_argument("--exclude-highlight-cases", type=int, nargs="*", default=[1246])
     p.add_argument("--out", type=Path, default=THIS_DIR / "outputs" / "step5_trajectory_nonsmoothness")
     return p.parse_args()
 
@@ -481,7 +488,8 @@ def main() -> None:
     turn_l2 = np.asarray([r["unit_direction_change_l2"] for r in rows], dtype=np.float64)
     bin_rows = progress_bin_rows(rows, args.progress_bins)
     cosine_grid, cosine_case_curves = cosine_grid_rows(rows)
-    highlight_cases = select_highlight_cases(cosine_case_curves)
+    exclude_highlight_cases = {int(c) for c in args.exclude_highlight_cases}
+    highlight_cases = select_highlight_cases(cosine_case_curves, exclude_cases=exclude_highlight_cases)
     summary = {
         "analysis": "true Step5 target trajectory non-smoothness",
         "definition": "cosine and angle between consecutive true latent deltas within each training trajectory",
@@ -500,6 +508,7 @@ def main() -> None:
         "fraction_cos_lt_0_5": float(np.mean(cos < 0.5)),
         "fraction_angle_gt_60": float(np.mean(angle > 60.0)),
         "fraction_angle_gt_90": float(np.mean(angle > 90.0)),
+        "exclude_highlight_cases": sorted(exclude_highlight_cases),
         "outputs": {
             "turns_csv": str(args.out / "train_step5_consecutive_delta_turns.csv"),
             "progress_csv": str(args.out / "train_step5_consecutive_delta_turns_by_progress.csv"),
