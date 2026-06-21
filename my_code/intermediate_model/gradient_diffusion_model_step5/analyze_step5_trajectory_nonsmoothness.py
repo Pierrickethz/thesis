@@ -189,6 +189,103 @@ def progress_bin_rows(rows: list[dict[str, Any]], bins: int) -> list[dict[str, A
     return out
 
 
+def cosine_grid_rows(rows: list[dict[str, Any]], n_grid: int = 101) -> tuple[list[dict[str, Any]], dict[int, tuple[np.ndarray, np.ndarray]]]:
+    grid = np.linspace(0.0, 1.0, int(n_grid), dtype=np.float64)
+    by_case: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_case.setdefault(int(row["case_num"]), []).append(row)
+
+    curves = []
+    case_curves: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for case_num, case_rows in by_case.items():
+        case_rows = sorted(case_rows, key=lambda r: float(r["progress_mid"]))
+        x = np.asarray([float(r["progress_mid"]) for r in case_rows], dtype=np.float64)
+        y = np.asarray([float(r["cos_consecutive_delta"]) for r in case_rows], dtype=np.float64)
+        keep = np.isfinite(x) & np.isfinite(y)
+        x = x[keep]
+        y = y[keep]
+        if x.size < 2:
+            continue
+        case_curves[int(case_num)] = (x, y)
+        curves.append(np.interp(grid, x, y))
+
+    if not curves:
+        return [], case_curves
+    arr = np.vstack(curves)
+    out = []
+    for i, progress in enumerate(grid):
+        vals = arr[:, i]
+        out.append(
+            {
+                "progress": float(progress),
+                "progress_percent": float(100.0 * progress),
+                "cos_mean": float(np.mean(vals)),
+                "cos_median": float(np.median(vals)),
+                "cos_std": float(np.std(vals)),
+                "cos_p10": float(np.percentile(vals, 10)),
+                "cos_p90": float(np.percentile(vals, 90)),
+                "frac_cos_lt_0": float(np.mean(vals < 0.0)),
+                "n_cases": int(vals.size),
+            }
+        )
+    return out, case_curves
+
+
+def plot_cosine_over_trajectory(
+    case_curves: dict[int, tuple[np.ndarray, np.ndarray]],
+    grid_rows: list[dict[str, Any]],
+    summary: dict[str, Any],
+    out_png: Path,
+) -> None:
+    fig, ax = plt.subplots(figsize=(11.4, 5.8))
+
+    for x, y in case_curves.values():
+        ax.plot(x, y, color=PURPLE, alpha=0.035, linewidth=0.75)
+
+    xg = np.asarray([r["progress"] for r in grid_rows], dtype=np.float64)
+    mean = np.asarray([r["cos_mean"] for r in grid_rows], dtype=np.float64)
+    median = np.asarray([r["cos_median"] for r in grid_rows], dtype=np.float64)
+    p10 = np.asarray([r["cos_p10"] for r in grid_rows], dtype=np.float64)
+    p90 = np.asarray([r["cos_p90"] for r in grid_rows], dtype=np.float64)
+
+    ax.fill_between(xg, p10, p90, color=PURPLE, alpha=0.16, label="Model B Step5 p10-p90")
+    ax.plot(xg, mean, color=PURPLE, linewidth=2.4, label="Model B Step5 mean")
+    ax.plot(xg, median, color=PURPLE, linewidth=2.0, linestyle="--", label="Model B Step5 median")
+    ax.axhline(1.0, color=ORANGE, linewidth=2.6, label="Model A direct target (cos=1)")
+    ax.axhline(0.0, color=GRAY, linewidth=1.1, linestyle=":", label="orthogonal (cos=0)")
+    ax.axhspan(-1.0, 0.0, color=PINK, alpha=0.055)
+    ax.axvspan(0.0, 0.25, color=ORANGE, alpha=0.08, label="first 25% trajectory")
+
+    txt = (
+        f"Model B turns: {summary['n_turns']:,}\n"
+        f"median cos: {summary['cos_consecutive_delta']['median']:.2f}\n"
+        f"cos < 0: {100.0 * summary['fraction_cos_lt_0']:.1f}%\n"
+        f"cos < 0.5: {100.0 * summary['fraction_cos_lt_0_5']:.1f}%"
+    )
+    ax.text(
+        0.018,
+        0.04,
+        txt,
+        transform=ax.transAxes,
+        ha="left",
+        va="bottom",
+        fontsize=10.0,
+        bbox={"facecolor": "white", "edgecolor": "#cccccc", "alpha": 0.88},
+    )
+
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(-1.05, 1.05)
+    ax.set_xlabel("normalized trajectory progress")
+    ax.set_ylabel(r"cosine between consecutive true Step5 deltas")
+    ax.set_title("Model B target direction changes along the trajectory; Model A has one direct target")
+    ax.grid(alpha=0.22)
+    ax.legend(loc="upper right", fontsize=8.6)
+    fig.tight_layout()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=180)
+    plt.close(fig)
+
+
 def plot_nonsmoothness(rows: list[dict[str, Any]], bin_rows: list[dict[str, Any]], summary: dict[str, Any], out_png: Path) -> None:
     cos = np.asarray([r["cos_consecutive_delta"] for r in rows], dtype=np.float64)
     angle = np.asarray([r["angle_deg"] for r in rows], dtype=np.float64)
@@ -323,6 +420,7 @@ def main() -> None:
     angle = np.asarray([r["angle_deg"] for r in rows], dtype=np.float64)
     turn_l2 = np.asarray([r["unit_direction_change_l2"] for r in rows], dtype=np.float64)
     bin_rows = progress_bin_rows(rows, args.progress_bins)
+    cosine_grid, cosine_case_curves = cosine_grid_rows(rows)
     summary = {
         "analysis": "true Step5 target trajectory non-smoothness",
         "definition": "cosine and angle between consecutive true latent deltas within each training trajectory",
@@ -344,15 +442,19 @@ def main() -> None:
         "outputs": {
             "turns_csv": str(args.out / "train_step5_consecutive_delta_turns.csv"),
             "progress_csv": str(args.out / "train_step5_consecutive_delta_turns_by_progress.csv"),
+            "cosine_progress_csv": str(args.out / "train_step5_cosine_over_trajectory.csv"),
             "plot": str(args.out / "train_step5_trajectory_nonsmoothness.png"),
+            "cosine_trajectory_plot": str(args.out / "train_step5_cosine_over_trajectory.png"),
         },
     }
 
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(rows, args.out / "train_step5_consecutive_delta_turns.csv")
     write_csv(bin_rows, args.out / "train_step5_consecutive_delta_turns_by_progress.csv")
+    write_csv(cosine_grid, args.out / "train_step5_cosine_over_trajectory.csv")
     save_json(summary, args.out / "train_step5_trajectory_nonsmoothness_summary.json")
     plot_nonsmoothness(rows, bin_rows, summary, args.out / "train_step5_trajectory_nonsmoothness.png")
+    plot_cosine_over_trajectory(cosine_case_curves, cosine_grid, summary, args.out / "train_step5_cosine_over_trajectory.png")
     print(json.dumps(summary, indent=2))
     print(f"[done] wrote {args.out / 'train_step5_trajectory_nonsmoothness.png'}")
 
