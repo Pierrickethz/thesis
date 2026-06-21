@@ -372,7 +372,7 @@ def plot_accumulation(
 
     ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--", alpha=0.75, label="true final target (MSE=0)")
     ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(0.0, 0.00025)
+    ax.set_ylim(0.0, 0.00017)
     ax.set_xlabel("rollout trajectory progress (0 = initial airfoil, 1 = current final airfoil)")
     ax.set_ylabel("decoded XY MSE(current rollout airfoil, true final airfoil)")
     ax.set_title("Model B Step5: current-to-final decoded XY MSE over all test cases")
