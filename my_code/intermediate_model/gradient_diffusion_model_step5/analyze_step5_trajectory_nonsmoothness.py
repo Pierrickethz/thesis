@@ -206,8 +206,13 @@ def cosine_grid_rows(rows: list[dict[str, Any]], n_grid: int = 101) -> tuple[lis
         y = y[keep]
         if x.size < 2:
             continue
-        case_curves[int(case_num)] = (x, y)
-        curves.append(np.interp(grid, x, y))
+        span = float(np.max(x) - np.min(x))
+        if span > 1e-12:
+            x_norm = (x - float(np.min(x))) / span
+        else:
+            x_norm = np.linspace(0.0, 1.0, x.size, dtype=np.float64)
+        case_curves[int(case_num)] = (x_norm, y)
+        curves.append(np.interp(grid, x_norm, y))
 
     if not curves:
         return [], case_curves
@@ -236,6 +241,10 @@ def select_highlight_cases(case_curves: dict[int, tuple[np.ndarray, np.ndarray]]
     for case_num, (x, y) in case_curves.items():
         if y.size < 2:
             continue
+        signs = np.sign(y)
+        signs[np.abs(y) < 1e-8] = 0.0
+        nonzero = signs[signs != 0.0]
+        sign_changes = int(np.sum(nonzero[1:] != nonzero[:-1])) if nonzero.size >= 2 else 0
         scored.append(
             {
                 "case_num": int(case_num),
@@ -243,15 +252,17 @@ def select_highlight_cases(case_curves: dict[int, tuple[np.ndarray, np.ndarray]]
                 "median_cos": float(np.median(y)),
                 "min_cos": float(np.min(y)),
                 "frac_cos_lt_0": float(np.mean(y < 0.0)),
+                "sign_changes": sign_changes,
+                "n_turns": int(y.size),
             }
         )
     if not scored:
         return []
     smooth = max(scored, key=lambda r: (r["mean_cos"], r["median_cos"]))
-    rough = min(scored, key=lambda r: (r["mean_cos"], -r["frac_cos_lt_0"]))
-    if smooth["case_num"] == rough["case_num"]:
+    many_turns = max(scored, key=lambda r: (r["sign_changes"], r["frac_cos_lt_0"], -r["mean_cos"]))
+    if smooth["case_num"] == many_turns["case_num"]:
         return [smooth]
-    return [smooth, rough]
+    return [smooth, many_turns]
 
 
 def plot_cosine_over_trajectory(
@@ -284,7 +295,7 @@ def plot_cosine_over_trajectory(
 
     highlight_styles = [
         ("#111111", "high-cosine case"),
-        (PINK, "low-cosine case"),
+        (PINK, "many-turn case"),
     ]
     for row, (color, label) in zip(highlight_cases, highlight_styles):
         case_num = int(row["case_num"])
@@ -297,7 +308,7 @@ def plot_cosine_over_trajectory(
             color=color,
             linewidth=2.6,
             alpha=0.95,
-            label=f"{label} {case_num} (mean={row['mean_cos']:.2f})",
+            label=f"{label} {case_num} (turns={row['sign_changes']})",
         )
 
     ax.axhline(1.0, color=ORANGE, linewidth=2.6, label="Model A direct target (cos=1)")
