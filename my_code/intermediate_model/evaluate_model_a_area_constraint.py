@@ -223,7 +223,7 @@ def plot_table(summary: dict, out_png: Path) -> None:
             cell.set_facecolor("#eeeeee")
             cell.set_text_props(weight="bold")
         elif row == 1:
-            cell.set_facecolor("#eaf4e6")
+            cell.set_facecolor("#efe7fb")
         elif row == 2:
             cell.set_facecolor("#fde8e8")
     ax.set_title("Model A n748 test area-constraint check", fontsize=12, pad=12)
@@ -351,6 +351,34 @@ def plot_feature_summary_table(summary_rows: list[dict], out_png: Path) -> None:
         elif col == 2:
             cell.set_facecolor("#fff0df")
     ax.set_title("Model A n748 feature mean differences", fontsize=12, pad=12)
+    fig.tight_layout()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=180)
+    plt.close(fig)
+
+
+def plot_feature_mmd(summary_rows: list[dict], out_png: Path) -> None:
+    labels = [str(r["feature"]) for r in summary_rows]
+    mmd_norm = np.asarray([float(r["mmd_norm_0_good_1_bad"]) for r in summary_rows], dtype=np.float64)
+    mean_diff = np.asarray([float(r["mean_diff_percent"]) for r in summary_rows], dtype=np.float64)
+    x = np.arange(len(labels))
+    fig, ax = plt.subplots(figsize=(8.2, 4.6))
+    bars = ax.bar(x, mmd_norm, color="#ff7f0e", alpha=0.78, edgecolor="#9a4b00", linewidth=1.0)
+    ax.set_ylim(0.0, 1.08)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("normalized MMD (0 = good, 1 = largest shift)")
+    ax.set_title("Model A n748 feature-distribution shift")
+    ax.grid(axis="y", alpha=0.25)
+    for bar, mmd, diff in zip(bars, mmd_norm, mean_diff):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            min(float(mmd) + 0.035, 1.055),
+            f"{mmd:.2f}\nmean {diff:+.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
     fig.tight_layout()
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=180)
@@ -495,6 +523,7 @@ def main() -> None:
             "feature_distribution_csv": str(out / "model_a_feature_distributions_per_case.csv"),
             "feature_summary_png": str(out / "model_a_feature_summary_table.png"),
             "feature_summary_csv": str(out / "model_a_feature_summary_table.csv"),
+            "feature_mmd_png": str(out / "model_a_feature_mmd_plot.png"),
         },
     }
 
@@ -506,6 +535,7 @@ def main() -> None:
     plot_table(summary, out / "model_a_area_constraint_2x2_table.png")
     plot_area_scatter(rows, out / "model_a_generated_area_vs_min_area.png")
     plot_feature_summary_table(feature_summary, out / "model_a_feature_summary_table.png")
+    plot_feature_mmd(feature_summary, out / "model_a_feature_mmd_plot.png")
     plot_feature_distributions(feature_rows, out / "model_a_feature_distributions_true_vs_generated.png", feature_summary)
     print(json.dumps(summary, indent=2))
     print(f"[done] wrote {out}")
