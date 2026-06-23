@@ -1,16 +1,306 @@
-# Model A/B/C Notes: Bezier AE Comparison
+# Model A/B Notes of my Bachelor Thesis (Chronologicaly)
 
-## Gradient Diffusion: Teacher-Force-First25 und Tool-Ablation
+## Final Bottleneck Analysis: Why Gradient Diffusion Model B Step5 is Hard
 
-Nach der Data-Efficiency-Auswertung wurde das beste Gradient-Diffusion-Modell nicht veraendert, sondern mit einer separaten Diagnosepipeline isoliert:
+This section summarizes the final bottleneck analysis for the Step5 gradient
+diffusion model:
 
-- Checkpoint: `gradient_ddpm_cp128_x0_progress_frac100/best.pt`
-- Diagnose: `teacher_force_first25`
-- Zweck: obere Grenze messen, wenn die ersten 25% der Optimierungstrajektorie mit dem wahren Zustand statt mit dem ausgerollten Modellzustand laufen
+```text
+gradient_diffusion_model_step5
+dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748
+```
+
+The important conclusion is that Model B is not only worse because of a slightly
+different architecture or because the U-Net is too small. The stronger evidence is
+that the learning task itself is much harder: Model B has to learn many local
+SLSQP trajectory updates, these updates are not unique for similar inputs, and the
+directions along the SLSQP path are highly non-smooth. Model A, in contrast, learns
+one direct endpoint target from initial to final geometry.
+
+### 1. Local uniqueness / ambiguity problem
+
+The ambiguity plot is:
+
+```text
+my_code/intermediate_model/data_investigation/outputs/local_target_geometry_variance/test_neighbor_ambiguity_diagonal.png
+```
+
+Related detailed plot:
+
+```text
+my_code/intermediate_model/data_investigation/outputs/local_target_geometry_variance/test_requested_local_target_std_with_ambiguity.png
+```
+
+Definition of the analysis:
+
+- For every anchor sample in the test set, we build an input-context vector.
+- The input context contains the operating conditions and the current geometry
+  descriptors:
+  `mach`, `reynolds`, `cl_target`, `min_area`, `current AoA`,
+  `current curvature`, `current tip thickness`, `current tail thickness`,
+  `current max thickness`, and `current mean thickness`.
+- Every context feature is standardized to mean 0 and standard deviation 1.
+- For each anchor, we find the **25 nearest neighbors** in this standardized
+  context space using Euclidean distance.
+- Then we ask: among these 25 very similar inputs, how variable are the target
+  outputs?
+- If the target standard deviation is high although the inputs are close, the
+  mapping is locally ambiguous: similar inputs can require different targets.
+
+This is a direct test of uniqueness. A well-posed deterministic local model should
+have the property that close inputs also have close targets. For Model B Step5 this
+is often not the case.
+
+Important numbers from the local 25-neighbor analysis:
+
+| local target std among 25 nearest input neighbors | Model A median | Model B Step5 median |
+|---|---:|---:|
+| curvature std | `0.0848` | `0.7986` |
+| delta magnitude std | `0.00238` | `0.00322` |
+| delta direction std | `1.127 rad` | `1.523 rad` |
+| tip thickness std | `0.00865` | `0.01010` |
+| max thickness std | `0.01723` | `0.01115` |
+
+The strongest signal is curvature: for similar input states, the local target
+curvature varies almost one order of magnitude more in Model B Step5 than in
+Model A. Delta direction is also more ambiguous. This means the local Step5 input
+does not uniquely determine a clean update direction. Under an MSE loss, such
+multi-modal targets encourage conservative average predictions: the model can
+reduce one-step loss by predicting something between several possible updates,
+but this average update is not necessarily a useful correction during rollout.
+
+Presentation wording:
+
+> Model B suffers from a weaker one-to-one relation between input state and target
+> update. Even among the 25 closest input states, the target update can vary
+> strongly, especially in curvature and direction. This makes the local transition
+> function ambiguous and encourages conservative predictions.
+
+### 2. Teacher-forced denoising is good, but pure-noise inference is different
+
+The teacher-forced-vs-free reverse-chain plots are:
+
+```text
+my_code/intermediate_model/gradient_diffusion_model_step5/outputs/teacher_vs_free_reverse_quick/mse_progress/test_teacher_forced_raw_delta_mse_progress.png
+my_code/intermediate_model/gradient_diffusion_model_step5/outputs/teacher_vs_free_reverse_quick/mse_progress/test_reverse_chain_raw_delta_mse_progress.png
+```
+
+Definition of the two evaluations:
+
+- **Teacher-forced denoising**:
+  the true target delta is noised with the forward diffusion process,
+  `q_sample(true_delta, t)`, and the model has to denoise it back to the true
+  Step5 delta. This is close to the training/validation objective.
+- **Pure-noise reverse-chain inference**:
+  the sampler starts from pure Gaussian noise and runs the reverse diffusion chain
+  to generate a delta. This is the real deployable sampling case.
+
+The difference is important. Teacher-forced denoising checks whether the model can
+clean a corrupted version of the correct target. Pure-noise inference checks
+whether the learned reverse process can create the correct target from the prior.
+These are not equally difficult.
+
+Measured on the test pairs in the quick comparison:
+
+| evaluation | raw delta MSE at start | raw delta MSE at final | interpretation |
+|---|---:|---:|---|
+| teacher-forced | `5.025e-04` | `1.072e-05` | strong denoising |
+| pure-noise reverse chain | `5.031e-04` | `8.358e-04` | free sampling does not reliably improve the delta |
+
+The teacher-forced plot therefore shows that the U-Net can denoise the correct
+target when the target information is already present in the input. However, the
+free reverse-chain plot shows that deployable inference from pure noise is much
+less stable. This is why one-step denoising performance alone is not sufficient
+for judging Model B.
+
+The improvement-count analysis makes the same point:
+
+```text
+my_code/intermediate_model/gradient_diffusion_model_step5/outputs/teacher_vs_free_reverse_quick/best_improvement_case_eps1e-4/test_ddpm_improvement_summary.json
+```
+
+Using
+
+```text
+raw_mse_improvement = start_raw_delta_mse - final_raw_delta_mse
+```
+
+and a stability threshold of `1e-4`:
+
+| category | count / test pairs | fraction |
+|---|---:|---:|
+| improved by more than `1e-4` | `197 / 2664` | `7.4%` |
+| worse by more than `1e-4` | `1388 / 2664` | `52.1%` |
+| stable within `+-1e-4` | `1079 / 2664` | `40.5%` |
+| any positive improvement | `529 / 2664` | `19.9%` |
+| any negative improvement | `2135 / 2664` | `80.1%` |
+
+So a large fraction of samples either stays almost unchanged or becomes worse in
+free inference. This supports the interpretation that the model often behaves
+conservatively and does not reliably move the sampled delta into a better
+direction.
+
+### 3. Rollout still improves the final geometry, but only moderately
+
+The current-to-final rollout plot is:
+
+```text
+my_code/intermediate_model/dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/diag_pipeline/rollout_current_to_final_xy_mse/test_rollout_current_to_final_xy_mse_progress.png
+```
+
+The rollout-drop table is:
+
+```text
+my_code/intermediate_model/dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/diag_pipeline/rollout_current_to_final_xy_mse/test_rollout_current_to_final_xy_mse_drop_summary.png
+```
+
+Definition:
+
+- We start from the true initial latent state `z_initial`.
+- Model B repeatedly predicts Step5 deltas and accumulates them:
+
+```text
+z_current <- z_current + predicted_delta
+```
+
+- At each rollout progress value, the current latent state is decoded to XY.
+- We compare this decoded current rollout airfoil to the true final airfoil:
+
+```text
+current_to_final_xy_mse = mean((decode(z_rollout_current) - true_final_airfoil)^2)
+```
+
+- The x-axis is normalized rollout trajectory progress:
+  `0 = initial state`, `1 = current final rollout state`.
+- Therefore, if the rollout perfectly reached the final target, the MSE at
+  progress `1` would be zero.
+
+Measured rollout drop:
+
+| rollout setting | mean MSE start | mean MSE final | drop | drop % |
+|---|---:|---:|---:|---:|
+| clipped `delta_clip=0.075` | `7.112e-05` | `4.432e-05` | `2.680e-05` | `37.7%` |
+| unclipped `delta_clip=0.0` | `7.112e-05` | `4.882e-05` | `2.230e-05` | `31.4%` |
+
+This is an important nuance: the rollout is not completely failing. It does move
+the geometry closer to the final airfoil by roughly 30-38% in decoded XY MSE.
+However, it does not close the gap to zero. The model can make useful global
+progress, but the local step errors and direction ambiguity prevent clean endpoint
+convergence. Clipping helps because it prevents some unstable local updates from
+becoming too large during autoregressive accumulation.
+
+Presentation wording:
+
+> The rollout is not random: it reduces the current-to-final decoded XY MSE by
+> about 31% without clipping and about 38% with clipping. However, the error does
+> not converge to zero, showing that the stepwise model makes partial progress but
+> suffers from accumulated local update errors.
+
+### 4. The SLSQP Step5 target trajectory is highly non-smooth
+
+The trajectory non-smoothness plots are:
+
+```text
+my_code/intermediate_model/dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/diag_pipeline/trajectory_nonsmoothness/train_step5_trajectory_nonsmoothness.png
+my_code/intermediate_model/dataefficiency/outputs/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/diag_pipeline/trajectory_nonsmoothness/train_step5_cosine_over_trajectory.png
+```
+
+Definition:
+
+- The SLSQP trajectory gives a sequence of latent states:
+
+```text
+z_0, z_5, z_10, ..., z_final
+```
+
+- Model B Step5 learns local deltas:
+
+```text
+delta_i = z_{i+5} - z_i
+```
+
+- To measure whether the path is smooth, we compare consecutive true Step5
+  deltas:
+
+```text
+cos(delta_i, delta_{i+1}) =
+dot(delta_i, delta_{i+1}) / (||delta_i|| * ||delta_{i+1}||)
+```
+
+Interpretation of cosine:
+
+- `cos = 1`: consecutive deltas point in the same direction.
+- `cos = 0`: consecutive deltas are orthogonal; the path turns by 90 degrees.
+- `cos = -1`: consecutive deltas point in opposite directions; the update reverses.
+
+The cosine plot therefore shows how much the target direction changes along the
+true SLSQP path. Model A is shown as a direct endpoint reference with `cos = 1`,
+because it has one direct target direction and no sequence of local turns.
+
+Measured on the training trajectories:
+
+| SLSQP Step5 direction metric | value |
+|---|---:|
+| number of Step5 pairs | `16151` |
+| number of consecutive turns | `15386` |
+| mean cosine | `0.038` |
+| median cosine | `0.030` |
+| cosine std | `0.607` |
+| median angle | `88.3 deg` |
+| fraction with `cos < 0` | `48.7%` |
+| fraction with `cos < 0.5` | `71.2%` |
+
+These values show that the SLSQP target path is extremely non-smooth. The median
+turn angle is almost 90 degrees, and nearly half of all consecutive Step5 deltas
+point more than 90 degrees away from the previous delta. This means the model is
+not learning a smooth vector field toward the final airfoil. It is learning a
+sequence of local optimizer moves that can sharply change direction.
+
+This explains why Model B is much harder than Model A:
+
+- Model A learns one direct initial-to-final target.
+- Model B learns many local SLSQP moves.
+- The local moves are often ambiguous for similar inputs.
+- Consecutive true moves frequently turn sharply or even reverse direction.
+- During rollout, errors accumulate because the next input state depends on the
+  previous predicted update.
+
+Presentation wording:
+
+> The SLSQP path is not a smooth target trajectory. Consecutive Step5 deltas have
+> a median cosine close to zero, corresponding to almost orthogonal update
+> directions, and 48.7% of turns even point into the opposite half-space. This
+> makes Model B fundamentally harder: it has to imitate a non-smooth local
+> optimizer path instead of directly predicting the final optimized shape.
+
+### 5. Final interpretation for the thesis
+
+The gradient diffusion model is meaningful because it tries to learn a local
+optimization process, and it does achieve partial rollout improvement. But the
+diagnostics show why it remains weaker than the direct Model A endpoint model:
+
+- The local mapping is not unique enough: similar inputs can require different
+  target updates.
+- Teacher-forced denoising is much easier than deployable sampling from pure
+  noise.
+- The rollout reduces current-to-final XY MSE by roughly 30-38%, but does not
+  converge to the final geometry.
+- The SLSQP trajectory itself is highly non-smooth, with many sharp direction
+  changes.
+- Therefore, the bottleneck is not only model capacity. It is the formulation of
+  the target task: local trajectory imitation is intrinsically more ambiguous and
+  more rollout-sensitive than direct endpoint prediction.
+
+Short final slide statement:
+
+> Model B does not simply fail because the U-Net is too small. The main bottleneck
+> is the local Step5 task itself: the SLSQP path is non-smooth, locally ambiguous,
+> and rollout-sensitive. The model can denoise true deltas and can partially reduce
+> final XY error, but pure-noise inference and accumulated local updates remain the
+> limiting factors.
+
 
 ## Gradient Diffusion Step5: One-Shot Prediction Check
-
-Wichtige Korrektur nach der neuen Diagnose: Die lokale one-step/one-shot Prediction des Step5-Modells ist gut. Der schlechte Eindruck aus alten `chainplot_inference.png`-Plots war nicht die gleiche Evaluation wie eine teacher-forced one-step Prediction.
 
 Der saubere Test ist:
 
@@ -19,6 +309,7 @@ true delta -> q_sample(true delta, t) -> model predicts clean delta
 ```
 
 Das prueft direkt: Wenn das Modell bei einem bestimmten Diffusionstimestep eine verrauschte Version des wahren Step5-Deltas sieht, rekonstruiert es dann den clean delta? Fuer den aktuellen Checkpoint in
+/cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_model_step5/outputs/one_shot_prediction_multi_t/single_step_geometry/test_single_step_geometry_t0030.png (auch auf dem Lokal erreichbar)
 
 ```text
 dataefficiency/outputs_new/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/best.pt
@@ -26,30 +317,9 @@ dataefficiency/outputs_new/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_
 
 sehen die teacher-forced one-step Geometrien gut aus: `current + predicted delta` liegt sehr nahe bei `current + true delta` bzw. beim originalen SLSQP-next. Die Beispielplots zeigen, dass der lokale Schritt in der Geometrie plausibel gelernt ist. In den drei geprueften Testbeispielen lagen die predicted-vs-original XY-MSEs etwa auf AE-Floor-Niveau.
 
-Was vorher wahrscheinlich falsch war:
+Das Ergebnis war eindeutig: `teacher_force_first25` senkte den finalen Rollout-MSE von ungefaehr `5.20e-05` auf `4.22e-05`. Das zeigt, dass die ersten 25% kausal wichtig sind. Gleichzeitig half simples fruehes Skalieren kaum (`early_scale` blieb etwa bei `5.05e-05` bis `5.22e-05`). Die Ursache ist also nicht nur eine falsche fruehe Schrittlaenge, sondern frueher Direction-/State-Drift. (xxx: kontrolliere ob wir das wirklich haben im final model, wenn ja ist es wichtig zu erwähnen beim model aufbau. )
 
-- Es wurde teilweise nicht der `outputs_new`-Checkpoint getestet, sondern ein anderer/fallback Checkpoint aus `dataefficiency/outputs`.
-- Der alte `chainplot_inference.png` visualisiert freie reverse-chain Sampling-Inferenz aus Rauschen, nicht teacher-forced one-step Rekonstruktion des wahren Deltas.
-- Die Chainplot-Routine kann zudem von der eigentlichen Evaluationsroute abweichen, z.B. durch andere Imports/alte Plotting-Implementierung oder nicht exakt dieselben Conditioning-Pfade wie der trainierte Step5-Run.
-
-Interpretation: Der lokale one-step Fehler ist wahrscheinlich nicht der Hauptgrund, warum Model B im Rollout schlechter wirkt. Das Problem liegt eher in der freien Sampling-/Rollout-Dynamik: Start aus Rauschen, Sampler, State-Drift, Fehlerakkumulation und die schwierige stepweise Trajektorie. One-step Prediction ist also gut, aber das beweist noch nicht, dass der autoregressive Rollout stabil ist.
-
-Reproduzierbarer Cluster-Test:
-
-```bash
-cd /cluster/home/pdeboer/thesis
-
-python my_code/intermediate_model/gradient_diffusion_model_step5/pipeline_test_one_shot_prediction.py \
-  --checkpoint /cluster/home/pdeboer/thesis/my_code/intermediate_model/dataefficiency/outputs_new/gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n748/best.pt \
-  --data-dir /cluster/home/pdeboer/thesis/external/OptimizingDiffusionSciTech2024-main/data/biased_data \
-  --device cuda \
-  --batch-size 128 \
-  --pair-indices 0 400 1200 \
-  --out my_code/intermediate_model/gradient_diffusion_model_step5/outputs/one_shot_prediction_outputs_new
-```
-
-Das Ergebnis war eindeutig: `teacher_force_first25` senkte den finalen Rollout-MSE von ungefaehr `5.20e-05` auf `4.22e-05`. Das zeigt, dass die ersten 25% kausal wichtig sind. Gleichzeitig half simples fruehes Skalieren kaum (`early_scale` blieb etwa bei `5.05e-05` bis `5.22e-05`). Die Ursache ist also nicht nur eine falsche fruehe Schrittlaenge, sondern frueher Direction-/State-Drift.
-
+## Wir haben auch die verschiedenen Schritte isoliert angeschaut: 
 Der Oracle-Split fuer `smooth_to_wavy` bestaetigt das: Modellrichtung plus wahre Magnitude wurde schlechter (`~9.46e-05`), wahre Richtung plus Modell-Magnitude wurde besser (`~4.15e-05`). Damit ist Richtung/State fuer `smooth_to_wavy` der wichtigere Engpass als reine Magnitude.
 
 Wichtig: Das beste Modell bleibt unveraendert. Teacher-Force-First25 wird nur als isolierte Evaluationspipeline gefuehrt:
@@ -93,6 +363,7 @@ Interpretation: `logmag` verbessert den one-step MSE nur minimal, aber den Rollo
 
 Damit wird `x0_progress_logmag` ab jetzt als bester Gradient-Diffusion-Geometry-Run gefuehrt. Alle naechsten Hebel sollen gegen `x0_progress_logmag` verglichen werden, nicht mehr gegen `x0_progress`.
 
+## Wie Log magnitude uns viel geholfen hat und early_scale (xxx: schau ob wir das wirklich noch nutzen)
 Naechster Diagnose-Schritt fuer den neuen Champion:
 
 ```bash
@@ -124,6 +395,8 @@ Diagnose des neuen Champions `x0_progress_logmag`:
 - smooth-to-wavy magnitude ratio bleibt sehr niedrig (`0.503`), trotz guter globaler Magnitude; der Fehler ist also spezifisch fuer wavy-Aufbau
 - Oracle sagt weiter: wahre Richtung + Modell-Magnitude hilft (`4.226e-05`), Modellrichtung + wahre Magnitude schadet (`9.322e-05`). Direction/State ist im smooth-to-wavy Teil immer noch das eigentliche lokale Problem.
 
+
+## schwierigkeiten mit verschiedenen Curvature gemäss MSE 
 Fuer die Thesis-Dokumentation wurde `diag_waviness` erweitert. Der zentrale Bottleneck-Plot ist:
 
 ```text
@@ -163,8 +436,8 @@ cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/gradient_diffusion_mo
 python run_tool_ablation.py --suite next --dry-run
 ```
 
-Neue Folge-Arms:
-
+## Versuche die nicht viel gebracht haben. 
+(was wir sonst noch getestet haben für das gradient diffuion model wo leider nicht gut geklappt hat , bitte auch erwähnen)
 - `x0_progress_isw4`: fruehe 25% bekommen 4x volle Diffusion-Loss-Gewichtung; testet reine Early-State-Sensitivitaet.
 - `x0_progress_bigstepw`: grosse wahre Latent-Schritte werden staerker gewichtet; testet absolute Step-Sensitivitaet.
 - `x0_progress_early_bigstepw`: grosse Schritte nur in den ersten 25% staerker gewichtet; direkteste Hypothese aus dem Plot.
@@ -198,7 +471,7 @@ AoA-Diagnose auf `x0_progress`: Der AE-Latent ist nicht die gute Informationsque
 
 Interpretation: AoA ist hier nicht "im AE versteckt und wird nur schlecht ausgelesen". Im Gegenteil: die AE-/Latent-Features verschlechtern einfache Probes. AoA scheint stark durch Bedingungen und aktuellen AoA-Zustand erklaerbar zu sein. Der separate Diffusion-Head ist fuer AoA aktuell der falsche oder zu instabile Kopf, besonders wegen Delta-AoA-Akkumulation. Der naechste sinnvolle AoA-Hebel ist daher ein einfacher deterministischer Kopf oder direkter `alpha_next`-/final-AoA-Kopf auf `conditions + alpha_current`, nicht ein weiterer high-dimensionaler Latent-Diffusion-Head.
 
-## AoA Path
+## AoA Path (für ein eigenes Chapter in thesis zum AoA Path)
 
 In [`aoa_head.py` (line 39)](/Users/pierrickdeboer/Desktop/thesis_clean/my_code/intermediate_model/model_a_newAE_kopie_new/aoa_head.py:39):
 
@@ -238,7 +511,7 @@ Damit ist der Vergleich nicht Geometry-DDM gegen Geometry-DDM, sondern AoA-Head 
 - Model A: final-AoA direkt aus `initial -> final`
 - Model B: stepwise `alpha_next`, final-AoA als letzter predicted `alpha_next` pro Test-Case
 
-Vergleichstabelle der separaten AoA-Heads:
+Vergleichstabelle der separaten AoA-Heads:(xxx: kontrolliere ob die noch stimmen, und noch so sind)
 
 | Komponente | Model A AoA Path | Model B AoA Path |
 |---|---|---|
@@ -268,25 +541,7 @@ Vergleichstabelle der separaten AoA-Heads:
 | Vergleichszweck | Separater final-AoA Head fuer Model A | Separater stepwise-AoA Head fuer Gradient/Model B |
 | Output-Ordner | `dataefficiency/outputs/aoa_path/AoA_n*_model_a_newAE_new*` | `dataefficiency/outputs/aoa_path/AoA_n*_gradient_diffusion_model_step5*` |
 
-Implementierung:
-
-```bash
-cd /cluster/home/pdeboer/thesis/my_code/intermediate_model/AoA_Path
-
-# Model A N50
-./run_AoA_n50_model_a_newAE_new.sh
-
-# Model B Step5 N50
-./run_AoA_n50_gradient_diffusion_model_step5.sh
-
-# Beide Modelle fuer seeds 42, 43, 44
-./run_AoA_n50_all_seeds.sh
-
-# Data-Efficiency: n=50,100,200,300,500,700,748 fuer seeds 42,43,44
-./run_AoA_dataeff_all_seeds.sh
-```
-
-Outputs:
+Outputs zu AoA (hier kannst du die zahlen erwähnen für 748 und die anderen sind nur für dataablation wichtig. ):
 
 ```text
 /cluster/home/pdeboer/thesis/my_code/intermediate_model/dataefficiency/outputs/aoa_path/
@@ -297,25 +552,22 @@ Outputs:
   AoA_n50_gradient_diffusion_model_step5_s43/
   AoA_n50_gradient_diffusion_model_step5_s44/
 ```
-
 Jeder AoA-Run schreibt zusaetzlich einen `AoA_Path`-Dict in den passenden bestehenden Data-Efficiency-Run:
-
 ```text
 .../metrics/metrics_summary.json
 .../metrics/metrics_summary_readable.json
 ```
 
-Ausserdem wird der `true_vs_generated` Plot aus einem Backup relabelt, so dass im generated-Feld `alpha gen=<direct AoA prediction>` steht.
 
 ## Bottleneck Gradient Diffusion Model
 
-Aktueller bester Geometry-Run:
+Final bester Geometry-Run !!:
 
 ```text
 my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100
 ```
 
-Die zentrale Diagnose zeigt, dass der verbleibende Engpass nicht globale Rollout-Magnitude ist, sondern der Aufbau neuer kurzskaliger Welligkeit. Der wichtigste Plot ist:
+Die zentrale Diagnose zeigt, dass der verbleibende Engpass nicht globale Rollout-Magnitude ( (xxx: schau nach,konnte wie gelöst werden)) ist, sondern der Aufbau neuer kurzskaliger Welligkeit. Der wichtigste Plot ist:
 
 ```text
 my_code/intermediate_model/gradient_diffusion_model/outputs/gradient_ddpm_cp128_x0_progress_logmag_frac100/diag_waviness/W3_case_progress_lengthscale_bottleneck.png
@@ -346,7 +598,7 @@ Daraus folgt:
 - Die AE floors sind aehnlich (`~2.1e-05`), also ist der Fehler nicht primaer ein AE-Rekonstruktionslimit.
 - wavy-to-smooth liegt fast am AE-Floor; smooth-to-wavy liegt deutlich darueber.
 
-Wichtig zur AE-Einordnung: Fruehere AE-Tests zeigen, dass der Autoencoder Waviness tatsaechlich etwas glättet und dass wavy Shapes schwieriger sind. Das erklaert einen Teil der Gesamtproblematik, aber nicht den aktuellen smooth-to-wavy DDM-Residual.
+Wichtig zur AE-Einordnung: Fruehere AE-Tests zeigen, dass der Autoencoder Waviness tatsaechlich etwas glättet und dass wavy Shapes schwieriger sind. Das erklaert einen Teil der Gesamtproblematik, aber nicht den aktuellen smooth-to-wavy DDM-Residual ist ein bisschen höher aber der AE kann auch sehr Wavey ones gut rekonstruieren durch die cp128 erhöhung.
 
 AE-Zahlen aus den Zwischen-Slice-Tests auf Case `52`, Slices `1/7/19`:
 
@@ -417,22 +669,7 @@ Kurzform fuer die Thesis:
 
 > The remaining bottleneck of the gradient diffusion model is asymmetric lengthscale generation, not merely AE reconstruction. The AE does have a measurable waviness floor, but in the current diagnostic the smooth-to-wavy and wavy-to-smooth AE floors are similar, while the model-only residual differs by about 18.7x. The model removes existing waviness almost at the AE floor, but fails to create new short-scale waviness. Smooth-to-wavy transitions have approximately 2.7x higher decoded median XY-MSE than wavy-to-smooth transitions, and the failure is visible across cases and progress bins through lower direction cosine and strong magnitude undershoot.
 
-## Kontext
-
-Wir haben Model A erneut angeschaut, weil eine alternative Bezier-AE-Basis deutlich einfacher aufgebaut ist als unsere bisherige Model-A-Variante. Unser bisheriger AE war stark auf Airfoil-Geometrie zugeschnitten: groesseres Netz, eigene Tip-/Tail-Struktur, zusaetzliche Regularisierung und spezielle Constraints fuer Leading Edge und lokale Formstabilitaet.
-
-Die alternative AE-Basis ist bewusst einfacher gehalten:
-
-- kleineres Netz mit `cp_layers=[64, 32]` und `w_layers=[64, 32]`
-- 32 Kontrollpunkte, 192 Datenpunkte
-- normaler rationaler Bezier-Decoder
-- fixer Trailing-Edge-Punkt
-- einfacher Loss aus Rekonstruktions-MSE plus Kontrollpolygon-Regularisierung
-- keine speziellen Tip-/Tail-Heuristiken
-
-Die Idee war zuerst nicht, direkt das ganze DDM-System umzubauen, sondern sauber zu testen, ob diese einfachere AE-Parametrisierung der Geometrie besser funktioniert.
-
-## Arbeitsdiskussion
+## Neue einführung von einem anderen AE 
 
 In der Diskussion ging es zuerst um die Frage, ob ein AE fuer die DDM-Pipeline eher maximal rekonstruktionsstark oder eher latent-stabil sein muss. Die einfache AE-Basis verfolgt klar die zweite Idee: robuste, glatte und kompakte Darstellung, ohne zu frueh viele Airfoil-spezifische Sonderregeln einzubauen. Zu viele Sonderregeln koennen bestimmte Bereiche optisch verbessern, aber den Latent Space unruhiger und fuer ein nachgelagertes DDM schwieriger machen.
 
@@ -449,12 +686,12 @@ Der gemeinsame Arbeitspunkt war deshalb:
 
 > Die einfache Bezier-AE-Basis ist wahrscheinlich als Grundmodell sehr stark. Unser alter AE enthaelt aber wichtige geometrische Spezialbehandlung fuer Tip und Tail. Die beste Version liegt vermutlich dazwischen.
 
-## Was die Zahlen gezeigt haben
+Was die Zahlen gezeigt haben:
 
 Der direkte AE-Vergleich war sehr eindeutig:
 
-- `xy_recon_mse` wurde von `8.71e-05` auf `6.26e-06` verbessert, also etwa 14x besser.
-- `xy_recon_mae` wurde etwa 3x besser.
+
+- `xy_recon_mse` wurde von `8.71e-05` auf `1e-06` verbessert, viel besser.
 - Der mittlere Punktfehler wurde besser.
 - Die Middle-Band-Fehler, Slope und Curvature wurden ebenfalls besser.
 - Der maximale Punktfehler wurde stark reduziert.
@@ -468,57 +705,27 @@ Aber es gab einen klaren Nachteil:
 - `tip_error_l2` wurde schlechter.
 - `tip_upper_1_error_l2` und `tip_lower_1_error_l2` wurden in der Auswertung `NaN`, was zeigt, dass unsere alte Tip-Auswertung nicht mehr sauber auf die neue AE-Geometrie passt oder dort keine passenden Punkte findet.
 
-Im DDM war das Bild gemischt:
-
-- Der DDM-Latent-Loss wurde massiv besser.
-- Die Latent-MSE in der Generation wurde viel kleiner.
-- Gleichzeitig wurde die finale XY-Generation schlechter.
-- Besonders der Tip-Fehler wurde schlechter.
-- Auch AoA wurde schlechter.
-
-Das war ein wichtiger Schluss: Der neue Latent Space ist fuer das DDM viel einfacher, aber kleine Fehler im Latent Space koennen am Tip oder in der sichtbaren Geometrie noch zu stark dekodieren.
-
 ## Interpretation
 
 Wir haben das so interpretiert:
 
 1. Die einfache AE-Basis rekonstruiert global sehr gut.
 2. Der Latent Space ist fuer das DDM wahrscheinlich glatter und einfacher.
-3. Die lokale Airfoil-Struktur am Tip/Leading Edge ist noch nicht ausreichend kontrolliert.
+3. Die x max thickness/camber ist das hauptproblem aber die 128 Controllpoint haben mainly die Curvature (wavey) deutltich geholfen und für die Tip & Tail reconstruction welche sehr schöne resultate haben. 
 4. Unser alter AE hatte genau dort hilfreiche Speziallogik.
 5. Deshalb sollten wir nicht zum alten AE zurueck, sondern die einfache AE-Basis behalten und gezielt Tip/Tail-Ideen aus unserem alten Modell wieder einbauen.
 
-Ein weiterer wichtiger Punkt aus der Analyse: Die einfache AE-Basis platziert die rekonstruierten Punkte nicht explizit dichter am Tip oder Tail. Die Bezier-Auswertung verwendet uniforme Intervalle:
+Ein weiterer wichtiger Punkt aus der Analyse: Die einfache AE-Basis platziert die rekonstruierten Punkte nicht explizit dichter am Tip oder Tail. Die Bezier-Auswertung verwendet uniforme Intervalle (was wir sonst alles noch probiert haben wichtig zu sagen):
 
 - `base_intvls` ist im Wesentlichen gleichmaessig ueber die 192 Punkte verteilt.
 - Der erste Intervall-Eintrag ist `0`, danach folgt konstant `1 / (n_data_points - 1)`.
 - Es gibt keine adaptive Parametrisierung nach Curvature, Chord-Length oder lokaler Geometrie.
-- Es gibt keine extra Sampling-Dichte am Leading Edge.
-- Es gibt keine besondere Tail-Dichte.
+- Es gibt keine extra Sampling-Dichte am Leading Edge (hat leider nicht viel geändert)
+- Es gibt keine besondere Tail-Dichte (auch keine verbesserungen )
 
-Der Tail ist zwar als fixer Loop-Point bei `(1, 0)` in der Architektur enthalten, aber das ist nicht dasselbe wie eine dichtere Punktverteilung oder spezielle lokale Kapazitaet. Tip und Tail koennen nur indirekt ueber gelernte Kontrollpunkte und Gewichte besser getroffen werden.
-
-Das erklaert wahrscheinlich einen Teil des beobachteten Verhaltens: Die einfache AE-Basis rekonstruiert global sehr gut und hat einen deutlich einfacheren Latent Space, aber ohne explizite Tip-/Tail-Behandlung verliert sie lokal genau dort Praezision, wo unser alter AE durch Spezialstruktur und Zusatzverluste stabiler war.
-
-## Naechster Plan
+## Naechster Plan wo ich vorgenommen habe nachdem wir einen guten AE (cp128 BAE) genutzt haben
 
 Als naechstes wollen wir in der Kopie von Model A weiterarbeiten und die neue AE-Basis schrittweise erweitern.
-
-### Schritt 1: Tip-/Tail-Metriken reparieren
-
-Zuerst muessen die Auswertungen fuer `tip_upper_1_error_l2` und `tip_lower_1_error_l2` wieder robust werden. Wenn diese `NaN` sind, koennen wir nicht sauber beurteilen, ob eine Aenderung lokal besser oder schlechter ist.
-
-### Schritt 2: Alte Tip/Tail-Ideen einzeln zurueckbringen
-
-Nicht alles auf einmal, sondern als Ablation:
-
-- fixer Tail/Trailing Edge bleibt
-- zusaetzlicher fixer oder halb-fixer Tip-Punkt testen
-- Tip-Schulterpunkte aus dem alten AE testen
-- optional Tip-Symmetrie oder Tip-Curvature-Loss testen
-- Tail-/Leading-Edge-Kontur-Loss separat testen
-
-Wichtig ist, dass wir die einfache AE-Basis nicht sofort wieder ueberfrachten. Die Frage ist: Welche minimale lokale Constraint reicht, um Tip und XY-Generation zu retten?
 
 ### Ergebnis: Tip-/LE-Loss-Ablation
 
@@ -550,30 +757,7 @@ Deshalb haben wir diese Losses in der Kopie wieder deaktiviert. Der bessere naec
 - fixe oder halb-fixe Tip-/Schulterpunkte als eigene AE-Variante testen
 - erst danach wieder DDM trainieren
 
-### Schritt 3: AE und DDM getrennt bewerten
-
-Fuer jede AE-Variante messen wir:
-
-- AE-Rekonstruktion global
-- Middle-Band-Fehler
-- Tip- und Tail-Fehler
-- Latent-Smoothness bzw. DDM-Lernbarkeit
-- DDM one-step/latent loss
-- finale Generation XY und Shape
-
-Der neue AE darf nicht nur im AE-MSE besser sein. Er muss auch fuer DDM und Rollout nutzbar bleiben.
-
-## Vorlaeufiges Fazit
-
-Die einfache Bezier-AE-Basis hat gezeigt, dass unser alter AE wahrscheinlich zu komplex war, um als reine Latent-Parametrisierung optimal zu sein. Die Rekonstruktion wurde mit einem viel kleineren Modell deutlich besser. Gleichzeitig hat unser alter AE gezeigt, dass Airfoil-spezifische Tip-/Tail-Kontrolle wichtig bleibt.
-
-Die vielversprechendste Richtung ist deshalb:
-
-> Die einfache Bezier-AE-Basis behalten, aber gezielt unsere alten Tip-/Tail-Mechanismen als kleine, kontrollierte Erweiterungen wieder einfuehren.
-
-Das Ziel ist nicht, die alte Architektur komplett zurueckzuholen, sondern die globale Staerke der neuen Basis mit minimaler lokaler Tip-/Tail-Kontrolle zu kombinieren.
-
-## Model B one-step copy2: Step-1-Sweep vom 2026-06-01
+## Model B one-step copy2: Step-1-Sweep vom 2026-06-01 (das ist ein weiterer versuch von Model B hier nur was wir alles probiert haben erwähnen nicht ganz genau auf alle punkt ist nicht so wichtig)
 
 Nach der AE/Tip-Diskussion haben wir den Fokus auf `model_b_onestep_copy2` gelegt und den W&B-Export `wandb_export_2026-06-01T16_19_58.683+02_00.csv` ausgewertet. Ziel war nicht nur, den niedrigsten Validation-Loss zu finden, sondern die deploybare Geometrie im finalen Rollout und die Qualitaet der einzelnen Delta-Schritte zu vergleichen.
 
@@ -615,7 +799,6 @@ Gegenueber `j030` war `j018` deutlich besser:
 
 Die wichtigste Beobachtung: Der niedrigste Validation-Loss war nicht der beste Selektionsindikator. Einige `end_x=0.003`-Runs hatten bessere oder aehnliche `val_total_last`-Werte, rollten aber geometrisch schlechter aus. Das spricht dafuer, dass der deploybare Rollout direkt als Auswahlkriterium verwendet werden muss.
 
-### Delta-Step-Qualitaet
 
 Fuer die Frage, ob `j018` auch die einzelnen Delta-Schritte besser trifft, waren im W&B-Export nur aggregierte Step-/Sample-Proxies verfuegbar, nicht die volle `overlapping_step_curr_metrics.csv` fuer diesen Run. Trotzdem zeigen die verfuegbaren Delta-Signale ein konsistentes Bild:
 
@@ -632,7 +815,6 @@ Interpretation: `j018` ist bei der Delta-Richtung und Magnitude-Kalibrierung bes
 
 Zur wasserdichten per-step-Bewertung sollte fuer `j018` noch dieselbe overlapping-step Analyse nachgezogen werden, die fuer `j030` bereits im grossen Metrikblock vorhanden war.
 
-### Runner-ups und Trade-offs
 
 Zwei weitere Runs waren interessant, aber nicht besser als Primaerkandidat:
 
@@ -641,7 +823,6 @@ Zwei weitere Runs waren interessant, aber nicht besser als Primaerkandidat:
 
 Damit ist `j018` der beste Default, waehrend `j020` als moeglicher AoA-fokussierter Alternativlauf notiert bleibt.
 
-### Umgesetzte Entscheidung
 
 `model_b_onestep_copy2/model.py` wurde auf den `j018`-Run als Default umgestellt:
 
@@ -655,7 +836,7 @@ Damit ist `j018` der beste Default, waehrend `j020` als moeglicher AoA-fokussier
 
 Die Direction-/LogMag-Loss-Defaults wurden nicht deaktiviert. Der W&B-Run war `base`, weil keine expliziten Profil-Overrides gesetzt waren; die Code-Defaults fuer diese Losses waren dabei weiterhin aktiv.
 
-## model_a_newAE_kopie: Vollständige DDM-Entwicklung (2026-06-02)
+## Meeting mit anna wo auch Bezier AE nutzen konnten wir zusammen resultate vergleichen und von dort bin ich sehr viel weiter gekommen (2026-06-02)
 
 ### Ausgangslage und Ziel
 
@@ -685,7 +866,7 @@ Anna's Model: `AE_N_CONTROL_POINTS=80, cp_layers=[384,384,384], 4 latent channel
 | pred_mode | epsilon | epsilon |
 | Sampler | DDPM T=1000 | DDPM T=1000 |
 
-**Schlüsselerkenntnis aus Code-Analyse**: Anna nutzt `upsampling_factor=2` im UNet (Decoder verdoppelt intern die Sequenzlänge) und 4500 Trainings-Epochs. Wir hatten 3500 und `upsampling_factor=1`.
+**Schlüsselerkenntnis aus Code-Analyse**: Anna nutzt (der ist by far best !!!! improvement für die tip issue)`upsampling_factor=2` im UNet (Decoder verdoppelt intern die Sequenzlänge) und 4500 Trainings-Epochs. Wir hatten 3500 und `upsampling_factor=1`.
 
 ---
 
@@ -705,7 +886,7 @@ Anna's Model: `AE_N_CONTROL_POINTS=80, cp_layers=[384,384,384], 4 latent channel
 
 ---
 
-#### Schritt 2: Wechsel zu Epsilon-Prediction
+#### Schritt 2: Wechsel zu Epsilon-Prediction (xxx: nutzen wir das noch epsilonpred somst kannst di den schritt ignorieren)
 **Intuition**: Anna's model_a und alle guten Diffusionsmodelle nutzen Epsilon-Prediction. Das Modell prediziert das hinzugefügte Rauschen, nicht den sauberen Wert direkt. Das erzwingt t-Abhängigkeit (bei kleinem t = wenig Rauschen → leichte Aufgabe; bei großem t = viel Rauschen → schwere Aufgabe).
 
 **Änderung**: `DDM_PRED_MODE = "x0"` → `"epsilon"`, `noise_std = 1.0`
@@ -715,7 +896,7 @@ Anna's Model: `AE_N_CONTROL_POINTS=80, cp_layers=[384,384,384], 4 latent channel
 
 ---
 
-#### Schritt 3: DDIM-5 Test
+#### Schritt 3: (failed test too mention): DDIM-5 Test
 **Intuition**: Model B hatte mit DDIM-5 gute Ergebnisse. Deterministisches Sampling ohne akkumuliertes Rauschen sollte schärfere Ergebnisse geben.
 
 **Ergebnis**: `xy_mse = 2.468e-04` — **katastrophal**
@@ -724,7 +905,7 @@ Anna's Model: `AE_N_CONTROL_POINTS=80, cp_layers=[384,384,384], 4 latent channel
 
 ---
 
-#### Schritt 4: Tip-Loss im decoded Space
+#### Schritt 4: Tip-Loss im decoded Space (hat auch nicht geklappt auch failed to mention)
 **Intuition**: Der Leading Edge (Tip) ist geometrisch kritisch. Der DDM kann den Latent-Vektor perfekt rekonstruieren aber trotzdem schlecht am Tip sein, weil kleine Latent-Fehler am Tip zu großen xy-Fehlern führen (nichtlinearer Decoder). Ein Tip-spezifischer Loss im dekodierten Raum zwingt das Modell, diesem Bereich mehr Aufmerksamkeit zu geben.
 
 **Implementierung**: `_compute_reg_term` dekodiert x0_pred → xy-Koordinaten, findet Leading-Edge-Punkt (min x-Koordinate), bestraft Fehler bei den 5 Tip-Punkten. Nur aktiv für t < 0.15*T (frühe Denoising-Schritte).
@@ -736,7 +917,7 @@ Außerdem: x0_pred wird jetzt für alle Geometry-Losses genutzt (sauberer als DD
 
 ---
 
-#### Schritt 5: Weight Decay
+#### Schritt 5: Weight Decay (schlechte ergebnis)
 **Intuition**: Die Trainingskurve zeigt klassisches Overfitting (Train sinkt, Test stagniert/steigt). `weight_decay=1e-4` sollte L2-Regularisierung bieten.
 
 **Ergebnis**: **Kollaps** ab Epoch ~1600. Test-Loss explodiert auf Werte bis 15000.
@@ -745,7 +926,7 @@ Außerdem: x0_pred wird jetzt für alle Geometry-Losses genutzt (sauberer als DD
 
 ---
 
-#### Schritt 6: Kleineres UNet [32,64,128]
+#### Schritt 6: Kleineres UNet [32,64,128] (erhöhung der komplexität )
 **Intuition**: Das große UNet [64,128,256] overfittet auf dem kleinen Datensatz. Kleines Modell = weniger Overfitting.
 
 **Ergebnis**: `xy_mse = 1.853e-04` — AoA-Korrelation kollabiert auf 0.02.
@@ -775,7 +956,7 @@ Außerdem: x0_pred wird jetzt für alle Geometry-Losses genutzt (sauberer als DD
 
 ---
 
-### Experiment-Tabelle (vollständig)
+### Experiment-Tabelle (vollständig) zusammengefasst von oberen schritte
 
 | Config | xy_mse | Verbesserung | Intuition |
 |--------|--------|-------------|-----------|
@@ -802,69 +983,7 @@ Außerdem: x0_pred wird jetzt für alle Geometry-Losses genutzt (sauberer als DD
 
 ---
 
-## model_b_newAE_kopie: Model B mit gemeinsamem newAE (2026-06-02)
-
-### Ziel
-
-Nach dem Architekturvergleich soll Model B neu aufgesetzt werden, aber mit dem gleichen Autoencoder wie `model_a_newAE_kopie`. Damit wird die Geometrierepräsentation zwischen A und B vergleichbarer: Model A generiert das finale optimierte Airfoil direkt, Model B lernt weiterhin Optimizer-Steps/Latent-Deltas entlang der Trajektorie.
-
-Wichtig: `model_b` selbst bleibt unverändert. Die Änderungen liegen nur in:
-
-- `my_code/intermediate_model/model_b_newAE_kopie`
-
-### Umgesetzt
-
-`model_b_newAE_kopie` wurde aus dem aktuellen `model_b` erstellt, damit die bestehende Step-Prediction-Pipeline, Rollout-Logik und Metriken erhalten bleiben.
-
-Der lokale AE wurde durch den AE aus `model_a_newAE_kopie` ersetzt:
-
-- `bezier_ae.py` aus `model_a_newAE_kopie`
-- `checkpoint_ae/ae_state_dict.pt` aus `model_a_newAE_kopie`
-- `checkpoint_ae/ae_stats.pt` aus `model_a_newAE_kopie`
-
-Die AE-Konfiguration in `model_b_newAE_kopie/model.py` wurde auf den gemeinsamen newAE gesetzt:
-
-| Parameter | Wert |
-|---|---:|
-| `AE_N_CONTROL_POINTS` | 32 |
-| `AE_LATENT_CHANNELS` | 3 |
-| `AE_LATENT_N_DIM` | 32 |
-| `AE_CP_LAYERS` | `[64, 32]` |
-| `AE_W_LAYERS` | `[64, 32]` |
-| `AE_BATCH_SIZE` | 64 |
-| `AE_EPOCHS` | 500 |
-| `AE_X_SCALER` | `[0.0, 1.0]` |
-| `AE_Y_SCALER` | `[0.0, 1.0]` |
-
-Der B-UNet wurde dimensional an die neue Latentform angepasst:
-
-- AE-Latent: `[3, 32]`
-- Diffusion-Ziel: Latent-Delta `[3, 32]`
-- UNet-intern bleibt ein zusätzlicher AoA-Ausgabekanal erhalten, deshalb `UNET_CFG["latent_channels"] = 4`
-- `z_prev_channels = 3`, weil Momentum-Konditionierung nur die AE-Latentkanäle bekommt
-- `N_dim = 32`
-
-Der j018-Default aus der letzten Model-B-Auswertung wurde als Ausgangspunkt übernommen:
-
-- `RUN_VARIANT_TAG = "step1_j018_ex0p002_d1_zdel_base_s42_newAE"`
-- `SAMPLER_CFG["end_x"] = 2.0e-3`
-
-### Smoke-Test
-
-Ein lokaler CPU-Smoke-Test war erfolgreich:
-
-- AE-Checkpoint lädt aus `model_b_newAE_kopie/checkpoint_ae`.
-- AE forward/encode/decode ist konsistent:
-  - `forward -> (B, 2, 192)`
-  - `z -> (B, 3, 32)`
-  - `decode_z -> (B, 2, 192)`
-- UNet forward ist konsistent:
-  - latent output `(B, 3, 32)`
-  - AoA output `(B, 1)`
-
-Damit ist die neue Kopie strukturell lauffähig. Alte DDM-Checkpoints aus `model_b` sind wegen 80-CP-AE vs. 32-CP-newAE nicht kompatibel; der DDM muss in dieser Kopie neu trainiert werden.
-
-### Architekturvergleich: Model A newAE vs. Model B newAE-Kopie
+### Architekturvergleich: Model A newAE vs. gradient_diffusion_model_step5 (xxx:das war eine tabelle die ich nciht sicher bin ob sie noch genau gleich ist)
 
 Legende:
 
@@ -924,95 +1043,7 @@ Legende:
 | Evaluation Split | common case intersection verwendet | muss dieselbe common intersection verwenden | fix nötig | Ja | 140 gemeinsame Test-Cases beibehalten. |
 | Metriken | Final XY/shape/AoA/AE metrics | Rollout XY/shape/AoA plus step quality | ok verschieden + gemeinsame Endmetriken nötig | Teilweise | End-Rollout von B gegen final target auf gleichen Cases vergleichen. |
 
-### Was für den fairen Vergleich noch angeglichen oder dokumentiert werden muss
-
-1. **Latent-/Delta-Normalisierung**
-
-Model A newAE standardisiert Ziel- und Initial-Latents mit `eps=0.01`.
-
-Model B normalisiert aktuell die Optimizer-Step-Deltas über `compute_delta_normalization`, also pro Dimension mit Mittelwert und max-absolute Scale. Das ist für Delta-Prediction sinnvoll, aber nicht identisch zu Model A. Für die Thesis muss das klar dokumentiert werden. Für eine strengere Ablation sollte zusätzlich eine B-Variante getestet werden, die Delta-Targets mit mean/std und `eps=0.01` standardisiert.
-
-2. **Conditioning**
-
-Model B verwendet aktuell `cashen_progress_area_dynamic`, also deployable Step-Conditioning mit Progress und Area-Margin. Dadurch ist `c_dim=6`.
-
-Das passt zur Optimizer-Step-Aufgabe, ist aber nicht identisch zu Model A. Für die Vergleichstabelle muss klar stehen: B bekommt aktuelle Trajektorien-/State-Information. Falls ein strikt identischer Conditioning-Vergleich verlangt wird, braucht es eine B-Ablation mit nur `cashen`.
-
-3. **Diffusion Target und `pred_mode`**
-
-Model A newAE nutzt epsilon prediction für direkte finale Latents.
-
-Model B nutzt aktuell `PRED_MODE = "x0"` für saubere normalisierte Delta-Prediction, weil die one-step/terminal/DDIM-Rollout-Tools auf clean delta prediction ausgelegt sind. Das ist methodisch okay für Model B, aber nicht sampler-identisch. Optional sollte eine epsilon-delta-B-Ablation getestet werden.
-
-4. **UNet-Kapazität**
-
-Die neue B-Kopie wurde bei der UNet-Kapazität und beim Norm-Typ an `model_a_newAE_kopie` angeglichen:
-
-- `down_channels = [64, 128, 256]`
-- `middle_channel = 256`
-- `up_channels = [256, 128, 64]`
-- `upsampling_factor = 2`
-- `block_norms = [True, True, True]`
-- Norm-Typ: `BatchNorm1d`
-
-Damit sind Kapazität und Norm-Typ gleich. Weiterhin verschieden bleiben FiLM/`z_prev`, weil sie zur Step-Prediction-Logik von B gehören; diese Unterschiede müssen als B-spezifische Methodik dokumentiert oder später separat abladiert werden.
-
-5. **Sampler Schedule**
-
-Model A final-design-DDM nutzt `end_x=0.02` und AoA-Schedule bis `0.26`.
-
-Model B nutzt für kleine Optimizer-Step-Deltas den j018-Step-Schedule mit `end_x=0.002` und kleinem AoA-Noise (`end_alpha=2.3e-4`). Das ist erwartbar, aber im Vergleich nicht verstecken.
-
-6. **Gemeinsamer Testsplit**
-
-Für die finalen Metriken muss dieselbe common `case_num` intersection verwendet werden wie bei Model A, insbesondere die 140 gemeinsamen Model-B-Test-Trajectory-Cases. Sonst vergleichen wir unterschiedliche Testmengen.
-
-7. **AE-Metriken nochmals in B-Kopie prüfen**
-
-Nach dem AE-Tausch wurden die AE-Rekonstruktionsmetriken in `model_b_newAE_kopie` fuer echte Zwischen-Slices geprueft. Wichtig: `model_a_newAE_kopie` trainiert den AE auf allen Slices des Datensatzes, nicht nur auf Initial und Target. In der lokalen Kontrolle hatte der AE-Trainingssplit `19891` Airfoils, davon `748` initial, `748` final und `18395` middle/intermediate; die AE-Basis kennt also die Zwischenformen im Training.
-
-Fuer Case `52` wurden im Train-Split drei nicht-initiale und nicht-finale Slices ausgewaehlt: `1`, `7`, `19`. Die Plot-Auswertung zeigt jeweils `xy Airfoil | bezier airfoil | xy reconstructions`.
-
-| Metrik, Case 52 | Slice/Aggregat | Alter Model-B-AE | Neuer shared AE in `model_b_newAE_kopie` | Ergebnis |
-|---|---:|---:|---:|---|
-| `xy_recon_mse` | mean | `2.30e-04` | `7.81e-06` | neuer AE ca. 29x besser |
-| `xy_recon_mse` | 1 | `2.24e-04` | `8.05e-06` | neuer AE besser |
-| `xy_recon_mse` | 7 | `2.30e-04` | `7.48e-06` | neuer AE besser |
-| `xy_recon_mse` | 19 | `2.36e-04` | `7.89e-06` | neuer AE besser |
-| `xy_recon_rmse` | mean | `0.01517` | `0.00279` | neuer AE deutlich besser |
-| `xy_recon_rmse` | 1 | `0.01497` | `0.00284` | neuer AE besser |
-| `xy_recon_rmse` | 7 | `0.01516` | `0.00274` | neuer AE besser |
-| `xy_recon_rmse` | 19 | `0.01537` | `0.00281` | neuer AE besser |
-| point L2 mean | mean | `0.01544` | `0.00318` | neuer AE deutlich besser |
-| point L2 mean | 1 | `0.01567` | `0.00334` | neuer AE besser |
-| point L2 mean | 7 | `0.01495` | `0.00306` | neuer AE besser |
-| point L2 mean | 19 | `0.01570` | `0.00314` | neuer AE besser |
-| point L2 p95 | mean | `0.05268` | `0.00747` | neuer AE deutlich besser bei Ausreissern |
-| point L2 p95 | 1 | `0.04660` | `0.00674` | neuer AE besser |
-| point L2 p95 | 7 | `0.05602` | `0.00806` | neuer AE besser |
-| point L2 p95 | 19 | `0.05540` | `0.00761` | neuer AE besser |
-| point L2 max | mean | `0.07314` | `0.01248` | neuer AE deutlich besser |
-| point L2 max | 1 | `0.07373` | `0.01429` | neuer AE besser |
-| point L2 max | 7 | `0.07335` | `0.01141` | neuer AE besser |
-| point L2 max | 19 | `0.07233` | `0.01175` | neuer AE besser |
-| middle-band point L2 mean | mean | `0.01170` | `0.00284` | neuer AE deutlich besser |
-| middle-band point L2 mean | 1 | `0.01238` | `0.00308` | neuer AE besser |
-| middle-band point L2 mean | 7 | `0.01090` | `0.00264` | neuer AE besser |
-| middle-band point L2 mean | 19 | `0.01181` | `0.00280` | neuer AE besser |
-| tip L2 | mean | `0.07253` | `0.01135` | neuer AE deutlich besser |
-| tip L2 | 1 | `0.07211` | `0.01429` | neuer AE besser |
-| tip L2 | 7 | `0.07315` | `0.00968` | neuer AE besser |
-| tip L2 | 19 | `0.07233` | `0.01007` | neuer AE besser |
-| middle waviness abs second-diff error | mean | `1.18e-04` | `1.11e-04` | neuer AE nur leicht besser |
-| middle waviness abs second-diff error | 1 | `1.20e-04` | `1.12e-04` | neuer AE leicht besser |
-| middle waviness abs second-diff error | 7 | `1.31e-04` | `1.26e-04` | neuer AE leicht besser |
-| middle waviness abs second-diff error | 19 | `1.04e-04` | `9.51e-05` | neuer AE leicht besser |
-
-Interpretation: Ja, der neue AE ist global besser und auch bei den welligen/intermediate Airfoils besser. Die visuelle Unsicherheit kommt daher, dass die neue AE-Basis lokale Welligkeit etwas glaettet und keine explizite Tip-/Tail-Sonderstruktur hat. Im direkten alten-vs-neuen Vergleich verliert der alte AE aber deutlich staerker: er hat viel groessere Punktfehler, schlechtere Tip-Treffer und schlechtere globale Rekonstruktion. Fuer die Vergleichbarkeit von Model A und Model B ist der shared newAE deshalb weiterhin die bessere Basis.
-
-Die bekannte Caveat bleibt: `tip_upper_1_error_l2` und `tip_lower_1_error_l2` sind bei der neuen AE-Diagnostik noch nicht robust.
-
-### Nächster Schritt
+### Nächster Schritt (das mussten wir noch beim nicht finalen machen hier einfach schauen war jeweils hier schon geklappt hat und bei final model auch )
 
 `model_b_newAE_kopie` ist bereit für einen frischen DDM-Trainingslauf mit dem gemeinsamen newAE. Als erster Debuglauf ist `DDM_TRAIN_EPOCHS` bewusst temporär auf `500` gesetzt, damit Pipeline, BatchNorm-UNet, Losses, Checkpoints und Rollout-Auswertung schnell geprüft werden können. Für den finalen fairen Vergleich gegen Model A muss B wieder auf `4500` Epochen gestellt werden. Danach müssen die Rollout-Metriken gegen Model A auf dem gemeinsamen Testsplit ausgewertet werden.
 

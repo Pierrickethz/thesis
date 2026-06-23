@@ -36,7 +36,7 @@
 % Redefines the \cite command to \textcite, which formats citations as textual references.
 % Example: "Smith (2020)" instead of "(Smith, 2020)".
 
-\addbibresource{bib/references.bib}
+\addbibresource{references.bib}
 % Specifies the bibliography file 'references.bib' located in the 'bib' directory.
 % This file should contain all your reference entries in BibTeX format.
 
@@ -64,21 +64,13 @@
 
     % Abstract
     \section*{Abstract}
-    Flying spaghetti monsters often ponder the mysteries of quantum meatballs. When unicorns dance on rainbows, the theoretical implications are vast and chewy.
-    \par
-    Penguins wearing top hats sip tea while debating the existential crisis of rubber ducks in a bathtub galaxy.
+    Training generative models for aerodynamic shape optimization is limited by data scarcity, since each training example requires a full, expensive adjoint-based optimization run. \textcite{apaza2025gradient} showed that a diffusion model can instead be trained to predict local optimizer steps along a trajectory, turning every run into many (state, step) training pairs and substantially improving data efficiency in unconstrained topology optimization. This thesis investigates whether the same \emph{Gradient Diffusion} concept transfers to constrained aerodynamic airfoil optimization, where the optimizer step is the output of SLSQP's constrained quadratic subproblem rather than a free objective gradient. Two conditional diffusion models are implemented on a shared B\'ezier-autoencoder latent space and a dataset of 935 SLSQP-optimized transonic airfoil trajectories: Model A, a one-shot model mapping flow conditions and an initial airfoil directly to the final design, and Model B, the direct analogue of Gradient Diffusion, which predicts and iteratively rolls out the local optimizer step. Across training-set sizes from 50 to 748 runs, Model A's geometric error improves by $2.6\times$ while Model B's rollout error improves by only $1.34\times$ and plateaus beyond $n{=}200$; Model B never matches Model A's accuracy, even with the least data. Diagnostic experiments trace this to two causes specific to the constrained setting: the true optimizer step is directionally non-smooth (a median cosine similarity of only $0.03$ between consecutive steps), and near-identical inputs can require substantially different steps, since part of the true update depends on optimizer-internal state not observable from geometry and conditions alone. These results suggest that Gradient Diffusion's data-efficiency advantage does not transfer automatically to constrained, multi-objective aerodynamic optimization, and identify the constraint-induced non-smoothness of the optimizer step as the likely reason why.
     \clearpage
-    % The abstract section contains humorous placeholder text.
-    % \clearpage ensures that the following content starts on a new page.
 
     % Acknowledgments
     \section*{Acknowledgments}
-    I would like to thank the invisible hamsters running on the wheels of destiny for powering this research with their relentless squeaking.
-    \par
-    Special thanks to my imaginary friend, who always believed in my ability to juggle flamingos while riding a unicycle.
+    I would like to thank my supervisors, Prof. Marc Fuge, Cashen Diniz, and Dr. Gabriel Joseph Apaza, for their guidance, feedback, and the many discussions that shaped this thesis throughout the project. I am grateful to the IDEAL Lab and the Department of Mechanical and Process Engineering (D-MAVT) at ETH Zürich for providing the resources and environment to carry out this work. 
     \clearpage
-    % The acknowledgments section also contains humorous placeholder text.
-    % \clearpage ensures that the following content starts on a new page.
 
     % Table of Contents
     \tableofcontents
@@ -118,9 +110,11 @@
 
     % Chapters
     \include{chapters/chapter1}
-    % Includes the content of 'chapter1.tex' located in the 'chapters' directory.
-    % Uncomment and add more \include{chapters/chapterX} lines as needed for additional chapters.
-    % \include{chapters/chapter2}
+    \include{chapters/chapter2}
+    \include{chapters/chapter3}
+    \include{chapters/chapter4}
+    \include{chapters/chapter5}
+    \include{chapters/chapter6}
     % ... Add more chapters as needed
 
     % Bibliography

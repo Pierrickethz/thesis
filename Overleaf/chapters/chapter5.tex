@@ -1,0 +1,170 @@
+\section{Results}
+\label{chap:results}
+
+%===============================================================
+\subsection{Model A Results}
+\label{sec:results-model-a}
+%===============================================================
+
+Table~\ref{tab:results-model-a} reports Model A's one-shot generation quality on the $140$-case test split, for the final winning configuration (Section~\ref{sec:model-a}) at the full $n=748$ training regime, seed $42$ -- the same run shown in Figure~\ref{fig:results-a-airfoils}.
+
+\begin{table}[h!]
+    \centering
+    \caption{Model A: one-shot generation results (test split, $n=748$, seed 42).}
+    \label{tab:results-model-a}
+    \begin{tabular}{@{}ll@{}}
+        \toprule
+        \textbf{Metric} & \textbf{Value} \\
+        \midrule
+        $xy\_mse$ (mean) & $2.160\times 10^{-5}$ \\
+        $xy\_mse$ (median) & $9.42\times 10^{-6}$ \\
+        $xy\_mse$ ($p_{90}$ / $p_{95}$) & $3.16\times 10^{-5}$ / $5.12\times 10^{-5}$ \\
+        $xy\_rmse$ & $4.648\times 10^{-3}$ \\
+        AoA MAE / RMSE & $0.367^\circ$ / $0.533^\circ$ \\
+        AE-floor (target, $xy$ RMSE, 140 cases) & $8.664\times 10^{-4}$ \\
+        DDM-index & $\approx 5.4\times$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The DDM-index of $\approx 5.4\times$ means the model's one-shot generations are, on average, about $5.4$ times further from the true target than the frozen B\'ezier autoencoder's own reconstruction error would allow in principle (Section~\ref{sec:evaluation-metrics}); there is still room for the diffusion model itself to improve, even though the shared latent representation is not the limiting factor. Figure~\ref{fig:results-a-airfoils} shows five representative test cases: the generated final airfoil tracks the true target shape closely, including transonic features such as a flattened upper-surface region.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.95\textwidth]{figures/true_vs_generated_bezier_airfoils_a_new.png}
+    \caption{Model A: initial, true target final, and generated final airfoils for five representative test cases, with per-case $xy\_mse$ and predicted vs.\ true angle of attack.}
+    \label{fig:results-a-airfoils}
+\end{figure}
+
+%===============================================================
+\subsection{Model B Results}
+\label{sec:results-model-b}
+%===============================================================
+
+Table~\ref{tab:results-model-b} reports the equivalent results for Model B, evaluated as a full free-running rollout from the initial airfoil to the final state (Section~\ref{sec:model-b}), on the same $140$-case test split, same $n=748$/seed-$42$ configuration. Both the deployed clipped rollout ($\tau=0.075$) and the unclipped rollout ($\tau=0$) are reported.
+
+\begin{table}[h!]
+    \centering
+    \caption{Model B: free-running rollout results (test split, $n=748$, seed 42).}
+    \label{tab:results-model-b}
+    \begin{tabular}{@{}lll@{}}
+        \toprule
+        \textbf{Metric} & \textbf{Clipped ($\tau{=}0.075$)} & \textbf{Unclipped ($\tau{=}0$)} \\
+        \midrule
+        $xy\_mse$ (mean)            & $4.491\times 10^{-5}$ & $5.668\times 10^{-5}$ \\
+        $xy\_mse$ (median)          & $2.925\times 10^{-5}$ & -- \\
+        $xy\_rmse$                  & $6.701\times 10^{-3}$ & $7.528\times 10^{-3}$ \\
+        AoA MAE (deployed diffusion head) & \multicolumn{2}{c}{$3.154^\circ$} \\
+        AoA MAE (simple conditions-only probe, Section~\ref{sec:additional-experiments}) & \multicolumn{2}{c}{$0.431^\circ$} \\
+        AE-floor (target, $xy$ RMSE, shared with Model A) & \multicolumn{2}{c}{$8.664\times 10^{-4}$} \\
+        DDM-index & $\approx 7.7\times$ & $\approx 8.7\times$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Model B's own diagnostic output reports a substantially larger AE-floor figure for this run ($4.890\times 10^{-3}$ rmse) than Model A's, despite both nominally sharing the identical frozen autoencoder and test cases; this is a known inconsistency in the underlying diagnostic pipeline that was not fully root-caused within this thesis, so the DDM-index values above instead reuse Model A's directly-confirmed floor (the theoretically correct choice, since the floor depends only on the shared autoencoder and the shared test cases, not on which diffusion model is evaluated). Clipping clearly helps: the clipped rollout reduces mean $xy\_mse$ by $\approx 21\%$ relative to the unclipped rollout. Figure~\ref{fig:results-b-airfoils} shows the rollout result for the same five test cases as Figure~\ref{fig:results-a-airfoils}; the generated shapes are recognizable, plausible airfoils, but visibly less precise than Model A's in several cases (e.g.\ case 1226, where the predicted angle of attack of $2.05^\circ$ undershoots the true $3.13^\circ$ by a wide margin).
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.95\textwidth]{figures/true_vs_generated_bezier_airfoils_gradient_ddpm.png}
+    \caption{Model B: initial, true target final, and full-rollout generated airfoils, for the same five test cases as Figure~\ref{fig:results-a-airfoils}.}
+    \label{fig:results-b-airfoils}
+\end{figure}
+
+%===============================================================
+\subsection{Data Efficiency Analysis}
+\label{sec:data-efficiency-analysis}
+%===============================================================
+
+The central question of this thesis is how the two paradigms compare as training data is reduced. Table~\ref{tab:data-efficiency} (Section~\ref{sec:data-ablation}) already reported the full result; the headline finding is repeated here because it directly answers RQ1--RQ2 (Section~\ref{sec:research-questions}). Model A's geometric error decreases by $2.6\times$ from $n=50$ to $n=748$ ($5.73\times 10^{-5} \rightarrow 2.21\times 10^{-5}$), while Model B's clipped rollout error decreases by only $1.34\times$ over the same range and is essentially flat from $n=200$ onward. At no training-set size does trajectory-informed Model B match one-shot Model A's geometric accuracy, including at the smallest size tested -- the regime where the motivating hypothesis of this thesis (Section~\ref{sec:problem-statement}) predicted trajectory information would matter most. Ground-truth SLSQP optimization, by construction, has zero geometric error against itself; the relevant comparison for both models is therefore how close each gets to the (non-zero) AE-floor, not to a literal $0$ baseline, since neither model's output is ever decoded without first passing through the shared, lossy B\'ezier autoencoder (Section~\ref{sec:airfoil-representation}). By that standard, Model A reaches $\approx 5.4\times$ the floor and Model B reaches $\approx 7.7\times$ the floor at $n=748$ (Sections~\ref{sec:results-model-a}--\ref{sec:results-model-b}); Model A is consistently $1.4$--$1.6\times$ closer to the floor than Model B across the data-efficiency sweep.
+
+%===============================================================
+\subsection{Inference Analysis}
+\label{sec:inference-analysis}
+%===============================================================
+
+The data-efficiency gap raises an obvious question: is Model B's diffusion network simply unable to denoise a step accurately, or is the gap specific to \emph{free-running} inference? A direct test compares \emph{teacher-forced} denoising (the true noisy step $q(\Delta z_t \mid \Delta z_0)$ is denoised back to a clean prediction, exactly as during training) against the \emph{free-running reverse chain} (the network must denoise ancestrally from pure noise, using only its own intermediate predictions, with no access to the true step at any point) on $2664$ held-out trajectory pairs.
+
+The result is stark. Teacher-forced denoising is excellent: raw delta MSE falls from a start of $5.03\times 10^{-4}$ to a final value of $1.07\times 10^{-5}$ -- roughly a $47\times$ reduction, confirming the network has, in principle, learned the local denoising task well. The free-running reverse chain does the opposite: raw delta MSE \emph{increases} from $5.13\times 10^{-4}$ to $7.83\times 10^{-4}$ on average. Figure~\ref{fig:reverse-chain-mse} shows this rise as a function of denoising progress: error climbs steadily and somewhat noisily from pure noise toward the final prediction, the reverse of what a working ancestral sampler should do.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.8\textwidth]{figures/reverse_chain_raw_delta_mse_progress.png}
+    \caption{Free-running reverse-chain raw latent-delta MSE as a function of DDPM denoising progress (test split, $n=2664$ pairs). Error increases rather than decreases as denoising proceeds.}
+    \label{fig:reverse-chain-mse}
+\end{figure}
+
+Categorizing each of the $2664$ test pairs by whether the free-running chain's final raw delta MSE actually improved on its starting value (using a $\pm 10^{-4}$ stability threshold) makes the picture concrete: only $19.9\%$ of pairs show \emph{any} improvement at all, $80.1\%$ get worse, $52.1\%$ get measurably worse (by more than $10^{-4}$), and $40.5\%$ are effectively unchanged (within $\pm 10^{-4}$ of where they started). In other words, in roughly four out of every five free-running test cases, denoising either does nothing useful or actively moves the prediction away from the true step. Even the single \emph{best} case in the entire test set only improves from a starting raw delta MSE of $5.25\times 10^{-3}$ to $1.50\times 10^{-3}$ (Figure~\ref{fig:best-improvement-case}) -- a relative improvement of about $71\%$ in this one most-favorable case, but still leaving an error far above the teacher-forced final error.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.8\textwidth]{figures/best_improvement_reverse_chain_case.png}
+    \caption{The single best-improving case (by absolute raw delta MSE drop) in the free-running reverse-chain test, out of 2664 test pairs.}
+    \label{fig:best-improvement-case}
+\end{figure}
+
+A natural explanation is that the network has learned to play it safe: if it cannot tell which of several plausible steps is correct, predicting something close to its own current (noisy) input, or to the average step, minimizes expected loss without committing to a specific, possibly-wrong update -- the network ``rests at its initial belief'' rather than risking a large, wrong step. This is consistent with the distribution of true training-step magnitudes (Figure~\ref{fig:train-delta-density}): true latent step sizes are concentrated at small-to-moderate magnitudes (median $0.413$, mean $0.446$, inter-quartile range $[0.130, 0.659]$, in normalized latent units), with a long tail of larger, rarer steps. If the bulk of training targets are small and only weakly distinguishable from one another, a model trained on them has comparatively little incentive, and little signal, to commit to large, specific, directionally-correct updates -- which is exactly the failure mode the free-running reverse chain exhibits.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.6\textwidth]{figures/train_delta_magnitude_density.png}
+    \caption{Density of true Step5 training-delta magnitudes ($\lVert z_{\text{next}} - z_{\text{current}} \rVert_2$), all training deltas centered at $x=0$.}
+    \label{fig:train-delta-density}
+\end{figure}
+
+%===============================================================
+\subsection{Rollout Analysis}
+\label{sec:rollout-analysis}
+%===============================================================
+
+One-step (teacher-forced) prediction accuracy is good (Section~\ref{sec:inference-analysis}), but the deployable mode of Model B is a multi-step, free-running rollout (Section~\ref{sec:model-b}), and error accumulation across that rollout is the practical quantity that matters. Table~\ref{tab:rollout-drop} compares the clipped ($\tau=0.075$) and unclipped ($\tau=0$) rollout, tracking the decoded $xy$ MSE between the \emph{current} rollout state and the \emph{true final} airfoil as the rollout proceeds (Figure~\ref{fig:rollout-current-to-final}).
+
+\begin{table}[h!]
+    \centering
+    \caption{Current-state-to-true-final decoded $xy$ MSE, start vs.\ end of rollout (test split, $n=748$).}
+    \label{tab:rollout-drop}
+    \begin{tabular}{@{}lllll@{}}
+        \toprule
+        \textbf{Rollout} & \textbf{Mean start} & \textbf{Mean final} & \textbf{Drop} & \textbf{Drop \%} \\
+        \midrule
+        Clipped ($\tau=0.075$) & $7.112\times 10^{-5}$ & $4.432\times 10^{-5}$ & $2.680\times 10^{-5}$ & $37.7\%$ \\
+        Unclipped ($\tau=0$)   & $7.112\times 10^{-5}$ & $4.882\times 10^{-5}$ & $2.230\times 10^{-5}$ & $31.4\%$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/rollout_current_to_final_xy_mse_progress.png}
+    \caption{Decoded $xy$ MSE between the current rollout state and the true final airfoil, over normalized rollout progress, clipped vs.\ unclipped.}
+    \label{fig:rollout-current-to-final}
+\end{figure}
+
+Both variants make real progress over the rollout: the current state moves measurably closer to the true final airfoil as the rollout proceeds, and neither variant diverges outright. The two curves track each other closely for the first half of the rollout (progress $\lesssim 0.5$) and only diverge in the second half, where the unclipped rollout's progress stalls (and even ticks slightly upward around progress $0.6$--$0.8$) while the clipped rollout continues to inch down. This is exactly the failure mode delta-clipping (Section~\ref{sec:model-b}) is designed to prevent: without a cap on step size, an occasional oversized predicted step later in the rollout can push the state away from the trajectory in a way that subsequent steps do not fully correct, since every later step conditions on the now-disturbed state. With clipping, the final gap to the true target is $9.2\%$ smaller ($4.432\times 10^{-5}$ vs.\ $4.882\times 10^{-5}$), and the overall relative drop is $6.3$ percentage points larger ($37.7\%$ vs.\ $31.4\%$). Both numbers are modest in absolute terms: even the better, clipped rollout only closes $37.7\%$ of the initial current-to-final gap, underlining that multi-step error accumulation, not the one-step denoising capability demonstrated in Section~\ref{sec:inference-analysis}, is what ultimately limits Model B's deployable accuracy.
+
+%===============================================================
+\subsection{Discussion}
+\label{chap:discussion}
+%===============================================================
+
+\textbf{Why did Gradient Diffusion work well in topology optimization?} In \cite{apaza2025gradient}'s setting, every optimizer step is an \emph{unconstrained} gradient-descent direction with respect to a single objective (e.g.\ compliance). A density-based topology-optimization gradient field changes smoothly with the design, and successive steps along a single run's trajectory point in broadly consistent directions as the design converges. Learning to predict ``the next gradient step'' is therefore close to learning a single, smoothly varying vector field, which a diffusion model conditioned on the current state can represent well.
+
+\textbf{Why is airfoil optimization more difficult, and what is the effect of SLSQP constraints?} The optimizer step used to train Model B is not a free gradient; it is the solution of SLSQP's constrained quadratic subproblem at each iteration, which must simultaneously reduce drag \emph{and} correct any violation of the lift-coefficient and area constraints (Section~\ref{sec:problem-statement}). Figure~\ref{fig:slsqp-direction-changes} makes the practical consequence of this directly visible: across $15{,}386$ consecutive-step pairs from the true SLSQP trajectories in this dataset, the median cosine similarity between consecutive steps is just $0.03$ -- essentially uncorrelated -- and $48.7\%$ of consecutive step pairs point in genuinely \emph{opposing} directions ($\cos < 0$), while only $71.2\%$ exceed even a weak agreement threshold of $\cos > 0.5$. The constrained optimizer is, quite literally, zig-zagging in direction space as it alternates between improving the objective and re-satisfying constraints. In the same figure, the direction from any current state directly to the \emph{final} design -- the only thing Model A ever has to learn -- stays close to $\cos \approx 1$ throughout the trajectory: it is one stable target, approached from a continuum of starting points, not a sequence of locally conflicting micro-objectives.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/slsqp_direction_changes_vs_modelA.png}
+    \caption{Cosine similarity between consecutive SLSQP Step5 deltas along the true optimization trajectory (magenta), vs.\ the direction from the current state to the final design that Model A learns (one stable target throughout). This plot was the single most supervisor-endorsed piece of evidence produced during this thesis.}
+    \label{fig:slsqp-direction-changes}
+\end{figure}
+
+\textbf{Does the optimizer step contain enough information, and is predicting $\Delta z$ fundamentally harder here than in topology optimization?} A direct local-ambiguity test (Figure~\ref{fig:local-ambiguity}) compares, for both models, how much the \emph{target} varies among training pairs whose \emph{inputs} (current state and condition) are nearly identical. For Model A, near-identical inputs reliably produce near-identical targets: the input-to-output mapping is close to a function. For Model B, near-identical \emph{(current state, condition)} pairs can map to substantially different target steps, especially in curvature and step direction -- the two panels of Figure~\ref{fig:local-ambiguity} highlighted for emphasis. This means the conditioning information available to Model B (current latent state, flow conditions, recent-step gradient proxy) does not, by itself, pin down a unique next step as reliably as Model A's conditioning pins down a unique final design; some of the true update direction depends on optimizer-internal state (e.g.\ the SLSQP Hessian approximation and active-constraint set) that is not observable from the airfoil geometry and conditions alone. Combined with the direction non-smoothness of Figure~\ref{fig:slsqp-direction-changes}, this supports a direct answer to RQ3 (Section~\ref{sec:research-questions}): predicting $\Delta z$ in this constrained aerodynamic setting is fundamentally harder than predicting an unconstrained topology-optimization gradient, not merely harder to engineer around with auxiliary losses. The waviness-aware direction loss, log-magnitude loss, and delta-clipping introduced in this thesis (Chapters~\ref{chap:methodology}--\ref{chap:experiments}) each measurably helped, but none resolved the underlying ambiguity, consistent with the persistently flat data-efficiency curve of Section~\ref{sec:data-efficiency-analysis}.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.95\textwidth]{figures/local_ambiguity_modelA_vs_modelB.png}
+    \caption{Top: spread (std) of targets among the closest-input neighbor pairs, Model A vs.\ Model B, across five geometric quantities. Bottom: input distance vs.\ target distance for close-neighbor pairs only. Curvature and delta-direction (highlighted) show the largest Model A/B gap.}
+    \label{fig:local-ambiguity}
+\end{figure}
+
+\textbf{Practical advantages and disadvantages.} Model B's theoretical appeal -- many (state, step) training pairs per optimization run, instead of one (condition, design) pair -- did not translate into better data efficiency here (Section~\ref{sec:data-efficiency-analysis}): the extra pairs are highly correlated within a run and, per Figure~\ref{fig:local-ambiguity}, are not even locally consistent with each other, so the effective information gain is much smaller than the raw pair count suggests. Model B is also more expensive to train (Figure~\ref{fig:de-training-time}) and to deploy (a multi-step rollout with its own diffusion sampling at every step, vs.\ a single generation for Model A). Its one genuine advantage, not fully explored in this thesis, is that a rollout naturally exposes \emph{intermediate} designs along the way from an initial to a final shape, which a one-shot model like Model A cannot produce; whether those intermediates are useful in their own right (e.g.\ for interactive or partial-optimization use cases) is a question this thesis's results do not directly answer, since intermediate-design quality was not separately evaluated against ground truth.
