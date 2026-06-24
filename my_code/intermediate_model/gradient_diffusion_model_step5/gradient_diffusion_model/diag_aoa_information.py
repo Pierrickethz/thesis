@@ -23,11 +23,13 @@ from .train import load_ae, prepare_split
 from .utils import pick_device
 
 
-def load_cfg_from_checkpoint(checkpoint, device, data_dir=None):
+def load_cfg_from_checkpoint(checkpoint, device, data_dir=None, ae_checkpoint=None):
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = config_from_checkpoint_dict(ckpt.get("config", {}))
     if data_dir:
         cfg.data_dir = data_dir
+    if ae_checkpoint:
+        cfg.ae_checkpoint = ae_checkpoint
     cfg.device = str(device)
     return cfg
 
@@ -155,12 +157,13 @@ def main():
     parser.add_argument("--aoa_head", default=None)
     parser.add_argument("--out", default=None)
     parser.add_argument("--data_dir", default=None)
+    parser.add_argument("--ae_checkpoint", default=None)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--ridge", type=float, default=1e-2)
     args = parser.parse_args()
 
     device = pick_device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
-    cfg = load_cfg_from_checkpoint(args.checkpoint, device, args.data_dir)
+    cfg = load_cfg_from_checkpoint(args.checkpoint, device, args.data_dir, args.ae_checkpoint)
     ae = load_ae(cfg, device)
     (df_tr, af_tr), (df_va, af_va), (df_te, af_te) = load_raw_splits(cfg.data_dir)
     tr = prepare_split(df_tr, af_tr, ae, cfg, device)

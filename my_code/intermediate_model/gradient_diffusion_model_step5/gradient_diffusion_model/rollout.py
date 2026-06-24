@@ -164,6 +164,7 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
 
     case_nums = np.asarray(pairs.get("case_nums_np", np.zeros(len(ds), dtype=np.int64)))
     slice_curr = np.asarray(pairs.get("slice_curr_np", np.full(len(ds), -1, dtype=np.int64)))
+    slice_next = np.asarray(pairs.get("slice_next_np", np.full(len(ds), -1, dtype=np.int64)))
     ncols = 2 + int(n_snapshots)
     fig, ax = plt.subplots(2 * len(picks), ncols, figsize=(2.3 * ncols, 2.7 * 2 * len(picks)))
     ax = np.asarray(ax).reshape(2 * len(picks), ncols)
@@ -180,13 +181,16 @@ def plot_rollout(ae, net, ddpm, ds, pairs, stats, cfg, device, out_png,
             steps = np.append(steps, K)
         steps = steps[: int(n_snapshots)]
 
-        cols = [(f"initial\ncase {cn} · s{sc}", renorm_airfoil(_decode_z(ae, lat[0], cfg)[0]),
+        cols = [(f"initial\ncase {cn}\nslice_num = {sc}", renorm_airfoil(_decode_z(ae, lat[0], cfg)[0]),
                  COLOR_INITIAL, lat[0][0].detach().cpu().numpy())]
         for k in steps:
-            lbl = "generated" if int(k) == K else f"{k / max(K, 1):.0%}"
+            step_idx = max(0, min(int(k) - 1, len(order[cn]) - 1))
+            sn = int(slice_next[int(order[cn][step_idx])])
+            lbl = f"generated\nslice_num = {sn}" if int(k) == K else f"slice_num = {sn}"
             cols.append((lbl, renorm_airfoil(_decode_z(ae, lat[int(k)], cfg)[0]),
                          COLOR_REVERSE, lat[int(k)][0].detach().cpu().numpy()))
-        cols.append(("true final", renorm_airfoil(tf), COLOR_INITIAL, tf_latent))
+        final_slice = int(slice_next[last_pair])
+        cols.append((f"true final\nslice_num = {final_slice}", renorm_airfoil(tf), COLOR_INITIAL, tf_latent))
         for cidx, (title, xy, color, latent) in enumerate(cols[:ncols]):
             a = ax[2 * r, cidx]
             if xy is not None:
