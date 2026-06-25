@@ -81,7 +81,15 @@ def infer_n_seed(run_name: str) -> tuple[int | None, int]:
     return n_cases, seed
 
 
-def refresh_run(run_dir: Path, device, epochs: int, backup: bool, save_head: bool) -> None:
+def refresh_run(
+    run_dir: Path,
+    device,
+    epochs: int,
+    backup: bool,
+    save_head: bool,
+    data_dir: Path | None = None,
+    ae_checkpoint: Path | None = None,
+) -> None:
     checkpoint = run_dir / "best.pt"
     if not checkpoint.exists():
         raise FileNotFoundError(checkpoint)
@@ -89,6 +97,10 @@ def refresh_run(run_dir: Path, device, epochs: int, backup: bool, save_head: boo
     cfg = config_from_checkpoint_dict(ckpt.get("config", {}))
     cfg.output_dir = str(run_dir)
     cfg.device = str(device)
+    if data_dir is not None:
+        cfg.data_dir = str(data_dir)
+    if ae_checkpoint is not None:
+        cfg.ae_checkpoint = str(ae_checkpoint)
     if int(getattr(cfg, "step", 1)) != 5:
         print(f"[aoa-refresh-step5] WARNING: checkpoint cfg.step={cfg.step}; forcing step=5 for Step5 AoA refresh")
         cfg.step = 5
@@ -131,6 +143,8 @@ def main() -> None:
     ap.add_argument("--pattern", default="gradient_ddpm_cp128_x0_progress_logmag_bwd2grad_wavy_dir150_early075_n*")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--epochs", type=int, default=3000)
+    ap.add_argument("--data_dir", type=Path, default=None, help="Override data_dir stored in each checkpoint.")
+    ap.add_argument("--ae_checkpoint", type=Path, default=None, help="Override AE checkpoint path stored in each checkpoint.")
     ap.add_argument("--backup", action="store_true")
     ap.add_argument("--save_head", action="store_true", help="Overwrite run_dir/aoa_head.pt with the refreshed delta-AoA head.")
     args = ap.parse_args()
@@ -140,7 +154,15 @@ def main() -> None:
     print(f"[aoa-refresh-step5] found {len(run_dirs)} run dirs")
     for run_dir in run_dirs:
         print(f"\n[aoa-refresh-step5] run={run_dir}")
-        refresh_run(run_dir, device, epochs=args.epochs, backup=args.backup, save_head=args.save_head)
+        refresh_run(
+            run_dir,
+            device,
+            epochs=args.epochs,
+            backup=args.backup,
+            save_head=args.save_head,
+            data_dir=args.data_dir,
+            ae_checkpoint=args.ae_checkpoint,
+        )
 
 
 if __name__ == "__main__":

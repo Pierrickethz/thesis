@@ -200,7 +200,11 @@ def build_model_b_pairs(df_split: pd.DataFrame, airfoils_split: np.ndarray, step
     }
 
 
-def context_matrix(pairs: dict, target_scale_reference: np.ndarray | None = None) -> tuple[np.ndarray, list[str]]:
+def context_matrix(
+    pairs: dict,
+    target_scale_reference: np.ndarray | None = None,
+    include_progress: bool = False,
+) -> tuple[np.ndarray, list[str]]:
     current = pairs["current_desc"]
     cond = np.asarray(pairs["conditions_np"], dtype=np.float64)
     alpha_current = np.asarray(pairs["alpha_current_np"], dtype=np.float64).reshape(len(cond), 1)
@@ -217,19 +221,27 @@ def context_matrix(pairs: dict, target_scale_reference: np.ndarray | None = None
         ],
         dtype=np.float64,
     )
-    x = np.hstack([cond, alpha_current, geom])
+    parts = [cond, alpha_current]
     names = [
         "mach",
         "reynolds",
         "cl_target",
         "min_area",
         "aoa_current",
+    ]
+    if include_progress:
+        progress = np.asarray(pairs["progress_np"], dtype=np.float64).reshape(len(cond), 1)
+        parts.append(progress)
+        names.append("progress")
+    parts.append(geom)
+    x = np.hstack(parts)
+    names.extend([
         "current_curvature",
         "current_tip_thickness",
         "current_tail_thickness",
         "current_max_thickness",
         "current_mean_thickness",
-    ]
+    ])
     return x, names
 
 
@@ -254,8 +266,13 @@ def circular_absdiff(a: float, b: float) -> float:
     return float(abs(np.arctan2(np.sin(a - b), np.cos(a - b))))
 
 
-def local_stats(pairs: dict, k: int, max_anchors: int | None = None) -> tuple[list[dict], list[dict]]:
-    x, names = context_matrix(pairs)
+def local_stats(
+    pairs: dict,
+    k: int,
+    max_anchors: int | None = None,
+    include_progress: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    x, names = context_matrix(pairs, include_progress=include_progress)
     z, mu, sd = standardize_for_neighbors(x)
     n = len(z)
     if max_anchors is not None and n > max_anchors:
@@ -565,7 +582,9 @@ def plot_requested_with_ambiguity(rows: list[dict], neighbor_rows: list[dict], o
                 )
             else:
                 ax.scatter(x, y, s=model_b_size, alpha=0.22, color=color, label=label)
-        if key in {"target_curvature_absdiff", "target_direction_angle_rad_absdiff"}:
+        if key == "target_curvature_absdiff":
+            ax.axvspan(0.0, 0.40, color="red", alpha=0.10, zorder=0)
+        elif key == "target_direction_angle_rad_absdiff":
             ax.axvspan(0.0, 0.20, color="red", alpha=0.10, zorder=0)
         if key == "target_curvature_absdiff":
             ax.axvspan(0.58, 1.0, ymin=0.0, ymax=0.14, color="green", alpha=0.12, zorder=0)
@@ -697,6 +716,11 @@ def main() -> None:
     parser.add_argument("--x-lo", type=float, default=0.35)
     parser.add_argument("--x-hi", type=float, default=0.75)
     parser.add_argument("--n-resample", type=int, default=80)
+    parser.add_argument(
+        "--include-progress-in-context",
+        action="store_true",
+        help="Include trajectory progress as an additional standardized nearest-neighbor context feature.",
+    )
     parser.add_argument("--out", type=Path, default=THIS_DIR / "outputs" / "local_target_geometry_variance")
     args = parser.parse_args()
 
@@ -710,8 +734,18 @@ def main() -> None:
     model_a = attach_descriptors(build_model_a_pairs(df, airfoils), args.x_lo, args.x_hi, args.n_resample)
     model_b = attach_descriptors(build_model_b_pairs(df, airfoils, step=args.step), args.x_lo, args.x_hi, args.n_resample)
 
-    rows_a, neighbors_a = local_stats(model_a, k=args.k, max_anchors=args.max_anchors)
-    rows_b, neighbors_b = local_stats(model_b, k=args.k, max_anchors=args.max_anchors)
+    rows_a, neighbors_a = local_stats(
+        model_a,
+        k=args.k,
+        max_anchors=args.max_anchors,
+        include_progress=args.include_progress_in_context,
+    )
+    rows_b, neighbors_b = local_stats(
+        model_b,
+        k=args.k,
+        max_anchors=args.max_anchors,
+        include_progress=args.include_progress_in_context,
+    )
     rows = rows_a + rows_b
     neighbors = neighbors_a + neighbors_b
 
